@@ -430,7 +430,7 @@ fn apply(edit: Edit) -> Result<(), String> {
         let file = &mut a.screenshot;
         let not_saved = centre::general::text::NOT_SAVED;
         if !file.enabled {
-            return Err(tr!("插件已停用", "The plug-in is turned off").into());
+            return Err(tr!("扩展已停用", "The extension is turned off").into());
         }
         let ctx = context(&file.folders);
         let source = read(a.store.dir()).map_err(|_| UNREADABLE)?;

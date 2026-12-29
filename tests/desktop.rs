@@ -279,7 +279,7 @@ fn the_logo_opens_the_centre_and_the_gear_the_settings() {
     click_client(input, to(30.0), to(28.0), false);
     let centre = || windows_of_process(desktop::update::CLASS, l.pid()).into_iter().find(|h| is_shown(*h));
     assert!(wait_until(WAIT, || centre().is_some_and(|h| foreground() == h) && !l.shown()), "the centre in front\n{}", desk_report());
-    desktop::update::on_page(&l, &setup, "应用与动作");
+    desktop::update::on_page(&l, &setup, "商店");
     desktop::update::arrived(&l, &setup);
     let h = centre().expect("the centre");
     let mut r = RECT::default();
@@ -289,7 +289,7 @@ fn the_logo_opens_the_centre_and_the_gear_the_settings() {
     desktop::update::on_page(&l, &setup, "常规");
     std::thread::sleep(Duration::from_millis(400));
     tap(VK_ESCAPE);
-    desktop::update::on_page(&l, &setup, "应用与动作");
+    desktop::update::on_page(&l, &setup, "商店");
     std::thread::sleep(Duration::from_millis(400));
     tap(VK_ESCAPE);
     l.wait_shown("Esc leads back to the input window", |_| true);

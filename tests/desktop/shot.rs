@@ -151,17 +151,17 @@ fn process_loss_notifies_and_next_invocation_restarts() {
     assert!(wait_until(TWO, || shot(&app, EXITS) == exits + 1));
     assert!(start.elapsed() <= TWO);
     app.wait_for(Duration::from_secs(3).saturating_sub(start.elapsed()), "panic", |s| {
-        s.notice.as_deref() == Some("截图插件已停止")
+        s.notice.as_deref() == Some("截图扩展已停止")
     });
     assert_eq!(shot(&app, PID), 0);
     eprintln!("panic notice={:?}", start.elapsed());
     assert!(app.alive());
     // A different notice prevents the first crash from satisfying the second check.
     invoke(&app, END);
-    app.wait_notice("no live child", "截图插件未在运行");
+    app.wait_notice("no live child", "截图扩展未在运行");
     let start = Instant::now();
     let frozen = screen(&app, FREEZE);
-    ended(&app, frozen, start, TWO, "截图插件已停止");
+    ended(&app, frozen, start, TWO, "截图扩展已停止");
     let next = screen(&app, OVERLAY);
     for _ in 0..10 {
         invoke(&app, OVERLAY);
@@ -185,14 +185,14 @@ fn manual_end_and_windows_hang_detection() {
     let hwnd = screen(&app, HANG_UI);
     let start = Instant::now();
     invoke(&app, END);
-    ended(&app, hwnd, start, TWO, "已结束截图插件");
+    ended(&app, hwnd, start, TWO, "已结束截图扩展");
     let hwnd = screen(&app, HANG_UI);
     ended(
         &app,
         hwnd,
         Instant::now(),
         Duration::from_secs(7),
-        "截图插件没有响应，已自动结束",
+        "截图扩展没有响应，已自动结束",
     );
     app.quit_clean();
 }
@@ -389,7 +389,7 @@ fn three_startup_crashes_pause_until_reenabled() {
             "crash {i}"
         );
     }
-    app.wait_notice("three crashes", "截图插件已暂停");
+    app.wait_notice("three crashes", "截图扩展已暂停");
     invoke(&app, CRASH_ON_START);
     invoke(&app, ENABLE);
     screen(&app, OVERLAY);
@@ -512,7 +512,7 @@ mod launcher {
         let has = |id: &str, name: &str| state.actions.iter().any(|a| a.kind == id && a.name == name);
         assert_eq!(has("shot|capture", "FinalTools 截图"), enabled);
         assert!(has("screenshot", if enabled { "系统截图工具" } else { "截图" }));
-        assert_eq!(has("shot|end", "结束截图插件"), enabled);
+        assert_eq!(has("shot|end", "结束截图扩展"), enabled);
     }
 
     #[test]
@@ -539,8 +539,8 @@ mod launcher {
                     assert!(state.actions.iter().any(|a| a.name == name && a.kind.starts_with("shot|")));
                     dismiss(&app);
                 }
-                execute(&app, "结束截图插件");
-                app.wait_notice("not running", "截图插件未在运行");
+                execute(&app, "结束截图扩展");
+                app.wait_notice("not running", "截图扩展未在运行");
             }
         }
         app.quit_clean();
@@ -564,8 +564,8 @@ mod launcher {
         eprintln!("cancel to editor foreground {elapsed:?}");
         assert!(wait_until(TWO, || shot(&app, WINDOW) == 0));
         let hung = overlay(&app, "测试：卡住");
-        let start = execute(&app, "结束截图插件");
-        ended(&app, hung, start, TWO, "已结束截图插件");
+        let start = execute(&app, "结束截图扩展");
+        ended(&app, hung, start, TWO, "已结束截图扩展");
         app.quit_clean();
     }
 
@@ -670,7 +670,7 @@ fn screenshot_page_registration_and_lifecycle() {
     invoke(&app, DISABLE);
     assert!(wait_until(TWO, || shot(&app, 503) == 0 && shot(&app, PID) == 0));
     let disabled = page();
-    assert!(disabled.contains("插件已停用") && !disabled.contains("settings_hotkey_8000"));
+    assert!(disabled.contains("扩展已停用") && !disabled.contains("settings_hotkey_8000"));
     assert_eq!(read_to_string(&file).unwrap(), saved);
     invoke(&app, ENABLE);
     assert!(wait_until(TWO, || shot(&app, 503) == 1));
