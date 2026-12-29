@@ -61,6 +61,7 @@ impl MockRuntime {
             hosted: false,
             icon: None,
             app: None,
+            account: None,
         };
         MockRuntime { plugins: vec![plugin] }
     }

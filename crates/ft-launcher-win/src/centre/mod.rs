@@ -11,7 +11,7 @@
 //! A hotkey is recorded from the key messages of the thread's own loop, before they are dispatched; no keyboard hook
 //! is installed. While a field records, the app's own loop runs instead of GPUI's ([`swallowing`]).
 
-mod account;
+pub(crate) mod account;
 pub mod appearance;
 pub mod apps;
 pub mod command_hotkeys;
@@ -1720,6 +1720,10 @@ pub fn install_guide(look: fn()) {
 pub fn install_account(data_dir: &std::path::Path, user_agent: String) {
     account::install(data_dir, user_agent);
 }
+
+/// The account as plug-ins use it (04's REQ-451): how it stands for one, whose it is, the person's leave, the passes, and the
+/// sign-in. On the window's thread.
+pub use account::{allow as allow_account, forbid as forbid_account, lend as lend_account, name as account_name, on_change as on_account_change, sign_in_asked, stands as account_stands, Leave as AccountLeave};
 
 /// Installs what 应用 signs in and connects with; from then on the window lists it. Called once, before the window is made.
 pub fn install_apps(apps: crate::composio::Apps) {

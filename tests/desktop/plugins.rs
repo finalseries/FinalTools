@@ -55,6 +55,7 @@ fn shell_manifest() -> Manifest {
         lines: false,
         icon: None,
         app: None,
+        account: None,
     }
 }
 
