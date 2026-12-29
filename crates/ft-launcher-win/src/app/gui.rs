@@ -1055,6 +1055,9 @@ enum FooterItem {
     Settings,
     Plugins,
     Window(WindowItem),
+    Changelog,
+    Feedback,
+    About,
     Quit,
     PluginSettings,
     PluginApp,
@@ -1065,7 +1068,8 @@ enum FooterItem {
 
 fn launcher_items() -> Vec<FooterItem> {
     let window = ft_launcher_core::session::WINDOW_ITEMS.map(FooterItem::Window);
-    [FooterItem::Settings, FooterItem::Plugins].into_iter().chain(window).chain([FooterItem::Quit]).collect()
+    let project = [FooterItem::Changelog, FooterItem::Feedback, FooterItem::About];
+    [FooterItem::Settings, FooterItem::Plugins].into_iter().chain(window).chain(project).chain([FooterItem::Quit]).collect()
 }
 
 /// `app`: it works with a service of the person's. `esc`: that key closes it.
@@ -1086,9 +1090,12 @@ fn footer_look(item: &FooterItem) -> (u8, char, String) {
             let (group, glyph, label) = window_look(item);
             return (group + 2, glyph, label);
         }
-        FooterItem::PluginClose { esc: true } => (4, '\u{E711}', tr!("关闭插件\tEsc", "Close Plug-in\tEsc")),
-        FooterItem::PluginClose { esc: false } => (4, '\u{E711}', tr!("关闭插件", "Close Plug-in")),
-        FooterItem::Quit => (4, '\u{E7E8}', tr!("退出 FinalTools", "Quit FinalTools")),
+        FooterItem::Changelog => (4, '\u{E81C}', tr!("更新日志", "Release Notes")),
+        FooterItem::Feedback => (4, '\u{ED15}', tr!("发送反馈", "Send Feedback")),
+        FooterItem::About => (4, '\u{E946}', tr!("关于 FinalTools", "About FinalTools")),
+        FooterItem::PluginClose { esc: true } => (5, '\u{E711}', tr!("关闭插件\tEsc", "Close Plug-in\tEsc")),
+        FooterItem::PluginClose { esc: false } => (5, '\u{E711}', tr!("关闭插件", "Close Plug-in")),
+        FooterItem::Quit => (5, '\u{E7E8}', tr!("退出 FinalTools", "Quit FinalTools")),
     };
     (group, glyph, label.into())
 }
@@ -1121,6 +1128,9 @@ fn footer_menu() {
         (Some(FooterItem::Settings), _) => settings(None),
         (Some(FooterItem::Plugins), _) => settings(Some(settings::PageId::PluginsInstalled)),
         (Some(FooterItem::Window(item)), _) => dispatch(Event::WindowMenuChosen(item)),
+        (Some(FooterItem::Changelog), _) => open_project_page(ft_update_core::manifest::RELEASES),
+        (Some(FooterItem::Feedback), _) => open_project_page(FEEDBACK),
+        (Some(FooterItem::About), _) => settings(Some(settings::PageId::About)),
         (Some(FooterItem::Quit), _) => request_quit(),
         (Some(FooterItem::PluginSettings), Some((id, ..))) => {
             settings(Some(settings::PageId::PluginsInstalled));
@@ -1133,6 +1143,22 @@ fn footer_menu() {
         (Some(FooterItem::PluginPin { .. }), Some((id, ..))) => dispatch(Event::PluginPinToggled(ft_launcher_core::session::plugin_key(&id))),
         (Some(FooterItem::PluginClose { .. }), Some((id, ..))) if still(&id) => leave_panel(),
         (Some(_), _) => {}
+    }
+}
+
+/// Where a new report about FinalTools is written, by anyone with a GitHub account.
+const FEEDBACK: &str = "https://github.com/finalseries/FinalTools/issues/new";
+
+/// 更新日志 and 发送反馈: a page of the project opens in the person's browser. The program sends nothing itself, and
+/// nothing of the person's is in the address. The input window goes once the page is open, so that the browser may come
+/// to the front; when it does not open, the window stays and a notice says so.
+fn open_project_page(address: &str) {
+    let opened = with(|a| a.system.clone()).is_some_and(|s| s.open_address(address) == ActionOutcome::Done);
+    log(&format!("input window: {address} {}", if opened { "opened" } else { "failed" }));
+    if opened {
+        hide_from_outside();
+    } else {
+        show_notice(tr!("无法打开网页：系统没有可用的默认浏览器，或拒绝了打开。", "The page couldn’t be opened. No default browser is available in Windows, or it couldn’t be opened."));
     }
 }
 
@@ -1293,7 +1319,7 @@ mod tests {
     #[test]
     fn the_menu_at_the_bottom_left_has_the_settings() {
         let labels = |items: Vec<FooterItem>| items.iter().map(|i| footer_look(i).2).collect::<Vec<_>>();
-        assert_eq!(labels(launcher_items()), ["设置", "管理插件", "添加文件…", "添加文件夹…", "清空使用历史", "退出 FinalTools"]);
+        assert_eq!(labels(launcher_items()), ["设置", "管理插件", "添加文件…", "添加文件夹…", "清空使用历史", "更新日志", "发送反馈", "关于 FinalTools", "退出 FinalTools"]);
         assert_eq!(labels(plugin_items(true, false, true)), ["插件设置", "应用连接", "固定到输入窗", "设置", "关闭插件\tEsc"]);
         assert_eq!(labels(plugin_items(false, true, false)), ["插件设置", "取消固定", "设置", "关闭插件"]);
         for items in [launcher_items(), plugin_items(true, true, true)] {
