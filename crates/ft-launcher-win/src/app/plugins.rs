@@ -1236,7 +1236,8 @@ enum Call {
     Services,
     /// How the person's account stands for this plug-in now.
     Account(AccountState),
-    Pass { request: RequestId, outcome: PassOutcome, pass: Vec<u8> },
+    /// With what a pass was got with, if the site was asked for one.
+    Pass { request: RequestId, outcome: PassOutcome, pass: Vec<u8>, leave: Option<settings::AccountLeave> },
     /// Panel `gen` opens in the process that runs, or the plug-in, which has windows of its own, was chosen again.
     Open { gen: u64, books: Arc<Books> },
     /// The panel closed, and the process goes on.
@@ -1407,7 +1408,7 @@ enum Back {
     /// Process `run` asked for a pass while it had no panel.
     Wants { run: u64, request: RequestId },
     /// The answer to a pass asked for by panel `gen`, or by process `run`.
-    Lent { gen: u64, run: u64, lent: (String, settings::AccountLeave), request: RequestId, outcome: PassOutcome, pass: Vec<u8> },
+    Lent { gen: u64, run: u64, leave: settings::AccountLeave, request: RequestId, outcome: PassOutcome, pass: Vec<u8> },
     /// Process `run` gave a notice while it had no panel to show it in.
     Said { run: u64, text: String },
     /// Process `run` is over ([`background`]): it was told to end, or for this.
@@ -1723,7 +1724,14 @@ impl PluginLoop {
                 running.tool_done(request, outcome, result)
             }
             Call::Account(account) => running.account(account),
-            Call::Pass { request, outcome, pass } => running.passed(request, outcome, pass),
+            Call::Pass { request, outcome, pass, leave } => {
+                // Looked at only now: the plug-in may have been at work for long since the site gave it.
+                let (outcome, pass) = match leave.and_then(|l| l.ended()) {
+                    Some(ended) if matches!(outcome, PassOutcome::Granted { .. }) => (ended, Vec::new()),
+                    _ => (outcome, pass),
+                };
+                running.passed(request, outcome, pass)
+            }
             Call::Theme(dark) => running.theme(dark),
             Call::Shown => running.shown(),
             Call::Strip(act) => running.strip(act),
@@ -2296,17 +2304,6 @@ const ALLOW: &str = "account/allow";
 /// How long the question stands before it can be answered with yes: the second press of a double click meant for what was there
 /// is no answer to it.
 const READ_FIRST: Duration = Duration::from_millis(600);
-
-/// What the site gave for plug-in `id` got with `leave`, as it is handed on: no pass once the person took that back or signed
-/// out while the site was asked. From here on it counts as given, though the plug-in may be at work and take it up later: REQ-451
-/// lets a pass that was given last out its time, an hour at most, and the site takes none once it hears of a sign-out.
-fn still_lent(id: &str, leave: settings::AccountLeave, outcome: PassOutcome, pass: Vec<u8>) -> (PassOutcome, Vec<u8>) {
-    if !matches!(outcome, PassOutcome::Granted { .. }) || settings::account_lends(id, leave) {
-        return (outcome, pass);
-    }
-    let signed_in = settings::account_name().is_some();
-    (if signed_in { PassOutcome::Declined } else { PassOutcome::Out }, Vec::new())
-}
 
 /// `name`, cut to at most `most` columns: a character of Latin's takes one, a wider one two.
 fn in_width(name: &str, most: usize) -> String {
@@ -2957,7 +2954,7 @@ impl Plugins {
         let (id, stands) = (plugin.id.clone(), account_of(plugin));
         let outcome = match stands {
             Some(AccountState::Ready) => {
-                let Some((leave, lend)) = settings::lend_account(&id) else { return self.lent(gen, run, request, PassOutcome::Out, Vec::new()) };
+                let Some((leave, lend)) = settings::lend_account(&id) else { return self.lent(gen, run, request, PassOutcome::Out, Vec::new(), None) };
                 let (back, wake, mut once) = (self.results_to.clone(), self.wake.clone(), Some(lend));
                 let started = self.runner.run("plugin pass".into(), move |_| {
                     if let Some(lend) = once.take() {
@@ -2968,7 +2965,7 @@ impl Plugins {
                             Lent::Unavailable => (PassOutcome::Unavailable, Vec::new()),
                             Lent::Unreachable => (PassOutcome::Unreachable, Vec::new()),
                         };
-                        if back.send(Back::Lent { gen, run, lent: (id.clone(), leave), request, outcome, pass }).is_ok() {
+                        if back.send(Back::Lent { gen, run, leave: leave.clone(), request, outcome, pass }).is_ok() {
                             wake();
                         }
                     }
@@ -2990,12 +2987,12 @@ impl Plugins {
             },
             Some(AccountState::Out | AccountState::Waiting) | None => PassOutcome::Out,
         };
-        self.lent(gen, run, request, outcome, Vec::new());
+        self.lent(gen, run, request, outcome, Vec::new(), None);
     }
 
     /// The answer to a pass, for whoever asked. A panel closed since is answered by then.
-    fn lent(&mut self, gen: u64, run: u64, request: RequestId, outcome: PassOutcome, pass: Vec<u8>) {
-        let call = Call::Pass { request, outcome, pass };
+    fn lent(&mut self, gen: u64, run: u64, request: RequestId, outcome: PassOutcome, pass: Vec<u8>, leave: Option<settings::AccountLeave>) {
+        let call = Call::Pass { request, outcome, pass, leave };
         if self.open.as_ref().is_some_and(|o| o.gen == gen || run != 0 && o.run == run) {
             self.call(call);
         } else if run != 0 {
@@ -3016,7 +3013,7 @@ impl Plugins {
         for request in asking.requests {
             match yes {
                 true => self.pass(gen, run, request, false),
-                false => self.lent(gen, run, request, PassOutcome::Declined, Vec::new()),
+                false => self.lent(gen, run, request, PassOutcome::Declined, Vec::new(), None),
             }
         }
     }
@@ -3373,10 +3370,9 @@ impl Plugins {
                 self.pass(0, run, request, false);
                 Outcome::default()
             }
-            Back::Lent { gen, run, lent: (id, leave), request, outcome, pass } => {
+            Back::Lent { gen, run, leave, request, outcome, pass } => {
                 self.pending = self.pending.saturating_sub(1);
-                let (outcome, pass) = still_lent(&id, leave, outcome, pass);
-                self.lent(gen, run, request, outcome, pass);
+                self.lent(gen, run, request, outcome, pass, Some(leave));
                 Outcome::default()
             }
             Back::Due { run } => {
@@ -5250,7 +5246,7 @@ mod panel_tests {
     fn the_person_is_asked_before_a_plugin_uses_their_account() {
         const PASS: &str = "ysp_0123.1798761600.0123456789abcdef";
         let good = format!(r#"{{"pass":"{PASS}","seconds":3600}}"#);
-        let (site, asked) = crate::account::Site::that_answers(&[(200, &good), (200, &good), (403, r#"{"error":"signInAgain"}"#), (200, "{}")]);
+        let (site, asked) = crate::account::Site::that_answers(&[(200, &good), (200, &good), (403, r#"{"error":"signInAgain"}"#), (200, &good), (200, "{}")]);
         let _account = settings::account::signed_in_for_tests(site);
         let data = temp_dir("native-account");
         install_kind(&data, "echo", &std::fs::read(echo_program()).unwrap(), r#","account":"send""#);
@@ -5300,21 +5296,19 @@ mod panel_tests {
         p.input("!pass");
         until(&mut p, |p| echoed(p).starts_with("pass #1: Again"));
 
-        let (leave, _) = settings::lend_account("echo").unwrap();
-        let arrives = || still_lent("echo", leave, PassOutcome::Granted { seconds: 60 }, PASS.into());
-        assert_eq!(arrives(), (PassOutcome::Granted { seconds: 60 }, PASS.into()));
+        press(&mut p, "pass");
+        until(&mut p, |p| p.pending == 1);
         settings::forbid_account("echo");
-        assert_eq!(arrives(), (PassOutcome::Declined, Vec::new()), "taken back while it was on its way");
-        until(&mut p, |p| stands(p) == "account: Ask");
+        // The site gives it, and the plug-in does not get it.
+        until(&mut p, |p| echoed(p).starts_with("pass #2: Declined") && stands(p) == "account: Ask");
         press(&mut p, "pass");
         until(&mut p, asks);
         settings::account::sign_out_for_tests();
-        assert_eq!(arrives(), (PassOutcome::Out, Vec::new()));
-        until(&mut p, |p| !asks(p) && echoed(p).starts_with("pass #2: Out") && stands(p) == "account: Out");
+        until(&mut p, |p| !asks(p) && echoed(p).starts_with("pass #3: Out") && stands(p) == "account: Out");
         drop(p);
         gone(&data);
         let asked = asked.join().unwrap();
-        assert!(asked[..3].iter().all(|a| a.starts_with("POST /api/app-login/send [Bearer ")) && asked[3].starts_with("POST /api/app-login/sign-out"), "nothing for what was not allowed: {asked:?}");
+        assert!(asked[..4].iter().all(|a| a.starts_with("POST /api/app-login/send [Bearer ")) && asked[4].starts_with("POST /api/app-login/sign-out"), "nothing for what was not allowed: {asked:?}");
     }
 
     /// The data folder of a test goes, once the processes that worked in it have.

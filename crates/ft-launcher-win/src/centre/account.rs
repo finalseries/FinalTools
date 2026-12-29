@@ -6,12 +6,13 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_actions_win::Outcome;
 use ft_common::lang::Text;
-use ft_plugin_core::protocol::AccountState;
+use ft_plugin_core::protocol::{AccountState, PassOutcome};
 use ft_ui::centre::{Act, Person, Ware};
 use ft_ui::picture::Picture;
 
@@ -88,8 +89,8 @@ struct Account {
     reading: bool,
     /// The plug-ins removed meanwhile: what was read lets none of them use the account.
     removed: BTreeSet<String>,
-    /// How often each plug-in's leave was taken back: what it asked for before is not handed on, though it is allowed again.
-    taken_back: BTreeMap<String, u32>,
+    /// What each plug-in's passes are got with, until its leave ends.
+    leaves: BTreeMap<String, Leave>,
     /// The site said that this sign-in cannot be used for sending yet: the person allowed it before that was there.
     again: bool,
     /// It could not be begun: the window's next opening tries again.
@@ -102,7 +103,7 @@ struct Account {
 
 impl Account {
     fn new(site: Option<Site>, store: Store) -> Account {
-        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, removed: BTreeSet::new(), taken_back: BTreeMap::new(), again: false, unread: false, look: None, tries: 0 }
+        Account { site, store, state: State::Out, turn: 0, said: None, asked: None, reading: false, removed: BTreeSet::new(), leaves: BTreeMap::new(), again: false, unread: false, look: None, tries: 0 }
     }
 
     /// The site was not told of the sign-out; a file that could not be deleted is still said.
@@ -114,6 +115,14 @@ impl Account {
         self.tries += 1;
         self.said = self.said.filter(|t| *t != text::NO_BROWSER);
         self.tries
+    }
+
+    /// The sign-in is over, and every leave with it. What was asked about it before and is answered after does not bring it back.
+    fn signed_out(&mut self) {
+        self.turn += 1;
+        for (_, leave) in std::mem::take(&mut self.leaves) {
+            leave.end(Leave::SIGNED_OUT);
+        }
     }
 
     fn can_sign_in(&self) -> bool {
@@ -311,8 +320,7 @@ pub fn arrived() -> bool {
                     log("account: the site no longer knows this sign-in");
                     a.said = Some(forget(&a.store).unwrap_or(text::SIGNED_OUT_THERE));
                     a.state = State::Out;
-                    // What was asked about it before and is answered after does not bring it back.
-                    a.turn += 1;
+                    a.signed_out();
                 }
                 News::NotTold => a.not_told(),
                 News::NoBrowser(n) if n == a.tries => a.said = Some(text::NO_BROWSER),
@@ -380,7 +388,9 @@ pub fn forbid(plugin: &str) {
         if a.reading {
             a.removed.insert(plugin.to_string());
         }
-        *a.taken_back.entry(plugin.to_string()).or_default() += 1;
+        if let Some(leave) = a.leaves.remove(plugin) {
+            leave.end(Leave::TAKEN_BACK);
+        }
     });
     if allowed(|all| all.remove(plugin).is_some()) {
         log(&format!("account: plugin {plugin} may not use it any more"));
@@ -404,26 +414,37 @@ fn allowed(change: impl FnOnce(&mut BTreeMap<String, String>) -> bool) -> bool {
     done == Some(true)
 }
 
-/// The leave a pass is got with: of which sign-in, and after how many times that it was taken back.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Leave {
-    turn: u32,
-    taken_back: u32,
-}
+/// The leave a pass is got with. It ends for good, on every thread at once, when the person takes it back or signs out; allowed
+/// again, the plug-in has a new one.
+#[derive(Clone, Debug, Default)]
+pub struct Leave(Arc<AtomicU8>);
 
-impl Account {
-    /// The leave `plugin` has now.
-    fn leave(&self, plugin: &str) -> Option<Leave> {
-        let State::In(kept, _) = &self.state else { return None };
-        kept.allowed.contains_key(plugin).then(|| Leave { turn: self.turn, taken_back: self.taken_back.get(plugin).copied().unwrap_or(0) })
+impl Leave {
+    const TAKEN_BACK: u8 = 1;
+    const SIGNED_OUT: u8 = 2;
+
+    fn end(&self, how: u8) {
+        self.0.store(how, Ordering::Release);
+    }
+
+    /// What a plug-in is told in the place of a pass got with it, once it ended.
+    pub fn ended(&self) -> Option<PassOutcome> {
+        match self.0.load(Ordering::Acquire) {
+            Leave::TAKEN_BACK => Some(PassOutcome::Declined),
+            Leave::SIGNED_OUT => Some(PassOutcome::Out),
+            _ => None,
+        }
     }
 }
 
-/// What gets `plugin` a pass, on a thread of its own, and the leave it is got with, for [`lends`]; none unless it may use the
-/// account now.
+/// What gets `plugin` a pass, on a thread of its own, and the leave it is got with, which may end before the pass is handed over;
+/// none unless it may use the account now.
 pub fn lend(plugin: &str) -> Option<(Leave, impl FnOnce() -> Lent + Send + 'static)> {
-    let (leave, site, kept) = with(|a| match &a.state {
-        State::In(kept, _) => Some((a.leave(plugin)?, a.site.clone()?, kept.clone())),
+    let (turn, leave, site, kept) = with(|a| match &a.state {
+        State::In(kept, _) if kept.allowed.contains_key(plugin) => {
+            let site = a.site.clone()?;
+            Some((a.turn, a.leaves.entry(plugin.to_string()).or_default().clone(), site, kept.clone()))
+        }
         _ => None,
     })
     .flatten()?;
@@ -431,19 +452,13 @@ pub fn lend(plugin: &str) -> Option<(Leave, impl FnOnce() -> Lent + Send + 'stat
     let get = move || {
         let lent = kept.pass(&site);
         match &lent {
-            Lent::Gone => tell(&waker, leave.turn, News::Gone),
-            Lent::Again => tell(&waker, leave.turn, News::Again),
+            Lent::Gone => tell(&waker, turn, News::Gone),
+            Lent::Again => tell(&waker, turn, News::Again),
             _ => {}
         }
         lent
     };
     Some((leave, get))
-}
-
-/// Whether a pass got with `leave` may be handed to `plugin` still: the person may have taken it back or signed out while the
-/// site was asked.
-pub fn lends(plugin: &str, leave: Leave) -> bool {
-    with(|a| a.leave(plugin)).flatten() == Some(leave)
 }
 
 /// A plug-in has the sign-in opened: its page once more while it waits, and a new one in the place of a sign-in that cannot be
@@ -642,7 +657,7 @@ fn sign_out() {
             return None;
         }
         let State::In(kept, _) = std::mem::take(&mut a.state) else { return None };
-        a.turn += 1;
+        a.signed_out();
         a.again = false;
         a.said = forget(&a.store);
         Some((a.turn, a.site.clone()?, kept))
@@ -897,16 +912,19 @@ mod tests {
             hear(0, News::Read(Some((account::kept_for_tests("夜羽"), None))));
             allow("send", "发链接");
             let (before, _) = lend("send").unwrap();
-            assert!(lends("send", before) && !lends("other", before));
+            allow("other", "Other");
+            let (other, _) = lend("other").unwrap();
+            forbid("other");
+            assert_eq!((before.ended(), other.ended()), (None, Some(PassOutcome::Declined)));
             forbid("send");
-            assert!(!lends("send", before), "taken back");
             allow("send", "发链接");
             let (leave, _) = lend("send").unwrap();
-            assert!(!lends("send", before) && lends("send", leave), "allowed again: for what it asks for from now on");
+            assert_eq!((before.ended(), leave.ended()), (Some(PassOutcome::Declined), None), "allowed again: for what it asks for from now on");
             hear(0, News::Gone);
             NEWS.lock().unwrap().push((0, News::Changed(account::kept_for_tests("新名"), None)));
             arrived();
-            assert_eq!((stands("send"), lends("send", leave)), (Some(AccountState::Out), false));
+            assert_eq!((stands("send"), leave.ended()), (Some(AccountState::Out), Some(PassOutcome::Out)));
+            assert_eq!(before.ended(), Some(PassOutcome::Declined));
             assert!(with(|a| a.store.load()).flatten().is_none(), "nothing of it is kept");
         });
     }
