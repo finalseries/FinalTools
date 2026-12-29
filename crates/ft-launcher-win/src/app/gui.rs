@@ -1199,7 +1199,7 @@ fn presented(shown: ui::Shown, at: u32) {
             taken.elapsed().as_secs_f64() * 1000.0
         ));
     }
-    if shown.step.is_none() && shown.front.is_none() {
+    if shown.step.is_none() && shown.front.is_none() && shown.files.is_none() {
         return;
     }
     // SAFETY: waiting for the compositor to put the frame on the screen.
@@ -1211,6 +1211,10 @@ fn presented(shown: ui::Shown, at: u32) {
     if let Some((generation, rows)) = front_to_report(shown.front, true, composed, with(|a| a.reported_front).flatten()) {
         with(|a| a.reported_front = Some((generation, rows)));
         dispatch(Event::FrontShown { front: generation, rows, at });
+    }
+    // The session counts the first frame alone.
+    if let Some(generation) = shown.files.filter(|_| composed) {
+        dispatch(Event::FilesShown { generation, at });
     }
 }
 

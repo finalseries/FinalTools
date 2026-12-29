@@ -27,6 +27,7 @@ use ft_clip_win::paste::Delivered;
 use ft_clip_win::tap::{self, Brought, Tap};
 use ft_launcher_core::catalog::{CatalogSnapshot, EntryKey};
 use ft_launcher_core::chip;
+use ft_launcher_core::files::FileItem;
 use ft_common::placement::{centred_under, enlarged, launcher_corner, under_strip, LARGE_PANEL_SURFACE, PIN_CELL_DIP};
 use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInput, PointPx, FOOTER_HEIGHT_DIP, INPUT_HEIGHT_DIP, LINE_HEIGHT_DIP};
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
@@ -2004,9 +2005,21 @@ fn apply(effect: Effect) {
                 dispatch(Event::NoteMenuChosen(note));
             }
         }
+        // The files are looked for by a program of their own, which nothing starts yet.
+        Effect::FindFiles { .. } => {}
+        Effect::ShowFileMenu { path, items } => {
+            if let Some(item) = show_menu(items, file_look, menu_point()) {
+                dispatch(Event::FileMenuChosen { path, item });
+            }
+            after_modal();
+        }
         // An action's notice names its target, which the log never holds.
         Effect::Notify(n @ Notice::ActionFailed { .. }) => {
             log("notice: an action failed");
+            place_notice(&notice_text(&n));
+        }
+        Effect::Notify(n @ Notice::FileFailed { .. }) => {
+            log("notice: a file did not open");
             place_notice(&notice_text(&n));
         }
         // A picked colour is read from the user's screen: the log never holds it.

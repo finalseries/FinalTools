@@ -2,11 +2,13 @@
 //! the packaged apps of this machine (read only), storage, launch failures, and the indexer's refresh. Nothing
 //! here touches the operator's Start menu, desktop or settings.
 
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use ft_launcher_core::catalog::{CatalogBuilder, CatalogSnapshot, LaunchTarget, ScanOutcome, SourceHealth, SourceId, SOURCES};
+use ft_launcher_core::files::{FilePath, FileUse};
 use ft_launcher_core::persist::{SETTINGS_FILE, USER_DATA_FILE};
 use ft_launcher_core::session::{LaunchOutcome, LaunchRequest};
 use ft_launcher_core::settings::Settings;
@@ -201,6 +203,15 @@ fn launching_what_is_gone_fails() {
     let lnk = t.0.join("Gone.lnk");
     make_lnk(&lnk, &gone, "", "");
     assert_eq!(open(lnk.display().to_string()), LaunchOutcome::Failed);
+    for how in [FileUse::Open, FileUse::RunAsAdmin, FileUse::OpenLocation] {
+        // One of them has a name that is no text.
+        for name in [vec![], vec![0xD800]] {
+            let path = FilePath(gone.encode_utf16().chain(name).collect());
+            assert_eq!(launch(&LaunchRequest::File { path, how }), LaunchOutcome::Failed);
+        }
+    }
+    let path = FilePath(lnk.as_os_str().encode_wide().collect());
+    assert_eq!(launch(&LaunchRequest::File { path, how: FileUse::Open }), LaunchOutcome::Failed);
     assert_eq!(launch(&LaunchRequest::OpenLocation { path: gone }), LaunchOutcome::Failed);
     let bad_app = LaunchRequest::Open(LaunchTarget::Packaged { app_id: "FinalTools.NoSuchPackage_0000000000000!App".into() });
     assert_eq!(launch(&bad_app), LaunchOutcome::Failed);

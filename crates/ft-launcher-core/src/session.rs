@@ -14,11 +14,12 @@ pub use ft_actions_core::tools::Rgb;
 pub use ft_common::summon::SummonGate;
 
 use ft_actions_core::content::{Attached, Context, FileRef, FrontWindow, ItemKind};
-use ft_actions_core::offer::{offer, ContentAction, Offer};
+use ft_actions_core::offer::{offer, ContentAction, CopyPath, Offer};
 use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 use ft_actions_core::settings::BringIn;
 
 use crate::catalog::{detail_of, CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
+use crate::files::{is_enough, wanted, FileItem, FilePath, FileRow, FileUse, FilesFound, FilesShown};
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
@@ -60,6 +61,8 @@ pub enum Section {
     Recognized,
     /// The notes that match (03's REQ-301 section 3).
     Notes,
+    /// Files and folders by their names (14's REQ-1413).
+    Files,
     /// One web search per enabled engine (03's REQ-301 section 4).
     WebSearch,
     /// Save as note (03's REQ-301 section 5).
@@ -209,6 +212,9 @@ pub enum Pick<'a> {
     Action(&'a ActionRow),
     Extension(&'a ExtensionRow),
     Note(&'a NoteRow),
+    File(&'a FileRow),
+    /// 显示更多文件, under the first files.
+    MoreFiles,
 }
 
 impl Pick<'_> {
@@ -221,7 +227,7 @@ impl Pick<'_> {
                 Action::Named(n) => Some(EntryKey::for_named(*n)),
                 Action::Content(_) => None,
             },
-            Pick::Note(_) => None,
+            Pick::Note(_) | Pick::File(_) | Pick::MoreFiles => None,
         }
     }
 }
@@ -245,6 +251,9 @@ pub enum Line {
     Extension(usize),
     /// An index into [`View::notes`].
     Note(usize),
+    /// An index into [`View::files`]. With all of them shown, their header says how many were found.
+    File(usize),
+    MoreFiles,
     /// Pinned picks side by side as icons: `len` of [`View::pins`] from `from` on. Such lines come first (REQ-61,
     /// REQ-66).
     Pins { from: usize, len: usize },
@@ -266,6 +275,9 @@ pub struct View {
     pub actions: Vec<ActionRow>,
     pub extensions: Vec<ExtensionRow>,
     pub notes: Vec<NoteRow>,
+    pub files: Vec<FileRow>,
+    /// How many files were found.
+    pub files_total: u64,
     pub lines: Vec<Line>,
     /// The pinned area in its order, each a [`Line::Row`], [`Line::Action`] or [`Line::Extension`] that the
     /// [`Line::Pins`] draw as an icon.
@@ -422,6 +434,25 @@ impl View {
         self.notes.extend(notes);
     }
 
+    fn push_files(&mut self, found: FilesShown, all: bool) {
+        if all && !found.files.is_empty() {
+            self.lines.push(Line::Header(Section::Files));
+        }
+        self.lines.extend((0..found.files.len()).map(Line::File));
+        self.lines.extend(found.more.then_some(Line::MoreFiles));
+        (self.files, self.files_total) = (found.files, found.total);
+    }
+
+    /// How many picks stand above the files, or above where they would.
+    fn picks_above_files(&self) -> usize {
+        let later = |p: &Pick<'_>| match p {
+            Pick::File(_) | Pick::MoreFiles => true,
+            Pick::Action(a) => matches!(a.section, Section::WebSearch | Section::SaveNote),
+            _ => false,
+        };
+        self.picks().take_while(|(_, p)| !later(p)).count()
+    }
+
     /// REQ-301 puts only web searches and Save as Note after the notes. Walk back over
     /// those actions so the number of ranked results doesn't affect this update.
     fn replace_notes(&mut self, notes: Vec<NoteRow>) {
@@ -458,6 +489,8 @@ impl View {
             Line::Extension(e) => Some(Pick::Extension(&self.extensions[e])),
             Line::Action(a) => Some(Pick::Action(&self.actions[a])),
             Line::Note(n) => Some(Pick::Note(&self.notes[n])),
+            Line::File(f) => Some(Pick::File(&self.files[f])),
+            Line::MoreFiles => Some(Pick::MoreFiles),
             Line::Header(_) | Line::Status(_) | Line::Pins { .. } | Line::PinName | Line::Recents { .. } => None,
         }
     }
@@ -467,7 +500,8 @@ impl View {
     }
 
     pub fn pick_count(&self) -> usize {
-        self.rows.len() + self.actions.len() + self.extensions.len() + self.notes.len()
+        let more = usize::from(self.lines.contains(&Line::MoreFiles));
+        self.rows.len() + self.actions.len() + self.extensions.len() + self.notes.len() + self.files.len() + more
     }
 
     /// The line that shows pick `n`.
@@ -513,7 +547,8 @@ impl View {
             }
             Line::Extension(e) => (self.extensions[e].extension.display.to_string(), self.extensions[e].extension.display.to_string()),
             // Nothing else is pinned.
-            Line::Note(_) | Line::Header(_) | Line::Status(_) | Line::Pins { .. } | Line::PinName | Line::Recents { .. } => Default::default(),
+            Line::Note(_) | Line::File(_) | Line::MoreFiles | Line::Header(_) | Line::Status(_) => Default::default(),
+            Line::Pins { .. } | Line::PinName | Line::Recents { .. } => Default::default(),
         };
         let all: &[(String, String)] = &self.pins.iter().map(whole).collect::<Vec<_>>();
         let clash: Vec<bool> = (0..all.len()).map(|k| (0..all.len()).any(|o| o != k && alike(&all[o].0, &all[k].0))).collect();
@@ -667,6 +702,8 @@ pub enum LaunchRequest {
     RunAsAdmin(LaunchTarget),
     /// Open the folder that holds `path` with `path` selected (REQ-76).
     OpenLocation { path: String },
+    /// A file of the results (14's REQ-1421, REQ-1422).
+    File { path: FilePath, how: FileUse },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,6 +781,8 @@ impl fmt::Debug for Copied {
 pub enum Notice {
     HotkeyUnavailable(Hotkey),
     LaunchFailed { name: String },
+    /// The same for a file of the results, whose name no log holds (14's SAFE-1404).
+    FileFailed { name: String },
     /// 03's REQ-307.
     ActionFailed { action: Action, failure: Failure },
     /// The window has no room for the whole confirm step of this action, so it neither asked nor ran (03's REQ-311;
@@ -840,6 +879,16 @@ pub enum Event {
     NotesFound { text: String, notes: Vec<NoteRow> },
     /// Other notes than before are there: what was found is asked for again.
     NotesChanged,
+    /// Whether files are looked for (14's REQ-1401).
+    FilesOn(bool),
+    /// What [`Effect::FindFiles`] asked for: the first files, and how many there are.
+    FilesFound { text: String, all: bool, total: u64, files: Vec<FileRow> },
+    /// Other files than before may be found: they are asked for again. Those found before stay until then.
+    FilesChanged,
+    /// A frame drew the files of `generation` ([`Session::files_unshown`]) at `at`, on the message clock.
+    FilesShown { generation: u64, at: u32 },
+    /// A choice from the menu of this file.
+    FileMenuChosen { path: FilePath, item: FileItem },
     /// 打开 was chosen in the menu of this note.
     NoteMenuChosen([u8; 16]),
     /// A fresh key press. `composing` is set while an input method holds uncommitted text (REQ-54). Its time is
@@ -944,6 +993,11 @@ pub enum Effect {
     OpenNote { note: [u8; 16], text: String },
     /// Show the menu of this note, which has 打开 alone (11's REQ-1131), at the selected row.
     ShowNoteMenu { note: [u8; 16] },
+    /// Look for files by `text`, `limit` of them at most. The answer comes back as [`Event::FilesFound`]; one for an
+    /// earlier text is of no use any more.
+    FindFiles { text: String, all: bool, limit: usize },
+    /// Show the menu of this file, at the selected row.
+    ShowFileMenu { path: FilePath, items: Vec<FileItem> },
     /// Show the item menu of this entry, at the selected row.
     ShowMenu { key: EntryKey, items: Vec<MenuItem> },
     ShowWindowMenu(Vec<WindowItem>),
@@ -1025,6 +1079,8 @@ pub struct Session {
     placement: Option<Placement>,
     view: View,
     pending: BTreeMap<u64, Pending>,
+    /// Files being opened, by ticket: their names, for the notice when it fails.
+    opening: BTreeMap<u64, String>,
     /// Actions run and not finished, by ticket.
     running: BTreeMap<u64, Running>,
     next_ticket: u64,
@@ -1060,6 +1116,7 @@ pub struct Session {
     front: FrontRows,
     /// The notes found last, until the next hide.
     notes: Option<NotesFound>,
+    files: Files,
     /// When the last press outside a confirm step was made: spent by its release, cleared by a hide and by any
     /// change of the front rows.
     last_press: Option<u32>,
@@ -1095,6 +1152,37 @@ struct FrontRows {
     shown_at: [Option<u32>; 2],
 }
 
+/// The files among the results. Except for `on` it is all of the text in the box.
+#[derive(Default)]
+struct Files {
+    on: bool,
+    /// What was found last, until the next hide.
+    found: Option<FilesFound>,
+    /// What was asked for last: the text, and whether all of them.
+    asked: Option<(String, bool)>,
+    /// 显示更多文件 was chosen.
+    all: bool,
+    /// The person went to another pick than the one that was selected for the text.
+    moved: bool,
+    generation: u64,
+    /// Lines moved for files that came after the rest, until the text changes.
+    late: Option<Late>,
+}
+
+/// Input made before the frame that shows them is on the screen was made against what showed before (14's REQ-1418).
+struct Late {
+    /// What was selected then.
+    was: Option<PickId>,
+    shown_at: Option<u32>,
+}
+
+impl Late {
+    fn before(&self, made: Option<u32>) -> bool {
+        // Of a key without a time nothing is known: it is for what is selected now.
+        made.is_some_and(|made| self.shown_at.is_none_or(|at| made.wrapping_sub(at) as i32 <= 0))
+    }
+}
+
 /// What a pick is, so a rebuild can find it again. A front row is the same pick whatever folder it carries.
 #[derive(PartialEq)]
 enum PickId {
@@ -1102,6 +1190,8 @@ enum PickId {
     Action(Action, Section),
     Front(usize, Section),
     Note([u8; 16]),
+    File(FilePath),
+    MoreFiles,
 }
 
 /// The named actions a session can find as they show in `lang`, with their lookup names indexed once per process: they
@@ -1144,6 +1234,7 @@ impl Session {
             placement: None,
             view: View::default(),
             pending: BTreeMap::new(),
+            opening: BTreeMap::new(),
             running: BTreeMap::new(),
             next_ticket: 1,
             menu: None,
@@ -1164,6 +1255,7 @@ impl Session {
             offered: None,
             front: FrontRows::default(),
             notes: None,
+            files: Files::default(),
             last_press: None,
             confirm_only: None,
             reserved: 0,
@@ -1296,7 +1388,7 @@ impl Session {
     }
     /// Includes launches and actions with no window to restore focus to.
     pub fn has_pending_actions(&self) -> bool {
-        !self.running.is_empty() || !self.pending.is_empty()
+        !self.running.is_empty() || !self.pending.is_empty() || !self.opening.is_empty()
     }
     pub fn placement(&self) -> Option<&Placement> {
         self.placement.as_ref()
@@ -1497,15 +1589,99 @@ impl Session {
                 None => PickId::Action(a.action.clone(), a.section),
             }),
             Pick::Note(n) => Some(PickId::Note(n.note)),
+            Pick::File(f) => Some(PickId::File(f.path.clone())),
+            Pick::MoreFiles => Some(PickId::MoreFiles),
         }
     }
 
     /// `now_ms` is a monotonic clock in milliseconds.
     pub fn handle(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
         self.follow_language();
-        let out = self.act(now_ms, event);
+        let mut out = self.act(now_ms, event);
         self.stamp_pins();
+        if let Some(ask) = self.ask_for_files() {
+            out.push(ask);
+        }
         out
+    }
+
+    /// The files of the text, when they show and were not asked for yet.
+    fn ask_for_files(&mut self) -> Option<Effect> {
+        let (text, all) = (&self.text, self.files.all);
+        let asked = self.files.asked.as_ref().is_some_and(|(t, a)| t == text && *a == all);
+        if asked || !self.visible || !self.shows_files() || !is_enough(text) {
+            return None;
+        }
+        self.files.asked = Some((text.clone(), all));
+        Some(Effect::FindFiles { text: text.clone(), all, limit: wanted(all) })
+    }
+
+    fn shows_files(&self) -> bool {
+        self.files.on && self.attached.is_none() && self.confirm_only.is_none()
+    }
+
+    /// The box has another text, or shows again: nothing that was found or chosen before counts.
+    fn forget_files(&mut self) {
+        self.files = Files { on: self.files.on, generation: self.files.generation, ..Files::default() };
+    }
+
+    /// The files whose lines no frame has shown yet. The window says so with [`Event::FilesShown`] once one has.
+    pub fn files_unshown(&self) -> Option<u64> {
+        let unshown = self.files.late.as_ref().is_some_and(|l| l.shown_at.is_none());
+        (unshown && self.asking.is_none()).then_some(self.files.generation)
+    }
+
+    /// Files came, after everything else may be on the screen: what stands above them stays where it is, and so does the
+    /// selection, unless nothing stands there and the person has not moved it (14's REQ-1418).
+    fn take_files(&mut self, found: FilesFound, out: &mut Vec<Effect>) {
+        if !self.visible || !self.shows_files() || found.text != self.text || found.all != self.files.all {
+            return;
+        }
+        let was = self.view.selected.and_then(|n| self.pick_id(n));
+        let (selected, top, had) = (self.view.selected, self.view.top, self.view.files.clone());
+        self.files.found = Some(found);
+        self.rebuild_view();
+        let stays = self.files.moved || self.view.picks_above_files() > 0;
+        if stays {
+            let n = was.as_ref().and_then(|id| self.find_pick(id)).or(selected);
+            self.view.selected = n.map(|n| n.min(self.view.pick_count().saturating_sub(1))).filter(|_| self.view.pick_count() > 0);
+            self.view.top = top.min(self.view.lines.len().saturating_sub(self.visible_lines()));
+            self.view.reveal(self.visible_lines());
+        }
+        if had != self.view.files {
+            // Of several answers before the next frame, the first found what is on the screen.
+            let was = match self.files.late.take() {
+                Some(late) if late.shown_at.is_none() => late.was,
+                _ => was,
+            };
+            self.files.generation += 1;
+            self.files.late = Some(Late { was, shown_at: None });
+        }
+        out.push(Effect::Redraw);
+    }
+
+    /// Hides and opens a file, or the folder it is in.
+    fn use_file(&mut self, now: u64, path: FilePath, how: FileUse, out: &mut Vec<Effect>) {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        let name = crate::pathkey::file_name(&path.text()).to_string();
+        self.opening.insert(ticket, name);
+        self.hide(now, false, out);
+        out.push(Effect::Launch { ticket, request: LaunchRequest::File { path, how } });
+    }
+
+    fn file_menu_chosen(&mut self, now: u64, path: FilePath, item: FileItem, out: &mut Vec<Effect>) {
+        let Some(row) = self.view.files.iter().find(|f| f.path == path).filter(|f| f.menu().contains(&item)) else { return };
+        let is_dir = row.is_folder;
+        match item {
+            FileItem::OpenLocation => self.use_file(now, path, FileUse::OpenLocation, out),
+            FileItem::RunAsAdmin => self.use_file(now, path, FileUse::RunAsAdmin, out),
+            FileItem::AddUserItem => self.command(Command::AddUserItem { path: path.text(), is_dir }, out),
+            FileItem::CopyPath => {
+                let ran = Ran::Attached { kind: ContentKind::CopyPath, engine: None };
+                self.run_as(now, ran, Action::Content(ContentAction::CopyPath(CopyPath::of(path.text()))), None, out);
+            }
+        }
     }
 
     fn act(&mut self, now_ms: u64, event: Event) -> Vec<Effect> {
@@ -1584,6 +1760,9 @@ impl Session {
                 }
             }
             Event::TextChanged(text) => {
+                if text != self.text {
+                    self.forget_files();
+                }
                 self.text = text;
                 self.refresh(&mut out);
             }
@@ -1593,7 +1772,7 @@ impl Session {
                 // Check before caching the reply. A wanted query is visible and rebuilt on
                 // summon or edits. NotesChanged leaves only the note section out of date.
                 // With an entry present, changing notes cannot add or remove NoMatch.
-                let entries = !self.view.rows.is_empty() && self.view.one_per_line();
+                let entries = !self.view.rows.is_empty() && self.view.files.is_empty() && self.view.one_per_line();
                 let update = (shown && entries && self.notes_wanted() == Some(&found.text)).then(|| found.rows());
                 self.notes = Some(found);
                 if self.visible && shown {
@@ -1612,6 +1791,25 @@ impl Session {
                 }
             }
             Event::NotesChanged => self.notes = None,
+            Event::FilesOn(on) => {
+                if on != self.files.on {
+                    self.files.on = on;
+                    self.forget_files();
+                    self.refresh(&mut out);
+                }
+            }
+            Event::FilesFound { text, all, total, files } => self.take_files(FilesFound { text, all, total, files }, &mut out),
+            Event::FilesChanged => self.files.asked = None,
+            Event::FilesShown { generation, at } => {
+                if let Some(late) = self.files.late.as_mut().filter(|l| generation == self.files.generation && l.shown_at.is_none()) {
+                    late.shown_at = Some(at);
+                }
+            }
+            Event::FileMenuChosen { path, item } => {
+                if self.visible {
+                    self.file_menu_chosen(now_ms, path, item, &mut out);
+                }
+            }
             Event::NoteMenuChosen(note) => {
                 if let Some(n) = self.find_pick(&PickId::Note(note)).filter(|_| self.visible) {
                     self.open(now_ms, n, &mut out);
@@ -1663,7 +1861,9 @@ impl Session {
             Event::RowClicked(n) => {
                 // The press this release ends; any change of the rows since cleared it.
                 let made = self.last_press.take();
-                if self.visible && n < self.view.pick_count() && self.may_open(n, made) {
+                // Files came and moved the lines from there on since the press.
+                let moved = self.files.late.as_ref().is_some_and(|l| l.before(made)) && n >= self.view.picks_above_files();
+                if self.visible && !moved && n < self.view.pick_count() && self.may_open(n, made) {
                     self.view.selected = Some(n);
                     self.open(now_ms, n, &mut out);
                 }
@@ -1678,6 +1878,7 @@ impl Session {
                 if self.visible && self.asking.is_none() {
                     let was = (self.view.top, self.view.selected);
                     self.view.scroll(lines, self.visible_lines());
+                    self.files.moved |= was.1 != self.view.selected;
                     if was != (self.view.top, self.view.selected) {
                         // A press made on what was there before opens nothing that came under the pointer since.
                         self.last_press = None;
@@ -1693,6 +1894,14 @@ impl Session {
                     self.view.selected = Some(n);
                     out.push(Effect::Redraw);
                     out.push(Effect::ShowNoteMenu { note });
+                    return out;
+                }
+                if let (true, Some(Pick::File(row))) = (self.visible, self.view.pick(n)) {
+                    let (path, items) = (row.path.clone(), row.menu());
+                    self.view.selected = Some(n);
+                    self.files.moved = true;
+                    out.push(Effect::Redraw);
+                    out.push(Effect::ShowFileMenu { path, items });
                     return out;
                 }
                 let shown = match (self.visible, self.view.pick(n)) {
@@ -1830,6 +2039,9 @@ impl Session {
                 self.refresh(&mut out);
             }
             Event::LaunchFinished { ticket, outcome } => {
+                if let Some(name) = self.opening.remove(&ticket).filter(|_| outcome == LaunchOutcome::Failed) {
+                    out.push(Effect::Notify(Notice::FileFailed { name }));
+                }
                 if let Some(p) = self.pending.remove(&ticket) {
                     // An entry removed since the launch records nothing; neither does one removed and added back
                     // (its pending launch was told so when it was removed).
@@ -2108,8 +2320,9 @@ impl Session {
         self.set_front(None);
         // Nothing of the notes stays in the hidden window, and the next showing finds them as they are then.
         self.notes = None;
-        let had_notes = !self.view.notes.is_empty();
-        if self.attached.take().is_some() || had_front || had_notes {
+        self.forget_files();
+        let had_found = !self.view.notes.is_empty() || !self.view.files.is_empty();
+        if self.attached.take().is_some() || had_front || had_found {
             self.rebuild_view();
         }
     }
@@ -2124,12 +2337,15 @@ impl Session {
             Key::Down | Key::Up | Key::Left | Key::Right => {
                 if let Some(s) = self.view.selected {
                     self.view.selected = Some(self.view.beside(s, key));
+                    self.files.moved = true;
                     self.view.reveal(self.visible_lines());
                     out.push(Effect::Redraw);
                 }
             }
             Key::Enter => {
-                if let Some(s) = self.view.selected.filter(|&s| self.may_open(s, made)) {
+                // Files that came since did not show yet: what was selected before them is meant.
+                let late = self.files.late.as_ref().filter(|l| l.before(made)).map(|l| l.was.as_ref().and_then(|id| self.find_pick(id)));
+                if let Some(s) = late.unwrap_or(self.view.selected).filter(|&s| self.may_open(s, made)) {
                     self.open(now, s, out);
                 }
             }
@@ -2139,6 +2355,7 @@ impl Session {
                     self.hide(now, true, out);
                 } else {
                     self.text.clear();
+                    self.forget_files();
                     out.push(Effect::SetText(String::new()));
                     self.refresh(out);
                 }
@@ -2157,7 +2374,8 @@ impl Session {
     fn row_query(&self, section: Section) -> Option<Box<str>> {
         match section {
             Section::Results => Query::parse(&self.text).map(|q| q.key),
-            Section::Pinned | Section::Recent | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front => None,
+            Section::Pinned | Section::Recent | Section::Recognized | Section::Notes | Section::Files => None,
+            Section::WebSearch | Section::SaveNote | Section::Front => None,
         }
     }
 
@@ -2175,6 +2393,15 @@ impl Session {
     fn open(&mut self, now: u64, n: usize, out: &mut Vec<Effect>) {
         match self.view.pick(n) {
             Some(Pick::Note(row)) => out.push(Effect::OpenNote { note: row.note, text: self.text.clone() }),
+            Some(Pick::File(row)) => {
+                let path = row.path.clone();
+                self.use_file(now, path, FileUse::Open, out);
+            }
+            Some(Pick::MoreFiles) => {
+                // The selection stays at this place, on the first of the files that come.
+                self.view.selected = Some(n);
+                (self.files.all, self.files.moved) = (true, true);
+            }
             Some(Pick::Extension(row)) if self.is_plugin(&row.extension.key) => {
                 out.push(Effect::OpenPlugin(row.extension.key.clone()));
             }
@@ -2474,6 +2701,8 @@ impl Session {
             (PickId::Action(action, section), Pick::Action(a)) => a.section == *section && self.front_row(a).is_none() && a.action == *action,
             (PickId::Front(b, section), Pick::Action(a)) => a.section == *section && self.front_row(a) == Some(*b),
             (PickId::Note(note), Pick::Note(n)) => n.note == *note,
+            (PickId::File(path), Pick::File(f)) => f.path == *path,
+            (PickId::MoreFiles, Pick::MoreFiles) => true,
             _ => false,
         })
     }
@@ -2772,6 +3001,11 @@ impl Session {
                     }
                 }
                 // 03's REQ-301: the recognized actions, the notes, the web searches and save as note, on the typed text.
+                let mut files = match &self.files.found {
+                    Some(found) if found.text == self.text && self.shows_files() => found.beside(&view.rows),
+                    _ => FilesShown::default(),
+                };
+                let all_files = self.files.found.as_ref().is_some_and(|f| f.all);
                 let mut notes = match &self.notes {
                     Some(found) if found.text == self.text && self.shows_notes() => found.rows(),
                     _ => Vec::new(),
@@ -2780,11 +3014,17 @@ impl Session {
                     let section = section_of(&c);
                     if section != Section::Recognized {
                         view.push_notes(std::mem::take(&mut notes));
+                        if !files.files.is_empty() {
+                            view.push_files(std::mem::take(&mut files), all_files);
+                        }
                     }
                     view.lines.push(Line::Action(view.actions.len()));
                     view.actions.push(ActionRow { section, action: Action::Content(c), highlights: Vec::new(), matched: None });
                 }
                 view.push_notes(notes);
+                if !files.files.is_empty() {
+                    view.push_files(files, all_files);
+                }
                 let leader = view.lines.iter().position(|l| matches!(l, Line::Extension(e) if view.extensions[*e].extension.leads(&q)));
                 if let Some(at) = leader {
                     view.lines[..=at].rotate_right(1);
@@ -3051,6 +3291,10 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::PinLookChanged(_)
         | Event::NotesFound { .. }
         | Event::NotesChanged
+        | Event::FilesOn(_)
+        | Event::FilesFound { .. }
+        | Event::FilesChanged
+        | Event::FilesShown { .. }
         | Event::LastCopy(_) => ToConfirm::Keeps,
         // 04-preferences' C3: the app drops a command hotkey's press while a step shows; one that came here anyway is
         // the step's, which does nothing with it.
@@ -3069,6 +3313,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::PluginMenu(_)
         | Event::MenuChosen { .. }
         | Event::NoteMenuChosen(_)
+        | Event::FileMenuChosen { .. }
         | Event::WindowMenu
         | Event::WindowMenuChosen(_) => ToConfirm::Cancels { swallowed: true },
     }

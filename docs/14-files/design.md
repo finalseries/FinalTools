@@ -1,11 +1,14 @@
 # 14-files: finding files by name (2026-12-30)
 
-`specs/14-files.md` is built in three pull requests:
+`specs/14-files.md` is built in parts:
 
 1. `ft-files-core`: everything that needs no operating system.
 2. `ft-files`: the program that reads the drives, follows their changes and answers searches (`ft-files.exe`). Nothing
    starts it yet, and the installer does not have it yet.
-3. The input window, the settings, the installer and the notice after an update.
+3. Files among the results of the input window: which show, where, what can be done with them. Nothing looks for them yet,
+   so none show.
+4. Starting the program, asking it and drawing with the icons; then the settings and the notice after an update; then the
+   installer.
 
 ## 1. Where things are
 
@@ -145,7 +148,28 @@ saved after the first reading, after another choice, every half hour if somethin
 **Messages.** One JSON object after its length. None of the types with names or typed text can be printed (SAFE-1404).
 The state has numbers only, and the letters of drives that cannot be followed.
 
-## 8. Measuring
+## 8. In the input window
+
+`ft_launcher_core::files` has what a file is among the results, `session` the rest. The host answers `Effect::FindFiles`
+with `Event::FilesFound`.
+
+**Asking.** Once for each text, while files are switched on, the window shows and nothing is attached. The first question
+is for 16: 8 show, and the others stand in for those that show as entries already (REQ-1420). 显示更多文件 asks again, for
+200. After a change on the drives the session asks again and keeps what it has until the answer comes.
+
+**Late answers (REQ-1418).** Lines above the files stay where they are, and so does the selection when there are any or
+when the person has moved it. Otherwise the first file is selected. `Enter` made before the frame with the files was on
+the screen is for what was selected before them. A click made before it does nothing from the first file on, because
+another line was there. The window reports that frame with `Event::FilesShown`, as it does for a confirm step.
+
+**Another text.** The files of the text before go at once.
+
+**Opening.** The path is passed on in UTF-16 as Windows gave it. The window has hidden by then and forgets the files, so
+one that is gone does not stay (REQ-1424); the notice for it is not written to the log (SAFE-1404).
+
+**Not an entry.** A file has no key, so it cannot be pinned, be recent or be learned (REQ-1423).
+
+## 9. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
 twelve times and prints memory and times. `-- han 2` makes up two million Chinese names. It prints and leaves no names.

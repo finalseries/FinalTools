@@ -109,6 +109,8 @@ impl H {
                 Pick::Entry(r) => r.entry.name.display.to_string(),
                 Pick::Extension(r) => r.extension.display.to_string(),
                 Pick::Note(n) => n.name.clone(),
+                Pick::File(f) => f.name.clone(),
+                Pick::MoreFiles => "显示更多文件".into(),
                 Pick::Action(a) => a.action.display().into_owned(),
             })
             .collect()
@@ -126,7 +128,7 @@ impl H {
                 },
                 Pick::Entry(_) => None,
                 Pick::Extension(_) => None,
-                Pick::Note(_) => None,
+                Pick::Note(_) | Pick::File(_) | Pick::MoreFiles => None,
             })
             .collect()
     }

@@ -1,0 +1,132 @@
+//! Files among the results (14-files): what the session keeps of them. The host finds them and opens them.
+
+use std::collections::HashSet;
+use std::fmt;
+
+use ft_common::name::IndexedName;
+
+use crate::catalog::{class_of, LaunchTarget, TargetClass};
+use crate::pathkey::PathKey;
+use crate::session::Row;
+
+/// How many files show before 显示更多文件 is chosen, and at most after that (14's REQ-1417).
+pub const FEW_FILES: usize = 8;
+pub const MAX_FILES: usize = 200;
+/// How many more are asked for than show at first, as some may show as entries already (14's REQ-1420).
+const SPARE: usize = 8;
+
+/// The full path of a file as Windows has it, in UTF-16: a name need not be text. `Debug` shows nothing of it (14's
+/// SAFE-1404).
+#[derive(Clone, PartialEq, Eq)]
+pub struct FilePath(pub Vec<u16>);
+
+impl FilePath {
+    /// To show or to copy.
+    pub fn text(&self) -> String {
+        String::from_utf16_lossy(&self.0)
+    }
+}
+
+impl fmt::Debug for FilePath {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FilePath({})", self.0.len())
+    }
+}
+
+/// A file or folder among the results. It is no entry: it is never pinned, recent or learned (14's REQ-1423).
+#[derive(Clone, PartialEq, Eq)]
+pub struct FileRow {
+    pub name: String,
+    /// Character indices of the name to mark.
+    pub name_marks: Vec<u32>,
+    /// The path of the folder it is in.
+    pub folder: String,
+    pub is_folder: bool,
+    pub path: FilePath,
+}
+
+impl fmt::Debug for FileRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "FileRow({} chars)", self.name.chars().count())
+    }
+}
+
+/// The menu of a file (14's REQ-1422), in this order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileItem {
+    OpenLocation,
+    RunAsAdmin,
+    CopyPath,
+    AddUserItem,
+}
+
+impl FileRow {
+    pub fn menu(&self) -> Vec<FileItem> {
+        let exe = !self.is_folder && class_of(&self.name) == TargetClass::Exe;
+        // A path that is no text would be another one when copied or stored.
+        let text = String::from_utf16(&self.path.0).is_ok();
+        let offered = |i: &FileItem| match i {
+            FileItem::OpenLocation => true,
+            FileItem::RunAsAdmin => exe,
+            FileItem::CopyPath | FileItem::AddUserItem => text,
+        };
+        [FileItem::OpenLocation, FileItem::RunAsAdmin, FileItem::CopyPath, FileItem::AddUserItem].into_iter().filter(offered).collect()
+    }
+}
+
+/// What to do with a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileUse {
+    Open,
+    RunAsAdmin,
+    OpenLocation,
+}
+
+/// The files that were found for a text of the box.
+#[derive(Clone, Debug)]
+pub(crate) struct FilesFound {
+    pub text: String,
+    /// They were asked for after 显示更多文件.
+    pub all: bool,
+    pub total: u64,
+    pub files: Vec<FileRow>,
+}
+
+/// What of them shows.
+#[derive(Default)]
+pub(crate) struct FilesShown {
+    pub files: Vec<FileRow>,
+    /// How many there are, without those that show as entries.
+    pub total: u64,
+    pub more: bool,
+}
+
+impl FilesFound {
+    /// Those that no entry shows already.
+    pub fn beside(&self, entries: &[Row]) -> FilesShown {
+        let mut known = HashSet::new();
+        for e in entries.iter().map(|r| &r.entry) {
+            known.extend(e.location.as_deref().map(PathKey::from_windows_path));
+            if let LaunchTarget::ShellFile { file, .. } = &e.launch {
+                known.insert(PathKey::from_windows_path(file));
+            }
+        }
+        let is_new = |f: &&FileRow| known.is_empty() || !known.contains(&PathKey::from_windows_path(&f.path.text()));
+        let mut files: Vec<FileRow> = self.files.iter().filter(is_new).cloned().collect();
+        let total = self.total.saturating_sub((self.files.len() - files.len()) as u64).max(files.len() as u64);
+        files.truncate(if self.all { MAX_FILES } else { FEW_FILES });
+        let more = !self.all && total > files.len() as u64;
+        FilesShown { files, total, more }
+    }
+}
+
+/// How many are asked for.
+pub(crate) fn wanted(all: bool) -> usize {
+    if all { MAX_FILES } else { FEW_FILES + SPARE }
+}
+
+/// Files are looked for from two characters on, or for one with a reading (14's REQ-1413).
+pub(crate) fn is_enough(text: &str) -> bool {
+    let text = text.trim();
+    text.chars().nth(1).is_some() || IndexedName::new(text).chars.iter().any(|c| c.is_han())
+}

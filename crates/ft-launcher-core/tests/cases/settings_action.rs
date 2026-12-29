@@ -80,6 +80,8 @@ impl H {
                 Pick::Entry(e) => (e.entry.key.as_str().to_string(), e.section),
                 Pick::Extension(e) => (e.extension.key.as_str().to_string(), e.section),
                 Pick::Note(n) => (n.name.clone(), Section::Notes),
+                Pick::File(f) => (f.name.clone(), Section::Files),
+                Pick::MoreFiles => ("显示更多文件".into(), Section::Files),
             })
             .collect()
     }
