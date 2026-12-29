@@ -1179,11 +1179,11 @@ struct Files {
     /// The person went to another pick than the one that was selected for the text.
     moved: bool,
     generation: u64,
-    /// The last times lines moved for files that came after the rest, oldest first, until the text changes. Only the last
-    /// may not have shown yet.
+    /// The last changes for files that came after the rest, oldest first, until the text changes. Those that have shown come
+    /// first.
     late: Vec<Late>,
-    /// When the frame after the oldest view that was dropped showed: what a key from before then was for is not known.
-    dropped: Option<u32>,
+    /// The frame of the newest change that was dropped from `late`: what a key from before it was for is not known.
+    dropped: Option<Frame>,
 }
 
 /// Left out until the answer to a question from `until` on, which is asked after the files changed.
@@ -1192,25 +1192,27 @@ struct Gone {
     until: Option<u64>,
 }
 
-/// Input made before the frame that shows the files is on the screen was made against what showed before (14's REQ-1418).
+/// Input made before the frame that shows a change is on the screen was made against what showed before (14's REQ-1418).
 struct Late {
+    /// [`Files::generation`] since the change.
+    generation: u64,
     /// What showed before, with its selection.
     view: View,
-    shown_at: Option<u32>,
+    frame: Frame,
 }
 
-/// How many frames back it is known what a key that waits in the queue was for.
-const MAX_LATE: usize = 4;
+/// When a frame was on the screen; `None` while none is known to be.
+#[derive(Clone, Copy)]
+struct Frame(Option<u32>);
 
-impl Late {
-    fn before(&self, made: Option<u32>) -> bool {
-        self.shown_at.map_or(made.is_some(), |at| no_later(made, at))
+/// How many changes back it is known what a key that waits in the queue was for.
+const MAX_LATE: usize = 8;
+
+impl Frame {
+    /// Whether a key was made before it. Of a key without a time nothing is known: it is for what is selected now.
+    fn is_after(self, made: Option<u32>) -> bool {
+        made.is_some_and(|made| self.0.is_none_or(|at| made.wrapping_sub(at) as i32 <= 0))
     }
-}
-
-/// Of a key without a time nothing is known: it is for what is selected now.
-fn no_later(made: Option<u32>, at: u32) -> bool {
-    made.is_some_and(|made| made.wrapping_sub(at) as i32 <= 0)
 }
 
 /// What a pick is, so a rebuild can find it again. A front row is the same pick whatever folder it carries.
@@ -1642,8 +1644,8 @@ impl Session {
     /// The files of the text, when they show and were not asked for yet.
     fn ask_for_files(&mut self) -> Option<Effect> {
         let (text, all) = (&self.text, self.files.all);
-        // More entries than before may leave too few of the files that were found.
-        let limit = wanted(all, self.view.rows.len());
+        // More entries than before, or more that are gone, may leave too few of the files that were found.
+        let limit = wanted(all, self.view.rows.len() + self.files.gone.len());
         let asked = self.files.asked.as_ref().is_some_and(|(t, a, n)| t == text && *a == all && *n >= limit);
         if asked || !self.visible || !self.shows_files() || !is_enough(text) {
             return None;
@@ -1666,18 +1668,18 @@ impl Session {
 
     /// The files whose lines no frame has shown yet. The window says so with [`Event::FilesShown`] once one has.
     pub fn files_unshown(&self) -> Option<u64> {
-        let unshown = self.files.late.last().is_some_and(|l| l.shown_at.is_none());
+        let unshown = self.files.late.last().is_some_and(|l| l.frame.0.is_none());
         (unshown && self.asking.is_none()).then_some(self.files.generation)
     }
 
     /// The first frame with files that came later than `made`: its [`Late::view`] is what the person saw then.
     fn frame_after(&self, made: Option<u32>) -> Option<usize> {
-        self.files.late.iter().position(|l| l.before(made))
+        self.files.late.iter().position(|l| l.frame.is_after(made))
     }
 
     /// Whether files that came after `made` put another pick than before where pick `n` is, or scrolled it away.
     fn moved_since(&self, n: usize, made: Option<u32>) -> bool {
-        let known = !self.files.dropped.is_some_and(|at| no_later(made, at));
+        let known = !self.files.dropped.is_some_and(|f| f.is_after(made));
         !known || self.frame_after(made).is_some_and(|i| self.differs_at(n, &self.files.late[i]))
     }
 
@@ -1704,22 +1706,29 @@ impl Session {
         let now = self.pick_id_in(seen, to).and_then(|id| self.find_pick(&id));
         self.files.late[i].view.selected = Some(to);
         if now.is_some() && now != self.view.selected {
-            if self.files.late[i].shown_at.is_some() {
-                self.keep_seen(self.view.clone());
-            }
+            self.keep_seen(self.view.clone());
             self.view.selected = now;
         }
     }
 
-    /// The next frame differs from `seen` by more than what the person did on it: keys made before it are for `seen`. Of
-    /// several changes before that frame, the first found what is on the screen.
+    /// The next frame differs from `seen` by more than what the person did on it: keys made before it are for `seen`.
     fn keep_seen(&mut self, seen: View) {
         self.files.generation += 1;
-        if self.files.late.last().is_none_or(|l| l.shown_at.is_some()) {
-            self.files.late.push(Late { view: seen, shown_at: None });
-        }
+        self.files.late.push(Late { generation: self.files.generation, view: seen, frame: Frame(None) });
         if self.files.late.len() > MAX_LATE {
-            self.files.dropped = self.files.late.remove(0).shown_at;
+            self.files.dropped = Some(self.files.late.remove(0).frame);
+        }
+    }
+
+    /// A frame with the change of `generation` was on the screen at `at`. The changes before it that had not shown yet came
+    /// with it: until then the view before the first of them was on the screen.
+    fn files_shown(&mut self, generation: u64, at: u32) {
+        let shown = |l: &Late| l.frame.0.is_none() && l.generation <= generation;
+        let Some(first) = self.files.late.iter().position(shown) else { return };
+        self.files.late[first].frame = Frame(Some(at));
+        self.files.late.retain(|l| !shown(l));
+        if let Some(f) = self.files.dropped.as_mut().filter(|f| f.0.is_none()) {
+            *f = Frame(Some(at));
         }
     }
 
@@ -1908,11 +1917,7 @@ impl Session {
                     g.until.get_or_insert(next);
                 }
             }
-            Event::FilesShown { generation, at } => {
-                if let Some(late) = self.files.late.last_mut().filter(|l| generation == self.files.generation && l.shown_at.is_none()) {
-                    late.shown_at = Some(at);
-                }
-            }
+            Event::FilesShown { generation, at } => self.files_shown(generation, at),
             Event::FileMenuChosen { path, item } => {
                 if self.visible {
                     self.file_menu_chosen(now_ms, path, item, &mut out);
@@ -1994,7 +1999,7 @@ impl Session {
             }
             Event::RowMenu(n) => {
                 // Another row than the one on the screen.
-                if self.files.late.last().is_some_and(|l| l.shown_at.is_none() && self.differs_at(n, l)) {
+                if self.files.late.iter().find(|l| l.frame.0.is_none()).is_some_and(|l| self.differs_at(n, l)) {
                     return out;
                 }
                 // A content action has no item menu (the operator's decision 7.2 for 03); a named action has pin,
@@ -2451,7 +2456,7 @@ impl Session {
     /// A key made at `made` on the message clock, `None` when its time is unknown.
     fn key_made(&mut self, now: u64, key: Key, made: Option<u32>, out: &mut Vec<Effect>) {
         let choice = !matches!(key, Key::Escape | Key::Backspace);
-        if choice && self.files.dropped.is_some_and(|at| no_later(made, at)) {
+        if choice && self.files.dropped.is_some_and(|f| f.is_after(made)) {
             return;
         }
         match key {

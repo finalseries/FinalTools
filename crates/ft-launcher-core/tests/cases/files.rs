@@ -601,6 +601,23 @@ fn a_click_across_a_scroll() {
     assert_eq!(launched(&h.ev(Event::RowClicked(9))), Some(&opened(&all[9])));
 }
 
+/// One that is gone may still be among those that are found: another one is asked for in its place.
+#[test]
+fn a_file_that_is_gone_takes_no_place() {
+    let mut h = H::new(&[]);
+    let all = names(201);
+    h.type_with("报告", &refs(&all[..9]));
+    let fx = h.key(Key::Enter, 9);
+    let Some(Effect::Launch { ticket, .. }) = fx.iter().find(|e| matches!(e, Effect::Launch { .. })) else { panic!() };
+    h.ev(Event::LaunchFinished { ticket: *ticket, outcome: LaunchOutcome::Gone });
+    assert_eq!(asked(&h.ev(Event::Hotkey { focused: false, at: AT })).unwrap().2, 10);
+    h.found("报告", false, 201, &refs(&all[..10]));
+    let more = h.picks().iter().position(|p| p == MORE).unwrap();
+    assert_eq!(asked(&h.ev(Event::RowClicked(more))), Some(("报告".into(), true, 201)));
+    h.found("报告", true, 201, &refs(&all));
+    assert_eq!((h.s.view().files.len(), h.s.view().files_total), (200, 200));
+}
+
 /// Another entry may be one of the files that were found: they are asked for again, and stay until then.
 #[test]
 fn another_entry_leaves_enough_files() {
@@ -665,12 +682,54 @@ fn a_key_from_before_all_that_is_known_does_nothing() {
         }
         h
     };
-    assert!(!after(4).key(Key::Enter, 90).is_empty());
-    let mut h = after(5);
+    assert!(!after(8).key(Key::Enter, 90).is_empty());
+    let mut h = after(9);
     let was = h.selected();
     assert!(h.key(Key::Enter, 90).is_empty() && h.key(Key::Down, 90).is_empty());
     assert_eq!(h.selected(), was);
     assert_eq!(launched(&h.key(Key::Enter, 105)), Some(&opened("报告 0.docx")));
+}
+
+/// Without a frame between them the same holds, and the first frame ends it.
+#[test]
+fn keys_while_no_frame_comes() {
+    let mut h = H::new(&[]);
+    h.type_text("报告");
+    for n in 0..9 {
+        h.ev(Event::FilesChanged);
+        h.found("报告", false, 1, &[&format!("报告 {n}.docx")]);
+    }
+    assert!(h.key(Key::Enter, 90).is_empty());
+    h.drawn(100);
+    assert!(h.key(Key::Enter, 100).is_empty());
+    assert_eq!(launched(&h.key(Key::Enter, 101)), Some(&opened("报告 8.docx")));
+}
+
+/// It may be told of a frame only after the next files came.
+#[test]
+fn a_frame_that_is_reported_late() {
+    for (made, opens) in [(95, None), (105, Some("报告 1.docx")), (115, Some("报告 2.docx"))] {
+        let mut h = H::new(&[]);
+        h.type_text("报告");
+        h.found("报告", false, 1, &["报告 1.docx"]);
+        let first = h.s.files_unshown().unwrap();
+        h.ev(Event::FilesChanged);
+        h.found("报告", false, 1, &["报告 2.docx"]);
+        let second = h.s.files_unshown().unwrap();
+        h.ev(Event::FilesShown { generation: first, at: 100 });
+        assert_eq!(h.s.files_unshown(), Some(second));
+        h.ev(Event::FilesShown { generation: second, at: 110 });
+        assert_eq!(launched(&h.key(Key::Enter, made)), opens.map(opened).as_ref(), "{made}");
+    }
+    // Before the second is reported.
+    let mut h = H::new(&[]);
+    h.type_text("报告");
+    h.found("报告", false, 1, &["报告 1.docx"]);
+    let first = h.s.files_unshown().unwrap();
+    h.ev(Event::FilesChanged);
+    h.found("报告", false, 1, &["报告 2.docx"]);
+    h.ev(Event::FilesShown { generation: first, at: 100 });
+    assert_eq!(launched(&h.key(Key::Enter, 105)), Some(&opened("报告 1.docx")));
 }
 
 /// Files that come after there were none are selected, also when the person had moved among those before.
