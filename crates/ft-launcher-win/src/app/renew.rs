@@ -89,6 +89,15 @@ struct Unasked {
     seen: Option<(Instant, Instant)>,
 }
 
+impl Unasked {
+    const NOTHING: Unasked = Unasked { program: None, plugins: Vec::new(), seen: None };
+
+    /// It was up for long enough.
+    fn is_read(&self) -> bool {
+        self.seen.is_some_and(|(since, last)| last.saturating_duration_since(since) >= READ)
+    }
+}
+
 /// Words that were up for this long were read. A window that went sooner says them again the next time.
 const READ: Duration = Duration::from_secs(2);
 /// Frames that say it are never this far apart, unless the bar had no place for it in between.
@@ -109,7 +118,7 @@ thread_local! {
     /// The program's part begins just now: [`program`] itself says what comes of that.
     static BEGINS: Cell<bool> = const { Cell::new(false) };
     static FRESH: RefCell<Option<Fresh>> = const { RefCell::new(None) };
-    static UNASKED: RefCell<Unasked> = const { RefCell::new(Unasked { program: None, plugins: Vec::new(), seen: None }) };
+    static UNASKED: RefCell<Unasked> = const { RefCell::new(Unasked::NOTHING) };
     static FAILURE: RefCell<Option<(String, Instant)>> = const { RefCell::new(None) };
     static RING: RefCell<Option<Ring>> = const { RefCell::new(None) };
     /// The bytes of the plug-ins this press has brought in: the ring goes on from there with the program's.
@@ -499,10 +508,13 @@ pub(super) fn came(says: String) {
     FRESH.with(|f| *f.borrow_mut() = Some(Fresh { says, since: Instant::now(), seen: None }));
 }
 
-/// Plug-in `id` was updated on its own.
+/// Plug-in `id` was updated on its own, while no window was up: what the last one said for long enough is not said again with it.
 pub(super) fn plugin_came_unasked(id: &str, name: &str, version: Version) {
     UNASKED.with(|u| {
         let mut u = u.borrow_mut();
+        if u.is_read() {
+            *u = Unasked::NOTHING;
+        }
         u.plugins.retain(|(of, ..)| of != id);
         u.plugins.push((id.to_string(), name.to_string(), version));
         u.seen = None;
@@ -524,15 +536,15 @@ fn told_unasked(now: Instant, has: impl Fn(&str, &Version) -> bool) -> Option<(S
         let since = match u.seen {
             Some((since, last)) if now.saturating_duration_since(last) < APART => since,
             // It was gone meanwhile.
-            Some((since, last)) if last.saturating_duration_since(since) >= READ => {
-                *u = Unasked { program: None, plugins: Vec::new(), seen: None };
+            Some(_) if u.is_read() => {
+                *u = Unasked::NOTHING;
                 return None;
             }
             _ => now,
         };
         let at = now.saturating_duration_since(since).as_secs_f32();
         if at >= TELLS {
-            *u = Unasked { program: None, plugins: Vec::new(), seen: None };
+            *u = Unasked::NOTHING;
             return None;
         }
         u.seen = Some((since, now));
@@ -899,6 +911,20 @@ mod tests {
         assert!((1..=5).all(|k| at(60_000 + k * 400).is_some()));
         assert_eq!(at(120_000), None, "it was there to be read");
         assert_eq!(at(120_100), None);
+    }
+
+    #[test]
+    fn what_was_read_is_not_said_again_with_what_comes_later() {
+        let start = Instant::now();
+        let at = |ms| told_unasked(start + Duration::from_millis(ms), |_, _| true).map(|t| t.0);
+        program_came_unasked("0.15.0");
+        plugin_came_unasked("echo", "Echo", v("0.2.0"));
+        assert!(at(0).is_some() && at(900).is_some(), "gone before it was read");
+        plugin_came_unasked("unit", "Unit", v("1.0.0"));
+        assert_eq!(at(60_000).as_deref(), Some("已自动更新到 0.15.0 + 2 个插件"));
+        assert!((1..=5).all(|k| at(60_000 + k * 400).is_some()), "read, and gone before its time");
+        plugin_came_unasked("unit", "Unit", v("1.1.0"));
+        assert_eq!(at(120_000).as_deref(), Some("「Unit」已自动更新到 1.1.0"));
     }
 
     #[test]

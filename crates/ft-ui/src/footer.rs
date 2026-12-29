@@ -53,7 +53,7 @@ pub const TELLS: f32 = 7.0;
 pub(crate) const FADES: f32 = 0.24;
 /// When the check is drawn, from its beginning to its end; how long the ring around it goes out, and how far.
 const CHECKS: (f32, f32) = (0.14, 0.38);
-const GOES_OUT: f32 = 0.65;
+pub(crate) const GOES_OUT: f32 = 0.65;
 const OUT: f32 = 6.0;
 
 /// What the bar says of an update of the program or of its plug-ins.

@@ -1444,7 +1444,7 @@ impl Render for InputWindow {
             Some(footer::Renewal::Done { at, .. }) => Some(*at),
             _ => None,
         };
-        let moving = moving.chain(done.map(|at| fresh::pace(at, scene.still || t.high_contrast))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
+        let moving = moving.chain(done.map(|at| fresh::pace(at, scene.still || t.high_contrast, scene.fresh.is_some()))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
         if moving == Some(std::time::Duration::ZERO) {
             window.request_animation_frame();
         } else if let Some(after) = moving {
