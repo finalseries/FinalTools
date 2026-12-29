@@ -29,8 +29,15 @@ impl Store for OnDisk {
             Err(io::ErrorKind::UnexpectedEof.into())
         }
     }
-    fn write(&self, at: u64, from: &[u8]) -> io::Result<()> {
-        self.0.seek_write(from, at).map(|_| ())
+    fn write(&self, mut at: u64, mut from: &[u8]) -> io::Result<()> {
+        while !from.is_empty() {
+            let n = self.0.seek_write(from, at)?;
+            if n == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
+            }
+            (at, from) = (at + n as u64, &from[n..]);
+        }
+        Ok(())
     }
 }
 

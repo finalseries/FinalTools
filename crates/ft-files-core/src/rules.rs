@@ -66,6 +66,10 @@ pub struct Rules {
     secondary: Vec<String>,
     /// The last part of every path above: most folders have none of these names and need no path.
     last: HashSet<String>,
+    /// The beginnings of the secondary places that are given by several last parts: `\appdata`, `\appdata\local`.
+    begun: Vec<String>,
+    /// The last part of every folder a rule is about something below of.
+    above: HashSet<String>,
 }
 
 fn tidy(paths: &[String]) -> Vec<String> {
@@ -75,6 +79,11 @@ fn tidy(paths: &[String]) -> Vec<String> {
 
 fn last(path: &str) -> &str {
     path.rsplit('\\').next().unwrap_or(path)
+}
+
+/// Every folder over this one, as the beginning of its path.
+fn over(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('\\').map(|(at, _)| &path[..at]).filter(|p| !p.is_empty())
 }
 
 fn is_full(path: &str) -> bool {
@@ -95,9 +104,14 @@ impl Rules {
             excluded: tidy(&choice.excluded),
             secondary,
             last: HashSet::new(),
+            begun: Vec::new(),
+            above: HashSet::new(),
         };
+        let parts = rules.secondary.iter().filter(|p| !is_full(p));
+        rules.begun = parts.flat_map(|p| over(p)).map(str::to_owned).collect();
         let all = [&rules.personal, &rules.added, &rules.excluded, &rules.secondary];
         rules.last = all.into_iter().flatten().map(|p| last(p).to_owned()).collect();
+        rules.above = all.into_iter().flatten().flat_map(|p| over(p)).map(|p| last(p).to_owned()).collect();
         rules
     }
 
@@ -114,6 +128,32 @@ impl Rules {
         }
         let Some(path) = path() else { return Some(parent) };
         self.step(parent, &format!(r"{}\{name}", path.to_lowercase()))
+    }
+
+    /// Whether a rule is about something below the folder `name`, whose path is `path`: when the folder is moved, the
+    /// rules may say something else about what is in it.
+    pub fn below(&self, name: &str, path: impl FnOnce() -> Option<String>) -> bool {
+        if !self.above.contains(last(&name.to_lowercase())) {
+            return false;
+        }
+        let Some(path) = path().map(|p| p.to_lowercase()) else { return false };
+        let is_over = |p: &String| p.strip_prefix(&*path).is_some_and(|rest| rest.starts_with('\\'));
+        [&self.personal, &self.added, &self.excluded, &self.secondary].into_iter().flatten().any(is_over)
+            || self.begun.iter().any(|b| path.ends_with(&**b))
+    }
+
+    pub fn excludes_any(&self) -> bool {
+        !self.excluded.is_empty()
+    }
+
+    /// The names, in lower case, of the excluded folders that stand in the folder `name`, whose path is `path`.
+    pub fn excluded_in(&self, name: &str, path: impl FnOnce() -> Option<String>) -> Vec<&str> {
+        if !self.excludes_any() || !self.above.contains(last(&name.to_lowercase())) {
+            return Vec::new();
+        }
+        let Some(path) = path().map(|p| p.to_lowercase()) else { return Vec::new() };
+        let inside = |p: &'_ String| p.rsplit_once('\\').is_some_and(|(over, _)| over == path);
+        self.excluded.iter().filter(|p| inside(p)).map(|p| last(p)).collect()
     }
 
     /// `path` is lower case.
@@ -249,6 +289,32 @@ pub(crate) mod tests {
         assert_eq!(r.roots().len(), 2);
         assert_eq!(walk(&r, r"C:\Users\me"), None);
         assert_eq!(walk(&r, r"C:\Users\me\Documents\node_modules"), Some(Zone::Secondary));
+    }
+
+    #[test]
+    fn rules_about_something_below() {
+        let mut c = choice(Range::All);
+        c.excluded = vec![r"D:\new\project\private".into(), r"D:\new\other".into()];
+        let r = Rules::new(&c);
+        for (path, yes) in [
+            ("D:", true),
+            (r"D:\New", true),
+            (r"D:\new\project", true),
+            (r"D:\new\project\private", false),
+            (r"D:\project", false),
+            (r"C:\new", false),
+            (r"D:\a\AppData", true),
+            (r"D:\a\AppData\Local", true),
+            (r"D:\a\Local", false),
+            (r"D:\a\.git", true),
+            (r"D:\a", false),
+            (r"C:\Users\me", true),
+        ] {
+            assert_eq!(r.below(last(path), || Some(path.into())), yes, "{path}");
+        }
+        assert_eq!(r.excluded_in("New", || Some(r"D:\New".into())), ["other"]);
+        assert_eq!(r.excluded_in("project", || Some(r"D:\new\project".into())), ["private"]);
+        assert!(r.excluded_in("new", || Some(r"C:\new".into())).is_empty());
     }
 
     #[test]

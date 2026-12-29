@@ -272,8 +272,8 @@ fn sound(ix: &Index) -> bool {
     let text = |at: u32| {
         let at = at as usize;
         ix.texts
-            .get(at..at + 2)
-            .is_some_and(|l| at + 2 + usize::from(u16::from_le_bytes([l[0], l[1]])) <= ix.texts.len())
+            .get(at..at + 4)
+            .is_some_and(|l| u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize <= ix.texts.len() - at - 4)
     };
     let block = |b: u32| b == NONE || b == MANY || (b as usize) < ix.blocks.len();
     ix.sorted.iter().all(|d| *d < dirs)

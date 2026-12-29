@@ -34,7 +34,7 @@ pub(crate) struct Dir {
 }
 
 pub(crate) const MANY: u32 = u32::MAX - 1;
-const REWRITES: u32 = (1 << 22) - 1;
+const REWRITES: u32 = (1 << 21) - 1;
 
 impl Dir {
     fn new(drive: u8, file: u64, parent: u32, name: u32, zone: Zone) -> Dir {
@@ -72,6 +72,10 @@ impl Dir {
     fn cache(&self) -> bool {
         self.state >> CACHE & 1 == 1
     }
+    /// A rule is, or was when the folder was read, about something below it.
+    fn below(&self) -> bool {
+        self.state >> BELOW & 1 == 1
+    }
     fn set(&mut self, bit: u32, yes: bool) {
         self.state = self.state & !(1 << bit) | u32::from(yes) << bit;
     }
@@ -86,6 +90,7 @@ impl Dir {
 const GONE: u32 = 24;
 const PARTIAL: u32 = 23;
 const CACHE: u32 = 22;
+const BELOW: u32 = 21;
 
 /// A drive, and how far its changes are known.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +132,10 @@ pub struct Index {
     short: HashMap<u32, HashSet<u32>>,
     /// Roots of an earlier choice. The walk from another root should come to them.
     old_roots: Vec<u32>,
+    /// Folders whose path is another now, for which the rules are to be asked again about what is in them.
+    again: HashSet<u32>,
+    /// Folders were moved, removed or left out and not everything has been read since: a hit may be in none.
+    pub(crate) moving: bool,
     names: u64,
     worn: bool,
     unwritten: bool,
@@ -169,6 +178,8 @@ impl Index {
             working: HashSet::new(),
             short: HashMap::new(),
             old_roots: Vec::new(),
+            again: HashSet::new(),
+            moving: false,
             names: 0,
             worn: false,
             unwritten: false,
@@ -209,8 +220,7 @@ impl Index {
             return *at;
         }
         let at = self.texts.len() as u32;
-        let text = &text[..text.len().min(usize::from(u16::MAX))];
-        self.texts.extend((text.len() as u16).to_le_bytes());
+        self.texts.extend((text.len() as u32).to_le_bytes());
         self.texts.extend(text);
         self.known.insert(text.into(), at);
         at
@@ -256,6 +266,61 @@ impl Index {
     pub fn shown_path(&self, folder: u32) -> Option<String> {
         let parts: Vec<String> = self.chain(folder)?.into_iter().map(|n| to_text(self.text(n))).collect();
         Some(parts.join("\\"))
+    }
+
+    /// Whether names of this folder can be shown, for each folder once in `known`: 0 not looked at, 1 yes, 2 no.
+    pub(crate) fn has_path(&self, folder: u32, known: &mut Vec<u8>) -> bool {
+        known.resize(self.dirs.len(), 0);
+        let (mut chain, mut at) = (Vec::new(), folder);
+        let end = loop {
+            match self.dirs.get(at as usize) {
+                _ if at == NONE => break 1,
+                Some(d) if !d.gone() && chain.len() <= DEEPEST => match known[at as usize] {
+                    0 => {
+                        chain.push(at);
+                        at = d.parent;
+                    }
+                    end => break end,
+                },
+                _ => break 2,
+            }
+        };
+        chain.into_iter().for_each(|c| known[c as usize] = end);
+        end == 1
+    }
+
+    /// Whether the folder `name` in `folder` is one of those not to be searched.
+    pub(crate) fn is_excluded(&self, folder: u32, name: &[u8]) -> bool {
+        self.rules.excludes_any()
+            && self
+                .rules
+                .excluded_in(&self.own_name(folder), || self.shown_path(folder))
+                .contains(&&*to_text(name).to_lowercase())
+    }
+
+    fn own_name(&self, id: u32) -> String {
+        to_text(self.text(self.dirs[id as usize].name))
+    }
+
+    fn is_below(&self, id: u32) -> bool {
+        self.rules.below(&self.own_name(id), || self.shown_path(id))
+    }
+
+    /// The rules are asked about what is in the folder, with the path it has now. The folders of that path which a
+    /// rule goes through are marked: should one of them move, what was said is to be asked again.
+    fn mark_below(&mut self, id: u32) {
+        let mut at = id;
+        for n in 0..DEEPEST {
+            if at == NONE || self.dirs[at as usize].gone() {
+                break;
+            }
+            if self.is_below(at) {
+                self.dirs[at as usize].set(BELOW, true);
+            } else if n > 0 {
+                break;
+            }
+            at = self.dirs[at as usize].parent;
+        }
     }
 
     fn add(&mut self, drive: u8, file: u64, parent: u32, text: &[u8], zone: Zone) -> u32 {
@@ -327,12 +392,15 @@ impl Index {
     // ---- names
 
     /// Takes in what a folder was found to have; `file` is what [`Index::file`] gave when it was read. The folders
-    /// to read are those not known before, and those whose zone is another now.
+    /// to read are those not known before, those whose zone is another now, and those that were moved when a rule is
+    /// about something in them.
     pub fn replace(&mut self, id: u32, file: (u8, u64), listing: &Listing) -> ToRead {
         let mut to_read = ToRead::default();
         if self.file(id) != Some(file) {
             return to_read;
         }
+        let moved_over = self.again.remove(&id);
+        self.mark_below(id);
         self.dirs[id as usize].set(CACHE, listing.cache);
         let zone = self.zone_of(id);
         self.forget_names(id);
@@ -342,7 +410,10 @@ impl Index {
         let mut partial = zone.is_none();
         let zone = zone.unwrap_or(Zone::Secondary);
         self.dirs[id as usize].set_zone(zone);
-        self.write_names(id, zone, &listing.kept, listing.entries);
+        let excluded = self.rules.excluded_in(&self.own_name(id), || self.shown_path(id));
+        let (kept, entries) = without(listing, &excluded);
+        partial |= entries < listing.entries;
+        self.write_names(id, zone, &kept, entries);
 
         let had = self.dirs[id as usize].folders;
         let mut still = 0;
@@ -361,17 +432,28 @@ impl Index {
                 continue;
             };
             here.insert(child);
+            let mut moved = moved_over;
             if self.dirs[child as usize].parent == id {
                 still += 1;
             } else {
+                (moved, self.moving) = (true, true);
                 self.leave_parent(child);
                 self.dirs[child as usize].parent = id;
                 self.dirs[id as usize].folders += 1;
             }
             if self.text(self.dirs[child as usize].name) != name {
                 self.dirs[child as usize].name = self.keep_text(name);
+                moved = true;
             }
-            if self.dirs[child as usize].zone() != child_zone {
+            let was = self.dirs[child as usize];
+            let below = moved && self.is_below(child);
+            // One without names may have been left out where it was.
+            let again = moved && (below || was.below() || (was.partial() && was.entries == 0));
+            if again {
+                self.dirs[child as usize].set(BELOW, below);
+                (self.moving, _) = (true, self.again.insert(child));
+            }
+            if again || was.zone() != child_zone {
                 self.dirs[child as usize].set_zone(child_zone);
                 to_read.0.push(child);
             }
@@ -380,6 +462,7 @@ impl Index {
         if still < had {
             here.extend(&to_read.0);
             self.short.insert(id, here);
+            self.moving = true;
         } else {
             self.short.remove(&id);
         }
@@ -505,6 +588,7 @@ impl Index {
             if self.dirs[id as usize].folders > 0 {
                 // A folder can only be deleted when it is empty: these were moved before.
                 self.short.insert(id, HashSet::new());
+                self.moving = true;
             }
             self.leave_parent(id);
             self.remove(id);
@@ -516,6 +600,7 @@ impl Index {
         self.dirs[id as usize].set(GONE, true);
         let key = self.dirs[id as usize].key();
         self.recent.remove(&key);
+        self.again.remove(&id);
     }
 
     /// To be called when every folder that was to be read has been: folders that turned up nowhere are gone, with
@@ -523,6 +608,7 @@ impl Index {
     pub fn settle(&mut self) {
         let short = std::mem::take(&mut self.short);
         let old_roots = std::mem::take(&mut self.old_roots);
+        self.moving = false;
         if short.is_empty() && old_roots.is_empty() {
             return;
         }
@@ -580,10 +666,11 @@ impl Index {
     // ---- another choice
 
     /// Another range, or other folders, with the roots that belong to them. What is no longer searched is gone at
-    /// once. The folders to read are new roots, those that held something left out before, and those whose zone is
-    /// another.
+    /// once. The folders to read are new roots, those that held something left out before or do so now, and those whose
+    /// zone is another.
     pub fn set_rules(&mut self, rules: Rules, roots: &[Root]) -> ToRead {
         self.rules = rules;
+        self.moving = true;
         let mut to_read = ToRead::default();
         roots.iter().for_each(|r| self.add_root(r, &mut to_read));
         let now: HashSet<u32> = roots.iter().filter_map(|r| self.folder(r.drive, r.file)).collect();
@@ -604,6 +691,8 @@ impl Index {
                 if dir.gone() {
                     continue;
                 }
+                let below = self.is_below(d);
+                self.dirs[d as usize].set(BELOW, below);
                 match self.zone_of(d) {
                     // A cache: the folder itself stays, and is looked at again when its mark goes.
                     None if self.own_zone(d).is_some() => {
@@ -618,7 +707,8 @@ impl Index {
                         }
                     }
                     Some(zone) => {
-                        if zone != dir.zone() || dir.partial() {
+                        let excluded = self.rules.excluded_in(&self.own_name(d), || self.shown_path(d));
+                        if zone != dir.zone() || dir.partial() || !excluded.is_empty() {
                             self.dirs[d as usize].set_zone(zone);
                             to_read.0.push(d);
                         }
@@ -817,8 +907,26 @@ impl Block {
 
 fn text(texts: &[u8], at: u32) -> &[u8] {
     let at = at as usize;
-    let len = usize::from(u16::from_le_bytes([texts[at], texts[at + 1]]));
-    &texts[at + 2..at + 2 + len]
+    let len = u32::from_le_bytes([texts[at], texts[at + 1], texts[at + 2], texts[at + 3]]) as usize;
+    &texts[at + 4..at + 4 + len]
+}
+
+/// The entries of a folder without the folders in it that are not to be searched, whose names are given in lower case.
+fn without<'a>(listing: &'a Listing, excluded: &[&str]) -> (std::borrow::Cow<'a, [u8]>, u32) {
+    if excluded.is_empty() {
+        return (listing.kept.as_slice().into(), listing.entries);
+    }
+    let (mut kept, mut n, mut at) = (Vec::with_capacity(listing.kept.len()), 0, 0);
+    while at < listing.kept.len() {
+        let (name, _, used) = entry(&listing.kept[at + 1..]);
+        let end = at + 1 + used;
+        if listing.kept[at] != crate::name::FOLDER || !excluded.contains(&&*to_text(name).to_lowercase()) {
+            kept.extend(&listing.kept[at..end]);
+            n += 1;
+        }
+        at = end;
+    }
+    (kept.into(), n)
 }
 
 /// As many whole entries as fit into `room` bytes: their length and number.

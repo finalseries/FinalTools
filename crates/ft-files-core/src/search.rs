@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::block::{entry_at, header, Asked, Block, Data, Place, Store, Trouble};
 use crate::index::Index;
-use crate::name::{FOLDER, HEADER};
+use crate::name::{is_tag, FOLDED, FOLDER, HEADER};
 use crate::pack::unpack;
 use crate::query::{entry, Query, Rank};
 use crate::rules::Zone;
@@ -67,6 +67,8 @@ struct Best {
     total: u64,
     /// The worst one on top.
     hits: BinaryHeap<Hit>,
+    /// For [`Index::has_path`].
+    known: Vec<u8>,
 }
 
 impl Best {
@@ -107,7 +109,7 @@ impl Index {
         let parts = self.parts(&Asked::new(q));
         let next = AtomicUsize::new(0);
         let work = || -> Result<Best, Stopped> {
-            let mut best = Best { limit, total: 0, hits: BinaryHeap::new() };
+            let mut best = Best { limit, total: 0, hits: BinaryHeap::new(), known: Vec::new() };
             let mut plain = Vec::new();
             while let Some(part) = parts.get(next.fetch_add(1, Relaxed)) {
                 if stop.load(Relaxed) {
@@ -135,7 +137,6 @@ impl Index {
         }
         found.hits.sort_unstable();
         found.hits.truncate(limit);
-        found.hits.retain(|h| self.shown_path(h.folder).is_some());
         Ok(found)
     }
 
@@ -216,6 +217,10 @@ impl Index {
             run.0 = d[run.1..at].iter().rposition(|b| *b == HEADER).map_or(run.0, |p| run.1 + p);
             run.1 = at;
             if let Some(h) = header(&d[run.0..]).filter(|h| b.dead == 0 || self.is_live(*h)) {
+                let left_out = |known| !self.has_path(h.0, known) || (d[at] == FOLDER && self.is_excluded(h.0, name));
+                if self.moving && left_out(&mut best.known) {
+                    return;
+                }
                 best.offer(rank.secondary(b.zone == Zone::Secondary), name, d[at] == FOLDER, h.0);
             }
         };
@@ -227,7 +232,8 @@ impl Index {
                 last = Some(at);
                 // Two letters can be in millions of names. Most are only counted.
                 let by_reading = read && d[at + 1] >= 0xE3;
-                if p > at + 1 && q.is_one() && b.dead == 0 && !by_reading && best.is_worse(least) {
+                let quick = p > at + 1 && q.is_one() && b.dead == 0 && !self.moving && !by_reading;
+                if quick && best.is_worse(least) && !has_folded(d, p) {
                     best.total += 1;
                     return;
                 }
@@ -251,4 +257,12 @@ impl Index {
             });
         }
     }
+}
+
+/// Whether the name that has the place `p` is kept in a folded form too: what was typed may be at its beginning in one
+/// form and first stand inside the other.
+fn has_folded(d: &[u8], p: usize) -> bool {
+    let is_folded = |at: Option<usize>| at.is_some_and(|at| d[at] == FOLDED);
+    is_folded(d[..p].iter().rposition(|b| is_tag(*b)))
+        || is_folded(d[p..].iter().position(|b| is_tag(*b)).map(|n| p + n))
 }

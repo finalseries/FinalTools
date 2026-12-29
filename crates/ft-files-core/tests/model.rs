@@ -68,9 +68,12 @@ struct World {
     deleted: Vec<u64>,
 }
 
-const WORDS: [&str; 16] = [
+/// Names the rules of [`choice`] have in their paths.
+const RULED: [&str; 8] = ["new", "project", "private", "AppData", "Local", "Temp", ".git", "objects"];
+
+const WORDS: [&str; 17] = [
     "report", "Report", "in", "index", "node", "报告", "季度", "银行", "2026", "预算", "Ａ", "É", "main", ".md", " ",
-    "-",
+    "-", "１２",
 ];
 
 impl World {
@@ -119,14 +122,17 @@ impl World {
         id == top
     }
     fn folder(&mut self) -> u64 {
-        let all: Vec<u64> = self.nodes.iter().filter(|n| n.1.folder).map(|n| *n.0).collect();
+        let ruled = self.random.below(3) == 0;
+        let fits = |n: &(&u64, &Node)| n.1.folder && (!ruled || *n.0 == 1 || RULED.contains(&&*n.1.name));
+        let all: Vec<u64> = self.nodes.iter().filter(fits).map(|n| *n.0).collect();
         all[self.random.below(all.len())]
     }
     fn free_name(&mut self, parent: u64) -> String {
         loop {
-            let name = match self.random.below(12) {
+            let name = match self.random.below(16) {
                 0 => "node_modules".to_owned(),
                 1 => "CACHEDIR.TAG".to_owned(),
+                2..6 => RULED[self.random.below(RULED.len())].to_owned(),
                 _ => (0..1 + self.random.below(4)).map(|_| WORDS[self.random.below(WORDS.len())]).collect(),
             };
             if !self.children(parent).any(|c| c.1.name.to_lowercase() == name.to_lowercase()) {
@@ -173,9 +179,10 @@ impl World {
         }
         l
     }
-    /// What an index of this choice must have: folder, name, whether it is a folder, its zone.
-    fn expected(&self, rules: &Rules) -> BTreeSet<(String, String, bool)> {
+    /// What an index of this choice must have: folder, name, whether it is a folder.
+    fn expected(&self, choice: &Choice) -> BTreeSet<(String, String, bool)> {
         let mut out = BTreeSet::new();
+        let rules = &Rules::new(choice);
         let roots: Vec<_> = rules.roots().into_iter().filter_map(|(p, z)| Some((self.find(&p)?, z))).collect();
         for (root, zone) in roots {
             let mut todo = vec![(root, zone)];
@@ -188,6 +195,9 @@ impl World {
                     }
                 }
                 for (n, c) in self.children(id) {
+                    if c.folder && is_excluded(choice, &path, &c.name) {
+                        continue;
+                    }
                     out.insert((path.clone(), c.name.clone(), c.folder));
                     if let Some(z) = c.folder.then(|| rules.child(zone, &c.name, || Some(path.clone()))).flatten() {
                         todo.push((n, z));
@@ -199,6 +209,10 @@ impl World {
     }
 }
 
+fn is_excluded(choice: &Choice, folder: &str, name: &str) -> bool {
+    choice.excluded.iter().any(|e| e.to_lowercase() == format!(r"{folder}\{name}").to_lowercase())
+}
+
 fn choice(range: Range) -> Choice {
     Choice {
         range,
@@ -206,7 +220,11 @@ fn choice(range: Range) -> Choice {
         personal: vec![r"C:\Users\me\Documents".into(), r"C:\Users\me\Desktop".into()],
         added: vec![r"C:\Windows\Fonts".into()],
         excluded: vec![],
-        secondary: SECONDARY.iter().map(|s| s.to_string()).chain([r"C:\Windows".into()]).collect(),
+        secondary: SECONDARY
+            .iter()
+            .map(|s| s.to_string())
+            .chain([r"C:\Windows".into(), r"C:\project\new".into()])
+            .collect(),
     }
 }
 
@@ -220,7 +238,7 @@ fn read(ix: &mut Index, w: &World, to_read: ToRead) {
     }
 }
 
-fn choose(ix: &mut Index, w: &World, c: &Choice) {
+fn choose(ix: &mut Index, w: &World, c: &Choice, store: &Memory) {
     let rules = Rules::new(c);
     let roots: Vec<Root> = rules
         .roots()
@@ -229,15 +247,43 @@ fn choose(ix: &mut Index, w: &World, c: &Choice) {
         .map(|f| Root { drive: 0, file: f, path: w.path(f).encode_utf16().collect() })
         .collect();
     let to_read = ix.set_rules(rules, &roots);
+    for hit in check_half_way(ix, c, store) {
+        let hit = hit.to_lowercase() + r"\";
+        assert!(!c.excluded.iter().any(|e| hit.starts_with(&(e.to_lowercase() + r"\"))), "{hit}");
+    }
     read(ix, w, to_read);
     ix.settle();
 }
 
-fn catch_up(ix: &mut Index, w: &mut World) {
+/// While folders are being read again: every hit has a path, is not excluded, and is counted once. Gives the paths.
+fn check_half_way(ix: &Index, c: &Choice, store: &Memory) -> Vec<String> {
+    let mut all = vec![];
+    for q in ["re", "in", "new", "private", "desktop"] {
+        let ask = |limit| {
+            let query = Query::parse(q).unwrap();
+            ix.search(&query, limit, 2, store, &AtomicBool::new(false)).unwrap()
+        };
+        let (found, few) = (ask(100_000), ask(3));
+        assert_eq!((found.total, few.total), (found.hits.len() as u64, found.total), "{q}");
+        assert_eq!(few.hits, found.hits[..found.hits.len().min(3)], "{q}");
+        for h in &found.hits {
+            let (path, name) = (ix.shown_path(h.folder).expect("a path"), to_text(&h.name));
+            assert!(!h.is_folder || !is_excluded(c, &path, &name), r"{path}\{name}");
+            all.push(format!(r"{path}\{name}"));
+        }
+    }
+    all
+}
+
+fn catch_up(ix: &mut Index, w: &mut World, c: &Choice, store: &Memory) {
     for f in std::mem::take(&mut w.deleted) {
         ix.deleted(0, f);
     }
-    for f in std::mem::take(&mut w.changed) {
+    check_half_way(ix, c, store);
+    for (n, f) in std::mem::take(&mut w.changed).into_iter().enumerate() {
+        if n % 8 == 7 {
+            check_half_way(ix, c, store);
+        }
         if let Some(id) = ix.folder(0, f) {
             read(ix, w, ToRead(vec![id]));
         }
@@ -260,7 +306,7 @@ fn compare(ix: &Index, w: &World, c: &Choice, store: &Memory) {
         have.insert((path.to_owned(), to_text(name), folder));
     })
     .unwrap();
-    let want = w.expected(&Rules::new(c));
+    let want = w.expected(c);
     let (extra, lost) = (have.difference(&want).collect::<Vec<_>>(), want.difference(&have).collect::<Vec<_>>());
     assert!(extra.is_empty() && lost.is_empty(), "extra {extra:?}, lost {lost:?}");
     assert_eq!((n, ix.names()), (want.len(), want.len() as u64), "one entry each, and counted right");
@@ -273,7 +319,7 @@ fn search(ix: &Index, q: &str, limit: usize, store: &Memory) -> (Vec<(String, St
     (hits.collect(), found.total)
 }
 
-const QUERIES: [&str; 14] = [
+const QUERIES: [&str; 15] = [
     "re",
     "report",
     "in",
@@ -288,11 +334,12 @@ const QUERIES: [&str; 14] = [
     "a",
     "é-",
     "report in",
+    "12",
 ];
 
 fn check_searches(ix: &Index, w: &World, c: &Choice, store: &Memory) {
     let rules = Rules::new(c);
-    let all = w.expected(&rules);
+    let all = w.expected(c);
     for q in QUERIES {
         let Some(query) = Query::parse(q) else { continue };
         let want: HashSet<(String, String)> = all
@@ -328,10 +375,10 @@ fn check_searches(ix: &Index, w: &World, c: &Choice, store: &Memory) {
     }
 }
 
-fn new_index(w: &World, c: &Choice, tier: Tier) -> Index {
+fn new_index(w: &World, c: &Choice, tier: Tier, store: &Memory) -> Index {
     let mut ix = Index::new(Rules::new(c), tier);
     ix.drives.push(Drive { letter: "C:".into(), serial: 5, journal: 6, next: 7 });
-    choose(&mut ix, w, c);
+    choose(&mut ix, w, c, store);
     ix
 }
 
@@ -357,19 +404,20 @@ fn follow(seed: u64) {
     (0..200).for_each(|_| w.change());
     let mut c = choice([Range::All, Range::Usual, Range::Personal][seed as usize % 3]);
     let store = Memory::default();
-    let mut ix = new_index(&w, &c, Tier::ALL[seed as usize % 3]);
+    let mut ix = new_index(&w, &c, Tier::ALL[seed as usize % 3], &store);
     (w.changed, w.deleted) = Default::default();
     for round in 0..40 {
         for _ in 0..w.random.below(30) {
             w.change();
         }
-        catch_up(&mut ix, &mut w);
+        catch_up(&mut ix, &mut w, &c, &store);
         compare(&ix, &w, &c, &store);
         match w.random.below(6) {
             0 => {
                 c.range = [Range::All, Range::Usual, Range::Personal][w.random.below(3)];
-                c.excluded = if w.random.below(2) == 0 { vec![] } else { vec![r"C:\Users\me\Desktop".into()] };
-                choose(&mut ix, &w, &c);
+                let paths = [r"C:\Users\me\Desktop", r"C:\new\project\private", r"c:\PROJECT", r"C:\new\private"];
+                c.excluded = paths.iter().filter(|_| w.random.below(2) == 0).map(|p| p.to_string()).collect();
+                choose(&mut ix, &w, &c, &store);
                 compare(&ix, &w, &c, &store);
             }
             1 => ix.set_tier(Tier::ALL[w.random.below(3)]),
@@ -415,7 +463,7 @@ fn every_tier_gives_the_same_answers() {
     let w = big(30_000);
     let c = choice(Range::All);
     let store = Memory::default();
-    let mut ix = new_index(&w, &c, Tier::Plain);
+    let mut ix = new_index(&w, &c, Tier::Plain, &store);
     let ask = |ix: &Index| {
         ["re", "report", "报告", "txt of 2", "yh", "jiduw", "29999", "zzzz"].map(|q| search(ix, q, 50, &store))
     };
@@ -442,13 +490,13 @@ fn a_folder_rewritten_again_and_again_takes_no_more_room() {
     let mut w = big(20_000);
     let c = choice(Range::All);
     let store = Memory::default();
-    let mut ix = new_index(&w, &c, Tier::Packed);
+    let mut ix = new_index(&w, &c, Tier::Packed, &store);
     work(&mut ix, &store, usize::MAX);
     let before = (ix.memory(), ix.stored());
     let documents = w.find(r"C:\Users\me\Documents").unwrap();
     for n in 0..60 {
         w.make(documents, &format!("again {n}"), false);
-        catch_up(&mut ix, &mut w);
+        catch_up(&mut ix, &mut w, &c, &store);
         work(&mut ix, &store, usize::MAX);
         if n % 5 == 0 {
             ix.save(io::sink()).unwrap();
@@ -466,7 +514,7 @@ fn a_full_drive_and_damage() {
     let c = choice(Range::All);
     let store = Memory::default();
     store.full.store(true, Relaxed);
-    let mut ix = new_index(&w, &c, Tier::Drive);
+    let mut ix = new_index(&w, &c, Tier::Drive, &store);
     work(&mut ix, &store, usize::MAX);
     assert!(ix.unwritten());
     compare(&ix, &w, &c, &store);
@@ -508,12 +556,129 @@ fn a_cache_over_the_personal_folders() {
     w.make(1, "CACHEDIR.TAG", false);
     let store = Memory::default();
     let mut c = choice(Range::Usual);
-    let mut ix = new_index(&w, &c, Tier::Plain);
+    let mut ix = new_index(&w, &c, Tier::Plain, &store);
     compare(&ix, &w, &c, &store);
     for range in [Range::Personal, Range::Usual, Range::All, Range::Usual, Range::Personal, Range::All, Range::Personal]
     {
         c.range = range;
-        choose(&mut ix, &w, &c);
+        choose(&mut ix, &w, &c, &store);
         compare(&ix, &w, &c, &store);
     }
+}
+
+/// A drive with these files and folders, folders ending with a separator, and its index.
+fn small(paths: &[&str], c: &Choice, store: &Memory) -> (World, Index) {
+    let mut w = World::new(3);
+    for path in paths {
+        let (over, name) = path.trim_end_matches('\\').rsplit_once('\\').unwrap();
+        let over = w.find(over).unwrap();
+        w.make(over, name, path.ends_with('\\'));
+    }
+    (w.changed, w.deleted) = Default::default();
+    let ix = new_index(&w, c, Tier::Plain, store);
+    compare(&ix, &w, c, store);
+    (w, ix)
+}
+
+/// The rules are asked again about what is in a folder that moves, however deep a path among them goes.
+#[test]
+fn a_folder_moved_to_where_a_rule_reaches_into_it() {
+    let store = Memory::default();
+    let mut c = choice(Range::Usual);
+    c.excluded = vec![r"C:\new\project\deep\private".into()];
+    c.secondary.push(r"C:\new\project\deep\build".into());
+    let (mut w, mut ix) = small(
+        &[
+            r"C:\old\",
+            r"C:\new\",
+            r"C:\old\project\",
+            r"C:\old\project\deep\",
+            r"C:\old\project\deep\private\",
+            r"C:\old\project\deep\private\report",
+            r"C:\old\project\deep\build\",
+            r"C:\old\project\deep\build\report",
+            r"C:\old\local\",
+            r"C:\old\local\Temp\",
+            r"C:\old\local\Temp\report",
+        ],
+        &c,
+        &store,
+    );
+    assert_eq!(search(&ix, "report", 9, &store).1, 3);
+    let (old, new) = (w.find(r"C:\old").unwrap(), w.find(r"C:\new").unwrap());
+    let (project, local) = (w.find(r"C:\old\project").unwrap(), w.find(r"C:\old\local").unwrap());
+    for (at, name, found) in [(new, "AppData", 0), (old, "other", 3), (new, "AppData", 0), (old, "old", 3)] {
+        w.nodes.get_mut(&project).unwrap().parent = at;
+        // `other\local\Temp` is a folder like any other, `AppData\local\Temp` is not.
+        w.nodes.get_mut(&old).unwrap().name = name.into();
+        w.changed.extend([1, old, new]);
+        catch_up(&mut ix, &mut w, &c, &store);
+        compare(&ix, &w, &c, &store);
+        assert_eq!(search(&ix, "report", 9, &store).1, found, "{name}");
+        assert_eq!(ix.folder(0, local).and_then(|f| ix.shown_path(f)).unwrap(), format!(r"C:\{name}\local"));
+    }
+}
+
+#[test]
+fn an_excluded_folder_is_not_in_the_results_itself() {
+    let store = Memory::default();
+    let mut c = choice(Range::All);
+    let (w, mut ix) = small(&[r"C:\Users\me\Desktop\desktop.ini", r"C:\Users\me\Documents\Desktop\"], &c, &store);
+    let names = ix.names();
+    assert_eq!(search(&ix, "desktop", 9, &store).1, 3);
+    c.excluded = vec![r"C:\Users\me\Desktop".into()];
+    choose(&mut ix, &w, &c, &store);
+    let only = (r"C:\Users\me\Documents".to_owned(), "Desktop".to_owned());
+    assert_eq!(search(&ix, "desktop", 9, &store), (vec![only], 1));
+    assert_eq!(ix.names(), names - 2);
+    compare(&ix, &w, &c, &store);
+    c.excluded.clear();
+    choose(&mut ix, &w, &c, &store);
+    assert_eq!((search(&ix, "desktop", 9, &store).1, ix.names()), (3, names));
+}
+
+/// A link to a folder is not walked into, but it is a folder in the results: excluded, it is not there either.
+#[test]
+fn an_excluded_link_to_a_folder() {
+    let c = Choice { excluded: vec![r"C:\link".into()], ..choice(Range::All) };
+    let mut ix = Index::new(Rules::new(&c), Tier::Plain);
+    ix.drives.push(Drive { letter: "C:".into(), serial: 5, journal: 6, next: 7 });
+    let root = Root { drive: 0, file: 1, path: "C:".encode_utf16().collect() };
+    let top = ix.set_rules(Rules::new(&c), &[root]).0[0];
+    let mut l = Listing::default();
+    l.push(true, &"Link".encode_utf16().collect::<Vec<_>>(), None);
+    l.push(true, &"link 2".encode_utf16().collect::<Vec<_>>(), None);
+    ix.replace(top, (0, 1), &l);
+    ix.settle();
+    assert_eq!(search(&ix, "link", 9, &Memory::default()), (vec![("C:".into(), "link 2".into())], 1));
+}
+
+/// The best one is found with the smallest limit, in whichever form it begins with what was typed.
+#[test]
+fn full_width_digits_are_ranked_like_others() {
+    let store = Memory::default();
+    let c = choice(Range::All);
+    for best in ["１２", "１２ 12"] {
+        let (_, ix) = small(&[r"C:\a 12", r"C:\12345678", &format!(r"C:\{best}"), r"C:\b 12"], &c, &store);
+        assert_eq!(search(&ix, "12", 1, &store), (vec![("C:".into(), best.into())], 4));
+    }
+}
+
+#[test]
+fn a_root_with_the_longest_path_there_is() {
+    let path: String = format!(r"C:\{}", vec!["报".repeat(200); 160].join(r"\"));
+    assert!(path.len() > 90_000 && path.encode_utf16().count() < 32_767);
+    let c = Choice { added: vec![path.clone()], ..choice(Range::Personal) };
+    let mut ix = Index::new(Rules::new(&c), Tier::Plain);
+    ix.drives.push(Drive { letter: "C:".into(), serial: 5, journal: 6, next: 7 });
+    let root = Root { drive: 0, file: 1, path: path.encode_utf16().collect() };
+    let top = ix.set_rules(Rules::new(&c), &[root]).0[0];
+    let mut l = Listing::default();
+    l.push(false, &"report".encode_utf16().collect::<Vec<_>>(), None);
+    ix.replace(top, (0, 1), &l);
+    let mut file = vec![];
+    ix.save(&mut file).unwrap();
+    let ix = Index::load(&file[..], Rules::new(&c), Tier::Plain).unwrap();
+    assert_eq!(ix.path(top).unwrap(), path.encode_utf16().collect::<Vec<_>>());
+    assert_eq!(search(&ix, "report", 9, &Memory::default()), (vec![(path, "report".into())], 1));
 }

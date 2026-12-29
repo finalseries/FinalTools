@@ -30,7 +30,8 @@ name, in a block of 256 KB, and only folders have a record (32 bytes).
 - A hit finds its folder by going back to the header.
 - When a folder changes, all of it is read again and written as a new run with the next count. The old run is dead: its
   count is no longer the folder's. A block more than half dead is written again without them.
-- A folder that is moved or renamed keeps its record, so nothing in it has to be read again.
+- A folder that is moved or renamed keeps its record, so what is in it is not read again, unless a rule is about a path
+  that goes through it (section 4).
 
 A block belongs to one zone. So the rank of a hit needs no look at the folder, and the personal names can stay in
 memory while the rest is on the drive.
@@ -63,7 +64,14 @@ another. Nothing in it waits for the drive. `Index::job` hands out the slow work
 without the index, `Index::finish` brings the result back.
 
 A folder missing where it was may have moved. It is only marked, and `Index::settle` takes it away with everything in it
-when all changed folders have been read and it has turned up nowhere.
+when all changed folders have been read and it has turned up nowhere. Until then a search checks each hit: its folder must
+have a path, and it must not be an excluded folder. So the number of hits is right in between too.
+
+Rules can name a path deep down, such as `C:\new\project\private`. A folder on such a path is marked when it is read. When
+a marked folder moves, or one moves to such a path, it is read again, and so on down that path only.
+
+A folder the person excluded is left out with its own name. A secondary place outside the range keeps its name in the
+folder it is in, but nothing in it is searched.
 
 ## 5. The files
 
@@ -87,7 +95,7 @@ when all changed folders have been read and it has turned up nowhere.
 
 ## 7. Measuring
 
-`cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds, takes them in
+`cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
 twelve times and prints memory and times. `-- han 2` makes up two million Chinese names. It prints and leaves no names.
 
 Measured on 2026-12-30 on the owner's computer (20 threads, 32 GB) while other builds ran. The times are the shortest
@@ -97,14 +105,14 @@ of several with 8 threads, without the wait for typing to pause and without draw
 
 | | 极速 | 快 | 省内存 |
 | --- | --- | --- | --- |
-| Memory (allowed by PERF-1404) | 204 MB (261) | 58 MB (132) | 40 MB (63) |
-| `report`, 7,596 found | 6 ms | 7 ms | 9 ms |
-| `in`, 1.3 million found | 35 ms | 49 ms | 65 ms |
+| Memory (allowed by PERF-1404) | 190 MB (242) | 55 MB (123) | 39 MB (59) |
+| `report`, 6,828 found | 6 ms | 8 ms | 10 ms |
+| `in`, 1.4 million found | 45 ms | 56 ms | 59 ms |
 
 - The packed sizes are too good here, because `C:\Users` has a great many copies of the same packages. The appendix of
   the specification has the sizes of the whole drive, measured with the prototype.
 - The drive's reads came from the Windows cache.
 - Two million Chinese names, the search by readings: 60 to 170 ms in all tiers, without memory of its own.
-- Taking in 2,000 changed folders: 3 ms. Looking for the folders that went, among a million: less than 60 ms. Packing
+- Taking in 2,000 changed folders: 4 ms. Looking for the folders that went, among a million: less than 60 ms. Packing
   the blocks they were in: 15 ms.
-- The table for 7.9 million names: 38 MB, made in 0.23 s, read in 0.16 s.
+- The table for 7 million names: 37 MB, made in 0.17 s, read in 0.11 s.
