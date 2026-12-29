@@ -366,6 +366,7 @@ fn session_takes_command_data(c: ft_prefs_core::backup::CommandData) {
 /// the question (default 取消), then replaced through the journal. The answer is the notice; an empty refusal means
 /// the user cancelled.
 fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) -> Result<String, String> {
+    use ft_launcher_core::settings::FileRange;
     use ft_prefs_core::backup::{self, ImportError};
     use ft_prefs_core::groups::Value;
     use std::io::Read;
@@ -387,7 +388,12 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
     }
     let Some(live) = with(|a| a.session.user().clone()) else { return Err(backup::text::NOT_WRITTEN.to_string()) };
     let user = b.commands.apply_to(&live);
-    let values = vec![Value::Launcher(b.launcher.clone()), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
+    let mut launcher = b.launcher.clone();
+    if launcher.files.range == FileRange::Unasked {
+        // From before files were searched, or from a computer where nobody chose: the choice made here stays.
+        launcher.files = with(|a| a.session.settings().files.clone()).unwrap_or_default();
+    }
+    let values = vec![Value::Launcher(launcher), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
     let commands = b.commands.clone();
     // M1: refused when the clipboard settings were accepted from outside after the replacement read them.
     let lines = replace_settings(values, Some(&user), Some(b.autostart), Vec::new(), screenshot, move || session_takes_command_data(commands))

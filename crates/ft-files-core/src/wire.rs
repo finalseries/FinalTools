@@ -10,7 +10,12 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::rules::Range;
 use crate::tier::Tier;
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
+/// The names packed on the drive, and the rest of the index: all there is in the folder that `Start` names, with the
+/// last while it is written.
+pub const NAMES: &str = "names";
+pub const INDEX: &str = "index";
+pub const NEW_INDEX: &str = "index.new";
 /// 200 results fit, unless many of them have paths of the greatest length there is.
 const MOST: usize = 32 << 20;
 
@@ -47,6 +52,11 @@ pub enum ToFiles {
     },
     /// 重新建立索引
     Rebuild {},
+    /// The file with this path, in UTF-16, turned out to be gone. Its folder is read again, and `Changed` says when that
+    /// is done.
+    Look {
+        path: Vec<u16>,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,6 +72,8 @@ pub enum FromFiles {
         total: u64,
         hits: Vec<File>,
     },
+    /// The last search would perhaps be answered in another way now. Told once for each answer.
+    Changed {},
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +183,7 @@ mod tests {
             ToFiles::Start { version: VERSION, folder: r"C:\x".into(), settings },
             ToFiles::Search { id: 7, text: "报告 \"2026\"".into(), limit: 8 },
             ToFiles::Rebuild {},
+            ToFiles::Look { path: vec![0x43, 0xD800] },
         ];
         let mut sent = Vec::new();
         all.iter().for_each(|m| send(&mut sent, m).unwrap());

@@ -3,12 +3,11 @@
 `specs/14-files.md` is built in parts:
 
 1. `ft-files-core`: everything that needs no operating system.
-2. `ft-files`: the program that reads the drives, follows their changes and answers searches (`ft-files.exe`). Nothing
-   starts it yet, and the installer does not have it yet.
-3. Files among the results of the input window: which show, where, what can be done with them. Nothing looks for them yet,
-   so none show.
-4. Starting the program, asking it and drawing with the icons; then the settings and the notice after an update; then the
-   installer.
+2. `ft-files`: the program that reads the drives, follows their changes and answers searches (`ft-files.exe`).
+3. Files among the results of the input window: which show, where, what can be done with them.
+4. FinalTools starts the program, asks it and draws with the icons. The choice is in `settings.json`, but no page has it
+   yet, so nothing is searched. The installer does not have the program yet.
+5. The settings and the notice after an update; then the installer.
 
 ## 1. Where things are
 
@@ -148,6 +147,11 @@ saved after the first reading, after another choice, every half hour if somethin
 **Messages.** One JSON object after its length. None of the types with names or typed text can be printed (SAFE-1404).
 The state has numbers only, and the letters of drives that cannot be followed.
 
+**An old answer.** After a change the last search may have another answer. The program says so once for each answer, a
+second after it at the earliest, and later when the search took long. So a drive on which something changes all the time
+costs nothing while nobody asks. Of a file that turned out to be gone it reads the folder again and says so in any case,
+because a drive that cannot be followed tells nothing by itself.
+
 ## 8. In the input window
 
 `ft_launcher_core::files` has what a file is among the results, `session` the rest. The host answers
@@ -176,7 +180,28 @@ The notice is not written to the log (SAFE-1404).
 
 **Not an entry.** A file has no key, so it cannot be pinned, be recent or be learned (REQ-1423).
 
-## 9. Measuring
+## 9. Holding the program
+
+`ft_launcher_win::files` starts `ft-files.exe`, from the folder FinalTools is in, on a thread of its own; `app::files` is
+between it and the session. Nothing on the window's thread waits for it.
+
+- **When it runs.** Only while a range is chosen (REQ-1401). `settings.json` has `files` with the range, the tier, the
+  added and excluded folders and the secondary places; the range is `unasked` until the person chooses. A backup from
+  before leaves the choice as it is.
+- **When it ends by itself**, it is started again after 1 second, then 2, 4 and so on up to 5 minutes, and asked again
+  what has no answer yet (SAFE-1405). After three ends in a row within a minute each, the index is removed first,
+  because it may be the reason.
+- **不搜索文件** ends it without saving. The three files of the index are removed, at the next start too if they are still
+  there then. Nothing else in the folder is touched.
+- **At the end** of FinalTools its input is closed. It has 5 seconds to save and is ended after that. It is in a job, so it
+  does not stay either when FinalTools is ended from outside (SAFE-1406).
+- **The log** has the state, the number of names and the sizes.
+
+**Icons.** A file has the icon of its type and a folder the usual one. Asking the file itself would open it, which
+SAFE-1402 forbids, and fetch it when it is in the cloud only (REQ-1419). So a program among the files has the general icon
+of programs. The types are asked for again when the installed programs change.
+
+## 10. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
 twelve times and prints memory and times. `-- han 2` makes up two million Chinese names. It prints and leaves no names.

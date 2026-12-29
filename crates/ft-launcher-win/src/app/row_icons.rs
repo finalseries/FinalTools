@@ -13,12 +13,14 @@ pub(super) fn ask_icons() {
         let v = a.session.view();
         let n = session_lines_shown(a);
         for line in v.lines.iter().skip(v.top).take(n).flat_map(|l| v.parts(l)) {
-            if let Line::Row(r) = line {
-                let e = &v.rows[*r].entry;
-                let k = (e.key.clone(), size);
-                if !a.icons.contains_key(&k) && a.icons_asked.insert(k.clone()) {
-                    let _ = a.icon_tx.send(IconRequest { key: k.0, source: icons::source_of(e), px: size });
-                }
+            let (of, entry) = match line {
+                Line::Row(r) => (IconOf::Entry(v.rows[*r].entry.key.clone()), Some(&v.rows[*r].entry)),
+                Line::File(f) => (IconOf::found(&v.files[*f].name, v.files[*f].is_folder), None),
+                _ => continue,
+            };
+            let k = (of, size);
+            if !a.icons.contains_key(&k) && a.icons_asked.insert(k.clone()) {
+                let _ = a.icon_tx.send(IconRequest { of: k.0, source: entry.map(|e| icons::source_of(e)).unwrap_or_default(), px: size });
             }
         }
     });
@@ -26,15 +28,20 @@ pub(super) fn ask_icons() {
 
 /// Keep catalog entries and user items. On the UI thread, build the user keys only on the first
 /// catalog miss and share them across cached icons and outstanding requests.
-pub fn icon_keep<'a>(catalog: &'a CatalogSnapshot, user_items: &'a [UserItem]) -> impl Fn(&EntryKey) -> bool + 'a {
+pub fn icon_keep<'a>(catalog: &'a CatalogSnapshot, user_items: &'a [UserItem]) -> impl Fn(&IconOf) -> bool + 'a {
     let users = std::sync::LazyLock::new(move || user_items.iter().map(|u| EntryKey::for_user_item(&u.path)).collect::<HashSet<_>>());
-    move |k: &EntryKey| catalog.get(k).is_some() || users.contains(k)
+    move |of: &IconOf| match of {
+        IconOf::Entry(k) => catalog.get(k).is_some() || users.contains(k),
+        // Another program may open them now.
+        IconOf::Type(_) => false,
+        IconOf::Folder => true,
+    }
 }
 
 /// After a catalog replacement: icons of entries that are gone are dropped, and icons that failed are asked
 /// for again when next shown.
-pub fn prune_icons<V>(icons: &mut HashMap<(EntryKey, u32), Option<V>>, asked: &mut HashSet<(EntryKey, u32)>, keep: impl Fn(&EntryKey) -> bool) {
-    let failed: HashSet<(EntryKey, u32)> = icons.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
+pub fn prune_icons<K: Clone + Eq + std::hash::Hash, V>(icons: &mut HashMap<(K, u32), Option<V>>, asked: &mut HashSet<(K, u32)>, keep: impl Fn(&K) -> bool) {
+    let failed: HashSet<(K, u32)> = icons.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k.clone()).collect();
     icons.retain(|(k, _), v| v.is_some() && keep(k));
     asked.retain(|k| keep(&k.0) && !failed.contains(k));
 }
@@ -43,7 +50,7 @@ pub(super) fn drain_icons() {
     with(|a| {
         while let Ok(r) = a.icon_rx.try_recv() {
             let picture = r.pixels.and_then(|p| ft_ui::picture::Picture::from_premultiplied_bgra(r.px, r.px, &p));
-            a.icons.insert((r.key, r.px), picture);
+            a.icons.insert((r.of, r.px), picture);
         }
     });
     gui::refresh();
@@ -72,14 +79,16 @@ mod tests {
             EntryKey::for_user_item(&items[1].path),
             EntryKey::for_user_item(r"C:\removed.txt"),
             EntryKey::new("invalid"),
-        ];
+        ]
+        .map(IconOf::Entry);
+        let types = [IconOf::Type(".txt".into()), IconOf::Folder];
 
         for users in [&items[..], &[]] {
             let eager: HashSet<_> = users.iter().map(|u| EntryKey::for_user_item(&u.path)).collect();
             for cached in [false, true] {
                 let mut icons = HashMap::new();
                 let mut asked = HashSet::new();
-                for key in &keys {
+                for key in keys.iter().chain(&types) {
                     asked.insert((key.clone(), 32));
                     if cached {
                         icons.insert((key.clone(), 32), Some(1));
@@ -89,7 +98,10 @@ mod tests {
                     }
                 }
                 let mut expected = (icons.clone(), asked.clone());
-                prune_icons(&mut expected.0, &mut expected.1, |k| catalog.get(k).is_some() || eager.contains(k));
+                prune_icons(&mut expected.0, &mut expected.1, |k| match k {
+                    IconOf::Entry(k) => catalog.get(k).is_some() || eager.contains(k),
+                    of => *of == IconOf::Folder,
+                });
                 prune_icons(&mut icons, &mut asked, icon_keep(&catalog, users));
                 assert_eq!((icons, asked), expected);
             }

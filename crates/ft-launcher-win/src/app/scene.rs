@@ -189,7 +189,8 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     lines.extend(a.plugins.lines(a.session.text(), plugin_rows, plugin_selected, &a.session.user().pinned));
     let plugin_selected = plugin_selected.is_some();
     let pinned = |section: Section, key: &EntryKey| section == Section::Results && a.session.user().pinned.contains(key);
-    let entry_icon = |e: &ft_launcher_core::catalog::Entry| a.icons.get(&(e.key.clone(), icon_px)).cloned().flatten();
+    let icon = |of| a.icons.get(&(of, icon_px)).cloned().flatten();
+    let entry_icon = |e: &ft_launcher_core::catalog::Entry| icon(IconOf::Entry(e.key.clone()));
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for (at, line) in v.lines.iter().enumerate().skip(v.top).take(n) {
@@ -286,7 +287,11 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             Line::File(j) => {
                 let row = &v.files[*j];
                 let name = Marked { text: row.name.clone(), marks: row.name_marks.clone() };
-                SceneLine::Action { selected, name, second: Some(Marked::plain(row.folder.clone())), glyph: file_glyph(row.is_folder), pinned: false }
+                let second = Some(Marked::plain(row.folder.clone()));
+                match icon(IconOf::found(&row.name, row.is_folder)) {
+                    icon @ Some(_) => SceneLine::Row { selected, name, second, flag: None, icon, pinned: false },
+                    None => SceneLine::Action { selected, name, second, glyph: file_glyph(row.is_folder), pinned: false },
+                }
             }
             Line::MoreFiles => {
                 let name = Marked::plain(tr!("显示更多文件", "Show More Files"));

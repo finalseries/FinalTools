@@ -939,6 +939,7 @@ version = "0.0.0"
 dependencies = [
  "ft-actions-core",
  "ft-common",
+ "ft-files-core",
  "serde",
  "serde_json",
  "unicode-general-category",
@@ -953,6 +954,7 @@ dependencies = [
  "ft-clip-core",
  "ft-clip-win",
  "ft-common",
+ "ft-files-core",
  "ft-launcher-core",
  "ft-notes-core",
  "ft-notes-win",

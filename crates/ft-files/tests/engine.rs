@@ -11,7 +11,7 @@ use ft_files::engine::{Engine, Places, Setup, Times};
 use ft_files::win::{open_folder, Journal};
 use ft_files_core::rules::Range;
 use ft_files_core::tier::Tier;
-use ft_files_core::wire::{File, FromFiles, Settings, State, Status};
+use ft_files_core::wire::{self, File, FromFiles, Settings, State, Status};
 
 /// A folder that is gone at the end of the test.
 struct Room(PathBuf);
@@ -57,11 +57,14 @@ const SOON: Duration = Duration::from_secs(180);
 
 impl Run {
     fn new(room: &Room, settings: Settings, follow: bool) -> Run {
+        Run::reading_again(room, settings, follow, Duration::from_millis(200))
+    }
+    fn reading_again(room: &Room, settings: Settings, follow: bool, again: Duration) -> Run {
         let (tell, from) = channel();
         let places =
             Places { drives: vec![room.path("")[..2].into()], personal: vec![room.path("docs")], windows: "".into() };
         let ms = Duration::from_millis;
-        let times = Times { look: ms(50), places: ms(300), again: ms(200), save: ms(200), retry: ms(50) };
+        let times = Times { look: ms(50), places: ms(300), again, save: ms(200), retry: ms(50) };
         let setup = Setup {
             folder: room.0.join("index"),
             settings,
@@ -108,6 +111,18 @@ impl Run {
                 Ok(FromFiles::Status(s)) => self.status = Some(s),
                 Ok(_) => {}
                 Err(_) => panic!("the state is {:?}", self.status),
+            }
+        }
+    }
+    /// Whether it is told that the last answer is old, within this time.
+    fn changed(&mut self, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        loop {
+            match self.from.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(FromFiles::Changed {}) => return true,
+                Ok(FromFiles::Status(s)) => self.status = Some(s),
+                Ok(_) => {}
+                Err(_) => return false,
             }
         }
     }
@@ -171,6 +186,44 @@ fn finds_what_is_there_and_follows_what_changes() {
 }
 
 #[test]
+fn an_answer_that_grew_old_is_told_once() {
+    let room = Room::new("old");
+    room.write(r"docs\report one.txt");
+    let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
+    run.finds(&room, "report", &[r"docs\report one.txt"]);
+    run.current();
+    run.search("report");
+    room.write(r"docs\report two.txt");
+    assert!(run.changed(SOON));
+    room.write(r"docs\report three.txt");
+    assert!(!run.changed(Duration::from_millis(500)), "nobody has asked since");
+    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\report two.txt", r"docs\report three.txt"]);
+}
+
+#[test]
+fn looks_where_a_file_turned_out_to_be_gone() {
+    let room = Room::new("look");
+    room.write(r"docs\report one.txt");
+    room.write(r"docs\a\b\report two.txt");
+    // Without a journal, and not read again by itself.
+    let mut run = Run::reading_again(&room, settings(Range::Personal), false, Duration::from_secs(3600));
+    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\a\b\report two.txt"]);
+    run.current();
+    for (gone, removed, left) in [(r"docs\report one.txt", None, 1), (r"docs\a\b\report two.txt", Some(r"docs\a"), 0)] {
+        match removed {
+            None => fs::remove_file(room.0.join(gone)).unwrap(),
+            Some(folder) => fs::remove_dir_all(room.0.join(folder)).unwrap(),
+        }
+        while run.changed(Duration::from_millis(300)) {}
+        run.engine.as_ref().unwrap().look(room.path(gone).encode_utf16().collect());
+        assert!(run.changed(SOON));
+        assert_eq!(run.search("report").1, left, "{gone}");
+    }
+    run.engine.as_ref().unwrap().look(vec![0x43]);
+    assert!(run.changed(SOON), "told whatever the path is");
+}
+
+#[test]
 fn a_second_name_of_a_file_is_found_too() {
     let room = Room::new("names");
     room.write(r"more\first.txt");
@@ -202,6 +255,10 @@ fn starts_again_with_what_it_had_and_what_changed_since() {
         assert_eq!(run.search("report one").1, 1, "the index from before is there at once");
         run.finds(&room, "report", &[r"docs\report one.txt", r"docs\new\report three.txt"]);
         run.quit();
+        for f in fs::read_dir(room.0.join("index")).unwrap() {
+            let name = f.unwrap().file_name();
+            assert!([wire::NAMES, wire::INDEX].iter().any(|n| name == *n), "{name:?}");
+        }
 
         // Damaged, it is made anew.
         for file in ["index", "names"] {

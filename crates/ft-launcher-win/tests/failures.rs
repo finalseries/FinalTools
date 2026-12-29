@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use ft_launcher_core::catalog::{CatalogBuilder, CatalogSnapshot, EntryKey, RawItem, RawTarget, ScanOutcome, SourceHealth, SourceId};
 use ft_launcher_core::persist::{encode_user_data, USER_DATA_FILE};
 use ft_launcher_core::session::LaunchOutcome;
-use ft_launcher_core::user::UserData;
+use ft_launcher_core::user::{UserData, UserItem};
 use ft_launcher_win::app::{icon_keep, prune_icons};
+use ft_launcher_win::icons::IconOf;
 use ft_launcher_win::indexer::{self, FromIndexer, Scanned, Scanner, SystemScanner, Timing, ToIndexer};
 use ft_launcher_win::instance::window_title;
 use ft_launcher_win::live::LaunchMailbox;
@@ -490,11 +491,12 @@ fn pruning_the_icons_of_many_user_items_makes_each_key_once() {
     for n in ft_launcher_core::bench::bench_names(2000) {
         user.add_user_item(&format!("C:/Users/someone/AppData/Local/Temp/bench/{n}"), false);
     }
-    let mut icons: HashMap<(EntryKey, u32), Option<u8>> = HashMap::new();
-    let mut asked: HashSet<(EntryKey, u32)> = HashSet::new();
+    let of = |u: &UserItem| (IconOf::Entry(EntryKey::for_user_item(&u.path)), 48);
+    let mut icons: HashMap<(IconOf, u32), Option<u8>> = HashMap::new();
+    let mut asked: HashSet<(IconOf, u32)> = HashSet::new();
     for u in &user.user_items {
-        icons.insert((EntryKey::for_user_item(&u.path), 48), Some(1));
-        asked.insert((EntryKey::for_user_item(&u.path), 48));
+        icons.insert(of(u), Some(1));
+        asked.insert(of(u));
     }
     let gone = user.user_items.pop().unwrap();
     let catalog = CatalogBuilder::new().build();
@@ -502,7 +504,7 @@ fn pruning_the_icons_of_many_user_items_makes_each_key_once() {
     prune_icons(&mut icons, &mut asked, icon_keep(&catalog, &user.user_items));
     let took = t.elapsed();
     assert_eq!(icons.len(), 1999, "every remaining user item keeps its icon");
-    assert!(!icons.contains_key(&(EntryKey::for_user_item(&gone.path), 48)), "the removed item's icon is dropped");
+    assert!(!icons.contains_key(&of(&gone)), "the removed item's icon is dropped");
     assert!(took < Duration::from_millis(250), "pruning 2,000 icons took {took:?}");
 }
 

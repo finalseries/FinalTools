@@ -64,6 +64,7 @@ fn run(mut from: impl Read, to: impl Write + Send + 'static) -> io::Result<()> {
             Ok(ToFiles::Settings { settings }) => engine.settings(settings),
             Ok(ToFiles::Search { id, text, limit }) => engine.search(id, text, limit as usize),
             Ok(ToFiles::Rebuild {}) => engine.rebuild(),
+            Ok(ToFiles::Look { path }) => engine.look(path),
             Ok(ToFiles::Start { .. }) | Err(_) => break,
         }
     }
