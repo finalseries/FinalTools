@@ -46,11 +46,18 @@ pub fn prune_icons<K: Clone + Eq + std::hash::Hash, V>(icons: &mut HashMap<(K, u
     asked.retain(|k| keep(&k.0) && !failed.contains(k));
 }
 
+/// An icon that [`prune_icons`] dropped while it was on its way is not kept: it is asked for again when next shown.
+fn put_icon<K: Eq + std::hash::Hash, V>(icons: &mut HashMap<(K, u32), Option<V>>, asked: &HashSet<(K, u32)>, of: (K, u32), icon: Option<V>) {
+    if asked.contains(&of) {
+        icons.insert(of, icon);
+    }
+}
+
 pub(super) fn drain_icons() {
     with(|a| {
         while let Ok(r) = a.icon_rx.try_recv() {
             let picture = r.pixels.and_then(|p| ft_ui::picture::Picture::from_premultiplied_bgra(r.px, r.px, &p));
-            a.icons.insert((r.of, r.px), picture);
+            put_icon(&mut a.icons, &a.icons_asked, (r.of, r.px), picture);
         }
     });
     gui::refresh();
@@ -60,6 +67,15 @@ pub(super) fn drain_icons() {
 mod tests {
     use super::*;
     use ft_launcher_core::catalog::{CatalogBuilder, RawItem, RawTarget, ScanOutcome, SourceId};
+
+    #[test]
+    fn an_icon_dropped_on_its_way_is_not_kept() {
+        let (mut icons, mut asked) = (HashMap::new(), HashSet::from([(".txt", 32), ("folder", 32)]));
+        prune_icons(&mut icons, &mut asked, |k| *k == "folder");
+        put_icon(&mut icons, &asked, (".txt", 32), Some(1));
+        put_icon(&mut icons, &asked, ("folder", 32), Some(2));
+        assert_eq!(icons, HashMap::from([(("folder", 32), Some(2))]));
+    }
 
     #[test]
     fn pruning_matches_eager_membership_for_cached_and_pending_icons() {

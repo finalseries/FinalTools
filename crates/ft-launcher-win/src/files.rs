@@ -405,17 +405,23 @@ impl Keeper {
         let Some(r) = &self.running else { return };
         while let Some(m) = self.waiting.first() {
             let Ok(frame) = frame(m) else {
-                // Longer than a message can be. It must not go on with the choice before.
-                if matches!(m, ToFiles::Settings { .. }) {
-                    return self.failed(Why::NotStarted);
+                // Longer than a message can be.
+                match self.waiting.remove(0) {
+                    // It must not go on with the choice before.
+                    ToFiles::Settings { .. } => return self.failed(Why::NotStarted),
+                    // No name is as long as that.
+                    ToFiles::Search { id, .. } => {
+                        self.asked.take_if(|a| a.0 == id);
+                        (self.tell)(News::Found { id, total: 0, files: Vec::new() });
+                    }
+                    _ => {}
                 }
-                self.waiting.remove(0);
                 continue;
             };
             match r.program.send(frame) {
+                Ok(()) => drop(self.waiting.remove(0)),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                // One that reads no more says so by its end.
-                _ => drop(self.waiting.remove(0)),
+                Err(_) => return self.failed(Why::Ended),
             }
         }
     }
@@ -498,6 +504,7 @@ mod tests {
     struct Fake {
         sent: Sender<ToFiles>,
         full: Arc<AtomicBool>,
+        deaf: Arc<AtomicBool>,
         killed: Arc<AtomicBool>,
         finished: Arc<AtomicBool>,
     }
@@ -506,6 +513,9 @@ mod tests {
         fn send(&self, frame: Vec<u8>) -> io::Result<()> {
             if self.full.load(Relaxed) {
                 return Err(io::ErrorKind::WouldBlock.into());
+            }
+            if self.deaf.load(Relaxed) {
+                return Err(io::ErrorKind::BrokenPipe.into());
             }
             let _ = self.sent.send(receive(&mut &frame[..])?);
             Ok(())
@@ -524,6 +534,8 @@ mod tests {
         news: Receiver<News>,
         started: Receiver<Played>,
         full: Arc<AtomicBool>,
+        /// It reads no more.
+        deaf: Arc<AtomicBool>,
         /// There is no program to start.
         missing: Arc<AtomicBool>,
         folder: PathBuf,
@@ -548,8 +560,8 @@ mod tests {
             }
             let (told, news) = channel();
             let (starts, started) = channel();
-            let (full, missing) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
-            let (blocked, none) = (full.clone(), missing.clone());
+            let (full, deaf, missing) = <(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>::default();
+            let (blocked, no_more, none) = (full.clone(), deaf.clone(), missing.clone());
             let starts = Mutex::new(starts);
             let launch: Launch = Box::new(move |hear| {
                 if none.load(Relaxed) {
@@ -558,10 +570,10 @@ mod tests {
                 let (sent, rx) = channel();
                 let (killed, finished) = <(Arc<AtomicBool>, Arc<AtomicBool>)>::default();
                 starts.lock().unwrap().send(Played { sent: rx, hear: Some(hear), killed: killed.clone(), finished: finished.clone() }).unwrap();
-                Ok(Box::new(Fake { sent, full: blocked.clone(), killed, finished }))
+                Ok(Box::new(Fake { sent, full: blocked.clone(), deaf: no_more.clone(), killed, finished }))
             });
             let files = Files::new(folder.clone(), launch, move |n| drop(told.send(n))).unwrap();
-            Bench { files, news, started, full, missing, folder }
+            Bench { files, news, started, full, deaf, missing, folder }
         }
         fn started(&self) -> Played {
             self.started.recv_timeout(SOON).expect("a program")
@@ -787,16 +799,15 @@ mod tests {
     fn a_rebuild_that_was_not_heard_is_not_lost() {
         let b = Bench::new("unheard");
         b.files.choose(Some(settings(Range::All)));
-        let mut p = b.started();
+        let p = b.started();
         p.is_started_with(&settings(Range::All));
-        b.full.store(true, Relaxed);
+        b.deaf.store(true, Relaxed);
         b.files.rebuild();
-        b.files.find(1, "a".into(), 9);
-        assert!(p.sent.recv_timeout(Duration::from_millis(200)).is_err());
-        b.full.store(false, Relaxed);
-        p.ends();
+        b.health(&Health::Stopped(Why::Ended));
+        assert!(p.killed.load(Relaxed) && b.folder.join(wire::INDEX).exists());
+        b.deaf.store(false, Relaxed);
         b.started();
-        assert!(!b.folder.exists() || matches!(p.sent.try_recv(), Ok(ToFiles::Rebuild {})));
+        assert!(!b.folder.exists(), "it begins from nothing");
     }
 
     #[test]
@@ -807,6 +818,19 @@ mod tests {
         b.files.choose(Some(Settings { excluded: vec!["x".repeat(33 << 20)], ..settings(Range::All) }));
         b.health(&Health::Stopped(Why::NotStarted));
         assert!(p.killed.load(Relaxed));
+    }
+
+    #[test]
+    fn a_text_longer_than_a_message_finds_nothing() {
+        let b = Bench::new("long-text");
+        b.files.choose(Some(settings(Range::All)));
+        let p = b.started();
+        p.is_started_with(&settings(Range::All));
+        b.health(&Health::Starting);
+        b.files.find(1, "x".repeat(33 << 20), 9);
+        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Found { id: 1, total: 0, .. })));
+        b.files.find(2, "x".into(), 9);
+        p.is_asked(2);
     }
 
     #[test]

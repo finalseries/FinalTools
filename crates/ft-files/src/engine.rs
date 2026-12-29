@@ -1122,6 +1122,9 @@ impl Keeper {
                 changed |= !std::mem::replace(&mut l.told, true);
                 open.push(l);
             } else if l.at.is_empty() || self.folder_at(&l.at).is_some_and(|f| f.1) {
+                // This tells of the last answer too, unless that is a newer one.
+                let changes = self.shared.changes.load(Relaxed);
+                take!(self.shared.answered.lock()).take_if(|a| a.changes != changes);
                 self.shared.tell(FromFiles::Looked { id: l.id });
             } else {
                 // It went too before it was read: the one above it tells.
