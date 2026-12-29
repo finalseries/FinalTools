@@ -3,7 +3,7 @@
 use super::*;
 
 /// How a notice about a command hotkey begins ([`notice_page`]).
-pub(super) const COMMAND_NOTICE: Text = Text::new("FinalTools：指令快捷键", "FinalTools: Command shortcut");
+pub(super) const COMMAND_NOTICE: Text = Text::new("FinalTools：应用与动作的快捷键", "FinalTools: App or action shortcut");
 pub(super) const NOTICE_CLASS: &str = "FinalTools.Notice";
 const NOTICE_TIMER: usize = 1;
 
@@ -222,7 +222,7 @@ pub(super) fn hide_notice(hwnd: HWND) {
 /// language changed (04's REQ-442).
 pub(super) fn notice_page(text: &str) -> settings::PageId {
     if COMMAND_NOTICE.both().iter().any(|begins| text.starts_with(begins)) {
-        settings::PageId::CommandHotkeys
+        settings::PageId::Commands
     } else {
         settings::PageId::Hotkeys
     }
@@ -246,6 +246,9 @@ fn notice_clicked(hwnd: HWND) {
     // ahead of what the click did: for an open, the window's own start is part of this message.
     if click == NoticeClick::Open {
         open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(page));
+        if page == settings::PageId::Commands {
+            settings::show_command_hotkeys();
+        }
     }
     #[cfg(feature = "desktop-tests")]
     NOTICE_CLICKS.with(|c| c.set(c.get() + 1));

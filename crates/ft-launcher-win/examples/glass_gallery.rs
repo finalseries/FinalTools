@@ -907,11 +907,10 @@ impl centre::CentreHost for Centre {
             nav: if self.1 {
                 vec![
                     group(
-                        "指令",
+                        "搜索",
                         vec![
-                            page(1, '\u{E71D}', "指令"),
-                            page(2, '\u{E92E}', "指令快捷键"),
-                            page(3, '\u{E774}', "动作与搜索引擎"),
+                            page(1, '\u{E71D}', "应用与动作"),
+                            page(3, '\u{E774}', "搜索引擎"),
                         ],
                     ),
                     group(
@@ -953,7 +952,7 @@ impl centre::CentreHost for Centre {
                 ]
             },
             page: 1,
-            title: if self.1 { "指令" } else { "外观" }.into(),
+            title: if self.1 { "应用与动作" } else { "外观" }.into(),
             items,
             ..Default::default()
         })

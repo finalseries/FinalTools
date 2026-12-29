@@ -33,8 +33,6 @@ pub mod ids {
     pub const CLIP_LINE: Id = 1232;
     // 动作
     pub const BRING_IN: Id = 1301;
-    /// The switch of `actionfields::switches()[i]` is `SWITCH + i`.
-    pub const SWITCH: Id = 1310;
     pub const ENGINES: Id = 1341;
     pub const ENGINE_NAME: Id = 1343;
     pub const ENGINE_TEMPLATE: Id = 1345;
@@ -82,8 +80,6 @@ pub mod text {
     pub const TIDY: Text = Text::new("按当前设置整理历史…", "Clean Up History to Match Settings…");
     pub const TAKE: Text = Text::new("默认取用动作", "When you choose an item");
     pub const BRING_IN: Text = Text::new("带入时限", "Attach content copied within");
-    pub const SWITCHES: Text = Text::new("内置动作（关闭的动作不出现在结果里）", "Built-in actions (turned-off actions don’t appear in results)");
-    pub const ENGINES: Text = Text::new("搜索引擎", "Search engines");
     pub const ENGINE_NAME: Text = Text::new("名称", "Name");
     pub const ENGINE_TEMPLATE: Text = Text::new("地址模板（{q} 代表搜索的文字）", "Address template (use {q} for the search text)");
     pub const ADD: Text = Text::new("新增", "Add");
@@ -311,7 +307,7 @@ fn hooks() -> Option<MoreHooks> {
 }
 
 pub fn is_more(id: PageId) -> bool {
-    matches!(id, PageId::Clipboard | PageId::Actions | PageId::ActionSettings | PageId::Data | PageId::About)
+    matches!(id, PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About)
 }
 
 fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
@@ -343,7 +339,7 @@ pub fn create(id: PageId) -> bool {
             }
             Shown::Clip(now)
         }
-        PageId::Actions | PageId::ActionSettings => {
+        PageId::Engines | PageId::ActionSettings => {
             let Some(now) = (h.actions_current)() else { return false };
             for f in [ids::ENGINE_NAME, ids::ENGINE_TEMPLATE, ids::COMMAND] {
                 fields.insert(f, FieldText::new());
@@ -481,7 +477,7 @@ pub fn refresh() {
     let Some(id) = with_live(|l| l.id) else { return };
     let shown = match id {
         PageId::Clipboard => (h.clip_current)().map(Shown::Clip),
-        PageId::Actions | PageId::ActionSettings => (h.actions_current)().map(Shown::Actions),
+        PageId::Engines | PageId::ActionSettings => (h.actions_current)().map(Shown::Actions),
         PageId::Data => Some(Shown::Data((h.data_current)())),
         // PR B: the update's state changed (a check came back, a download ended): the line and buttons follow.
         PageId::About => Some(Shown::About((h.about)(), (h.update_current)())),
@@ -789,10 +785,6 @@ fn command(id: Id, did: Did) -> bool {
                     }
                 },
                 ids::DEFAULTS if clicked => Some(ActionsEdit::DefaultEngines),
-                _ if clicked && (ids::SWITCH..ids::SWITCH + actionfields::switches().len() as Id).contains(&id) => {
-                    let (b, _) = actionfields::switches()[(id - ids::SWITCH) as usize];
-                    Some(ActionsEdit::Switch(b, !base.enabled(b)))
-                }
                 _ => None,
             };
             if let Some(edit) = edit {
@@ -948,12 +940,6 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(line(ids::ACTIONS_LINE));
             }
             Shown::Actions(a) => {
-                out.push(kit::heading(text::SWITCHES.s()));
-                for (i, (b, name)) in actionfields::switches().iter().enumerate() {
-                    out.push(kit::switch(ids::SWITCH + i as Id, name, a.enabled(*b)));
-                }
-                out.push(Item::Gap);
-                out.push(kit::heading(text::ENGINES.s()));
                 out.push(kit::sortable_list(ids::ENGINES, a.engines.iter().map(|e| kit::Row::plain(actionfields::engine_row(e))).collect(), l.engine_row, 5, ""));
                 out.push(kit::buttons([
                     kit::button(ids::UP, text::UP.s()),
@@ -1110,7 +1096,7 @@ mod tests {
             STORED.with(|s| s.borrow_mut().engines = ft_actions_core::search::default_engines());
             let at = names().iter().position(|n| n == "必应").unwrap();
             install(hooks());
-            assert!(create(PageId::Actions));
+            assert!(create(PageId::Engines));
             assert!(event(&Event::Select(ids::ENGINES, at)));
             assert_eq!(field_text(ids::ENGINE_NAME), "Bing");
             assert!(event(&Event::Click(ids::SAVE)));
@@ -1127,7 +1113,7 @@ mod tests {
                 STORED.with(|s| s.borrow_mut().engines = ft_actions_core::search::default_engines());
                 let at = names().iter().position(|n| n == "必应").unwrap();
                 with(from, || {
-                    assert!(create(PageId::Actions) && event(&Event::Select(ids::ENGINES, at)));
+                    assert!(create(PageId::Engines) && event(&Event::Select(ids::ENGINES, at)));
                     assert_eq!(field_text(ids::ENGINE_NAME), shown);
                     assert!(typed.is_none_or(|t| event(&Event::Typed(ids::ENGINE_NAME, t.into()))));
                 });
@@ -1148,7 +1134,7 @@ mod tests {
             *s.borrow_mut() = ActionSettings { engines, ..ActionSettings::default() };
         });
         install(hooks());
-        assert!(create(PageId::Actions));
+        assert!(create(PageId::Engines));
         let (rows, selected, sortable) = engines_shown();
         assert!(sortable, "the engine list can be sorted by a drag");
         assert_eq!((rows.len(), selected), (4, None));

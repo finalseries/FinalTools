@@ -1126,7 +1126,7 @@ fn apply_prefs(p: Prefs) {
     }
     // A disabled set or a list changed: the rows' marks as they stand.
     cmd_hotkeys_publish();
-    // The bound command hotkeys show on the 指令 page.
+    // The bound command hotkeys show on the 应用与动作 page.
     settings::commands_changed();
     tray_sync();
     if let Some(now) = general_current() {
@@ -1445,7 +1445,7 @@ fn dispatch(event: Event) {
 /// For an add or removal, count the change in the same step, before any effect can re-enter the app.
 /// A dropped or panicking session event has no count.
 fn dispatch_counted(event: Event) -> Option<usize> {
-    // 04's 指令 page shows what these change: the catalog, the user items, the user data, the actions and the
+    // 04's 应用与动作 page shows what these change: the catalog, the user items, the user data, the actions and the
     // disabled set; it is read again after them, if it is shown.
     let commands = matches!(
         event,
@@ -3051,7 +3051,7 @@ mod tests {
         use lang::{with, Lang};
         for (then, now) in [(Lang::Zh, Lang::En), (Lang::En, Lang::Zh), (Lang::En, Lang::En)] {
             let said = with(then, || command_target_text(OLD, "x", TargetState::Gone));
-            assert_eq!(with(now, || notice_page(&said)), settings::PageId::CommandHotkeys, "{said}");
+            assert_eq!(with(now, || notice_page(&said)), settings::PageId::Commands, "{said}");
         }
         assert_eq!(notice_page("FinalTools："), settings::PageId::Hotkeys);
     }

@@ -1135,7 +1135,7 @@ fn footer_menu() {
     }
 }
 
-/// A click on the brand logo: the input window hides and the management centre opens on 指令, as a click on a
+/// A click on the brand logo: the input window hides and the management centre opens on 应用与动作, as a click on a
 /// notice's entry opens it on 快捷键. Nothing opens while a menu, prompt or dialog of ours is up.
 fn logo_clicked() {
     if nested_loop_running(handles().hwnd) || crate::dialogs::system_dialog_open() {

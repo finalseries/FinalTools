@@ -1,5 +1,5 @@
-//! The 指令 page's model (REQ-424 to REQ-427): every command the program knows as one row, the filter by category and
-//! by name, what each row allows, and the list of aliases. Pure: the page draws what this gives and sends the edits
+//! The 应用与动作 page's model (REQ-417, REQ-419, REQ-424 to REQ-427): every command the program knows as one row, those only a
+//! hotkey still names included, the filter by category, by having a hotkey and by name, what each row allows, and the list of aliases. Pure: the page draws what this gives and sends the edits
 //! back to the app, which applies them through 01's session, `preferences.json` and 03's `actions.json`.
 
 use std::collections::HashSet;
@@ -13,6 +13,7 @@ use ft_common::summon::Hotkey;
 use ft_common::text::Query;
 use ft_launcher_core::catalog::{EntryKey, LaunchTarget};
 use ft_launcher_core::search::SearchSet;
+use ft_launcher_core::session::key_name;
 use ft_launcher_core::user::{AliasError, UserData};
 
 use crate::prefs::Prefs;
@@ -38,22 +39,43 @@ impl Category {
             Category::System => tr!("应用", "Apps"),
             Category::UserItem => tr!("我添加的", "Added by Me"),
             Category::Named => tr!("动作", "Actions"),
-            Category::Content => tr!("识别内容的动作", "Content Actions"),
+            Category::Content => tr!("按内容出现的动作", "Content Actions"),
         }
     }
 }
 
-/// What the list can be narrowed to: 全部, then each category.
-pub const FILTERS: [Option<Category>; 5] =
-    [None, Some(Category::System), Some(Category::UserItem), Some(Category::Named), Some(Category::Content)];
+/// What the list can be narrowed to.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    #[default]
+    All,
+    Of(Category),
+    /// Those with a hotkey: the list of the command hotkeys (REQ-417).
+    Bound,
+}
 
-pub fn filter_title(f: Option<Category>) -> &'static str {
-    match f {
-        None => tr!("全部", "All"),
-        Some(Category::System) => tr!("应用", "Apps"),
-        Some(Category::UserItem) => tr!("我的", "Mine"),
-        Some(Category::Named) => tr!("动作", "Actions"),
-        Some(Category::Content) => tr!("内容", "Content"),
+/// 全部, then each category, then 有快捷键.
+pub const FILTERS: [Filter; 6] =
+    [Filter::All, Filter::Of(Category::System), Filter::Of(Category::UserItem), Filter::Of(Category::Named), Filter::Of(Category::Content), Filter::Bound];
+
+impl Filter {
+    pub fn title(self) -> &'static str {
+        match self {
+            Filter::All => tr!("全部", "All"),
+            Filter::Of(Category::System) => tr!("应用", "Apps"),
+            Filter::Of(Category::UserItem) => tr!("我的", "Mine"),
+            Filter::Of(Category::Named) => tr!("动作", "Actions"),
+            Filter::Of(Category::Content) => tr!("按内容出现", "Content"),
+            Filter::Bound => tr!("有快捷键", "Shortcuts"),
+        }
+    }
+
+    fn lists(self, r: &Row) -> bool {
+        match self {
+            Filter::All => true,
+            Filter::Of(c) => r.category == c,
+            Filter::Bound => !r.hotkeys.is_empty(),
+        }
     }
 }
 
@@ -102,8 +124,18 @@ pub struct Row {
     pub disabled: bool,
     /// A user item whose path is gone (01's REQ-32).
     pub broken: bool,
+    /// Nothing the program knows now: only its hotkeys are left (REQ-419).
+    pub absent: Option<Absent>,
     /// Every name the search matches: the display name, aliases and synonyms of an entry, the lookup names of an action.
     names: Vec<IndexedName>,
+}
+
+/// Why a hotkey's command is not there.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Absent {
+    /// The catalog has not been read whole: it may still come.
+    Reading,
+    Gone,
 }
 
 /// Something a row may be asked to do (REQ-425, REQ-426).
@@ -115,11 +147,18 @@ pub enum Op {
     Remove,
     /// 绑定快捷键 (REQ-425): a new command hotkey for the row.
     Bind,
+    /// Its hotkeys given to another command (REQ-419).
+    Retarget,
 }
 
 impl Row {
-    /// A user item whose file is gone: it stands before all others, to be seen to.
+    /// A user item whose file is gone, or hotkeys whose command is: it stands before all others, to be seen to.
     pub fn needs_care(&self) -> bool {
+        self.lost_file() || self.absent == Some(Absent::Gone)
+    }
+
+    /// A user item whose file is gone, which 全部移除 removes.
+    pub fn lost_file(&self) -> bool {
         self.category == Category::UserItem && self.broken
     }
 
@@ -127,6 +166,7 @@ impl Row {
     /// it is, the last cut to its file's name.
     pub fn note(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
+        parts.extend(self.absent.map(|a| a.title().to_string()));
         for (on, mark) in [(self.broken, text::MISSING), (self.disabled, text::DISABLED)] {
             if on {
                 parts.push(mark.to_string());
@@ -141,6 +181,9 @@ impl Row {
 
     /// Whether the row can be asked for `op`: only what it allows is offered.
     pub fn allows(&self, op: Op) -> bool {
+        if self.absent.is_some() || op == Op::Retarget {
+            return self.absent.is_some() && op == Op::Retarget;
+        }
         match (op, &self.id) {
             // REQ-425: anything but a content action can be pinned and be a command hotkey's target; a disabled one too
             // (REQ-419: its row is marked and a press says it is disabled).
@@ -148,11 +191,21 @@ impl Row {
             (Op::Disable, id) => *id != CommandId::Named(Named::Settings),
             (Op::Alias, id) => matches!(id, CommandId::Entry(_)),
             (Op::Remove, _) => self.category == Category::UserItem,
+            (Op::Retarget, _) => false,
         }
     }
 
     pub fn matches(&self, q: &Query, m: &mut Matcher) -> bool {
         self.names.iter().any(|n| m.match_name(q, n).is_some())
+    }
+}
+
+impl Absent {
+    pub fn title(self) -> &'static str {
+        match self {
+            Absent::Reading => text::UNKNOWN_OWNER.s(),
+            Absent::Gone => text::LOST.s(),
+        }
     }
 }
 
@@ -176,12 +229,14 @@ pub struct Inputs<'a> {
     pub prefs: &'a Prefs,
     /// Whether this build runs a named action; one it does not run shows nowhere, so not here either.
     pub runs: fn(Named) -> bool,
+    /// The catalog has been read whole: a command it lacks is gone rather than not read yet.
+    pub scanned: bool,
     /// The name every text gives a hotkey.
     pub hotkey_name: &'a dyn Fn(Hotkey) -> String,
 }
 
 /// Every command: the system entries, then the user items, each by name; then the named and the content actions in
-/// their tables' order.
+/// their tables' order; then what only a hotkey names, in the hotkeys' order.
 pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
     // The launcher limits how many pins it shows, not how many it stores. Keep short lists allocation-free.
     let pins = &i.user.pinned;
@@ -217,6 +272,7 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
                 pinned: is_pinned(&e.key),
                 disabled: i.prefs.disabled_entries.contains(&e.key),
                 broken: e.broken,
+                absent: None,
                 names,
             }
         })
@@ -235,6 +291,7 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
             pinned: is_pinned(&key),
             disabled: r.action != Named::Settings && !i.actions.enabled(r.action),
             broken: false,
+            absent: None,
             names: r.names.iter().map(|n| IndexedName::new(n)).collect(),
         }
     });
@@ -249,21 +306,47 @@ pub fn rows(i: &Inputs<'_>) -> Vec<Row> {
         pinned: false,
         disabled: !i.actions.enabled(Builtin::Content(r.kind)),
         broken: false,
+        absent: None,
         names: r.names.iter().map(|n| IndexedName::new(n)).collect(),
     });
     entries.extend(named);
     entries.extend(content);
+    let known: HashSet<EntryKey> = entries.iter().filter_map(|r| r.id.key()).collect();
+    let mut seen = HashSet::new();
+    let absent = i.prefs.command_hotkeys.iter().map(|c| c.target.key()).filter(|k| !known.contains(k) && seen.insert(*k)).map(|key| {
+        let name = key_name(key);
+        Row {
+            id: CommandId::Entry(key.clone()),
+            category: match key.as_str().split_once('|') {
+                Some(("item", _)) => Category::UserItem,
+                Some(("action", _)) => Category::Named,
+                _ => Category::System,
+            },
+            location: None,
+            packaged: false,
+            aliases: Vec::new(),
+            hotkeys: hotkeys_of(key),
+            pinned: false,
+            disabled: false,
+            broken: false,
+            // An action this build does not run comes with no scan.
+            absent: Some(if i.scanned || key.named().is_some() { Absent::Gone } else { Absent::Reading }),
+            names: vec![IndexedName::new(&name)],
+            name,
+        }
+    });
+    entries.extend(absent.collect::<Vec<_>>());
     entries
 }
 
-/// The rows the page lists for a category (`None` for 全部) and a search text, by index into `rows`, in their order.
+/// The rows the page lists for a filter and a search text, by index into `rows`, in their order.
 /// A text that is empty after REQ-41 folding filters nothing; otherwise a row is listed when 01's matcher (01's 2.5)
 /// matches any of its names.
-pub fn filter(rows: &[Row], category: Option<Category>, query: &str, m: &mut Matcher) -> Vec<usize> {
+pub fn filter(rows: &[Row], filter: Filter, query: &str, m: &mut Matcher) -> Vec<usize> {
     let q = Query::parse(query);
     rows.iter()
         .enumerate()
-        .filter(|(_, r)| category.is_none_or(|c| r.category == c))
+        .filter(|(_, r)| filter.lists(r))
         .filter(|(_, r)| q.as_ref().is_none_or(|q| r.matches(q, m)))
         .map(|(i, _)| i)
         .collect()
@@ -272,7 +355,7 @@ pub fn filter(rows: &[Row], category: Option<Category>, query: &str, m: &mut Mat
 /// The rows of the list under one name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
-    /// User items whose file is gone ([`Row::needs_care`]).
+    /// What waits for the person ([`Row::needs_care`]).
     Broken,
     Of(Category),
 }
@@ -300,7 +383,7 @@ pub fn grouped(rows: &[Row], shown: &[usize]) -> Vec<(Group, Vec<usize>)> {
 /// The user items whose path is gone, which 全部移除 removes.
 pub fn broken_items(rows: &[Row]) -> Vec<EntryKey> {
     rows.iter()
-        .filter(|r| r.needs_care())
+        .filter(|r| r.lost_file())
         .filter_map(|r| r.id.key())
         .collect()
 }
@@ -358,9 +441,10 @@ pub mod text {
     use ft_common::lang::{count, Text};
     use ft_common::trf;
 
-    pub const TITLE: Text = Text::new("指令", "Commands");
-    pub const QUERY: Text = Text::new("查找指令", "Search commands");
-    pub const NO_MATCH: Text = Text::new("没有匹配的指令", "No matching commands");
+    pub const TITLE: Text = Text::new("应用与动作", "Apps & Actions");
+    pub const QUERY: Text = Text::new("查找应用或动作", "Search apps and actions");
+    pub const NO_MATCH: Text = Text::new("没有匹配的应用或动作", "No matching apps or actions");
+    pub const NO_HOTKEYS: Text = Text::new("还没有快捷键。选一个应用或动作，再点「录制…」。", "No shortcuts yet. Select an app or action, then click “Record…”.");
     pub const NO_ITEMS: Text = Text::new("还没有添加。点「+」添加文件或文件夹，也可以把它们拖到这里。", "Nothing here yet. Click “+” to add a file or folder, or drag it here.");
     pub const BROKEN_TITLE: Text = Text::new("需要处理", "Needs Attention");
     pub const REMOVE_BROKEN: Text = Text::new("全部移除…", "Remove All…");
@@ -374,8 +458,11 @@ pub mod text {
 
     pub const MISSING_FILE: Text = Text::new("找不到这个文件", "This File Can’t Be Found");
     pub const MISSING_NOTE: Text = Text::new("它可能被移动、改名或删除了。文件回到原来的位置后就能再用。", "It may have been moved, renamed, or deleted. If you put it back, this item works again.");
+    pub const ABSENT_NOTE: Text = Text::new("它可能被卸载或移除了，按下快捷键只会提示失败。装回来后快捷键就能再用；也可以把快捷键换给别的应用或动作，或者删除。", "It may have been uninstalled or removed, so its shortcut only shows an error. If it comes back, the shortcut works again. You can also give the shortcut to another app or action, or delete it.");
     pub const HOTKEY: Text = Text::new("快捷键", "Shortcut");
     pub const HOTKEY_NOTE: Text = Text::new("在任何窗口按下，直接打开或执行。", "Press the shortcut in any window to open or run this.");
+    /// Under a row's name: one of its hotkeys is not in force (REQ-416 ③).
+    pub const HOTKEY_OFF: Text = Text::new("快捷键不可用", "Shortcut unavailable");
     pub const RECORD: Text = Text::new("录制…", "Record…");
     pub const RECORD_MORE: Text = Text::new("再加一个…", "Add Another…");
     pub const ALIAS: Text = Text::new("别名", "Alias");
@@ -385,7 +472,7 @@ pub mod text {
     pub const PIN_NOTE: Text = Text::new("一打开输入窗就能看到。", "Appears as soon as you open the launcher.");
     pub const ENABLE: Text = Text::new("启用", "Turn On");
     /// The switch: it names what is on or off, and [`ENABLE`] is the menu's verb.
-    pub const ENABLED: Text = Text::new("启用", "Use this command");
+    pub const ENABLED: Text = Text::new("启用", "Use this");
     pub const ENABLE_NOTE: Text = Text::new("关闭后搜索不到，快捷键也不会执行它；其他设置都会保留。", "When this is off, it doesn’t appear in search and its shortcut doesn’t work. Its other settings are kept.");
     pub const LOCATION: Text = Text::new("位置", "Location");
     pub const REMOVE: Text = Text::new("移除…", "Remove…");
@@ -398,7 +485,7 @@ pub mod text {
     pub const ALIASES_TITLE: Text = Text::new("全部别名", "All Aliases");
     pub const NO_ALIASES: Text = Text::new("还没有别名", "No Aliases");
     pub const NEW_ALIAS: Text = Text::new("添加别名…", "Add Alias…");
-    pub const PICK_ENTRY: Text = Text::new("给哪个指令添加别名？", "Choose a command for the alias");
+    pub const PICK_ENTRY: Text = Text::new("给哪个应用或文件添加别名？", "Choose an app or file for the alias");
     pub const DONE: Text = Text::new("完成", "Done");
     pub const LOST: Text = Text::new("条目已经不在了", "This item no longer exists");
     /// The entry of an alias while the catalog is still being read.
@@ -424,7 +511,12 @@ pub mod text {
     /// A check's answer came while another confirm row is open: nothing was removed, and that row stays.
     pub const CHANGED_DURING_CHECK: Text = Text::new("确认期间条目有变化，未移除任何条目。", "Items changed during the check. No items were removed.");
     pub const ALIAS_EMPTY: Text = Text::new("别名不能为空。", "Enter an alias.");
-    pub const GONE: Text = Text::new("这个指令已经不在了。", "This command no longer exists.");
+    pub const GONE: Text = Text::new("这一项已经不在了。", "This item no longer exists.");
+
+    /// The hotkeys of a row after its first.
+    pub fn more_hotkeys(rest: &[String]) -> String {
+        trf!(zh: ("还有 {}", rest.join("、")), en: ("Also {}", rest.join(", ")))
+    }
 
     pub fn exists(name: &str) -> String {
         trf!("「{name}」已经添加过了。", "“{name}” is already added.")
@@ -491,6 +583,7 @@ mod tests {
         user: UserData,
         actions: ActionSettings,
         prefs: Prefs,
+        scanned: bool,
     }
 
     impl World {
@@ -506,6 +599,7 @@ mod tests {
                 user,
                 actions: ActionSettings::default(),
                 prefs: Prefs::default(),
+                scanned: true,
             };
             w.reset();
             w
@@ -527,7 +621,7 @@ mod tests {
 
         fn rows(&self) -> Vec<Row> {
             let name = |hk: Hotkey| format!("vk{}", hk.virtual_key);
-            rows(&Inputs { entries: &self.set, user: &self.user, actions: &self.actions, prefs: &self.prefs, runs: |_| true, hotkey_name: &name })
+            rows(&Inputs { entries: &self.set, user: &self.user, actions: &self.actions, prefs: &self.prefs, runs: |_| true, scanned: self.scanned, hotkey_name: &name })
         }
     }
 
@@ -591,10 +685,10 @@ mod tests {
         let rows = w.rows();
         let named = |shown: &[usize]| grouped(&rows, shown).into_iter().map(|(g, r)| (g.title(), r.iter().map(|&i| rows[i].name.as_str()).collect::<Vec<_>>())).collect::<Vec<_>>();
         let of = |c| filter(&rows, c, "", &mut Matcher::new());
-        let all = named(&of(None));
+        let all = named(&of(Filter::All));
         assert_eq!(all[..3], [("需要处理", vec!["gone.txt"]), ("应用", vec!["Alpha"]), ("我添加的", vec!["a.txt"])]);
-        assert_eq!(all[3..].iter().map(|(t, _)| *t).collect::<Vec<_>>(), ["动作", "识别内容的动作"]);
-        assert_eq!(named(&of(Some(Category::UserItem))), [("需要处理", vec!["gone.txt"]), ("我添加的", vec!["a.txt"])]);
+        assert_eq!(all[3..].iter().map(|(t, _)| *t).collect::<Vec<_>>(), ["动作", "按内容出现的动作"]);
+        assert_eq!(named(&of(Filter::Of(Category::UserItem))), [("需要处理", vec!["gone.txt"]), ("我添加的", vec!["a.txt"])]);
         assert!(named(&[]).is_empty());
     }
 
@@ -629,15 +723,15 @@ mod tests {
         let rows = w.rows();
         let mut m = Matcher::new();
         let names = |ix: Vec<usize>| ix.into_iter().map(|i| rows[i].name.clone()).collect::<Vec<_>>();
-        assert_eq!(names(filter(&rows, Some(Category::System), "", &mut m)), ["Alpha", "Bravo"]);
-        assert_eq!(names(filter(&rows, Some(Category::UserItem), "  ", &mut m)), ["note.txt"]);
-        assert_eq!(names(filter(&rows, None, "browser", &mut m)), ["Bravo"], "an alias finds its entry");
-        assert_eq!(names(filter(&rows, None, "ＡＬＰ", &mut m)), ["Alpha"], "REQ-41 folding");
-        assert_eq!(names(filter(&rows, Some(Category::Named), "guanji", &mut m)), ["关机"], "01's readings");
-        assert_eq!(names(filter(&rows, Some(Category::Named), "Shutdown", &mut m)), ["关机"], "every lookup name");
-        assert_eq!(names(filter(&rows, Some(Category::Content), "Open URL", &mut m)), ["打开网址"]);
-        assert!(filter(&rows, Some(Category::Content), "Alpha", &mut m).is_empty());
-        assert_eq!(filter(&rows, None, "", &mut m).len(), rows.len());
+        assert_eq!(names(filter(&rows, Filter::Of(Category::System), "", &mut m)), ["Alpha", "Bravo"]);
+        assert_eq!(names(filter(&rows, Filter::Of(Category::UserItem), "  ", &mut m)), ["note.txt"]);
+        assert_eq!(names(filter(&rows, Filter::All, "browser", &mut m)), ["Bravo"], "an alias finds its entry");
+        assert_eq!(names(filter(&rows, Filter::All, "ＡＬＰ", &mut m)), ["Alpha"], "REQ-41 folding");
+        assert_eq!(names(filter(&rows, Filter::Of(Category::Named), "guanji", &mut m)), ["关机"], "01's readings");
+        assert_eq!(names(filter(&rows, Filter::Of(Category::Named), "Shutdown", &mut m)), ["关机"], "every lookup name");
+        assert_eq!(names(filter(&rows, Filter::Of(Category::Content), "Open URL", &mut m)), ["打开网址"]);
+        assert!(filter(&rows, Filter::Of(Category::Content), "Alpha", &mut m).is_empty());
+        assert_eq!(filter(&rows, Filter::All, "", &mut m).len(), rows.len());
     }
 
     #[test]
@@ -647,11 +741,11 @@ mod tests {
         w.reset();
         let rows = w.rows();
         for q in ["setting", "設定"] {
-            let found = filter(&rows, None, q, &mut Matcher::new());
+            let found = filter(&rows, Filter::All, q, &mut Matcher::new());
             let names: Vec<_> = found.iter().map(|&i| rows[i].name.as_str()).collect();
             assert!(names.contains(&"设置") && names.contains(&"FinalTools 设置"));
         }
-        assert!(filter(&rows, Some(Category::System), "计算器", &mut Matcher::new()).is_empty());
+        assert!(filter(&rows, Filter::Of(Category::System), "计算器", &mut Matcher::new()).is_empty());
         assert_eq!(text::NO_DISABLE_SETTINGS, "「FinalTools 设置」不能停用。");
     }
 
@@ -663,6 +757,7 @@ mod tests {
         assert!(!settings.allows(Op::Disable), "K-420, SAFE-401");
         let url = by_name(&rows, "打开网址");
         let all = [Op::Pin, Op::Disable, Op::Alias, Op::Remove, Op::Bind];
+        assert!(rows.iter().all(|r| !r.allows(Op::Retarget)), "one hotkey at a time, by its own menu");
         let allowed = |r: &Row| all.map(|op| r.allows(op));
         assert_eq!(allowed(settings), [true, false, false, false, true]);
         assert_eq!(allowed(url), [false, true, false, false, false]);
@@ -695,7 +790,7 @@ mod tests {
         assert_eq!(text::added(1, 1), "已添加 1 个条目，1 个已经存在。");
         assert_eq!(text::exists("a.txt"), "「a.txt」已经添加过了。");
         assert_eq!(text::confirm_remove_broken(3), "移除 3 个找不到文件的条目？");
-        assert_eq!(FILTERS.map(filter_title), ["全部", "应用", "我的", "动作", "内容"]);
+        assert_eq!(FILTERS.map(Filter::title), ["全部", "应用", "我的", "动作", "按内容出现", "有快捷键"]);
         assert_eq!(text::unreadable(2), "2 个所选项目没有文件路径，未添加。");
         assert_eq!(text::unknown_paths(1), "有 1 个条目无法确认文件是否还在，未移除任何条目。");
     }
@@ -713,5 +808,33 @@ mod tests {
         }
         assert!(rows.iter().any(|r| r.category == Category::Content), "a content action is listed");
         assert!(rows.iter().any(|r| r.category == Category::Named), "a named action is listed");
+    }
+
+    /// REQ-417, REQ-419: 有快捷键 lists what has a hotkey, in the page's groups. One whose command is gone keeps a row of its own
+    /// before the others, from which its hotkeys can be given to another command and nothing else; 全部移除 leaves it
+    /// alone. Until the catalog has been read whole it is not called gone.
+    #[test]
+    fn req_417_the_hotkeys_are_listed_with_those_whose_command_is_gone() {
+        let mut w = World::new(&["Alpha", "Bravo"], &[r"C:\gone.txt"], &[r"C:\gone.txt"]);
+        let key = |vk| Hotkey { ctrl: true, alt: true, shift: false, win: false, virtual_key: vk };
+        let bind = |vk, target: &EntryKey| CommandHotkey { hotkey: key(vk), target: CommandTarget::new(target.clone()).unwrap() };
+        let (bravo, old, lost) = (w.key_of("Bravo"), EntryKey::for_user_item(r"C:\Old\tool.exe"), EntryKey::new("lnk|uninstalled"));
+        w.prefs.command_hotkeys = CommandHotkeys::new(vec![bind(0x41, &bravo), bind(0x42, &old), bind(0x43, &lost), bind(0x44, &old), bind(0x45, &EntryKey::for_named(Named::Lock))]).unwrap();
+        let rows = w.rows();
+        let listed = grouped(&rows, &filter(&rows, Filter::Bound, "", &mut Matcher::new()));
+        let listed: Vec<(&str, Vec<&str>)> = listed.iter().map(|(g, r)| (g.title(), r.iter().map(|&i| rows[i].name.as_str()).collect())).collect();
+        assert_eq!(listed, [("需要处理", vec!["TOOL.EXE", "uninstalled"]), ("应用", vec!["Bravo"]), ("动作", vec!["锁屏"])]);
+        let gone = by_name(&rows, "TOOL.EXE");
+        assert_eq!((gone.absent, gone.hotkeys.as_slice(), gone.note()), (Some(Absent::Gone), ["vk66".to_string(), "vk68".to_string()].as_slice(), text::LOST.to_string()));
+        assert_eq!(gone.id.key(), Some(old.clone()));
+        let all = [Op::Pin, Op::Disable, Op::Alias, Op::Remove, Op::Bind, Op::Retarget];
+        assert_eq!(all.map(|op| gone.allows(op)), [false, false, false, false, false, true]);
+        assert_eq!(broken_items(&rows), [EntryKey::for_user_item(r"C:\gone.txt")]);
+
+        w.scanned = false;
+        let rows = w.rows();
+        let reading = by_name(&rows, "uninstalled");
+        assert_eq!((reading.absent, reading.needs_care(), reading.note()), (Some(Absent::Reading), false, text::UNKNOWN_OWNER.to_string()));
+        assert!(reading.allows(Op::Retarget), "it can be seen to all the same");
     }
 }

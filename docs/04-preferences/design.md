@@ -7,7 +7,7 @@ startup entry and the 常规 page (section 5); PR 4 adds the theme mode, the acc
 (section 6); PR 5 adds the hotkey table, the recorder and the 快捷键 page (section 7).
 
 **GPUI (2026-12-18).** The settings window of section 1 is replaced by the management centre: a GPUI window
-(`crates/ft-ui/src/centre.rs`) with a rail of functions (指令, 剪贴板历史, 插件, 设置) and the pages under each, hosted
+(`crates/ft-ui/src/centre.rs`) with a rail of functions (应用与动作, 剪贴板历史, 插件, 设置) and the pages under each, hosted
 by `crates/ft-launcher-win/src/centre/` (one file per page where this document says `settings/…`; `centre/page.rs`
 keeps the page order of section 13). What each page shows and does, the fields, the hub, the recorder, the tray, the
 theme, the backup and the diagnostics are as the sections below say (section 14 has what the window became on
@@ -1353,22 +1353,27 @@ behaves*? Then it is a setting.
 
 | Side | Group | Pages |
 |---|---|---|
-| 管理中心 | 指令 | 指令, 指令快捷键, 动作与搜索引擎 |
-| 管理中心 | 插件 | 我的插件, 商店 |
+| 管理中心 | 搜索 | 应用与动作, 搜索引擎 |
+| 管理中心 | 插件 | 服务, 我的插件, 商店 |
 | 设置 | 系统 | 常规, 快速设置, 外观, 快捷键, 免打扰 |
 | 设置 | 功能 | 输入窗, 动作, 剪贴板历史, 截图与贴图 |
 | 设置 | 维护 | 数据, 关于 |
 
-- **Two pages held both and were cut.** 快捷键 keeps the two hotkeys that summon a window, with a button to 指令快捷键,
-  the list a person keeps. The built-in actions' switches and the search engines are 动作与搜索引擎; 带入时限 and 终端 stay in 设置 as
-  动作.
+- **Two pages held both and were cut.** 快捷键 keeps the two hotkeys that summon a window, with a button to 应用与动作.
+  The search engines have a page of their own; 带入时限 and 终端 stay in 设置 as 动作.
+- **One page for one list** (2026-12-29, the owner's wish). 指令快捷键 was the hotkeys of 指令 by hotkey, and the switches of 动作与搜索引擎
+  were 启用 of its actions: the same values, each on two pages. Both went into 指令, now 应用与动作, for most of what it lists is no
+  command to a reader. 有快捷键 in its column lists every hotkey, each row with all of its own. A hotkey whose command is gone has a
+  row there too, under 需要处理 (REQ-419): it can be recorded over, given to another command or deleted. A hotkey's own menu gives it to
+  another command. The page 应用 of the plug-ins became 服务, so that 应用 means one thing. 指令 stays the word of the spec and
+  the code.
 - **管理中心 is home.** The logo leads there: from the input window, and from anywhere in the centre. In 设置 a row at the top
   of the column does the same.
 - **The store has the window to itself** (2026-12-24): 商店 and a plug-in's page show no column, the chip names the store, and its box
   searches the plug-ins (`docs/08-plugins/store.md`, section 6). They lie one and two steps deeper than 我的插件, so back leads through them in order.
   How a page was left comes back with it: `TRAIL` keeps each page's visit, by which its place and search are found again.
 - **我的插件 lists the installed plug-ins under its row** (2026-12-28, the owner's wish; the page was 已安装, with a column of its own beside
-  the pages). The page has the room to the right for the plug-in chosen (`docs/08-plugins/store.md`, section 6). 指令 keeps its column: its
+  the pages). The page has the room to the right for the plug-in chosen (`docs/08-plugins/store.md`, section 6). 应用与动作 keeps its column: its
   rows are hundreds, of many kinds.
 - **What was open comes back** (2026-12-28, the owner's wish). A press on another program covers 管理中心, which stays open as REQ-402 has
   it. The summon hotkey, or a tap of the Win key, then brings it to the front again, on its page and as it was left, instead of the input window
@@ -1379,7 +1384,7 @@ behaves*? Then it is a setting.
 - **Back goes up, never sideways** (`TRAIL`). 管理中心, 设置, the account are three depths. Going deeper remembers the page
   left; moving on one level or up forgets what is below. So at most three steps back lead out.
 - **A search goes through both sides**, the one open first; the hits of the other are one group that says where they are.
-- **A notice opens the page its hotkey is changed on**: 指令快捷键 for a command's, 快捷键 for the other two.
+- **A notice opens the page its hotkey is changed on**: 应用与动作, narrowed to 有快捷键, for a command's, 快捷键 for the other two.
 - **The account** is the person's at yohaneowo.com (the owner's decision of 2026-12-23), and everything works without. It adds
   their name and picture; what else it may be for later is not decided (`account.rs`, `centre/account.rs`). 登录 waits at a port
   of 127.0.0.1 and opens the site's page in the browser; the person signs in there, with Google or Discord, and allows it, and the

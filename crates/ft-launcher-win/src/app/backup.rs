@@ -434,12 +434,12 @@ fn restore_defaults(mut confirm: impl FnMut(&str) -> bool) -> Result<String, Str
                 let clashes: Vec<String> = with(|a| {
                     backup::taken_by_globals(&a.table)
                         .into_iter()
-                        .filter_map(|(i, of_history)| a.table.commands().get(i).map(|c| (i, c.row.stored, c.target.key().clone(), of_history)))
+                        .filter_map(|(i, of_history)| a.table.commands().get(i).map(|c| (c.row.stored, c.target.key().clone(), of_history)))
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default()
                 .into_iter()
-                .map(|(i, hk, key, of_history)| backup::text::restore_clash(i, &hotkey_text(hk), &command_name(&key), of_history))
+                .map(|(hk, key, of_history)| backup::text::restore_clash(&hotkey_text(hk), &command_name(&key), of_history))
                 .collect();
                 let kept = limits.apply(&mut confirm);
                 log(&format!("restore defaults: done; {} command hotkeys clash", clashes.len()));

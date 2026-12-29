@@ -640,15 +640,15 @@ pub mod text {
     pub const IMPORT: Text = Text::new("导入备份…", "Import Backup…");
     pub const RESTORE: Text = Text::new("恢复默认设置…", "Restore Default Settings…");
     /// The import's confirm step; its default button is 取消.
-    pub const IMPORT_ASK: Text = Text::new("导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。剪贴板历史与使用历史不受影响。", "Importing this backup replaces all your current settings and command data (items you added, aliases, pins, turned-off items, command shortcuts, search engines, and the Do-Not-Summon List). It doesn’t merge them. Your clipboard history and usage history aren’t affected.");
+    pub const IMPORT_ASK: Text = Text::new("导入这份备份将替换当前的全部设置项，以及应用与动作的数据（自添条目、别名、固定、停用清单、快捷键、搜索引擎、不呼出名单），不是合并。剪贴板历史与使用历史不受影响。", "Importing this backup replaces all your current settings and the data of your apps and actions (items you added, aliases, pins, turned-off items, their shortcuts, search engines, and the Do-Not-Summon List). It doesn’t merge them. Your clipboard history and usage history aren’t affected.");
     /// [`IMPORT_ASK`] when the confirm step also says how many items of the clipboard history go (fix round 3, G2 2):
     /// the clipboard history is not said to be unaffected; the usage history still is.
-    pub const IMPORT_ASK_REMOVING: Text = Text::new("导入这份备份将替换当前的全部设置项与指令数据（自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单），不是合并。使用历史不受影响。", "Importing this backup replaces all your current settings and command data (items you added, aliases, pins, turned-off items, command shortcuts, search engines, and the Do-Not-Summon List). It doesn’t merge them. Your usage history isn’t affected.");
+    pub const IMPORT_ASK_REMOVING: Text = Text::new("导入这份备份将替换当前的全部设置项，以及应用与动作的数据（自添条目、别名、固定、停用清单、快捷键、搜索引擎、不呼出名单），不是合并。使用历史不受影响。", "Importing this backup replaces all your current settings and the data of your apps and actions (items you added, aliases, pins, turned-off items, their shortcuts, search engines, and the Do-Not-Summon List). It doesn’t merge them. Your usage history isn’t affected.");
     pub const IMPORT_YES: Text = Text::new("导入", "Import");
     /// The restore's confirm step; its default button is 取消.
-    pub const RESTORE_ASK: Text = Text::new("全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。", "All settings will be restored to their defaults, and FinalTools will no longer start with Windows. Items you added, aliases, pins, turned-off items, command shortcuts, search engines, the Do-Not-Summon List, usage history, and clipboard history aren’t affected.");
+    pub const RESTORE_ASK: Text = Text::new("全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎、不呼出名单、使用历史与剪贴板历史不受影响。", "All settings will be restored to their defaults, and FinalTools will no longer start with Windows. Items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, the Do-Not-Summon List, usage history, and clipboard history aren’t affected.");
     /// [`RESTORE_ASK`] when the confirm step also says how many items of the clipboard history go (G2 2).
-    pub const RESTORE_ASK_REMOVING: Text = Text::new("全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、指令快捷键、搜索引擎、不呼出名单与使用历史不受影响。", "All settings will be restored to their defaults, and FinalTools will no longer start with Windows. Items you added, aliases, pins, turned-off items, command shortcuts, search engines, the Do-Not-Summon List, and usage history aren’t affected.");
+    pub const RESTORE_ASK_REMOVING: Text = Text::new("全部设置项将回到默认值，开机启动将关闭。自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎、不呼出名单与使用历史不受影响。", "All settings will be restored to their defaults, and FinalTools will no longer start with Windows. Items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, the Do-Not-Summon List, and usage history aren’t affected.");
     pub const RESTORE_YES: Text = Text::new("恢复默认", "Restore Defaults");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
     /// The confirm step's added line when the clipboard limits change and the count cannot be had now, a raise too
@@ -705,10 +705,10 @@ pub mod text {
 
     /// D11: a kept command hotkey equal to the restored summon or history hotkey, as the table holds it after the
     /// restore ([`super::taken_by_globals`]). It stays in the list, unregistered, and its row shows it unavailable;
-    /// `index` counts from 0, `target` is its command's name.
-    pub fn restore_clash(index: usize, hotkey: &str, target: &str, of_history: bool) -> String {
+    /// `target` is its command's name.
+    pub fn restore_clash(hotkey: &str, target: &str, of_history: bool) -> String {
         let other = if of_history { Text::new("剪贴板历史快捷键", "the clipboard history shortcut") } else { Text::new("呼出快捷键", "the launcher shortcut") };
-        trf!("第 {} 个指令快捷键 {hotkey}（{}）与恢复默认后的{other}相同，现在不可用；请在管理中心的「指令快捷键」页更换。", "Command shortcut {}, {hotkey} (“{}”), is the same as {other} after the restore, so it doesn’t work right now. Change it in Command Shortcuts in the Management Center.", index + 1, short(target))
+        trf!("「{}」的快捷键 {hotkey} 与恢复默认后的{other}相同，现在不可用；请在管理中心的「应用与动作」页更换。", "{hotkey}, the shortcut for “{}”, is the same as {other} after the restore, so it doesn’t work right now. Change it in Apps & Actions in the Management Center.", short(target))
     }
 
     /// J5b: the startup entry an import or a restore asked for was not applied, and nothing tries it again; the rest
@@ -747,7 +747,7 @@ pub mod text {
                 Section::Actions => tr!("「动作」设置", "The “Actions” settings section").to_string(),
                 Section::Preferences => tr!("「个性化」设置", "The “Personalization” settings section").to_string(),
                 Section::Autostart => tr!("「开机启动」", "“Start with Windows”").to_string(),
-                Section::Commands => tr!("指令数据", "The command data").to_string(),
+                Section::Commands => tr!("应用与动作的数据", "The data of apps and actions").to_string(),
             },
             Item::SummonHotkey => tr!("呼出快捷键", "The launcher shortcut").to_string(),
             Item::HistoryHotkey => tr!("剪贴板历史快捷键", "The clipboard history shortcut").to_string(),
@@ -769,9 +769,9 @@ pub mod text {
             Item::CustomCommand => tr!("自定义终端命令", "The custom terminal command").to_string(),
             Item::Accent => tr!("主题色", "The accent color").to_string(),
             Item::Skin => tr!("外观主题", "The theme").to_string(),
-            Item::CommandHotkeys => tr!("指令快捷键列表", "The list of command shortcuts").to_string(),
-            Item::CommandHotkey { index } => trf!("第 {} 个指令快捷键", "Command shortcut {}", index + 1),
-            Item::CommandTarget { index } => trf!("第 {} 个指令快捷键的目标", "The target of command shortcut {}", index + 1),
+            Item::CommandHotkeys => tr!("应用与动作的快捷键列表", "The list of app and action shortcuts").to_string(),
+            Item::CommandHotkey { index } => trf!("第 {} 个应用与动作的快捷键", "App or action shortcut {}", index + 1),
+            Item::CommandTarget { index } => trf!("第 {} 个应用与动作的快捷键的目标", "The target of app or action shortcut {}", index + 1),
             Item::NoSummon { index } => trf!("不呼出名单第 {} 项", "Item {} of the Do-Not-Summon List", index + 1),
             Item::DisabledEntry { index } => trf!("停用清单第 {} 项", "Item {} of the turned-off items", index + 1),
             Item::UserItem { index } => trf!("第 {} 个自添条目", "Added item {}", index + 1),
@@ -1103,12 +1103,12 @@ mod tests {
         assert_eq!(text::refused(&ImportError::NotABackup, &oem), "无法导入：这不是 FinalTools 的备份文件。什么都没有改变。");
         assert_eq!(text::refused(&ImportError::Newer(2), &oem), "无法导入：备份的格式版本（2）比本程序新。什么都没有改变。");
         let same = invalid(Item::CommandHotkey { index: 0 }, Why::SameAs(CTRL_ALT_K, Box::new(Item::SummonHotkey)));
-        assert_eq!(text::refused(&same, &oem), "无法导入：第 1 个指令快捷键（Ctrl+Alt+K）与呼出快捷键相同。什么都没有改变。");
+        assert_eq!(text::refused(&same, &oem), "无法导入：第 1 个应用与动作的快捷键（Ctrl+Alt+K）与呼出快捷键相同。什么都没有改变。");
         let long = invalid(Item::Alias { entry: 0, position: 0, alias: "一二三四五六七八九十一二三四五六七八九十多".to_string() }, Why::Duplicate);
         assert_eq!(text::refused(&long, &oem), "无法导入：别名「一二三四五六七八九十一二三四五六七八九十…」重复。什么都没有改变。");
         let english = |e: &ImportError| ft_common::lang::with(ft_common::lang::Lang::En, || text::refused(e, &oem));
         assert_eq!(english(&ImportError::Newer(2)), "The backup couldn’t be imported: the backup’s format version (2) is newer than this version of FinalTools supports. No changes were made.");
-        assert_eq!(english(&same), "The backup couldn’t be imported: Command shortcut 1 (Ctrl+Alt+K) is the same as another shortcut: The launcher shortcut. No changes were made.");
+        assert_eq!(english(&same), "The backup couldn’t be imported: App or action shortcut 1 (Ctrl+Alt+K) is the same as another shortcut: The launcher shortcut. No changes were made.");
         let blank = invalid(Item::NoSummon { index: 1 }, Why::Blank);
         assert_eq!(english(&blank), "The backup couldn’t be imported: Item 2 of the Do-Not-Summon List is empty. No changes were made.");
         let launcher = |why| english(&invalid(Item::Section(Section::Launcher), why));
@@ -1159,12 +1159,12 @@ mod tests {
         assert_eq!(at, vec![(1, crate::table::Slot::Summon), (2, crate::table::Slot::History)]);
         assert_eq!(r.prefs.command_hotkeys.iter().count(), 4, "none is dropped");
         assert_eq!(
-            text::restore_clash(1, "Alt+Space", "睡眠", false),
-            "第 2 个指令快捷键 Alt+Space（睡眠）与恢复默认后的呼出快捷键相同，现在不可用；请在管理中心的「指令快捷键」页更换。"
+            text::restore_clash("Alt+Space", "睡眠", false),
+            "「睡眠」的快捷键 Alt+Space 与恢复默认后的呼出快捷键相同，现在不可用；请在管理中心的「应用与动作」页更换。"
         );
         assert_eq!(
-            text::restore_clash(2, "Alt+V", "a", true),
-            "第 3 个指令快捷键 Alt+V（a）与恢复默认后的剪贴板历史快捷键相同，现在不可用；请在管理中心的「指令快捷键」页更换。"
+            text::restore_clash("Alt+V", "a", true),
+            "「a」的快捷键 Alt+V 与恢复默认后的剪贴板历史快捷键相同，现在不可用；请在管理中心的「应用与动作」页更换。"
         );
     }
 
@@ -1472,7 +1472,7 @@ mod tests {
 
     #[test]
     fn a_clash_and_the_shortcut_in_it_are_in_one_language() {
-        let said = |of_history| text::restore_clash(0, "Ctrl+K", "A", of_history);
+        let said = |of_history| text::restore_clash("Ctrl+K", "A", of_history);
         assert!(said(true).contains("恢复默认后的剪贴板历史快捷键相同"));
         assert!(with(Lang::En, || said(true)).contains("is the same as the clipboard history shortcut after"));
         assert!(with(Lang::En, || said(false)).contains("is the same as the launcher shortcut after"));

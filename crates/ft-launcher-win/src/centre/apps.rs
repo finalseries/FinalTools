@@ -1,4 +1,4 @@
-//! 插件 › 应用: the plug-ins that work with a service of the person's ([`ft_plugin_core::manifest::App`]), and Composio,
+//! 插件 › 服务: the plug-ins that work with a service of the person's ([`ft_plugin_core::manifest::App`]), and Composio,
 //! through which they reach it (`docs/08-plugins/apps.md`). One press of 接入 does all that is missing: the plug-in
 //! installed, Composio signed in to, the service agreed to. Showing the page asks Composio nothing.
 //!
@@ -49,7 +49,7 @@ pub mod text {
     use ft_common::lang::Text;
     use ft_common::{tr, trf};
 
-    pub const TITLE: Text = Text::new("应用", "Apps");
+    pub const TITLE: Text = Text::new("服务", "Services");
     pub const ABOUT: Text = Text::new("接入你在用的服务，然后从输入窗使用它。", "Connect the services you use, then use them right from the launcher.");
     pub const COMPOSIO: &str = "Composio";
     pub const COMPOSIO_LINE: Text = Text::new("FinalTools 通过它连接各个应用，只需要登录一次", "FinalTools uses it to connect to apps. You only need to sign in once");
