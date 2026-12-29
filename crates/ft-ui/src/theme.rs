@@ -170,12 +170,68 @@ impl Theme {
         }
     }
 
+    /// The theme of what lies on paper: brown ink and an orange red, whatever the person's theme is; the paper is a little
+    /// darker beside a dark window. `ground` is the paper. High contrast stays what it is, with its own ground for the paper.
+    pub(crate) fn paper(self) -> Theme {
+        if self.high_contrast {
+            return self;
+        }
+        let ink = |strong: f32| Hsla::from(gpui::rgb(0x2b1f10)).opacity(strong);
+        let hex = |c: u32| gpui::rgb(c);
+        Theme {
+            text: hex(0x26211c),
+            secondary: hex(0x5b5148),
+            mark: hex(0xa82f18),
+            warning: hex(0x8a4600),
+            disabled: hex(0x7d7266),
+            background: hex(0xfffdf9),
+            ground: hex(if self.dark { 0xf1eae0 } else { 0xfdf9f3 }).into(),
+            raised: ink(0.05),
+            hover: ink(0.07),
+            raised_hover: ink(0.12),
+            selection: Hsla::from(hex(0xcf3d22)).opacity(0.22),
+            edge: ink(0.18),
+            line: ink(0.12),
+            blank: ink(0.12),
+            glint: gpui::transparent_black(),
+            shadow: black().opacity(if self.dark { 0.5 } else { 0.24 }),
+            ..orange(false)
+        }
+    }
+
+    /// The theme of a small piece of paper that is not what the window is about: paper beside a light window, and beside a
+    /// dark one its shade.
+    pub(crate) fn stub(self) -> Theme {
+        if self.high_contrast || !self.dark {
+            return self.paper();
+        }
+        let hex = |c: u32| gpui::rgb(c);
+        Theme {
+            text: hex(0xf3ece2),
+            secondary: hex(0xbdb2a5),
+            warning: hex(0xffb340),
+            ground: hex(0x35312c).into(),
+            hover: white().opacity(0.10),
+            edge: white().opacity(0.16),
+            shadow: black().opacity(0.4),
+            ..orange(true)
+        }
+    }
+
     /// The colours of a text field.
     pub(crate) fn field(&self) -> FieldColours {
         // The system's highlight is opaque and has a text colour of its own.
         let selected_text = if self.high_contrast { self.selected_text } else { self.text };
         FieldColours { text: self.text.into(), placeholder: self.secondary.into(), selection: self.selection, selected_text: selected_text.into(), caret: self.text.into() }
     }
+}
+
+/// A theme whose accent is the paper's.
+fn orange(dark: bool) -> Theme {
+    use ft_prefs_core::{palette, prefs};
+    let system = palette::System { dark, high_contrast: None, transparency: false };
+    let mode = if dark { prefs::ThemeMode::Dark } else { prefs::ThemeMode::Light };
+    Theme::from(Palette::resolve(mode, prefs::Accent::Custom(Rgb(207, 61, 34)), system))
 }
 
 /// The light palette with the default accent, until the host hands over the preferences' one.
@@ -217,6 +273,34 @@ mod tests {
     fn contrast(a: impl Into<Hsla>, b: Hsla) -> f32 {
         let (a, b) = (luminance(a.into()), luminance(b));
         (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// REQ-413 on paper, where the ground is not the window's: under a text lies the paper, or the menu, and one hover.
+    #[test]
+    fn what_is_on_paper_is_read() {
+        for mode in [ThemeMode::Light, ThemeMode::Dark] {
+            let system = System { dark: mode == ThemeMode::Dark, high_contrast: None, transparency: true };
+            let person = Theme::from(Palette::resolve(mode, Accent::Custom(Rgb(0, 90, 200)), system));
+            for t in [person.paper(), person.stub()] {
+                for text in [t.text, t.secondary, t.warning] {
+                    for over in [t.ground, t.ground.blend(t.hover)] {
+                        assert!(contrast(text, over) >= 4.5, "{mode:?} {text:?} on {over:?}: {}", contrast(text, over));
+                    }
+                }
+                for end in [t.accent.0, t.accent.1] {
+                    assert!(contrast(t.selected_text, end) >= 4.5, "{mode:?} {}", contrast(t.selected_text, end));
+                }
+            }
+            let t = person.paper();
+            for text in [t.text, t.secondary] {
+                let next = t.ground.blend(black().opacity(0.05));
+                assert!(contrast(text, next.blend(t.hover)) >= 4.5 && contrast(text, t.background.into()) >= 4.5, "{mode:?}");
+                assert!(contrast(text, t.ground.blend(t.raised)) >= 4.5, "{mode:?} in a field");
+            }
+        }
+        let high = System { dark: true, high_contrast: Some(SystemColours { window: Rgb(0, 0, 0), window_text: Rgb(255, 255, 255), gray_text: Rgb(0, 255, 0), highlight: Rgb(0, 255, 255), highlight_text: Rgb(0, 0, 0) }), transparency: false };
+        let t = Theme::from(Palette::resolve(ThemeMode::Dark, Accent::Custom(Rgb(0, 90, 200)), high));
+        assert_eq!((t.paper(), t.stub()), (t, t));
     }
 
     fn accents() -> Vec<Accent> {

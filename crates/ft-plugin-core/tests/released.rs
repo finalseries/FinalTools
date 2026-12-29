@@ -58,6 +58,8 @@ fn every_component_and_event_has_a_line() {
                 let own = if of.contains("Event") { line.get("event") } else { Some(&line) };
                 // A talk is nothing without the parts it names, so its line is a list and the column that ends with it.
                 let own = if snake == "chat" { own.and_then(|o| o.get("children")?.as_array()?.last()?.get("children")?.as_array()?.last()) } else { own };
+                // So is a ticket's: the column that ends with it.
+                let own = if snake == "ticket" { own.and_then(|o| o.get("children")?.as_array()?.last()) } else { own };
                 own.and_then(|o| o.get("kind")) == Some(&Value::from(snake.as_str()))
             });
             assert!(found, "{name} has no line in released.jsonl");

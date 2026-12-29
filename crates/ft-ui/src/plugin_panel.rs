@@ -28,6 +28,8 @@
 //! **Actions.** A panel's actions stand in the bar at the bottom of the window ([`crate::footer`]). The first is taken by Ctrl+Enter wherever the focus is, and by Enter in
 //! the input box; Ctrl+K opens the menu of all; each may have keys of its own.
 //!
+//! **Tickets.** A large panel may be a ticket ([`ticket`]): its parts are drawn on paper, and work as they do anywhere else.
+//!
 //! **Pages.** With the focus in the box Page Up and Page Down scroll the panel, and Up and Down too when it has no control.
 //!
 //! **Drops.** A drop zone takes files dragged in from outside (File Explorer): the paths whose extension the zone
@@ -66,6 +68,7 @@ mod menu;
 mod parts;
 mod sound;
 mod spots;
+mod ticket;
 
 /// The panel's inner margin and the gap between a column's children.
 pub const PAD: f32 = 12.0;
@@ -242,9 +245,10 @@ fn has_select(node: &Node) -> bool {
     }
 }
 
-/// The children that are drawn where they are: the actions and what says that this is a talk are not, and leave no gap.
+/// The children that are drawn where they are: the actions and what says that this is a talk or a ticket are not, and leave
+/// no gap.
 fn in_place(children: &[Node]) -> impl Iterator<Item = &Node> {
-    children.iter().filter(|c| !matches!(c.kind, Kind::Actions { .. } | Kind::Chat(_)))
+    children.iter().filter(|c| !matches!(c.kind, Kind::Actions { .. } | Kind::Chat(_) | Kind::Ticket(_)))
 }
 
 fn node_height(node: &Node, list_rows: usize) -> f32 {
@@ -276,8 +280,8 @@ fn node_height(node: &Node, list_rows: usize) -> f32 {
         Kind::Toggle { label, check, .. } => parts::toggle_height(label, *check),
         Kind::TextArea { lines, .. } => parts::area_height(*lines),
         Kind::Document { text } => parts::document_height(&document::parse(text)),
-        // In place of nothing: in a panel that is a talk its parts are drawn by it.
-        Kind::Actions { .. } | Kind::Chat(_) => 0.0,
+        // In place of nothing: in a panel that is a talk or a ticket its parts are drawn by it.
+        Kind::Actions { .. } | Kind::Chat(_) | Kind::Ticket(_) => 0.0,
         Kind::Unknown => SMALL_LINE,
         Kind::Gallery { tiles, columns, .. } => {
             let rows = tiles.len().div_ceil(usize::from(*columns).max(1)) as f32;
@@ -555,6 +559,8 @@ pub(crate) struct Panel {
     /// What a panel that is a talk has besides, and the window it is in.
     talk: chat::Talk,
     around: chat::Around,
+    /// What a panel that is a ticket has besides.
+    ticket: ticket::State,
 }
 
 impl Panel {
@@ -580,6 +586,7 @@ impl Panel {
             sounds: sound::Sounds::default(),
             talk: chat::Talk::default(),
             around: chat::Around::default(),
+            ticket: ticket::State::default(),
         }
     }
 
@@ -664,6 +671,7 @@ impl Panel {
         self.scroll = ScrollHandle::new();
         self.beside = None;
         self.talk.clear(window);
+        self.ticket = ticket::State::default();
         self.drawn.borrow_mut().clear();
         self.tree = None;
     }
@@ -943,6 +951,12 @@ impl Panel {
     /// Where row `i` of list `id` is now, in the window, by the list's own scroll (every row is [`ROW_HEIGHT`] tall),
     /// with the list's own visible area; `None` before the list was drawn.
     fn row_place(&self, id: &str, i: usize) -> Option<(Bounds<Pixels>, Bounds<Pixels>)> {
+        if self.ticket.lists.contains(id) {
+            // On a ticket a list has no scrolling area of its own, and its rows are side by side.
+            let row = rows_of(self.tree.as_ref()?, id).get(i)?.id.clone();
+            let place = self.drawn.borrow().get(&tile_of(id, &row)).copied()?;
+            return Some((place, place));
+        }
         let state = self.lists.get(id)?;
         let handle = state.scroll.0.borrow();
         let list = handle.base_handle.bounds();
@@ -1211,6 +1225,7 @@ impl Panel {
         let mut animate = false;
         let talk = self.talk(scene, host, &look, window, cx, &mut animate);
         let is_talk = talk.is_some();
+        let ticket = self.ticket(scene, host, &look, window, cx, &mut animate);
         let (beside, main) = side(scene).map_or((None, &scene.tree.root), |(list, column)| (Some(list), column));
         let beside = beside.filter(|_| !is_talk).map(|list| {
             let Kind::List { rows } = &list.kind else { unreachable!("a list is at the side") };
@@ -1224,7 +1239,7 @@ impl Panel {
             self.scroll.set_offset(gpui::Point::default());
         }
         self.beside = shown;
-        let body = talk.unwrap_or_else(|| self.columns(main, beside, scene, host, &look, window, cx, &mut animate));
+        let body = talk.or(ticket).unwrap_or_else(|| self.columns(main, beside, scene, host, &look, window, cx, &mut animate));
         if animate {
             window.request_animation_frame();
         }
@@ -1360,6 +1375,7 @@ impl Panel {
                 };
                 div().w_full().text_size(px(size)).line_height(px(line)).text_color(colour).font_weight(weight).child(SharedString::from(text.clone())).into_any_element()
             }
+            Kind::Button { label, enabled, strong } if look.ticket => self.ticket_button(&node.id, label, *enabled, *strong, host, look, window, cx),
             Kind::Button { label, enabled, strong } => {
                 let handle = self.handles.get(&node.id).cloned();
                 let (host, id) = (host.clone(), node.id.clone());
@@ -1592,7 +1608,7 @@ impl Panel {
             Kind::Document { .. } => self.document(&node.id, host, look),
             // The bar under the panel.
             // A plug-in's own window is over the panel, and the ground shows where it lets it.
-            Kind::Actions { .. } | Kind::Chat(_) | Kind::Window { .. } => return div().into_any_element(),
+            Kind::Actions { .. } | Kind::Chat(_) | Kind::Ticket(_) | Kind::Window { .. } => return div().into_any_element(),
             Kind::Unknown => parts::unknown(look),
         };
         div().relative().w_full().flex_none().child(inner).child(frame).into_any_element()
@@ -2025,11 +2041,13 @@ struct Look {
     still: bool,
     /// In a talk, whose words are larger.
     talk: bool,
+    /// On a ticket, where only the strong button and what is written in have a shape of their own.
+    ticket: bool,
 }
 
 impl Look {
     fn of(t: &Theme) -> Look {
-        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover, one_zone: false, still: false, talk: false }
+        Look { t: *t, accent: t.selected_background.into(), hover: t.hover, raised_hover: t.raised_hover, one_zone: false, still: false, talk: false, ticket: false }
     }
 }
 

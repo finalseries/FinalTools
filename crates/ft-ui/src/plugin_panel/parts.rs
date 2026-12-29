@@ -237,6 +237,9 @@ impl Panel {
             (true, Some(_)) => t.text,
             (true, None) => t.secondary,
         };
+        if look.ticket {
+            return self.ticket_select(id, label, one_line(now.map_or(placeholder, |o| &o.label)), enabled, tree, host, look, window, cx);
+        }
         let place = format!("{id}/box");
         let width = self.drawn.borrow().get(&place).map_or(px(160.0), |b| b.size.width);
         let menu = self.menu(id, Anchor::TopLeft, width, tree, host, look, window, cx);
