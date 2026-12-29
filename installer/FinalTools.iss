@@ -366,6 +366,8 @@ const
   CHINESE_SET = 'zh-CN';
   LANG_CHINESE = $04;
   MAX_CHOICES_BYTES = 4096;
+  { app\setup.rs's STARTUP_SET: the file that is there once 开机启动 has been switched on by itself. }
+  STARTUP_SET = 'startup-set';
   { Three of app\setup.rs: the file that is there once FinalTools has looked for a version with only Chinese, the first
     version with more, and the upper half of the FILETIME just before that one was published. }
   LANGUAGE_KEPT = 'language-kept';
@@ -722,7 +724,9 @@ begin
   Result := S;
 end;
 
-{ 04's 开机启动 entry is removed only when it starts the copy being uninstalled; one that names another copy is kept. }
+{ 04's 开机启动 entry is removed only when it starts the copy being uninstalled; one that names another copy is kept. With
+  it goes the mark that it was switched on once, so a later install on data that was kept switches it on again; where the
+  person had switched it off there is no entry, the mark stays, and so does off. }
 procedure RemoveOwnStartupEntry;
 var
   Command: String;
@@ -732,7 +736,10 @@ begin
     if SameText(ExeOfCommand(Command), ExpandConstant('{app}\finaltools.exe')) then
     begin
       if RegDeleteValue(HKEY_CURRENT_USER, '{#RunKey}', 'FinalTools') then
-        Log('startup entry removed')
+      begin
+        Log('startup entry removed');
+        DeleteFile(DataRoot + '\launcher\' + STARTUP_SET);
+      end
       else
         Log('startup entry could not be removed');
     end

@@ -31,9 +31,11 @@ use ft_launcher_core::settings::Settings;
 use ft_launcher_core::user::UserData;
 use ft_prefs_core::groups::{self, Group, Value};
 use ft_prefs_core::prefs::{Prefs, UiLanguage};
+use ft_prefs_core::startup::Approval;
 
 use super::shot_settings;
 use crate::centre::guide;
+use crate::startup::StartupEntry;
 use crate::storage::Store;
 use crate::takeback::{pack, unpack};
 use crate::util::log;
@@ -53,6 +55,10 @@ const LANGUAGE_KEPT: &str = "language-kept";
 const FIRST_WITH_LANGUAGES: u32 = 12;
 /// The upper half of a FILETIME, in steps of seven minutes: 2026-12-27 19:10 UTC, just before 0.12.0 was published.
 const LANGUAGES_SINCE: u64 = 31_299_126;
+
+/// There once 开机启动 has been switched on by itself: what the person chooses since holds. The uninstaller takes it away
+/// together with the startup entry, and knows it by this name.
+const STARTUP_SET: &str = "startup-set";
 
 /// The languages by their names in the file, which are those of the setting.
 const LANGUAGES: [(&str, UiLanguage); 2] = [("zh-CN", UiLanguage::Chinese), ("en", UiLanguage::English)];
@@ -248,6 +254,36 @@ pub(super) fn language_to_come(dir: &Path) -> UiLanguage {
     match language_waits(dir).unwrap_or(set) {
         UiLanguage::System if !dir.join(LANGUAGE_KEPT).exists() && only_chinese_before(dir) => UiLanguage::Chinese,
         language => language,
+    }
+}
+
+/// Once, for everyone: 开机启动 is on by default (04's REQ-410), and an earlier version, whose default was off, is
+/// switched on too. An entry the system switched off is left, and so is one that starts another copy still there. What
+/// could not be read or written is tried again at the next start.
+pub(super) fn start_with_windows(dir: &Path, startup: &dyn StartupEntry, exe: &Path) {
+    if dir.join(STARTUP_SET).exists() {
+        return;
+    }
+    let entry = match startup.read() {
+        Ok(raw) => ft_prefs_core::startup::classify(&raw, exe).entry,
+        Err(e) => return log(&format!("setup: 开机启动 could not be read ({e:?}); tried again at the next start")),
+    };
+    match entry {
+        Some(e) if e.approval == Approval::Disabled => log("setup: 开机启动 is switched off by the system; left alone"),
+        Some(e) if e.matches_this => {}
+        Some(e) if e.exe.exists() => log("setup: 开机启动 starts another copy; left alone"),
+        _ => {
+            let Ok(command) = ft_prefs_core::startup::command_line(exe) else {
+                return log("setup: the program's path is too long for 开机启动");
+            };
+            if let Err(e) = startup.write(&command) {
+                return log(&format!("setup: 开机启动 could not be switched on ({e:?}); tried again at the next start"));
+            }
+            log("setup: 开机启动 is switched on, as it is by default");
+        }
+    }
+    if let Err(e) = ft_win_common::files::write_replace(&dir.join(STARTUP_SET), "1") {
+        log(&format!("setup: {STARTUP_SET} could not be written ({e})"));
     }
 }
 
@@ -630,6 +666,53 @@ mod tests {
         std::fs::remove_file(dir.join(LANGUAGE_KEPT)).unwrap();
         made_at(&dir, 1 << 32);
         assert_eq!(started(&dir, true), UiLanguage::System);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn it_starts_with_windows_once_by_itself() {
+        use crate::startup::{FileEntry, RawEntry, FAKE_FILE};
+        let dir = folder("startup");
+        let exe = dir.join("finaltools.exe");
+        let other = dir.join("other.exe");
+        let command = |exe: &Path| ft_prefs_core::startup::command_line(exe).unwrap();
+        let entry = FileEntry::in_dir(&dir);
+        let start = || start_with_windows(&dir, &entry, &exe);
+        let now = || entry.read().unwrap().command;
+        // A first install, and an earlier version where it was off: there is no entry in either.
+        start();
+        assert_eq!((now(), dir.join(STARTUP_SET).exists()), (Some(command(&exe)), true));
+        // Switched off since: it stays off.
+        entry.remove().unwrap();
+        start();
+        assert_eq!(now(), None);
+
+        let mut disabled = vec![0; ft_prefs_core::startup::APPROVAL_LEN];
+        disabled[0] = ft_prefs_core::startup::DISABLED_TAG;
+        let from = |exe: &Path, approved: Option<&Vec<u8>>| {
+            let _ = std::fs::remove_file(dir.join(STARTUP_SET));
+            let raw = RawEntry { command: Some(command(exe)), approved: approved.cloned() };
+            std::fs::write(dir.join(FAKE_FILE), ft_prefs_core::startup::encode_fake(&raw)).unwrap();
+            start();
+            assert!(dir.join(STARTUP_SET).exists());
+            assert_eq!(entry.read().unwrap().approved, raw.approved);
+            now().unwrap()
+        };
+        // One that is not there any more starts nothing; one that is there is left, and so is what the system switched off.
+        assert_eq!(from(&other, None), command(&exe));
+        assert_eq!(from(&other, Some(&disabled)), command(&other));
+        std::fs::write(&other, "").unwrap();
+        assert_eq!(from(&other, None), command(&other));
+        assert_eq!(from(&exe, Some(&disabled)), command(&exe));
+
+        // What cannot be read waits for the next start.
+        std::fs::remove_file(dir.join(STARTUP_SET)).unwrap();
+        std::fs::write(dir.join(FAKE_FILE), "not json").unwrap();
+        start();
+        assert!(!dir.join(STARTUP_SET).exists());
+        std::fs::remove_file(dir.join(FAKE_FILE)).unwrap();
+        start();
+        assert_eq!((now(), dir.join(STARTUP_SET).exists()), (Some(command(&exe)), true));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
