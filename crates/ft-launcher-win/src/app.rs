@@ -2555,14 +2555,14 @@ impl App {
     }
 }
 
-/// The item menu of the selected row, from the keyboard or the bar at the bottom.
-fn row_menu(at: MenuAt) {
+/// The item menu of the selected row, from the keyboard or the bar at the bottom, asked for at `made` on the message clock.
+fn row_menu(at: MenuAt, made: u32) {
     // 08-plugins: a selected plug-in row has its own; the session's pick under it is not the one shown.
     let menu = with(|a| {
         a.menu_at = at;
         match plugin_selected(a) {
             Some(row) => a.plugins.key_of_row(row, a.session.text()).map(Event::PluginMenu),
-            None => a.session.view().selected.map(Event::RowMenu),
+            None => a.session.view().selected.map(|_| Event::RowMenuMade { n: None, made }),
         }
     });
     if let Some(event) = menu.flatten() {

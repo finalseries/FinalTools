@@ -601,6 +601,24 @@ fn a_click_across_a_scroll() {
     assert_eq!(launched(&h.ev(Event::RowClicked(9))), Some(&opened(&all[9])));
 }
 
+/// The menu waits in the queue as keys do.
+#[test]
+fn a_menu_from_before_the_frame() {
+    let menu = |fx: Vec<Effect>| fx.into_iter().find_map(|e| if let Effect::ShowFileMenu { path, .. } = e { Some(path) } else { None });
+    for (made, by_click, by_key) in [(105, None, Some("报告 1.docx")), (111, Some("报告 0.docx"), Some("报告 0.docx"))] {
+        for (n, want) in [(Some(0), by_click), (None, by_key)] {
+            let mut h = H::new(&[]);
+            h.type_text("报告");
+            h.found("报告", false, 1, &["报告 1.docx"]);
+            h.drawn(100);
+            h.ev(Event::FilesChanged);
+            h.found("报告", false, 2, &["报告 0.docx", "报告 1.docx"]);
+            h.drawn(110);
+            assert_eq!(menu(h.ev(Event::RowMenuMade { n, made })), want.map(path), "{made} {n:?}");
+        }
+    }
+}
+
 /// One that is gone may still be among those that are found: another one is asked for in its place.
 #[test]
 fn a_file_that_is_gone_takes_no_place() {

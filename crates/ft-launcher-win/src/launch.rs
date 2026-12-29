@@ -37,9 +37,18 @@ fn open_found(path: &FilePath, how: FileUse) -> LaunchOutcome {
     let path = OsString::from_wide(&path.0);
     let path = Path::new(&path);
     // A link whose target is gone is still there itself.
-    if path.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound) {
+    let gone = || path.symlink_metadata().is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    if gone() {
         return LaunchOutcome::Gone;
     }
+    match open_there(path, how) {
+        // It went in the meantime.
+        LaunchOutcome::Failed if gone() => LaunchOutcome::Gone,
+        outcome => outcome,
+    }
+}
+
+fn open_there(path: &Path, how: FileUse) -> LaunchOutcome {
     if how == FileUse::OpenLocation {
         return open_location(path);
     }

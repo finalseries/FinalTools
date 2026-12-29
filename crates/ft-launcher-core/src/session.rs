@@ -924,6 +924,9 @@ pub enum Event {
     ExtensionAsked(EntryKey),
     /// The item menu of pick `n`; an action has none.
     RowMenu(usize),
+    /// The same with the time of the click or key, on the message clock: the menu is for what was there then. Without a pick
+    /// it is that of the selected one.
+    RowMenuMade { n: Option<usize>, made: u32 },
     /// The item menu of a plug-in's row, which the host shows ([`Session::replace_plugins`]).
     PluginMenu(EntryKey),
     /// The wheel asked for the result lines to move this many lines, down when above 0. It does nothing in a confirm
@@ -1688,6 +1691,58 @@ impl Session {
         place(&late.view) != place(&self.view)
     }
 
+    /// What was selected on the screen at `made`, where it is now.
+    fn selected_at(&self, made: Option<u32>) -> Option<usize> {
+        if self.files.dropped.is_some_and(|f| f.is_after(made)) {
+            return None;
+        }
+        let Some(i) = self.frame_after(made) else { return self.view.selected };
+        let seen = &self.files.late[i].view;
+        seen.selected.and_then(|n| self.pick_id_in(seen, n)).and_then(|id| self.find_pick(&id))
+    }
+
+    fn row_menu(&mut self, n: usize, out: &mut Vec<Effect>) {
+        // A content action has no item menu (the operator's decision 7.2 for 03); a named action has pin,
+        // unpin and removal from the recent area only (03's REQ-304).
+        if let (true, Some(Pick::Note(row))) = (self.visible, self.view.pick(n)) {
+            let note = row.note;
+            self.view.selected = Some(n);
+            out.push(Effect::Redraw);
+            out.push(Effect::ShowNoteMenu { note });
+            return;
+        }
+        if let (true, Some(Pick::File(row))) = (self.visible, self.view.pick(n)) {
+            let (path, items) = (row.path.clone(), row.menu());
+            self.view.selected = Some(n);
+            self.files.moved = true;
+            out.push(Effect::Redraw);
+            out.push(Effect::ShowFileMenu { path, items });
+            return;
+        }
+        let shown = match (self.visible, self.view.pick(n)) {
+            (true, Some(Pick::Entry(row))) => Some((row.entry.key.clone(), self.menu_items(row), self.row_query(row.section))),
+            (true, Some(pick)) => {
+                let (key, section) = match pick {
+                    Pick::Action(ActionRow { action: Action::Named(a), section, .. }) => (EntryKey::for_named(*a), section),
+                    Pick::Extension(r) => (r.extension.key.clone(), &r.section),
+                    _ => return,
+                };
+                let mut items = vec![self.pin_item(&key)];
+                if *section == Section::Recent {
+                    items.push(MenuItem::RemoveFromRecents);
+                }
+                Some((key, items, None))
+            }
+            _ => None,
+        };
+        if let Some((key, items, query)) = shown {
+            self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query });
+            self.view.selected = Some(n);
+            out.push(Effect::Redraw);
+            out.push(Effect::ShowMenu { key, items });
+        }
+    }
+
     /// Up, down, left or right from what was selected on the screen when the key was pressed.
     fn move_selection(&mut self, key: Key, made: Option<u32>) {
         let at = self.frame_after(made);
@@ -2000,47 +2055,18 @@ impl Session {
             Event::RowMenu(n) => {
                 // Another row than the one on the screen, or nobody knows which is there.
                 let unknown = self.files.dropped.is_some_and(|f| f.0.is_none());
-                if unknown || self.files.late.iter().find(|l| l.frame.0.is_none()).is_some_and(|l| self.differs_at(n, l)) {
-                    return out;
+                if !unknown && !self.files.late.iter().find(|l| l.frame.0.is_none()).is_some_and(|l| self.differs_at(n, l)) {
+                    self.row_menu(n, &mut out);
                 }
-                // A content action has no item menu (the operator's decision 7.2 for 03); a named action has pin,
-                // unpin and removal from the recent area only (03's REQ-304).
-                if let (true, Some(Pick::Note(row))) = (self.visible, self.view.pick(n)) {
-                    let note = row.note;
-                    self.view.selected = Some(n);
-                    out.push(Effect::Redraw);
-                    out.push(Effect::ShowNoteMenu { note });
-                    return out;
-                }
-                if let (true, Some(Pick::File(row))) = (self.visible, self.view.pick(n)) {
-                    let (path, items) = (row.path.clone(), row.menu());
-                    self.view.selected = Some(n);
-                    self.files.moved = true;
-                    out.push(Effect::Redraw);
-                    out.push(Effect::ShowFileMenu { path, items });
-                    return out;
-                }
-                let shown = match (self.visible, self.view.pick(n)) {
-                    (true, Some(Pick::Entry(row))) => Some((row.entry.key.clone(), self.menu_items(row), self.row_query(row.section))),
-                    (true, Some(pick)) => {
-                        let (key, section) = match pick {
-                            Pick::Action(ActionRow { action: Action::Named(a), section, .. }) => (EntryKey::for_named(*a), section),
-                            Pick::Extension(r) => (r.extension.key.clone(), &r.section),
-                            _ => return out,
-                        };
-                        let mut items = vec![self.pin_item(&key)];
-                        if *section == Section::Recent {
-                            items.push(MenuItem::RemoveFromRecents);
-                        }
-                        Some((key, items, None))
-                    }
-                    _ => None,
+            }
+            Event::RowMenuMade { n, made } => {
+                let made = Some(made);
+                let n = match n {
+                    Some(n) => Some(n).filter(|n| !self.moved_since(*n, made)),
+                    None => self.selected_at(made),
                 };
-                if let Some((key, items, query)) = shown {
-                    self.menu = Some(OpenMenu { key: key.clone(), items: items.clone(), query });
-                    self.view.selected = Some(n);
-                    out.push(Effect::Redraw);
-                    out.push(Effect::ShowMenu { key, items });
+                if let Some(n) = n {
+                    self.row_menu(n, &mut out);
                 }
             }
             Event::PluginMenu(key) => {
@@ -3446,6 +3472,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         Event::RowClicked(_)
         | Event::ExtensionAsked(_)
         | Event::RowMenu(_)
+        | Event::RowMenuMade { .. }
         | Event::PluginMenu(_)
         | Event::MenuChosen { .. }
         | Event::NoteMenuChosen(_)
