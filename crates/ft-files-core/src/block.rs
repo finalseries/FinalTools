@@ -40,6 +40,8 @@ pub struct Listing {
     pub folders: Vec<(u32, u64)>,
     /// It has a cache mark.
     pub cache: bool,
+    /// Windows did not let this user read it.
+    pub denied: bool,
 }
 
 impl Listing {

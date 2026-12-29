@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::block::{sum, Block, Data, Place, Space, BLOCK, FILTER};
-use crate::index::{Dir, Drive, Index, MANY, NONE};
+use crate::index::{Dir, Drive, Index, DENIED, MANY, NONE};
 use crate::rules::{Rules, Zone};
 use crate::tier::Tier;
 
@@ -122,6 +122,13 @@ impl Index {
             to.n8(d.journal)?;
             to.n8(d.next as u64)?;
         }
+        let there = |f: &&(u8, u64)| self.folder(f.0, f.1).is_some();
+        let unread: Vec<_> = self.unread.iter().filter(there).copied().collect();
+        to.n4(unread.len() as u32)?;
+        for (drive, file) in unread {
+            to.n4(drive.into())?;
+            to.n8(file)?;
+        }
         to.n4(self.dirs.len() as u32)?;
         for d in &self.dirs {
             for n in [d.file[0], d.file[1], d.parent, d.name, d.block, d.folders, d.entries, d.state()] {
@@ -201,6 +208,9 @@ impl Index {
             ix.drives.push(Drive { letter, serial: from.n8()?, journal: from.n8()?, next: from.n8()? as i64 });
         }
         for _ in 0..from.n4()? {
+            ix.unread.push((from.n4()? as u8, from.n8()?));
+        }
+        for _ in 0..from.n4()? {
             let mut p = [0; 8];
             for n in &mut p {
                 *n = from.n4()?;
@@ -275,7 +285,7 @@ fn sound(ix: &Index) -> bool {
             .get(at..at + 4)
             .is_some_and(|l| u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize <= ix.texts.len() - at - 4)
     };
-    let block = |b: u32| b == NONE || b == MANY || (b as usize) < ix.blocks.len();
+    let block = |b: u32| matches!(b, NONE | MANY | DENIED) || (b as usize) < ix.blocks.len();
     ix.sorted.iter().all(|d| *d < dirs)
         && ix.dirs.iter().all(|d| {
             (d.parent == NONE || d.parent < dirs)

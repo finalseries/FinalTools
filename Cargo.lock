@@ -916,10 +916,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ft-files"
+version = "0.0.0"
+dependencies = [
+ "ft-files-core",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "ft-files-core"
 version = "0.0.0"
 dependencies = [
  "ft-common",
+ "serde",
+ "serde_json",
  "unicode-general-category",
 ]
 
