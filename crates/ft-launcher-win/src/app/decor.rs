@@ -48,6 +48,9 @@ struct State {
     /// What came of them: the input window's, the history's, and the centre's own.
     small: Option<(Scenery, Scenery)>,
     centre: Option<Scenery>,
+    /// The history window showed since the program started. Each window keeps a copy of its pictures on the graphics card, so
+    /// one that was never shown is given none.
+    history_seen: bool,
     /// The windows have these.
     decor: Decor,
 }
@@ -116,6 +119,12 @@ pub(crate) fn again() {
     show();
 }
 
+/// The history window comes up: its pictures are there for its first frame.
+pub(super) fn history_shows() {
+    STATE.with(|s| s.borrow_mut().history_seen = true);
+    show();
+}
+
 /// [`WM_DECOR`]: what the threads made.
 pub(super) fn drain() {
     let made = std::mem::take(&mut *MADE.lock().unwrap_or_else(PoisonError::into_inner));
@@ -144,10 +153,11 @@ fn show() {
     let new = STATE.with(|s| {
         let mut s = s.borrow_mut();
         let own = s.wanted.as_ref().is_some_and(|p| p.images.centre.is_some());
-        let shared = || s.small.as_ref().filter(|_| !own).map(|(input, _)| input.clone());
+        let open = s.orders[Part::Centre as usize].is_some();
+        let shared = || s.small.as_ref().filter(|_| open && !own).map(|(input, _)| input.clone());
         let now = Decor {
             input: s.small.as_ref().map(|(input, _)| input.clone()),
-            history: s.small.as_ref().map(|(_, history)| history.clone()),
+            history: s.small.as_ref().filter(|_| s.history_seen).map(|(_, history)| history.clone()),
             centre: s.centre.clone().or_else(shared),
         };
         (now != s.decor).then(|| {
