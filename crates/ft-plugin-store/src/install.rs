@@ -42,6 +42,7 @@
 //! Every file operation goes through [`Fs`], so the steps are tested without a disk ([`tests`]), and the app passes
 //! [`StdFs`].
 
+use std::collections::HashSet;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -361,10 +362,21 @@ pub fn read_disabled(fs: &dyn Fs, plugins: &Path) -> io::Result<Vec<String>> {
     if bytes.len() > MAX_DISABLED {
         return Err(too_long(&path, MAX_DISABLED));
     }
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines = text.lines().map(str::trim);
     let mut ids: Vec<String> = Vec::new();
-    for line in String::from_utf8_lossy(&bytes).lines().map(str::trim) {
-        if is_id(line) && !ids.iter().any(|i| i == line) {
-            ids.push(line.to_string());
+    for line in lines.by_ref() {
+        if ids.iter().any(|id| id == line) || !is_id(line) {
+            continue;
+        }
+        ids.push(line.to_owned());
+        // Small lists (even with many repeats) need only the result vector. Once enough distinct ids
+        // accumulate, index them to avoid a quadratic scan. Keep the remaining ids in file order.
+        if ids.len() == 32 {
+            let mut seen: HashSet<_> = ids.iter().map(String::as_str).collect();
+            let rest: Vec<_> = lines.filter(|&id| is_id(id) && seen.insert(id)).collect();
+            ids.extend(rest.into_iter().map(str::to_owned));
+            break;
         }
     }
     Ok(ids)
