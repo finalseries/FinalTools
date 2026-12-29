@@ -25,7 +25,8 @@ pub(crate) struct Dir {
     pub parent: u32,
     /// Its name, or a root's full path, in `Index::texts`.
     pub name: u32,
-    /// The block with its names, `MANY` when they are in several, `NONE` when it has none.
+    /// The block with its names, `MANY` when they are in several, `NONE` when it has none, `DENIED` when it cannot be
+    /// read.
     pub block: u32,
     /// How many folders have it as their parent.
     pub folders: u32,
@@ -34,6 +35,7 @@ pub(crate) struct Dir {
 }
 
 pub(crate) const MANY: u32 = u32::MAX - 1;
+pub(crate) const DENIED: u32 = u32::MAX - 2;
 const REWRITES: u32 = (1 << 21) - 1;
 
 impl Dir {
@@ -236,6 +238,22 @@ impl Index {
         found.filter(|d| !self.dirs[*d as usize].gone())
     }
 
+    /// All folders of a drive, for reading them again.
+    pub fn folders(&self, drive: u8) -> impl Iterator<Item = u32> + '_ {
+        let all = self.dirs.iter().enumerate();
+        all.filter(move |(_, d)| !d.gone() && d.drive() == drive).map(|(id, _)| id as u32)
+    }
+
+    /// How many names a folder has.
+    pub fn entries(&self, folder: u32) -> u32 {
+        self.dirs[folder as usize].entries
+    }
+
+    /// The number of folders this user may not read.
+    pub fn denied(&self) -> u64 {
+        self.dirs.iter().filter(|d| !d.gone() && d.block == DENIED).count() as u64
+    }
+
     /// The drive and file number of a folder, for opening it.
     pub fn file(&self, folder: u32) -> Option<(u8, u64)> {
         self.dirs.get(folder as usize).filter(|d| !d.gone()).map(Dir::key)
@@ -421,6 +439,9 @@ impl Index {
         let (kept, entries) = without(listing, &excluded);
         partial |= entries < listing.entries;
         self.write_names(id, zone, &kept, entries);
+        if listing.denied {
+            self.dirs[id as usize].block = DENIED;
+        }
 
         let had = self.dirs[id as usize].folders;
         let mut still = 0;
@@ -487,7 +508,7 @@ impl Index {
     fn forget_names(&mut self, id: u32) {
         let d = &mut self.dirs[id as usize];
         let places = match std::mem::replace(&mut d.block, NONE) {
-            NONE => return,
+            NONE | DENIED => return,
             MANY => self.many.remove(&id).unwrap_or_default(),
             one => vec![(one, d.entries)],
         };
@@ -842,6 +863,68 @@ impl Index {
     /// Blocks that could not be written are tried again.
     pub fn write_again(&mut self) {
         self.unwritten = false;
+    }
+
+    /// Most of the table is folders that are gone, after another choice for example. Their places are used again, but
+    /// until then they take memory.
+    pub fn is_loose(&self) -> bool {
+        let gone = self.dirs.iter().filter(|d| d.gone()).count();
+        gone > 4096 && gone * 2 > self.dirs.len()
+    }
+
+    /// Makes the table as small as it can be. Folders have other numbers afterwards, and every name is written again:
+    /// nothing may be waiting to be read, and no [`Job`] may be out. After an error the index is damaged.
+    pub fn tighten(&mut self, store: &dyn block::Store) -> Result<(), Trouble> {
+        self.settle();
+        let old = std::mem::take(&mut self.dirs);
+        let mut to = vec![NONE; old.len()];
+        for (id, d) in old.iter().enumerate().filter(|(_, d)| !d.gone()) {
+            to[id] = self.dirs.len() as u32;
+            let mut d = *d;
+            d.state &= !REWRITES;
+            d.entries = 0;
+            d.block = if d.block == DENIED { DENIED } else { NONE };
+            self.dirs.push(d);
+        }
+        for d in self.dirs.iter_mut().filter(|d| d.parent != NONE) {
+            d.parent = to[d.parent as usize];
+        }
+        let blocks = std::mem::take(&mut self.blocks);
+        (self.free, self.spare, self.open, self.names) = (Vec::new(), Vec::new(), [NONE; 3], 0);
+        self.many = HashMap::new();
+        for b in blocks.iter().flatten() {
+            let d = b.names(store)?;
+            let mut live = Vec::new();
+            runs(&d, |at, end| {
+                let known = |h: &(u32, u32)| old.get(h.0 as usize).is_some_and(|d| !d.gone() && d.rewrites() == h.1);
+                live.extend(header(&d[at..]).filter(known).map(|h| (to[h.0 as usize], at + HEAD, end)));
+            });
+            for (id, at, end) in live {
+                self.add_run(id, &d[at..end]);
+            }
+            self.retired.extend(b.place.map(|p| (p.at, u64::from(p.len))));
+        }
+        self.texts_then = 0;
+        self.sort();
+        Ok(())
+    }
+
+    /// Adds names to those a folder has.
+    fn add_run(&mut self, id: u32, kept: &[u8]) {
+        let dir = self.dirs[id as usize];
+        let had = match dir.block {
+            NONE | DENIED => Vec::new(),
+            MANY => self.many.get(&id).cloned().unwrap_or_default(),
+            one => vec![(one, dir.entries)],
+        };
+        let mut n = 0;
+        block::entries(kept, |_, _, _, _| n += 1);
+        self.write_names(id, dir.zone(), kept, n);
+        let new = match self.dirs[id as usize].block {
+            MANY => self.many.get(&id).cloned().unwrap_or_default(),
+            one => vec![(one, n)],
+        };
+        self.set_places(id, had.into_iter().chain(new).collect());
     }
 
     /// Puts the recent folders among the sorted ones.

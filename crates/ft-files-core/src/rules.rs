@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use serde::{Deserialize, Serialize};
+
 /// Where a folder's names stand. The order is the order in which they are searched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Zone {
@@ -14,7 +16,8 @@ impl Zone {
     pub const ALL: [Zone; 3] = [Zone::Personal, Zone::Usual, Zone::Secondary];
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Range {
     /// 个人文件夹
     Personal,
@@ -36,6 +39,11 @@ pub const SECONDARY: [&str; 9] = [
     ".venv",
     ".cache",
 ];
+
+/// The whole list of secondary places as it is before the person changes it.
+pub fn secondary(windows: &str) -> Vec<String> {
+    SECONDARY.iter().map(|s| s.to_string()).chain([windows.to_owned()]).collect()
+}
 
 /// A folder with this file in it is a cache, and so secondary.
 pub const CACHE_MARK: &str = "CACHEDIR.TAG";

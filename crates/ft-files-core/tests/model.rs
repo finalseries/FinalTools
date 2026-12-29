@@ -417,6 +417,10 @@ fn follow(seed: u64) {
                 compare(&ix, &w, &c, &store);
             }
             1 => ix.set_tier(Tier::ALL[w.random.below(3)]),
+            3 => {
+                ix.tighten(&store).unwrap();
+                compare(&ix, &w, &c, &store);
+            }
             2 => {
                 let mut file = vec![];
                 ix.save(&mut file).unwrap();
@@ -501,6 +505,36 @@ fn a_folder_rewritten_again_and_again_takes_no_more_room() {
     }
     let after = (ix.memory(), ix.stored());
     assert!(after.0 < before.0 * 3 / 2 && after.1 < before.1 * 5, "{before:?} {after:?}");
+    compare(&ix, &w, &c, &store);
+}
+
+#[test]
+fn a_smaller_choice_takes_less_memory() {
+    let mut w = big(20_000);
+    let modules = w.find(r"C:\node_modules").unwrap();
+    for n in 0..9_000 {
+        w.make(modules, &format!("package {n}"), true);
+    }
+    let store = Memory::default();
+    let mut c = choice(Range::All);
+    let mut ix = new_index(&w, &c, Tier::Plain, &store);
+    work(&mut ix, &store, usize::MAX);
+    let before = ix.memory();
+    assert!(!ix.is_loose());
+    c.range = Range::Personal;
+    choose(&mut ix, &w, &c, &store);
+    assert!(ix.is_loose());
+    ix.tighten(&store).unwrap();
+    work(&mut ix, &store, usize::MAX);
+    assert!(!ix.is_loose() && ix.memory() < before / 5, "{} of {before}", ix.memory());
+    compare(&ix, &w, &c, &store);
+    check_searches(&ix, &w, &c, &store);
+    // Nothing the last saved table refers to is written over before the next one is there.
+    ix.save(io::sink()).unwrap();
+    ix.saved();
+    c.range = Range::All;
+    choose(&mut ix, &w, &c, &store);
+    work(&mut ix, &store, usize::MAX);
     compare(&ix, &w, &c, &store);
 }
 

@@ -2,8 +2,9 @@
 
 `specs/14-files.md` is built in three pull requests:
 
-1. `ft-files-core`, this one: everything that needs no operating system. Nothing uses it yet.
-2. The process that reads the drives, follows their changes and answers searches (`ft-files.exe`).
+1. `ft-files-core`: everything that needs no operating system.
+2. `ft-files`: the program that reads the drives, follows their changes and answers searches (`ft-files.exe`). Nothing
+   starts it yet, and the installer does not have it yet.
 3. The input window, the settings, the installer and the notice after an update.
 
 ## 1. Where things are
@@ -20,6 +21,13 @@
 | `search` | One search on several threads |
 | `save` | The index in a file |
 | `tier` | What each tier may use, the recommended one |
+| `wire` | What FinalTools and `ft-files.exe` say to each other |
+
+| Module of `ft-files` | What |
+| --- | --- |
+| `win` | Folders, drives, the change journal: all that is asked of Windows |
+| `engine` | The threads: what is read when, following changes, saving, answering |
+| `main` | Messages in, messages out |
 
 ## 2. Names without a record for each
 
@@ -93,7 +101,44 @@ folder it is in, but nothing in it is searched.
   when the range is 常用文件.
 - **The number of files** is taken as 1.6 times the number of file records, because a file can have several names.
 
-## 7. Measuring
+## 7. The program
+
+A program of its own, so that a crash or a full memory does not touch the input window (SAFE-1405). FinalTools starts it
+and talks to it over its standard input and output. When the input ends, it saves and goes (SAFE-1406). It has the
+rights of the user and asks for no others.
+
+**Threads.** The *keeper* decides what is to be done. *Workers* read folders and pack blocks: up to eight that give way
+to every other program, and one that does not, for folders that changed. One thread answers searches. A worker gives way
+only while it holds no lock. Otherwise a search would wait for a thread that waits for the whole computer.
+
+**Reading a drive.** The personal folders first, then the rest, each folder by itself, so that what has been read can be
+searched. The place in the change journal is taken before. A folder is opened by its path and its number is compared,
+which takes two thirds of the time that opening by the number takes.
+
+**Following changes.** Windows writes in the *change journal* of an NTFS drive which file was created, deleted or renamed
+and in which folder. The journal is looked at once a second. Each folder in which names changed is read again: the names
+are never taken from the journal. A user without special rights can read it with
+`FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, which leaves the names out.
+
+- Second names of a file (hard links) and changed rights are followed too.
+- A folder that changes all the time is read less and less often, at most every 30 seconds. A large one is slowed down
+  sooner than a small one. One that changes now and then is read at once.
+- When the journal does not go back far enough, the whole drive is read again. The old names can be searched meanwhile.
+- When it happens twice within half an hour, or the drive has no journal, the drive is read every half hour, and the
+  state says so (REQ-1427). On a drive that is not NTFS a folder's number is made from its path.
+
+**What is not read.** What a link leads to: it has its own place, or is on a drive that is not searched. A folder whose
+names are kept elsewhere, because reading them would fetch them (SAFE-1402). The names of both are in the index.
+
+**Open drives.** No folder of a drive stays open while there is nothing to do, so that a drive can be taken off.
+
+**Files.** `index` has the table, `names` the packed names, and only one program at a time can open `names`. The index is
+saved after the first reading, after another choice, every half hour if something changed, and at the end.
+
+**Messages.** One JSON object after its length. None of the types with names or typed text can be printed (SAFE-1404).
+The state has numbers only, and the letters of drives that cannot be followed.
+
+## 8. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
 twelve times and prints memory and times. `-- han 2` makes up two million Chinese names. It prints and leaves no names.
@@ -116,3 +161,7 @@ of several with 8 threads, without the wait for typing to pause and without draw
 - Taking in 2,000 changed folders: 4 ms. Looking for the folders that went, among a million: less than 60 ms. Packing
   the blocks they were in: 15 ms.
 - The table for 7 million names: 37 MB, made in 0.17 s, read in 0.11 s.
+
+`cargo build --release -p ft-files`, then `cargo run --release -p ft-files --example files-run -- all packed`, runs the
+program over the drives of the computer: reading, searches from question to answer, how soon a new file is found, the
+tiers, ending and starting again. It prints numbers only and removes its files.

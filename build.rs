@@ -42,15 +42,15 @@ const LANGUAGE: u16 = 0x0804;
 const CODE_PAGE: u16 = 0x04B0;
 
 fn main() {
-    if BIN == "ft-screenshot" {
+    if BIN == "ft-screenshot" || BIN == "ft-files" {
         println!("cargo:rerun-if-changed=../../Cargo.toml");
         println!("cargo:rerun-if-changed=../../build.rs");
-        println!("cargo:rerun-if-changed=src/ft-screenshot.manifest");
+        println!("cargo:rerun-if-changed=src/{BIN}.manifest");
         println!("cargo:rerun-if-changed=../../assets/brand/app-icon.ico.b64");
         println!("cargo:rerun-if-changed=../ft-launcher-win/src/base64.rs");
         if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
             let dir = std::env::var("CARGO_MANIFEST_DIR").expect("cargo sets the package directory");
-            let manifest = Path::new(&dir).join("src/ft-screenshot.manifest");
+            let manifest = Path::new(&dir).join(format!("src/{BIN}.manifest"));
             println!("cargo:rustc-link-arg-bin={BIN}=/MANIFEST:EMBED");
             println!("cargo:rustc-link-arg-bin={BIN}=/MANIFESTINPUT:{}", manifest.display());
             // Its result and pin manager windows carry the same icon as the launcher's.

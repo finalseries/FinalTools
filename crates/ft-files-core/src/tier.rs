@@ -1,6 +1,9 @@
 //! The memory tiers (14's REQ-1404), what each may use (PERF-1404) and which one is recommended (REQ-1407).
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 pub enum Tier {
     /// 极速: every name as it is, in memory.
     Plain,

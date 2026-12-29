@@ -1,0 +1,330 @@
+//! The file search on folders that are really there, in the folder for temporary files. Only names made here are
+//! printed.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+use ft_files::engine::{Engine, Places, Setup, Times};
+use ft_files::win::{open_folder, Journal};
+use ft_files_core::rules::Range;
+use ft_files_core::tier::Tier;
+use ft_files_core::wire::{File, FromFiles, Settings, State, Status};
+
+/// A folder that is gone at the end of the test.
+struct Room(PathBuf);
+
+impl Room {
+    fn new(name: &str) -> Room {
+        let path = std::env::temp_dir().join(format!("ft-files-test-{}-{name}", std::process::id()));
+        fs::create_dir_all(path.join("docs")).unwrap();
+        fs::create_dir_all(path.join("more")).unwrap();
+        Room(fs::canonicalize(path).unwrap())
+    }
+    /// A path in it, as a person writes it.
+    fn path(&self, rest: &str) -> String {
+        let all = self.0.join(rest);
+        all.to_str().unwrap().trim_start_matches(r"\\?\").trim_end_matches('\\').to_owned()
+    }
+    fn write(&self, rest: &str) {
+        let path = self.0.join(rest);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "").unwrap();
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Run {
+    engine: Option<Engine>,
+    from: Receiver<FromFiles>,
+    asked: u64,
+    status: Option<Status>,
+}
+
+fn settings(range: Range) -> Settings {
+    Settings { range, tier: Tier::Packed, added: vec![], excluded: vec![], secondary: Some(vec![]) }
+}
+
+/// Most threads of the engine give way to every other program, so on a busy computer things take long.
+const SOON: Duration = Duration::from_secs(180);
+
+impl Run {
+    fn new(room: &Room, settings: Settings, follow: bool) -> Run {
+        let (tell, from) = channel();
+        let places =
+            Places { drives: vec![room.path("")[..2].into()], personal: vec![room.path("docs")], windows: "".into() };
+        let ms = Duration::from_millis;
+        let times = Times { look: ms(50), places: ms(300), again: ms(200), save: ms(200) };
+        let setup = Setup {
+            folder: room.0.join("index"),
+            settings,
+            places: Box::new(move || places.clone()),
+            times,
+            follow,
+            tell: Box::new(move |m| drop(tell.send(m))),
+        };
+        Run { engine: Some(Engine::start(setup).unwrap()), from, asked: 0, status: None }
+    }
+    fn search(&mut self, text: &str) -> (Vec<File>, u64) {
+        self.asked += 1;
+        self.engine.as_ref().unwrap().search(self.asked, text.into(), 50);
+        let end = Instant::now() + SOON;
+        loop {
+            match self.from.recv_timeout(end - Instant::now()).expect("an answer") {
+                FromFiles::Found { id, total, hits } if id == self.asked => return (hits, total),
+                FromFiles::Status(s) => self.status = Some(s),
+                _ => {}
+            }
+        }
+    }
+    /// Waits until a search finds just these, by their paths in the room.
+    fn finds(&mut self, room: &Room, text: &str, want: &[&str]) {
+        let want: BTreeSet<String> = want.iter().map(|w| room.path(w)).collect();
+        let end = Instant::now() + SOON;
+        loop {
+            let (hits, total) = self.search(text);
+            let have: BTreeSet<String> = hits.iter().map(|h| format!(r"{}\{}", h.folder, h.name)).collect();
+            if have == want && total == want.len() as u64 && hits.len() == want.len() {
+                return;
+            }
+            assert!(Instant::now() < end, "{text}: {have:?}, {total} in all, not {want:?}");
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+    fn waits_for(&mut self, what: impl Fn(&Status) -> bool) -> Status {
+        let end = Instant::now() + SOON;
+        loop {
+            if let Some(s) = self.status.take_if(|s| what(s)) {
+                return s;
+            }
+            match self.from.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(FromFiles::Status(s)) => self.status = Some(s),
+                Ok(_) => {}
+                Err(_) => panic!("the state is {:?}", self.status),
+            }
+        }
+    }
+    fn current(&mut self) -> Status {
+        self.waits_for(|s| s.state == State::Current)
+    }
+    fn set(&self, s: Settings) {
+        self.engine.as_ref().unwrap().settings(s);
+    }
+    fn quit(mut self) {
+        drop(self.engine.take());
+    }
+}
+
+/// Whether the drive of the room can be followed. Without that a test says so and only does what needs no journal.
+fn followed(room: &Room) -> bool {
+    let there = Journal::open(&room.path("")[..2]).is_ok();
+    if !there {
+        eprintln!("no change journal on this drive: only the way without one was tested");
+    }
+    there
+}
+
+/// The ways a drive is kept up to date.
+fn ways(room: &Room) -> Vec<bool> {
+    if followed(room) {
+        vec![true, false]
+    } else {
+        vec![false]
+    }
+}
+
+#[test]
+fn finds_what_is_there_and_follows_what_changes() {
+    for follow in ways(&Room::new("ways")) {
+        let room = Room::new(&format!("follow-{follow}"));
+        room.write(r"docs\季度报告.docx");
+        room.write(r"docs\a\report one.txt");
+        room.write(r"more\report two.txt");
+        let mut run = Run::new(&room, settings(Range::Personal), follow);
+        run.finds(&room, "report", &[r"docs\a\report one.txt"]);
+        run.finds(&room, "jdbg", &[r"docs\季度报告.docx"]);
+        let status = run.current();
+        assert_eq!((status.names, status.not_followed.is_empty(), status.full), (3, follow, false));
+
+        room.write(r"docs\b\c\report three.txt");
+        run.finds(&room, "report", &[r"docs\a\report one.txt", r"docs\b\c\report three.txt"]);
+        fs::rename(room.0.join(r"docs\b"), room.0.join(r"docs\a\moved")).unwrap();
+        run.finds(&room, "report", &[r"docs\a\report one.txt", r"docs\a\moved\c\report three.txt"]);
+        fs::rename(room.0.join(r"docs\a\report one.txt"), room.0.join(r"docs\other.txt")).unwrap();
+        run.finds(&room, "report", &[r"docs\a\moved\c\report three.txt"]);
+        // Out of what is searched, and back.
+        fs::rename(room.0.join(r"docs\a"), room.0.join(r"more\a")).unwrap();
+        run.finds(&room, "report", &[]);
+        fs::rename(room.0.join(r"more\a"), room.0.join(r"docs\a")).unwrap();
+        run.finds(&room, "report", &[r"docs\a\moved\c\report three.txt"]);
+        fs::remove_dir_all(room.0.join(r"docs\a")).unwrap();
+        run.finds(&room, "report", &[]);
+        run.finds(&room, "other", &[r"docs\other.txt"]);
+    }
+}
+
+#[test]
+fn a_second_name_of_a_file_is_found_too() {
+    let room = Room::new("names");
+    room.write(r"more\first.txt");
+    let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
+    run.current();
+    fs::hard_link(room.0.join(r"more\first.txt"), room.0.join(r"docs\second.txt")).unwrap();
+    run.finds(&room, "second", &[r"docs\second.txt"]);
+    fs::remove_file(room.0.join(r"docs\second.txt")).unwrap();
+    run.finds(&room, "second", &[]);
+}
+
+#[test]
+fn starts_again_with_what_it_had_and_what_changed_since() {
+    for follow in ways(&Room::new("ways 2")) {
+        let room = Room::new(&format!("again-{follow}"));
+        room.write(r"docs\report one.txt");
+        room.write(r"docs\gone\report two.txt");
+        let mut run = Run::new(&room, settings(Range::Personal), follow);
+        run.finds(&room, "report", &[r"docs\report one.txt", r"docs\gone\report two.txt"]);
+        run.current();
+        run.quit();
+        assert!(room.0.join(r"index\index").is_file());
+        fs::remove_dir_all(room.0.join(r"docs\gone")).unwrap();
+        room.write(r"docs\new\report three.txt");
+        let mut run = Run::new(&room, settings(Range::Personal), follow);
+        let first = run.search("report one");
+        assert_eq!(first.1, 1, "the index from before is there at once");
+        run.finds(&room, "report", &[r"docs\report one.txt", r"docs\new\report three.txt"]);
+        run.quit();
+
+        // Damaged, it is made anew.
+        for file in ["index", "names"] {
+            let path = room.0.join("index").join(file);
+            let mut d = fs::read(&path).unwrap();
+            let middle = d.len() / 2;
+            d.iter_mut().skip(middle).take(4).for_each(|b| *b ^= 0x55);
+            fs::write(&path, d).unwrap();
+            let mut run = Run::new(&room, settings(Range::Personal), follow);
+            run.finds(&room, "report", &[r"docs\report one.txt", r"docs\new\report three.txt"]);
+            run.quit();
+        }
+    }
+}
+
+#[test]
+fn another_choice_is_in_force_at_once() {
+    let room = Room::new("choice");
+    room.write(r"docs\report one.txt");
+    room.write(r"docs\private\report two.txt");
+    room.write(r"more\report three.txt");
+    room.write(r"more\report\x.txt");
+    let mut s = settings(Range::Personal);
+    let mut run = Run::new(&room, s.clone(), followed(&room));
+    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
+    s.added = vec![room.path("more") + "/"];
+    run.set(s.clone());
+    let all = [r"docs\report one.txt", r"docs\private\report two.txt", r"more\report three.txt", r"more\report"];
+    run.finds(&room, "report", &all);
+    s.excluded = vec![room.path(r"docs\private").to_uppercase(), room.path(r"more\report")];
+    run.set(s.clone());
+    run.finds(&room, "report", &[r"docs\report one.txt", r"more\report three.txt"]);
+    run.finds(&room, "private", &[]);
+    for tier in Tier::ALL {
+        s.tier = tier;
+        run.set(s.clone());
+        run.finds(&room, "report", &[r"docs\report one.txt", r"more\report three.txt"]);
+    }
+    s.excluded.clear();
+    s.added.clear();
+    run.set(s.clone());
+    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
+    // 重新建立索引
+    run.engine.as_ref().unwrap().rebuild();
+    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
+}
+
+/// More than fits into the buffer the names are read into, and into one block.
+#[test]
+fn a_folder_with_many_files() {
+    let room = Room::new("many");
+    for n in 0..6_000 {
+        fs::write(room.0.join(format!(r"docs\a long name so that a block is full before the end {n:05} 文件.txt")), "")
+            .unwrap();
+    }
+    let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
+    let status = run.current();
+    assert_eq!(status.names, 6_000);
+    assert_eq!(run.search("before the end").1, 6_000);
+    run.finds(&room, "05999", &[r"docs\a long name so that a block is full before the end 05999 文件.txt"]);
+}
+
+/// A link to a folder is found, and what it leads to is not read a second time.
+#[test]
+fn links_are_not_followed_but_the_folder_a_person_names_may_be_one() {
+    let room = Room::new("links");
+    room.write(r"more\report one.txt");
+    let link = |at: &str, to: &str| {
+        let done = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J", &room.path(at), &room.path(to)])
+            .stdout(std::process::Stdio::null())
+            .status();
+        assert!(done.unwrap().success());
+    };
+    link(r"docs\round", "docs");
+    link("other", "more");
+    let mut s = settings(Range::Personal);
+    s.added = vec![room.path("other")];
+    let mut run = Run::new(&room, s.clone(), followed(&room));
+    run.finds(&room, "round", &[r"docs\round"]);
+    run.finds(&room, "report", &[r"more\report one.txt"]);
+    // Without the link, but not without the folder it leads to.
+    s.excluded = vec![room.path(r"docs\round"), room.path("other")];
+    run.set(s);
+    run.finds(&room, "round", &[]);
+    run.finds(&room, "report", &[r"more\report one.txt"]);
+    fs::remove_dir(room.0.join(r"docs\round")).unwrap();
+    fs::remove_dir(room.0.join("other")).unwrap();
+}
+
+/// SAFE-1401: only what this user may see, and the number of folders that are not to be seen.
+#[test]
+fn a_folder_this_user_may_not_read() {
+    let room = Room::new("denied");
+    room.write(r"docs\secret\report one.txt");
+    room.write(r"docs\report two.txt");
+    let rights = |what: &[&str]| {
+        let mut icacls = std::process::Command::new("icacls");
+        let done = icacls.arg(room.path(r"docs\secret")).args(what).stdout(std::process::Stdio::null()).status();
+        assert!(done.unwrap().success());
+    };
+    let me = std::env::var("USERNAME").unwrap();
+    let deny = format!("{me}:(RD)");
+    let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
+    run.finds(&room, "report", &[r"docs\secret\report one.txt", r"docs\report two.txt"]);
+    rights(&["/deny", &deny]);
+    if open_folder(&room.path(r"docs\secret").encode_utf16().collect::<Vec<_>>(), false).is_ok() {
+        rights(&["/remove:d", &me]);
+        eprintln!("this user may read everything: nothing to test");
+        return;
+    }
+    if !followed(&room) {
+        run.engine.as_ref().unwrap().rebuild();
+    }
+    run.finds(&room, "report", &[r"docs\report two.txt"]);
+    run.waits_for(|s| s.denied == 1);
+    rights(&["/remove:d", &me]);
+    run.finds(&room, "report", &[r"docs\secret\report one.txt", r"docs\report two.txt"]);
+    run.waits_for(|s| s.denied == 0);
+}
+
+#[test]
+fn only_one_program_uses_the_folder() {
+    let room = Room::new("one");
+    let run = Run::new(&room, settings(Range::Personal), true);
+    assert!(ft_files::win::Disk::open(Path::new(&room.0.join(r"index\names"))).is_err());
+    run.quit();
+}

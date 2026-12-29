@@ -13,3 +13,4 @@ pub mod save;
 pub mod scan;
 pub mod search;
 pub mod tier;
+pub mod wire;

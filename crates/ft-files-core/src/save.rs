@@ -6,7 +6,7 @@ use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex};
 
 use crate::block::{sum, Block, Data, Place, Space, BLOCK, FILTER};
-use crate::index::{Dir, Drive, Index, MANY, NONE};
+use crate::index::{Dir, Drive, Index, DENIED, MANY, NONE};
 use crate::rules::{Rules, Zone};
 use crate::tier::Tier;
 
@@ -275,7 +275,7 @@ fn sound(ix: &Index) -> bool {
             .get(at..at + 4)
             .is_some_and(|l| u32::from_le_bytes([l[0], l[1], l[2], l[3]]) as usize <= ix.texts.len() - at - 4)
     };
-    let block = |b: u32| b == NONE || b == MANY || (b as usize) < ix.blocks.len();
+    let block = |b: u32| matches!(b, NONE | MANY | DENIED) || (b as usize) < ix.blocks.len();
     ix.sorted.iter().all(|d| *d < dirs)
         && ix.dirs.iter().all(|d| {
             (d.parent == NONE || d.parent < dirs)
