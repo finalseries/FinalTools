@@ -60,6 +60,8 @@ pub struct Palette {
     pub material: Material,
     /// What the glass is tinted with when it is an 外观主题's background; `None` for the program's own.
     pub tint: Option<Rgb>,
+    /// Texts lie on an 外观主题's pictures as well ([`crate::glass::Veil`]).
+    pub pictured: bool,
     pub background: Rgb,
     pub text: Rgb,
     pub secondary: Rgb,
@@ -94,6 +96,7 @@ impl Palette {
                 look: Look::HighContrast,
                 material: Material::Solid,
                 tint: None,
+                pictured: false,
                 background: c.window,
                 text: c.window_text,
                 secondary: c.window_text,
@@ -113,6 +116,7 @@ impl Palette {
             look: Look::Shaded(ground.shade),
             material: if system.transparency { Material::Glass } else { Material::Solid },
             tint: None,
+            pictured: false,
             background: b.background,
             text: b.text,
             secondary: b.secondary,
@@ -135,6 +139,7 @@ impl Palette {
         let secondary = read(own.secondary, b.secondary);
         Palette {
             tint: ground.own.then_some(ground.colour),
+            pictured: own.pictured,
             background: ground.colour,
             text: read(own.text, b.text),
             secondary,

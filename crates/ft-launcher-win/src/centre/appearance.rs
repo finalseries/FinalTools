@@ -1,13 +1,15 @@
-//! The 外观 page (04-preferences' REQ-412, REQ-413): 主题模式, 主题色 with its eight presets and 自定义, the
-//! 自定义颜色 field with 选择颜色…, the lines under them, and 固定区样式. As the 常规 page, it holds no value of its own: what it
+//! The 外观 page (04-preferences' REQ-412, REQ-413, REQ-443 to REQ-447): 主题模式, 外观主题 with what 我的图片 is made of,
+//! 主题色 with its eight presets and 自定义, the 自定义颜色 field with 选择颜色…, the lines under them, and 固定区样式. As the 常规 page, it holds no value of its own: what it
 //! shows comes from the app through [`AppearanceHooks`], and an edit goes back through them.
 
 use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 
 use ft_launcher_core::settings::PinLook;
+use ft_plugin_core::theme::Corner;
 use ft_prefs_core::palette::{colour_refusal_text, parse_colour_text, AccentUse, BadColour};
 use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
-use ft_prefs_core::skin::Ground;
+use ft_prefs_core::skin::{Ground, SkinChoice};
 
 use super::kit::{self, Event, FieldText, Id, Item, Opt};
 use crate::theme::Rgb;
@@ -20,6 +22,82 @@ pub const ID_CUSTOM: Id = 145;
 pub const CUSTOM_UNITS: u32 = 7;
 pub const ID_PICK: Id = 146;
 pub const ID_PINS: Id = 147;
+pub const ID_LOOK: Id = 148;
+pub const ID_BACKGROUND: Id = 149;
+pub const ID_CHARACTER: Id = 150;
+pub const ID_NO_CHARACTER: Id = 151;
+pub const ID_CORNER: Id = 152;
+pub const ID_SHOW_CHARACTER: Id = 153;
+
+/// 外观主题 as the page has it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Look {
+    Default,
+    /// 我的图片.
+    Own,
+    /// An installed one, which is on the page while it is in use.
+    Installed,
+}
+
+impl Look {
+    pub fn of(skin: &SkinChoice) -> Look {
+        match skin {
+            SkinChoice::Default => Look::Default,
+            SkinChoice::Own => Look::Own,
+            SkinChoice::Installed(_) => Look::Installed,
+        }
+    }
+
+    /// What choosing it stores; `None` for the installed one, which is in use already.
+    pub fn choice(self) -> Option<SkinChoice> {
+        match self {
+            Look::Default => Some(SkinChoice::Default),
+            Look::Own => Some(SkinChoice::Own),
+            Look::Installed => None,
+        }
+    }
+}
+
+/// The options of 外观主题, in order; the last shows only while it is the one in use.
+const LOOKS: [Look; 3] = [Look::Default, Look::Own, Look::Installed];
+const CORNERS: [Corner; 2] = [Corner::Left, Corner::Right];
+
+/// What there is of 我的图片 (REQ-447).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OwnNow {
+    /// A background was chosen, which every one of them has.
+    pub there: bool,
+    /// Where the character stands, if there is one.
+    pub character: Option<Corner>,
+    /// A copy of a picture is being made.
+    pub copying: bool,
+}
+
+/// A picture of 我的图片.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Picture {
+    Background,
+    Character,
+}
+
+impl Picture {
+    /// The file dialog's title.
+    pub fn title(self) -> &'static str {
+        match self {
+            Picture::Background => text::PICK_BACKGROUND.s(),
+            Picture::Character => text::PICK_CHARACTER.s(),
+        }
+    }
+}
+
+/// What is asked of 我的图片.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PictureAsk {
+    Background(PathBuf),
+    Character(PathBuf),
+    NoCharacter,
+    Corner(Corner),
+}
 
 /// What the page shows: the settings as the preferences hold them, the ground the windows have on this system, and
 /// whether high contrast is on.
@@ -31,19 +109,32 @@ pub struct AppearanceNow {
     /// The accent the person chose, if they did.
     pub chosen: Option<Accent>,
     pub pins: PinLook,
+    pub look: Look,
+    pub own: OwnNow,
+    /// 显示人物, as it is stored.
+    pub character: bool,
+    /// The 外观主题 in use has one.
+    pub has_character: bool,
     pub ground: Ground,
     pub high_contrast: bool,
 }
 
 /// The stored part of what the page shows: the theme mode and the accent chosen, which the colour field's typed edit is about,
-/// and the pinned area's look. An edit is applied against the values it was made on (R13, S5).
-pub type Stored = (ThemeMode, Option<Accent>, PinLook);
+/// the pinned area's look, 外观主题 and 显示人物. An edit is applied against the values it was made on (R13, S5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stored {
+    pub theme: ThemeMode,
+    pub accent: Option<Accent>,
+    pub pins: PinLook,
+    pub look: Look,
+    pub character: bool,
+}
 
 impl AppearanceNow {
     /// R13: what the preferences store, the only part a stale check compares. `ground` and `high_contrast` follow
     /// the system and never make an edit stale.
     pub fn stored(&self) -> Stored {
-        (self.theme, self.chosen, self.pins)
+        Stored { theme: self.theme, accent: self.chosen, pins: self.pins, look: self.look, character: self.character }
     }
 
     /// The accent in force and what is drawn for it on [`Self::ground`].
@@ -57,6 +148,9 @@ pub enum AppearanceEdit {
     Theme(ThemeMode),
     Accent(Accent),
     Pins(PinLook),
+    Look(Look),
+    /// 显示人物.
+    Character(bool),
 }
 
 /// How the app answered an edit; the same three answers as the 常规 page's.
@@ -218,9 +312,11 @@ pub fn choose(
         e => e,
     };
     let stored_already = match edit {
-        AppearanceEdit::Theme(t) => t == base.0,
-        AppearanceEdit::Accent(a) => Some(a) == base.1,
-        AppearanceEdit::Pins(p) => p == base.2,
+        AppearanceEdit::Theme(t) => t == base.theme,
+        AppearanceEdit::Accent(a) => Some(a) == base.accent,
+        AppearanceEdit::Pins(p) => p == base.pins,
+        AppearanceEdit::Look(l) => l == base.look,
+        AppearanceEdit::Character(on) => on == base.character,
     };
     if stored_already {
         return Chose::Skipped;
@@ -250,6 +346,9 @@ pub struct AppearanceHooks {
     /// Applies one edit against the values the page showed, saves it under the store's generation and repaints
     /// every window of the program in the new palette before it returns (K-402).
     pub apply: fn(AppearanceEdit, Stored) -> AppearanceDone,
+    /// Changes 我的图片. A picture is copied in the background: the page is refreshed when it is done, or told why not
+    /// through `picture_said`.
+    pub picture: fn(PictureAsk),
 }
 
 /// The texts of the sketch's section 15.
@@ -259,6 +358,17 @@ pub mod text {
 
     pub const THEME: Text = Text::new("主题模式", "Theme");
     pub const THEME_ROWS: [Text; 3] = [Text::new("跟随系统", "Same as Windows"), Text::new("浅色", "Light"), Text::new("深色", "Dark")];
+    pub const LOOK: Text = Text::new("外观主题", "Appearance theme");
+    /// In the order of `LOOKS`.
+    pub const LOOK_ROWS: [Text; 3] = [Text::new("默认", "Default"), Text::new("我的图片", "My pictures"), Text::new("已安装的主题", "Installed theme")];
+    pub const PICK_BACKGROUND: Text = Text::new("选择背景图…", "Choose Background…");
+    pub const PICK_CHARACTER: Text = Text::new("选择人物图…", "Choose Character…");
+    pub const NO_CHARACTER: Text = Text::new("移除人物", "Remove Character");
+    pub const CORNER: Text = Text::new("人物位置", "Character position");
+    pub const CORNER_ROWS: [Text; 2] = [Text::new("左下", "Bottom left"), Text::new("右下", "Bottom right")];
+    pub const SHOW_CHARACTER: Text = Text::new("显示人物", "Show character");
+    pub const OWN_NOTE: Text = Text::new("人物图最好是透明背景的 PNG。程序会保存副本，移走原文件不受影响。", "A PNG with a transparent background works best for the character. Copies are kept, so you can move or delete the original files.");
+    pub const COPYING: Text = Text::new("正在处理图片…", "Preparing the image…");
     pub const ACCENT: Text = Text::new("主题色", "Accent color");
     pub const CUSTOM_ROW: Text = Text::new("自定义", "Custom");
     pub const CUSTOM: Text = Text::new("自定义颜色", "Custom color");
@@ -271,7 +381,7 @@ pub mod text {
         Text::new("没有底色，最近使用的条目分成两栏。", "No background, with recent items in two columns."),
         Text::new("选中的图标放大，名称显示在它下面。", "The selected icon is larger, with its name below."),
     ];
-    pub const HIGH_CONTRAST: Text = Text::new("系统已开启高对比度，主题模式与主题色暂不生效；关闭高对比度后恢复。", "High contrast is turned on in Windows, so the theme and accent color aren’t in use. They return when you turn off high contrast.");
+    pub const HIGH_CONTRAST: Text = Text::new("系统已开启高对比度，主题模式、外观主题与主题色暂不生效；关闭高对比度后恢复。", "High contrast is turned on in Windows, so the theme, appearance theme, and accent color aren’t in use. They return when you turn off high contrast.");
 
     pub fn preset_label(p: ft_prefs_core::prefs::Preset) -> &'static str {
         use ft_prefs_core::prefs::Preset;
@@ -343,9 +453,8 @@ pub fn note_text(now: &AppearanceNow) -> String {
     }
 }
 
-/// What a notification on the page asks for.
 /// What the person did on the page.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppearanceSaid {
     Nothing,
     /// An option chosen: one edit, made at once. Choosing 自定义 commits the last custom colour of this opening of
@@ -363,12 +472,17 @@ pub enum AppearanceSaid {
     Revert,
     /// 选择颜色… was pressed.
     Pick,
+    /// A picture of 我的图片 is to be chosen from the files.
+    PickPicture(Picture),
+    Picture(PictureAsk),
 }
 
 #[derive(Default)]
 struct State {
     custom: FieldText,
     reason: String,
+    /// Why a picture did not become one of 我的图片.
+    picture: String,
 }
 
 thread_local! {
@@ -381,6 +495,7 @@ pub fn enter(now: &AppearanceNow) {
         let mut s = s.borrow_mut();
         s.custom.show(&field_text(now));
         s.reason.clear();
+        s.picture.clear();
     });
 }
 
@@ -395,6 +510,21 @@ pub fn said(event: &Event, now: &AppearanceNow) -> AppearanceSaid {
             Some(l) if *l != now.pins => AppearanceSaid::Edit(AppearanceEdit::Pins(*l)),
             _ => AppearanceSaid::Nothing,
         },
+        Event::Choose(ID_LOOK, r) => match LOOKS.get(*r) {
+            None | Some(Look::Installed) => AppearanceSaid::Nothing,
+            Some(l) if *l == now.look => AppearanceSaid::Nothing,
+            Some(Look::Own) if now.own.copying => AppearanceSaid::Nothing,
+            Some(Look::Own) if !now.own.there => AppearanceSaid::PickPicture(Picture::Background),
+            Some(l) => AppearanceSaid::Edit(AppearanceEdit::Look(*l)),
+        },
+        Event::Click(ID_BACKGROUND) => AppearanceSaid::PickPicture(Picture::Background),
+        Event::Click(ID_CHARACTER) => AppearanceSaid::PickPicture(Picture::Character),
+        Event::Click(ID_NO_CHARACTER) => AppearanceSaid::Picture(PictureAsk::NoCharacter),
+        Event::Choose(ID_CORNER, r) => match CORNERS.get(*r) {
+            Some(c) if now.own.character != Some(*c) => AppearanceSaid::Picture(PictureAsk::Corner(*c)),
+            _ => AppearanceSaid::Nothing,
+        },
+        Event::Click(ID_SHOW_CHARACTER) => AppearanceSaid::Edit(AppearanceEdit::Character(!now.character)),
         Event::Choose(ID_ACCENT, r) if *r == accent_row(now.accent) => AppearanceSaid::Nothing,
         Event::Choose(ID_ACCENT, r) => match Preset::ALL.get(*r) {
             Some(p) => AppearanceSaid::Edit(AppearanceEdit::Accent(Accent::Preset(*p))),
@@ -439,12 +569,47 @@ pub fn say(text: &str) {
     STATE.with(|s| s.borrow_mut().reason = text.to_string());
 }
 
+/// Sets the line for what came of a picture; empty clears it.
+pub fn say_picture(text: &str) {
+    STATE.with(|s| s.borrow_mut().picture = text.to_string());
+}
+
 pub fn reason_text() -> String {
     STATE.with(|s| s.borrow().reason.clone())
 }
 
+/// 外观主题, what 我的图片 is made of while it is the one in use, and 显示人物 while there is one.
+fn look_items(now: &AppearanceNow, out: &mut Vec<Item>) {
+    let shown = if now.look == Look::Installed { 3 } else { 2 };
+    out.push(kit::choice(ID_LOOK, text::LOOK.s(), &text::LOOK_ROWS.map(|t| t.s())[..shown], LOOKS.iter().position(|l| *l == now.look)));
+    let own = now.look == Look::Own;
+    if own {
+        let button = |id, label: ft_common::lang::Text| kit::button_if(id, label.s(), !now.own.copying);
+        let mut buttons = vec![button(ID_BACKGROUND, text::PICK_BACKGROUND), button(ID_CHARACTER, text::PICK_CHARACTER)];
+        if now.own.character.is_some() {
+            buttons.push(button(ID_NO_CHARACTER, text::NO_CHARACTER));
+        }
+        out.push(kit::buttons(buttons));
+    }
+    out.push(kit::note(if now.own.copying {
+        text::COPYING.s()
+    } else if own {
+        text::OWN_NOTE.s()
+    } else {
+        ""
+    }));
+    out.push(kit::warn(&STATE.with(|s| s.borrow().picture.clone())));
+    if now.has_character {
+        out.push(kit::switch(ID_SHOW_CHARACTER, text::SHOW_CHARACTER.s(), now.character));
+    }
+    if let Some(corner) = now.own.character.filter(|_| own) {
+        out.push(kit::choice_if(ID_CORNER, text::CORNER.s(), &text::CORNER_ROWS.map(|t| t.s()), CORNERS.iter().position(|c| *c == corner), !now.own.copying));
+    }
+}
+
 pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rgb>, out: &mut Vec<Item>) {
     out.push(kit::choice(ID_THEME, text::THEME.s(), &text::THEME_ROWS.map(|t| t.s()), Some(theme_row(now.theme))));
+    look_items(now, out);
     let accents = (0..=CUSTOM_ROW)
         .map(|row| Opt {
             label: Preset::ALL.get(row).map_or(text::CUSTOM_ROW.s(), |p| text::preset_label(*p)).to_string(),
@@ -471,7 +636,11 @@ mod tests {
     use ft_prefs_core::palette::Shade;
 
     fn now(theme: ThemeMode, accent: Accent, shade: Shade, high_contrast: bool) -> AppearanceNow {
-        AppearanceNow { theme, accent, chosen: Some(accent), pins: PinLook::Tray, ground: Ground::plain(shade), high_contrast }
+        AppearanceNow { theme, accent, chosen: Some(accent), pins: PinLook::Tray, look: Look::Default, own: OwnNow::default(), character: true, has_character: false, ground: Ground::plain(shade), high_contrast }
+    }
+
+    fn stored(theme: ThemeMode, accent: Option<Accent>) -> Stored {
+        Stored { theme, accent, pins: PinLook::Tray, look: Look::Default, character: true }
     }
 
     const BLUE: Accent = Accent::Preset(Preset::Blue);
@@ -511,7 +680,7 @@ mod tests {
         assert_eq!(after_drain(base, &now(ThemeMode::System, GREEN, Shade::Light, false)), AfterDrain::Conflict);
         let custom = Accent::Custom(ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD5));
         let other = Accent::Custom(ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD6));
-        assert_eq!(after_drain((ThemeMode::Light, Some(custom), PinLook::Tray), &now(ThemeMode::Light, other, Shade::Light, false)), AfterDrain::Conflict);
+        assert_eq!(after_drain(stored(ThemeMode::Light, Some(custom)), &now(ThemeMode::Light, other, Shade::Light, false)), AfterDrain::Conflict);
     }
 
     /// S5: typed on (system, blue), a refresh shows a file's (system, green), more typing, then the commit: the base
@@ -524,7 +693,7 @@ mod tests {
         e.typed(&shown);
         let refreshed = now(ThemeMode::System, GREEN, Shade::Light, false);
         e.typed(&refreshed);
-        assert_eq!(e.base(), Some((ThemeMode::System, Some(BLUE), PinLook::Tray)));
+        assert_eq!(e.base(), Some(stored(ThemeMode::System, Some(BLUE))));
         assert_eq!(after_drain(e.base().unwrap(), &refreshed), AfterDrain::Conflict);
         // Against the rows shown it would have been a retry over the file's change (V-B2).
         assert_eq!(after_drain(refreshed.stored(), &refreshed), AfterDrain::Retry);
@@ -559,7 +728,7 @@ mod tests {
         let shown = now(ThemeMode::Dark, BLUE, Shade::Dark, false);
         let cell = cell_with(&[typed, cut, leave], &shown);
         let taken = TypedEdit::take(&cell);
-        assert_eq!(taken.base(), Some((ThemeMode::Dark, Some(BLUE), PinLook::Tray)));
+        assert_eq!(taken.base(), Some(stored(ThemeMode::Dark, Some(BLUE))));
         assert!(taken.is_cut() && taken.is_left());
         assert_eq!(cell.get(), TypedEdit::default(), "the cell holds nothing after the take");
         // A cut waiting for its text goes too.
@@ -568,7 +737,7 @@ mod tests {
         let mut e = cell.get();
         e.typed(&now(ThemeMode::Light, GREEN, Shade::Light, false));
         assert!(!e.is_cut(), "no mark survives the take");
-        assert_eq!(e.base(), Some((ThemeMode::Light, Some(GREEN), PinLook::Tray)), "the next edit takes its own base");
+        assert_eq!(e.base(), Some(stored(ThemeMode::Light, Some(GREEN))), "the next edit takes its own base");
         assert_eq!(TypedEdit::new(), TypedEdit::default());
     }
 
@@ -633,9 +802,9 @@ mod tests {
         assert_eq!((field_text(&shown).as_str(), accent_row(shown.accent)), ("#B3326B", CUSTOM_ROW));
         let blue = AppearanceEdit::Accent(BLUE);
         assert_eq!(said(&Event::Choose(ID_ACCENT, accent_row(BLUE)), &shown), AppearanceSaid::Edit(blue));
-        let mut f = FakeApply::new(&[Some((ThemeMode::Light, Some(BLUE), PinLook::Tray))]);
+        let mut f = FakeApply::new(&[Some(stored(ThemeMode::Light, Some(BLUE)))]);
         assert_eq!(f.run(Commit::Nothing, blue, shown.stored(), None), Chose::Applied(true));
-        assert_eq!(f.calls, [(blue, (ThemeMode::Light, None, PinLook::Tray))]);
+        assert_eq!(f.calls, [(blue, stored(ThemeMode::Light, None))]);
     }
 
     /// A stand-in for the app's apply: records each call and answers from `answers` in turn (`None`: not applied).
@@ -663,7 +832,7 @@ mod tests {
     /// nothing replaces the reason the stale apply showed; on the file's values it would have been made over the change.
     #[test]
     fn a_stale_typed_colour_stops_the_list_action() {
-        let shown = (ThemeMode::Light, Some(BLUE), PinLook::Tray);
+        let shown = stored(ThemeMode::Light, Some(BLUE));
         let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
         let mut f = FakeApply::new(&[None]);
         let orange = AppearanceEdit::Accent(Accent::Preset(Preset::Orange));
@@ -675,9 +844,9 @@ mod tests {
     /// the value stored, so it is skipped: one apply, one save.
     #[test]
     fn custom_after_a_typed_colour_applies_once() {
-        let shown = (ThemeMode::Light, Some(BLUE), PinLook::Tray);
+        let shown = stored(ThemeMode::Light, Some(BLUE));
         let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
-        let after = (ThemeMode::Light, Some(Accent::Custom(c)), PinLook::Tray);
+        let after = stored(ThemeMode::Light, Some(Accent::Custom(c)));
         let mut f = FakeApply::new(&[Some(after)]);
         // The row's edit as `command` works it out on the shown preset: its colour, replaced by the last custom one.
         let row = AppearanceEdit::Accent(Accent::Custom(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8)));
@@ -688,10 +857,10 @@ mod tests {
     /// T2: a typed colour and a different theme are two edits: the theme goes on the pair the typed apply left.
     #[test]
     fn a_typed_colour_and_a_theme_apply_twice() {
-        let shown = (ThemeMode::Light, Some(BLUE), PinLook::Tray);
+        let shown = stored(ThemeMode::Light, Some(BLUE));
         let c = ft_actions_core::tools::Rgb(0x12, 0x34, 0x56);
-        let after = (ThemeMode::Light, Some(Accent::Custom(c)), PinLook::Tray);
-        let mut f = FakeApply::new(&[Some(after), Some((ThemeMode::Dark, Some(Accent::Custom(c)), PinLook::Tray))]);
+        let after = stored(ThemeMode::Light, Some(Accent::Custom(c)));
+        let mut f = FakeApply::new(&[Some(after), Some(stored(ThemeMode::Dark, Some(Accent::Custom(c))))]);
         let dark = AppearanceEdit::Theme(ThemeMode::Dark);
         assert_eq!(f.run(Commit::Apply(c, shown), dark, shown, None), Chose::Applied(true));
         assert_eq!(f.calls, [(AppearanceEdit::Accent(Accent::Custom(c)), shown), (dark, after)]);
@@ -701,7 +870,7 @@ mod tests {
     /// list's edit on the pair shown; 自定义 from a preset takes the last custom colour.
     #[test]
     fn the_list_path_without_a_typed_apply() {
-        let shown = (ThemeMode::Light, Some(BLUE), PinLook::Tray);
+        let shown = stored(ThemeMode::Light, Some(BLUE));
         let mut f = FakeApply::new(&[]);
         assert_eq!(f.run(Commit::Refuse("「abc」不是颜色，请填 #RRGGBB 形式的颜色".to_string()), AppearanceEdit::Theme(ThemeMode::Dark), shown, None), Chose::Held);
         assert!(f.calls.is_empty());
@@ -711,7 +880,7 @@ mod tests {
             assert_eq!(f.calls, [(AppearanceEdit::Accent(GREEN), shown)]);
         }
         let last = ft_actions_core::tools::Rgb(0x3A, 0x7B, 0xD5);
-        let mut f = FakeApply::new(&[Some((ThemeMode::Light, Some(Accent::Custom(last)), PinLook::Tray))]);
+        let mut f = FakeApply::new(&[Some(stored(ThemeMode::Light, Some(Accent::Custom(last))))]);
         let row = AppearanceEdit::Accent(Accent::Custom(ft_actions_core::tools::Rgb(0x00, 0x5F, 0xB8)));
         assert_eq!(f.run(Commit::Nothing, row, shown, Some(last)), Chose::Applied(true));
         assert_eq!(f.calls, [(AppearanceEdit::Accent(Accent::Custom(last)), shown)]);
@@ -757,5 +926,72 @@ mod tests {
         assert_eq!(note_text(&AppearanceNow { high_contrast: true, ..k404 }), "", "the note hides under high contrast");
         assert_eq!(note_text(&light), "", "presets never need it");
         assert_eq!(field_text(&light), "#005FB8");
+    }
+
+    /// The page's choice of 外观主题, by the options' labels and the one selected.
+    fn looks(now: &AppearanceNow) -> (Vec<String>, Option<usize>) {
+        let mut page = Vec::new();
+        items(now, None, &mut page);
+        page.iter()
+            .find_map(|i| match i {
+                Item::Choice { id: ID_LOOK, options, selected, .. } => Some((options.iter().map(|o| o.label.clone()).collect(), *selected)),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn has(now: &AppearanceNow, id: Id) -> Option<bool> {
+        let mut page = Vec::new();
+        items(now, None, &mut page);
+        page.iter().find_map(|i| match i {
+            Item::Switch { id: at, enabled, .. } | Item::Choice { id: at, enabled, .. } if *at == id => Some(*enabled),
+            Item::Buttons(all) => all.iter().find(|b| b.id == id).map(|b| b.enabled),
+            _ => None,
+        })
+    }
+
+    /// REQ-443, REQ-447: 我的图片 asks for a picture while there is none, and is chosen when there is one; an installed theme
+    /// is among the options while it is in use.
+    #[test]
+    fn my_pictures_are_chosen_or_asked_for() {
+        let plain = now(ThemeMode::Light, BLUE, Shade::Light, false);
+        assert_eq!(looks(&plain), (vec!["默认".to_string(), "我的图片".to_string()], Some(0)));
+        for id in [ID_BACKGROUND, ID_CHARACTER, ID_NO_CHARACTER, ID_CORNER, ID_SHOW_CHARACTER] {
+            assert_eq!(has(&plain, id), None, "{id}: 默认 has no pictures");
+        }
+        assert_eq!(said(&Event::Choose(ID_LOOK, 0), &plain), AppearanceSaid::Nothing);
+        assert_eq!(said(&Event::Choose(ID_LOOK, 1), &plain), AppearanceSaid::PickPicture(Picture::Background));
+        let there = AppearanceNow { own: OwnNow { there: true, ..OwnNow::default() }, ..plain };
+        assert_eq!(said(&Event::Choose(ID_LOOK, 1), &there), AppearanceSaid::Edit(AppearanceEdit::Look(Look::Own)));
+        let copying = AppearanceNow { own: OwnNow { copying: true, ..OwnNow::default() }, ..plain };
+        assert_eq!(said(&Event::Choose(ID_LOOK, 1), &copying), AppearanceSaid::Nothing, "one is on its way");
+        let installed = AppearanceNow { look: Look::Installed, has_character: true, ..plain };
+        assert_eq!((looks(&installed).0.len(), looks(&installed).1), (3, Some(2)));
+        assert_eq!((has(&installed, ID_SHOW_CHARACTER), has(&installed, ID_BACKGROUND)), (Some(true), None));
+        assert_eq!(said(&Event::Choose(ID_LOOK, 0), &installed), AppearanceSaid::Edit(AppearanceEdit::Look(Look::Default)));
+        assert_eq!(after_drain(plain.stored(), &installed), AfterDrain::Conflict);
+    }
+
+    /// REQ-445, REQ-447: what 我的图片 can be told, with and without a character, and while a copy is made.
+    #[test]
+    fn my_pictures_have_their_controls() {
+        let own = |character, copying| AppearanceNow {
+            look: Look::Own,
+            own: OwnNow { there: true, character, copying },
+            has_character: character.is_some(),
+            ..now(ThemeMode::Light, BLUE, Shade::Light, false)
+        };
+        let bare = own(None, false);
+        assert_eq!([ID_BACKGROUND, ID_CHARACTER, ID_NO_CHARACTER, ID_CORNER, ID_SHOW_CHARACTER].map(|id| has(&bare, id)), [Some(true), Some(true), None, None, None]);
+        let both = own(Some(Corner::Right), false);
+        assert_eq!([ID_BACKGROUND, ID_CHARACTER, ID_NO_CHARACTER, ID_CORNER, ID_SHOW_CHARACTER].map(|id| has(&both, id)), [Some(true); 5]);
+        let copying = own(Some(Corner::Right), true);
+        assert_eq!([ID_BACKGROUND, ID_CHARACTER, ID_NO_CHARACTER, ID_CORNER].map(|id| has(&copying, id)), [Some(false); 4]);
+        assert_eq!(said(&Event::Click(ID_BACKGROUND), &both), AppearanceSaid::PickPicture(Picture::Background));
+        assert_eq!(said(&Event::Click(ID_CHARACTER), &both), AppearanceSaid::PickPicture(Picture::Character));
+        assert_eq!(said(&Event::Click(ID_NO_CHARACTER), &both), AppearanceSaid::Picture(PictureAsk::NoCharacter));
+        assert_eq!(said(&Event::Choose(ID_CORNER, 0), &both), AppearanceSaid::Picture(PictureAsk::Corner(Corner::Left)));
+        assert_eq!(said(&Event::Choose(ID_CORNER, 1), &both), AppearanceSaid::Nothing, "it stands there");
+        assert_eq!(said(&Event::Click(ID_SHOW_CHARACTER), &both), AppearanceSaid::Edit(AppearanceEdit::Character(false)));
     }
 }

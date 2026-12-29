@@ -29,6 +29,7 @@ use crate::glass::{self, Backdrop, Glassy};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::picture::Picture;
 use crate::plugin_panel::{chat, first_slider, for_window, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
+use crate::scenery::{self, Around, Decor};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{self, Theme, GLYPH_FONT, UI_FONT};
 
@@ -320,6 +321,7 @@ struct Shared {
     pointer: Pointer,
     wheel: Wheel,
     pending_palette: Cell<Option<Palette>>,
+    pending_decor: RefCell<Option<Decor>>,
     /// The pinned icon under the pointer, and the one the button went down on.
     over: Cell<Option<usize>>,
     /// The arrows went among the lines since the pointer was on an icon: the selected icon has the mark. Until either, none has.
@@ -625,6 +627,12 @@ impl InputHandle {
         self.refresh();
     }
 
+    /// The pictures of every GPUI window from now on.
+    pub fn set_decor(&self, decor: Decor) {
+        self.shared.pending_decor.replace(Some(decor));
+        self.refresh();
+    }
+
     /// The window comes up now: no row lights up under the pointer until the person moves it.
     pub fn comes_up(&self) {
         self.shared.comes_up();
@@ -744,6 +752,9 @@ impl InputWindow {
         }
         if let Some(palette) = self.shared.pending_palette.take() {
             theme::set(cx, palette);
+        }
+        if let Some(decor) = self.shared.pending_decor.take() {
+            scenery::set(cx, window, decor);
         }
         cx.notify();
     }
@@ -1651,7 +1662,7 @@ impl Render for InputWindow {
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.panel.touch();
             }))
-            .child(glass::ground(&ground))
+            .child(scenery::ground(&ground, |d| d.input.as_ref(), Around { row: input_height, foot: footer::HEIGHT, tallest: scenery::TALLEST, by: scenery::CHARACTER_BY }, cx))
             .children(scene.fresh.and_then(|at| fresh::under(at, scene.still, &ground, radius)))
             .children(sky.map(|sky| div().absolute().top_0().left_0().size_full().opacity(comes).child(sky)))
             .child(mouse)
