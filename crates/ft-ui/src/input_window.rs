@@ -4168,6 +4168,14 @@ mod tests {
         settle(cx);
         assert_eq!(drawn(cx, "go").left() - drawn(cx, "bar").right(), before);
 
+        // In a narrow window the stub is narrower too, and nothing on it is on the paper.
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(420.0), px(640.0)));
+        redraw(cx, &view, window);
+        let (bar, go) = (drawn(cx, "bar"), drawn(cx, "go"));
+        assert!(bar.right() < go.left() && bar.size.width > px(100.0) && go.right() < px(420.0), "{bar:?} {go:?}");
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(gpui::size(px(980.0), px(640.0)));
+        redraw(cx, &view, window);
+
         // With nothing on the ticket the stubs have the panel, and one that is not large has all of it one under the other.
         host.tree.replace(Some(Rc::new(ticket(false, false))));
         redraw(cx, &view, window);

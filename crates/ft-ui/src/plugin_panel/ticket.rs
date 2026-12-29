@@ -133,17 +133,17 @@ fn paint(b: Bounds<Pixels>, round: f32, left: Cut, right: Cut, seam: Option<Pixe
     }
 }
 
-/// The paper of the ticket, its stub `off` its place.
-fn sheet(off: (f32, f32), t: Theme) -> impl IntoElement {
+/// The paper of the ticket, its stub `side` wide and `off` its place.
+fn sheet(off: (f32, f32), side: f32, t: Theme) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |b, _, window, _| {
-            let seam = b.right() - px(STUB);
+            let seam = b.right() - px(side);
             if off == (0.0, 0.0) {
                 paint(b, ROUND, Cut::Round, Cut::Round, Some(seam), None, &t, window);
             } else {
                 let main = Bounds::from_corners(b.origin, point(seam, b.bottom()));
-                let stub = Bounds::new(point(seam + px(off.0), b.top() + px(off.1)), size(px(STUB), b.size.height));
+                let stub = Bounds::new(point(seam + px(off.0), b.top() + px(off.1)), size(px(side), b.size.height));
                 paint(main, ROUND, Cut::Round, Cut::Bite, None, None, &t, window);
                 paint(stub, ROUND, Cut::Bite, Cut::Round, None, None, &t, window);
             }
@@ -330,8 +330,15 @@ impl Panel {
                     .left_0()
                     .w_full()
                     .h(px(HIGH))
-                    .child(shade(&t, ROUND, 1.0))
-                    .child(sheet(off, t))
+                    // Two pieces of paper have a shadow each, and light between them.
+                    .map(|d| {
+                        if gone == 0.0 {
+                            return d.child(shade(&t, ROUND, 1.0));
+                        }
+                        let piece = |left: f32, top: f32, wide: f32| div().absolute().left(px(left)).top(px(top)).w(px(wide)).h_full().child(shade(&t, ROUND, 1.0));
+                        d.child(piece(0.0, 0.0, wide - side)).child(piece(wide - side + off.0, off.1, side))
+                    })
+                    .child(sheet(off, side, t))
                     .child(div().absolute().top_0().left_0().w(px(wide - side)).h_full().px(px(30.0)).pt(px(24.0)).pb(px(26.0)).flex().flex_col().children(on_paper))
                     .child(div().absolute().top(px(off.1)).left(px(wide - side + off.0)).w(px(side)).h_full().px(px(20.0)).py(px(18.0)).flex().flex_col().gap(px(5.0)).children(on_stub))
                     // The files that are dragged over the panel come here.
