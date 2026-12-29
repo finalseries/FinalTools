@@ -63,8 +63,10 @@ pub struct Member {
     /// It is there but not in use.
     pub dim: bool,
     pub pinned: bool,
-    /// The keys of its first hotkey, and how many more hotkeys it has.
+    /// The keys of its first hotkey, those of its second where both are asked for (it stands under the first), and how
+    /// many more hotkeys it has.
     pub keys: Vec<String>,
+    pub under: Vec<String>,
     pub more: usize,
 }
 
@@ -447,7 +449,10 @@ impl Centre {
             )
             // Pinned.
             .children(m.pinned.then(|| Self::glyph("\u{E718}", 11.0).text_color(second)))
-            .children((!m.keys.is_empty()).then(|| keycaps(&m.keys, second, edge)))
+            .children((!m.keys.is_empty()).then(|| {
+                let two = [&m.keys, &m.under].into_iter().filter(|k| !k.is_empty());
+                div().flex_none().flex().flex_col().items_end().gap(px(3.0)).children(two.map(|k| keycaps(k, second, edge)))
+            }))
             .children((m.more > 0).then(|| div().flex_none().text_size(px(11.0)).text_color(second).child(shared(&format!("+{}", m.more)))))
             .into_any_element()
     }
@@ -554,7 +559,7 @@ impl Centre {
                     .on_key_down(move |event: &KeyDownEvent, _, cx| {
                         let m = event.keystroke.modifiers;
                         let asks = match event.keystroke.key.as_str() {
-                            "f10" => m.shift,
+                            "f10" => m == gpui::Modifiers::shift(),
                             "menu" => !m.modified(),
                             _ => false,
                         };

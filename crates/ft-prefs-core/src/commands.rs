@@ -513,11 +513,6 @@ pub mod text {
     pub const ALIAS_EMPTY: Text = Text::new("别名不能为空。", "Enter an alias.");
     pub const GONE: Text = Text::new("这一项已经不在了。", "This item no longer exists.");
 
-    /// The hotkeys of a row after its first.
-    pub fn more_hotkeys(rest: &[String]) -> String {
-        trf!(zh: ("还有 {}", rest.join("、")), en: ("Also {}", rest.join(", ")))
-    }
-
     pub fn exists(name: &str) -> String {
         trf!("「{name}」已经添加过了。", "“{name}” is already added.")
     }

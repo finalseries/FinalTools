@@ -258,7 +258,8 @@ fn choosing() -> bool {
     CHOOSING.with(|c| !c.borrow().is_empty())
 }
 
-fn close() {
+/// Puts the list a command is chosen from away.
+pub fn close() {
     CHOOSING.with(|c| c.borrow_mut().clear());
     PICKS.with(|p| p.borrow_mut().clear());
     FIND.with(|f| f.borrow_mut().show(""));

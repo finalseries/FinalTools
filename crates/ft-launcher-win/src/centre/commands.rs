@@ -300,9 +300,13 @@ pub fn show(key: &EntryKey) -> bool {
     })
 }
 
-/// Narrows the column to what has a hotkey, what waits for the person first.
+/// Narrows the column to what has a hotkey, what waits for the person first. A list over the window goes: it would cover
+/// the column.
 pub fn show_hotkeys() {
+    command_hotkeys::close();
     with_state(|st| {
+        st.over = Over::Nothing;
+        st.stop_typing();
         st.query.show("");
         st.filter = Filter::Bound;
         st.open = false;
@@ -959,12 +963,11 @@ fn roster(st: &State) -> Roster {
 
 /// One row of the column. Under 有快捷键 it says every hotkey it has; elsewhere the first and how many more.
 fn member(row: &Row, filter: Filter) -> Member {
-    let more = row.hotkeys.get(1..).unwrap_or_default();
-    let all = filter == Filter::Bound;
+    let shown = if filter == Filter::Bound { 2 } else { 1 };
+    let keys = |at: usize| row.hotkeys.get(at).filter(|_| at < shown).map(|k| command_hotkeys::keycaps(k)).unwrap_or_default();
     let off = !row.hotkeys.is_empty() && row.id.key().is_some_and(|k| command_hotkeys::unavailable(&k));
     let mut notes = Vec::new();
     notes.extend(off.then(|| text::HOTKEY_OFF.to_string()));
-    notes.extend((all && !more.is_empty()).then(|| text::more_hotkeys(more)));
     notes.extend(Some(row.note()).filter(|n| !n.is_empty()));
     Member {
         icon: Some(row_icons::of_command(&row.id)),
@@ -973,8 +976,9 @@ fn member(row: &Row, filter: Filter) -> Member {
         warns: row.broken || off || row.absent == Some(Absent::Gone),
         dim: row.disabled,
         pinned: row.pinned,
-        keys: row.hotkeys.first().map(|k| command_hotkeys::keycaps(k)).unwrap_or_default(),
-        more: if all { 0 } else { more.len() },
+        keys: keys(0),
+        under: keys(1),
+        more: row.hotkeys.len().saturating_sub(shown),
     }
 }
 
@@ -1442,13 +1446,23 @@ mod tests {
         assert_eq!(menu_of(&chosen().unwrap()).iter().map(|e| e.map_or("-", |(l, _)| l)).collect::<Vec<_>>(), ["换给其他应用或动作…"]);
         let row_of_alpha = || drawn(None, None).roster.lines.into_iter().find_map(|l| if let RosterLine::Row(m) = l { (m.name == "Alpha").then_some(m) } else { None }).unwrap();
         let m = row_of_alpha();
-        assert!(m.warns && m.more == 0 && m.note.starts_with("快捷键不可用 · 还有 Ctrl+Alt+C · "), "{m:?}");
+        assert!(m.warns && m.more == 0 && m.under == ["Ctrl", "Alt", "C"] && m.note.starts_with("快捷键不可用 · "), "{m:?}");
         did(Event::Choose(ID_FILTER, 0));
-        assert_eq!(row_of_alpha().more, 1);
+        let m = row_of_alpha();
+        assert!(m.more == 1 && m.under.is_empty(), "{m:?}");
 
         assert!(show(&EntryKey::new("lnk|gone")));
         did(Event::Click(ID_RETARGET));
         assert!(matches!(drawn(None, None).sheet, Some(Sheet::Pick { id: command_hotkeys::ID_PICKS, .. })));
+        // A notice about a hotkey brings the page up while a list is over it.
+        show_hotkeys();
+        assert!(drawn(None, None).sheet.is_none());
+        with_state(|st| st.over = Over::Aliases);
+        assert!(drawn(None, None).sheet.is_some());
+        show_hotkeys();
+        assert!(drawn(None, None).sheet.is_none());
+        assert!(show(&EntryKey::new("lnk|gone")));
+        did(Event::Click(ID_RETARGET));
         did(Event::Enter(command_hotkeys::ID_FIND));
         assert!(drawn(None, None).sheet.is_none());
         assert_eq!((listed().1, chosen().unwrap().hotkeys), ("锁屏".into(), vec!["Ctrl+Alt+B".into()]));

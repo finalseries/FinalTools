@@ -2692,7 +2692,7 @@ mod tests {
         fn scene(&self) -> Rc<Scene> {
             let way = |id, label: &str| Button { enabled: !self.off.get(), ..Button::new(id, label) };
             let mut lines = vec![RosterLine::Group("需要处理".to_string(), Some(way(CLEAN, "全部移除…")))];
-            lines.extend((0..self.rows.get()).map(|r| RosterLine::Row(Member { name: format!("{r}"), note: "说明".repeat(60), pinned: true, keys: vec!["Ctrl".to_string(), "K".to_string()], more: 1, ..Member::default() })));
+            lines.extend((0..self.rows.get()).map(|r| RosterLine::Row(Member { name: format!("{r}"), note: "说明".repeat(60), pinned: true, keys: vec!["Ctrl".to_string(), "K".to_string()], under: vec!["Ctrl".to_string(), "J".to_string()], more: 1, ..Member::default() })));
             let entering = self.typing.get().then(|| (1, Entering::Word(Box::new(plain_field(WORD)))));
             Rc::new(Scene {
                 search: "搜索".to_string(),
@@ -2889,6 +2889,8 @@ mod tests {
         assert!(matches!(host.told()[..], [Event::Menu { id: TOKENS, row: 0, .. }]));
         click(&mut cx, "ft-token-37-1");
         host.told();
+        cx.simulate_keystrokes("ctrl-shift-f10");
+        assert_eq!(host.told(), [], "another key of its own");
         cx.simulate_keystrokes("shift-f10");
         let told = host.told();
         let [Event::Menu { id: TOKENS, row: 1, at }] = told[..] else { panic!("{told:?}") };
