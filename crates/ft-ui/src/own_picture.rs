@@ -5,7 +5,7 @@
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::{self, FilterType};
-use image::{DynamicImage, ImageDecoder, ImageEncoder, Limits, RgbImage, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageError, Limits, RgbImage, RgbaImage};
 
 use crate::picture::{reader, Picture};
 
@@ -42,19 +42,20 @@ pub enum NotCopied {
 
 /// The copy of the picture in `bytes`, no larger than `size` pixels and `most` bytes.
 pub fn copy(bytes: &[u8], shape: Shape, size: (u32, u32), most: usize) -> Result<Copied, NotCopied> {
-    let unreadable = |_| NotCopied::Unreadable;
+    // The decoder tells a picture that would take too much memory itself, before its size can be asked for.
+    let refused = |e| if matches!(e, ImageError::Limits(_)) { NotCopied::TooLarge } else { NotCopied::Unreadable };
     let mut reader = reader(bytes).ok_or(NotCopied::Unreadable)?;
     let mut limits = Limits::default();
     limits.max_alloc = Some(MOST_MEMORY);
     reader.limits(limits);
-    let mut decoder = reader.into_decoder().map_err(unreadable)?;
+    let mut decoder = reader.into_decoder().map_err(refused)?;
     let (w, h) = decoder.dimensions();
     if u64::from(w) * u64::from(h) > MOST_PIXELS || decoder.total_bytes() > MOST_MEMORY {
         return Err(NotCopied::TooLarge);
     }
     // A camera writes a photo as its sensor lies, and beside it which side is up.
     let turned = decoder.orientation().ok();
-    let mut whole = DynamicImage::from_decoder(decoder).map_err(unreadable)?;
+    let mut whole = DynamicImage::from_decoder(decoder).map_err(refused)?;
     if let Some(turned) = turned {
         whole.apply_orientation(turned);
     }
@@ -173,6 +174,11 @@ mod tests {
         image::load_from_memory_with_format(&copied.bytes, format).unwrap()
     }
 
+    /// The sum at the end of a PNG's chunk.
+    fn crc(bytes: &[u8]) -> u32 {
+        !bytes.iter().fold(!0u32, |sum, b| (0..8).fold(sum ^ u32::from(*b), |s, _| if s & 1 == 1 { s >> 1 ^ 0xEDB8_8320 } else { s >> 1 }))
+    }
+
     /// Red on the left, green in the middle, blue on the right.
     fn stripes(w: u32, h: u32) -> DynamicImage {
         RgbImage::from_fn(w, h, |x, _| Rgb([[255, 0, 0], [0, 255, 0], [0, 0, 255]][(x * 3 / w) as usize])).into()
@@ -249,5 +255,14 @@ mod tests {
         bmp[18..22].copy_from_slice(&10_000u32.to_le_bytes());
         bmp[22..26].copy_from_slice(&10_000u32.to_le_bytes());
         assert_eq!(of(&bmp), Err(NotCopied::TooLarge));
+        // The same said by a PNG, whose decoder looks at the memory itself: 12 000 by 12 000 and 14 000 by 14 000 pixels.
+        for (side, kind) in [(12_000u32, DynamicImage::new_rgba8(4, 4)), (14_000, DynamicImage::new_rgb8(4, 4)), (65_000, DynamicImage::new_rgba16(4, 4))] {
+            let mut png = file(kind, ImageFormat::Png);
+            png[16..20].copy_from_slice(&side.to_be_bytes());
+            png[20..24].copy_from_slice(&side.to_be_bytes());
+            let sum = crc(&png[12..29]).to_be_bytes();
+            png[29..33].copy_from_slice(&sum);
+            assert_eq!(of(&png), Err(NotCopied::TooLarge), "{side}");
+        }
     }
 }
