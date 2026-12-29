@@ -107,6 +107,7 @@ impl Files {
             asked: None,
             waiting: Vec::new(),
             gone: Vec::new(),
+            looks: 0,
             health: Health::Off,
         };
         let thread = std::thread::Builder::new().name("files".into()).spawn(move || keeper.run(&rx))?;
@@ -180,8 +181,11 @@ struct Keeper {
     asked: Option<(u64, String, u32)>,
     /// What could not be sent yet, in this order.
     waiting: Vec<ToFiles>,
-    /// Files that are gone, until it says that something changed: the next program is told of them too.
-    gone: Vec<Vec<u16>>,
+    /// Files that are gone, by the number of their [`ToFiles::Look`], until that is answered: the next program is told
+    /// of them too, and no answer to a search has them meanwhile.
+    gone: Vec<(u64, Vec<u16>)>,
+    /// How many of these messages there were.
+    looks: u64,
     health: Health,
 }
 
@@ -230,6 +234,7 @@ impl Keeper {
                 self.wanted = None;
                 self.asked = None;
                 self.gone.clear();
+                self.ends = 0;
                 self.stop();
                 self.clear = Some(Instant::now());
                 self.is(Health::Off);
@@ -259,12 +264,14 @@ impl Keeper {
             }
             Order::Gone(path) => {
                 if self.wanted.is_some() {
-                    self.gone.push(path.clone());
-                    self.wait(ToFiles::Look { path });
+                    self.looks += 1;
+                    self.gone.retain(|g| g.1 != path);
+                    self.gone.push((self.looks, path.clone()));
+                    self.wait(ToFiles::Look { id: self.looks, path });
                 }
             }
             Order::Rebuild if self.wanted.is_some() && self.running.is_none() => {
-                (self.suspect, self.failures) = (true, 0);
+                (self.suspect, self.failures, self.ends) = (true, 0, 0);
                 self.start();
             }
             Order::Rebuild => self.wait(ToFiles::Rebuild {}),
@@ -286,10 +293,15 @@ impl Keeper {
             Some(FromFiles::Status(s)) => self.is(Health::Running(s)),
             Some(FromFiles::Found { id, total, hits }) => {
                 self.asked.take_if(|a| a.0 == id);
-                (self.tell)(News::Found { id, total, files: hits.into_iter().map(row).collect() });
+                let mut files: Vec<FileRow> = hits.into_iter().map(row).collect();
+                let all = files.len();
+                files.retain(|f| self.gone.iter().all(|g| g.1 != f.path.0));
+                let total = total - (all - files.len()) as u64;
+                (self.tell)(News::Found { id, total, files });
             }
-            Some(FromFiles::Changed {}) => {
-                self.gone.clear();
+            Some(FromFiles::Changed {}) => (self.tell)(News::Changed),
+            Some(FromFiles::Looked { id }) => {
+                self.gone.retain(|g| g.0 != id);
                 (self.tell)(News::Changed);
             }
             None => self.failed(Why::Ended),
@@ -331,7 +343,7 @@ impl Keeper {
             Ok(program) => {
                 self.running = Some(Running { program, since: Instant::now() });
                 self.is(Health::Starting);
-                self.waiting.extend(self.gone.iter().map(|path| ToFiles::Look { path: path.clone() }));
+                self.waiting.extend(self.gone.iter().map(|(id, path)| ToFiles::Look { id: *id, path: path.clone() }));
                 self.ask();
             }
             Err(_) => self.failed(Why::NotStarted),
@@ -352,6 +364,8 @@ impl Keeper {
         if steady {
             self.failures = 0;
         }
+        // Asked for, and not heard by the one that ended.
+        self.suspect |= self.waiting.iter().any(|m| matches!(m, ToFiles::Rebuild {}));
         self.stop();
         self.failures += 1;
         self.ends = if why == Why::Ended && !steady { self.ends + 1 } else { 0 };
@@ -607,7 +621,7 @@ mod tests {
         p.is_started_with(&settings(Range::All));
         p.says(FromFiles::Ready { version: wire::VERSION });
         b.files.gone(FilePath(vec![0x43]));
-        assert!(matches!(p.gets(), ToFiles::Look { path } if path == [0x43]), "and not what was asked while it was off");
+        assert!(matches!(p.gets(), ToFiles::Look { path, .. } if path == [0x43]), "and not what was asked while it was off");
         assert!(b.started.try_recv().is_err());
         assert!(!p.killed.load(Relaxed));
         // Off again: no saving, and the index goes, but not what somebody else put there.
@@ -693,12 +707,28 @@ mod tests {
         p.ends();
         b.health(&Health::Stopped(Why::Ended));
         b.files.gone(FilePath(vec![0x44]));
-        let q = b.started();
+        let mut q = b.started();
         q.is_started_with(&settings(Range::All));
-        assert!(matches!(q.gets(), ToFiles::Look { path } if path == [0x44]));
+        let ToFiles::Look { id, path } = q.gets() else { panic!() };
+        assert_eq!(path, [0x44]);
         b.health(&Health::Starting);
         q.says(FromFiles::Ready { version: wire::VERSION });
         assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
+        // Something else changed: the file is still open.
+        q.says(FromFiles::Changed {});
+        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
+        let file = |c| wire::File { name: String::new(), folder: String::new(), is_folder: false, marks: vec![], exact: Some(vec![c]) };
+        let found = || FromFiles::Found { id: 2, total: 9, hits: vec![file(0x43), file(0x44)] };
+        q.says(found());
+        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Found { total: 8, files, .. }) if files.len() == 1));
+        q.ends();
+        let r = b.started();
+        r.is_started_with(&settings(Range::All));
+        assert!(matches!(r.gets(), ToFiles::Look { id: again, .. } if again == id));
+        r.says(FromFiles::Looked { id });
+        r.says(found());
+        while !matches!(b.news.recv_timeout(SOON).unwrap(), News::Changed) {}
+        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Found { total: 9, files, .. }) if files.len() == 2));
     }
 
     #[test]
@@ -732,6 +762,41 @@ mod tests {
         b.files.rebuild();
         b.started();
         assert!(!b.folder.exists());
+    }
+
+    /// Switched off and on again, what ended before does not count.
+    #[test]
+    fn ends_before_it_was_switched_off_are_forgotten() {
+        let b = Bench::new("forgotten");
+        b.files.choose(Some(settings(Range::All)));
+        b.started().ends();
+        b.started().ends();
+        let _p = b.started();
+        b.files.choose(None);
+        b.index_goes();
+        b.files.choose(Some(settings(Range::All)));
+        let mut p = b.started();
+        std::fs::create_dir_all(&b.folder).unwrap();
+        std::fs::write(b.folder.join(wire::INDEX), "x").unwrap();
+        p.ends();
+        b.started();
+        assert!(b.folder.join(wire::INDEX).exists());
+    }
+
+    #[test]
+    fn a_rebuild_that_was_not_heard_is_not_lost() {
+        let b = Bench::new("unheard");
+        b.files.choose(Some(settings(Range::All)));
+        let mut p = b.started();
+        p.is_started_with(&settings(Range::All));
+        b.full.store(true, Relaxed);
+        b.files.rebuild();
+        b.files.find(1, "a".into(), 9);
+        assert!(p.sent.recv_timeout(Duration::from_millis(200)).is_err());
+        b.full.store(false, Relaxed);
+        p.ends();
+        b.started();
+        assert!(!b.folder.exists() || matches!(p.sent.try_recv(), Ok(ToFiles::Rebuild {})));
     }
 
     #[test]

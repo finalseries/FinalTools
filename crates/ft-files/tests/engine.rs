@@ -126,6 +126,22 @@ impl Run {
             }
         }
     }
+    /// Tells it of a gone file, and whether it has looked within this time.
+    fn looks(&mut self, room: &Room, gone: &str) -> u64 {
+        self.asked += 1;
+        self.engine.as_ref().unwrap().look(self.asked, room.path(gone).encode_utf16().collect());
+        self.asked
+    }
+    fn looked(&mut self, want: u64, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        loop {
+            match self.from.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(FromFiles::Looked { id }) if id == want => return true,
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
     fn current(&mut self) -> Status {
         self.waits_for(|s| s.state == State::Current)
     }
@@ -214,13 +230,67 @@ fn looks_where_a_file_turned_out_to_be_gone() {
             None => fs::remove_file(room.0.join(gone)).unwrap(),
             Some(folder) => fs::remove_dir_all(room.0.join(folder)).unwrap(),
         }
-        while run.changed(Duration::from_millis(300)) {}
-        run.engine.as_ref().unwrap().look(room.path(gone).encode_utf16().collect());
-        assert!(run.changed(SOON));
+        let look = run.looks(&room, gone);
+        assert!(run.looked(look, SOON));
         assert_eq!(run.search("report").1, left, "{gone}");
     }
-    run.engine.as_ref().unwrap().look(vec![0x43]);
-    assert!(run.changed(SOON), "told whatever the path is");
+    run.engine.as_ref().unwrap().look(99, vec![0x43]);
+    assert!(run.looked(99, SOON), "told whatever the path is");
+}
+
+/// What is at the path of the folder now is not the folder the file was in.
+#[test]
+fn looks_above_a_folder_that_a_link_took_the_place_of() {
+    for follow in ways(&Room::new("ways")) {
+        let room = Room::new(&format!("replaced-{follow}"));
+        room.write(r"docs\a\report one.txt");
+        room.write(r"docs\b\other.txt");
+        let mut run = Run::reading_again(&room, settings(Range::Personal), follow, Duration::from_secs(3600));
+        run.finds(&room, "report", &[r"docs\a\report one.txt"]);
+        run.current();
+        fs::remove_dir_all(room.0.join(r"docs\a")).unwrap();
+        link(&room, r"docs\a", r"docs\b");
+        let look = run.looks(&room, r"docs\a\report one.txt");
+        assert!(run.looked(look, SOON));
+        assert_eq!(run.search("report").1, 0);
+        assert_eq!(run.search("other").1, 1);
+        fs::remove_dir(room.0.join(r"docs\a")).unwrap();
+    }
+}
+
+#[test]
+fn has_not_looked_before_the_folder_could_be_read() {
+    let room = Room::new("look-busy");
+    room.write(r"docs\busy\report one.txt");
+    let mut run = Run::reading_again(&room, settings(Range::Personal), false, Duration::from_millis(200));
+    run.finds(&room, "report", &[r"docs\busy\report one.txt"]);
+    run.current();
+    fs::remove_file(room.0.join(r"docs\busy\report one.txt")).unwrap();
+    let busy = alone(&room, r"docs\busy");
+    let look = run.looks(&room, r"docs\busy\report one.txt");
+    assert!(!run.looked(look, Duration::from_secs(1)));
+    drop(busy);
+    assert!(run.looked(look, SOON));
+    assert_eq!(run.search("report").1, 0);
+}
+
+/// Has a folder for this test alone, as another program may.
+fn alone(room: &Room, folder: &str) -> fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+    const LIST: u32 = 1;
+    const PAUSE: Duration = Duration::from_millis(20);
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let mut o = fs::OpenOptions::new();
+    o.access_mode(LIST).share_mode(0).custom_flags(BACKUP_SEMANTICS);
+    // The file search or a virus scanner may be reading it.
+    let mut tries = (0..100).map(|_| o.open(room.0.join(folder)).inspect_err(|_| std::thread::sleep(PAUSE)));
+    tries.find_map(Result::ok).expect("the folder for this test alone")
+}
+
+fn link(room: &Room, at: &str, to: &str) {
+    let mut cmd = std::process::Command::new("cmd");
+    let cmd = cmd.args(["/c", "mklink", "/J", &room.path(at), &room.path(to)]);
+    assert!(cmd.stdout(std::process::Stdio::null()).status().unwrap().success());
 }
 
 #[test]
@@ -277,30 +347,19 @@ fn starts_again_with_what_it_had_and_what_changed_since() {
 /// Another program has the folder for itself when it is to be read.
 #[test]
 fn a_folder_that_cannot_be_read_just_now() {
-    use std::os::windows::fs::OpenOptionsExt;
-    const LIST: u32 = 1;
-    const PAUSE: Duration = Duration::from_millis(20);
-    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let room = Room::new("busy");
     room.write(r"docs\busy\report one.txt");
     let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
     run.finds(&room, "report", &[r"docs\busy\report one.txt"]);
     run.current();
-    let alone = || {
-        let mut o = fs::OpenOptions::new();
-        o.access_mode(LIST).share_mode(0).custom_flags(BACKUP_SEMANTICS);
-        // The file search or a virus scanner may be reading it.
-        let mut tries = (0..100).map(|_| o.open(room.0.join(r"docs\busy")).inspect_err(|_| std::thread::sleep(PAUSE)));
-        tries.find_map(Result::ok).expect("the folder for this test alone")
-    };
-    let busy = alone();
+    let busy = alone(&room, r"docs\busy");
     room.write(r"docs\busy\report two.txt");
     std::thread::sleep(Duration::from_secs(1));
     drop(busy);
     run.finds(&room, "report", &[r"docs\busy\report one.txt", r"docs\busy\report two.txt"]);
 
     // Nor is it forgotten when the program ends before that.
-    let busy = alone();
+    let busy = alone(&room, r"docs\busy");
     room.write(r"docs\busy\report three.txt");
     std::thread::sleep(Duration::from_secs(1));
     run.quit();
@@ -370,15 +429,8 @@ fn a_folder_with_many_files() {
 fn links_are_not_followed_but_the_folder_a_person_names_may_be_one() {
     let room = Room::new("links");
     room.write(r"more\report one.txt");
-    let link = |at: &str, to: &str| {
-        let done = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J", &room.path(at), &room.path(to)])
-            .stdout(std::process::Stdio::null())
-            .status();
-        assert!(done.unwrap().success());
-    };
-    link(r"docs\round", "docs");
-    link("other", "more");
+    link(&room, r"docs\round", "docs");
+    link(&room, "other", "more");
     let mut s = settings(Range::Personal);
     s.added = vec![room.path("other")];
     let mut run = Run::new(&room, s.clone(), followed(&room));

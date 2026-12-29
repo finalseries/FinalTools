@@ -80,7 +80,7 @@ pub struct Setup {
 enum Order {
     Settings(Settings),
     Rebuild,
-    Look(Vec<u16>),
+    Look(u64, Vec<u16>),
     /// Kept names are damaged.
     Damaged,
     /// Everything that was to be read has been.
@@ -275,7 +275,6 @@ impl Engine {
             scanning: HashSet::new(),
             told: None,
             looking: Vec::new(),
-            looked: Looked::Told,
             used: [0; 2],
         };
         engine.keeper = Some(run("keep", Box::new(move || keeper.run(rx)))?);
@@ -292,9 +291,9 @@ impl Engine {
         self.shared.order(Order::Rebuild);
     }
 
-    /// This file is gone: its folder is read again, then [`FromFiles::Changed`] is told.
-    pub fn look(&self, path: Vec<u16>) {
-        self.shared.order(Order::Look(path));
+    /// This file is gone: its folder is read again, then [`FromFiles::Looked`] is told.
+    pub fn look(&self, id: u64, path: Vec<u16>) {
+        self.shared.order(Order::Look(id, path));
     }
 
     /// Answered with [`FromFiles::Found`], unless another search comes first.
@@ -618,20 +617,20 @@ struct Keeper {
     scanning: HashSet<u8>,
     /// What was told last, and [`Shared::changes`] at that time.
     told: Option<(Status, u64)>,
-    /// Folders that gone files were in, until they are read.
-    looking: Vec<u32>,
-    /// Such a folder was read, or there is none. What was in a folder that went with it goes when all is read.
-    looked: Looked,
+    /// Gone files, until their folders are read.
+    looking: Vec<Looking>,
     /// [`Shared::used`] when it was looked at last, and when the memory was given back last.
     used: [u64; 2],
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Looked {
-    ToTell,
-    /// To be told once more when all is read.
-    ToldEarly,
-    Told,
+struct Looking {
+    id: u64,
+    /// The folder it was in, or the nearest one above that is still what the index has there. Empty when there is none.
+    at: Vec<u16>,
+    /// What is read for it: that folder, and those which other folders below it have become.
+    folders: Vec<(u8, u64)>,
+    /// These are read, but not yet all there is to read: what was in a folder that went with the file goes only then.
+    told: bool,
 }
 
 /// Tells one [`Top`] from another: the drive's serial number, the path, the folder's number.
@@ -682,7 +681,7 @@ impl Keeper {
                 Ok(Order::Rebuild) => {
                     self.drives.clone().into_iter().for_each(|d| self.read_drive(d));
                 }
-                Ok(Order::Look(path)) => self.look_at(&path),
+                Ok(Order::Look(id, path)) => self.look_at(id, &path),
                 Ok(Order::Damaged) => self.begin_again(),
                 Ok(Order::Idle) => self.idle(),
                 Ok(Order::Quit) => return self.last_save(),
@@ -978,24 +977,34 @@ impl Keeper {
     }
 
     /// Reads the folder this gone file was in, or the nearest one above that is still there.
-    fn look_at(&mut self, path: &[u16]) {
-        // Told also when nothing comes of it.
-        self.looked = Looked::ToTell;
-        let mut path = path;
+    fn look_at(&mut self, id: u64, path: &[u16]) {
+        let (mut path, mut at, mut folders) = (path, Vec::new(), Vec::new());
         while let Some(end) = path.iter().rposition(|c| *c == u16::from(b'\\')) {
             path = &path[..end];
-            let Ok(f) = win::resolve(path, true) else { continue };
-            let Some(top) = self.top(&f) else { return };
-            let known = |d: &Drive| d.letter == top.letter && d.serial == top.serial;
-            let drive = self.shared.read().drives.iter().position(known);
-            if let Some(drive) = drive {
-                self.read_soon(vec![(drive as u8, top.number)], Instant::now());
-                if let Some(id) = self.shared.read().folder(drive as u8, top.number) {
-                    self.looking.push(id);
-                }
+            let Some((folder, same)) = self.folder_at(path) else { continue };
+            folders.push(folder);
+            if same {
+                at = path.to_vec();
+                break;
             }
-            return;
         }
+        if at.is_empty() {
+            // Perhaps a place to begin at is another folder now.
+            self.look_for_places();
+        }
+        self.read_soon(folders.clone(), Instant::now());
+        // Told also when nothing comes of it.
+        self.looking.push(Looking { id, at, folders, told: false });
+    }
+
+    /// The folder that is at this path now, if the index has it, and whether it has it there: a link can lead to another
+    /// one, and a new folder can have the path of one that went.
+    fn folder_at(&self, path: &[u16]) -> Option<((u8, u64), bool)> {
+        let top = self.top(&win::resolve(path, true).ok()?)?;
+        let ix = self.shared.read();
+        let drive = ix.drives.iter().position(|d| d.letter == top.letter && d.serial == top.serial)? as u8;
+        let id = ix.folder(drive, top.number)?;
+        Some(((drive, top.number), ix.path(id).is_some_and(|p| p == path)))
     }
 
     fn read_soon(&mut self, folders: Vec<(u8, u64)>, now: Instant) {
@@ -1089,29 +1098,48 @@ impl Keeper {
 
     // ---- state
 
+    /// Tells of the gone files whose folders are read. Whether something changed for one of the others.
+    fn tell_looked(&mut self) -> bool {
+        if self.looking.is_empty() {
+            return false;
+        }
+        let w = self.shared.work();
+        let ix = self.shared.read();
+        // One that cannot be read just now is tried again.
+        let waits = |f: &(u8, u64)| {
+            let id = ix.folder(f.0, f.1);
+            id.is_some_and(|id| w.trouble.contains_key(f) || w.soon.contains(&id) || w.reading.contains(&id))
+        };
+        let (mut open, mut read) = (Vec::new(), Vec::new());
+        for l in std::mem::take(&mut self.looking) {
+            if l.folders.iter().any(waits) { &mut open } else { &mut read }.push(l);
+        }
+        let settled = w.settled;
+        drop((ix, w));
+        let mut changed = false;
+        for mut l in read {
+            if !settled {
+                changed |= !std::mem::replace(&mut l.told, true);
+                open.push(l);
+            } else if l.at.is_empty() || self.folder_at(&l.at).is_some_and(|f| f.1) {
+                self.shared.tell(FromFiles::Looked { id: l.id });
+            } else {
+                // It went too before it was read: the one above it tells.
+                self.look_at(l.id, &l.at);
+            }
+        }
+        self.looking.append(&mut open);
+        changed
+    }
+
     /// Whoever has the last answer asks again. A search that takes long is not asked for again all the time.
     fn tell_changed(&mut self) {
+        let looked = self.tell_looked();
         let mut answered = take!(self.shared.answered.lock());
         let changes = self.shared.changes.load(Relaxed);
         let late = answered
             .as_ref()
             .is_some_and(|a| a.changes != changes && a.at.elapsed() >= self.times.look.max(a.took * 10));
-        let w = self.shared.work();
-        let before = self.looking.len();
-        self.looking.retain(|id| w.soon.contains(id) || w.reading.contains(id));
-        if self.looking.len() < before {
-            self.looked = Looked::ToTell;
-        }
-        let looked = match self.looked {
-            Looked::ToTell if !self.looking.is_empty() => false,
-            Looked::ToTell => true,
-            Looked::ToldEarly => w.settled,
-            Looked::Told => false,
-        };
-        if looked {
-            self.looked = if w.settled { Looked::Told } else { Looked::ToldEarly };
-        }
-        drop(w);
         if looked || late {
             *answered = None;
             drop(answered);

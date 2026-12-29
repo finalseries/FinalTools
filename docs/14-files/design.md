@@ -165,8 +165,10 @@ The state has numbers only, and the letters of drives that cannot be followed.
 
 **An old answer.** After a change the last search may have another answer. The program says so once for each answer, a
 second after it at the earliest, and later when the search took long. So a drive on which something changes all the time
-costs nothing while nobody asks. Of a file that turned out to be gone it reads the folder again and says so in any case,
-because a drive that cannot be followed tells nothing by itself.
+costs nothing while nobody asks. Of a file that turned out to be gone it reads the folder again and answers in any case,
+because a drive that cannot be followed tells nothing by itself. It reads the nearest folder above the file that is still
+the one the index has at that path: a link or a new folder may have taken the place. The answer comes when the folder is
+read, however often it has to be tried. Until then FinalTools leaves the file out of all results.
 
 ## 8. In the input window
 
