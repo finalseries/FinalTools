@@ -37,13 +37,17 @@ path = "tests/desktop.rs"
 required-features = ["desktop-tests"]
 
 [workspace]
-members = ["crates/ft-actions-core", "crates/ft-actions-win", "crates/ft-clip-core", "crates/ft-clip-win", "crates/ft-common", "crates/ft-launcher-core", "crates/ft-launcher-win", "crates/ft-notes-core", "crates/ft-notes-win", "crates/ft-plugin-core", "crates/ft-plugin-guest", "crates/ft-plugin-host", "crates/ft-plugin-store", "crates/ft-prefs-core", "crates/ft-screenshot", "crates/ft-shot-core", "crates/ft-ui", "crates/ft-update-core", "crates/ft-update-win", "crates/ft-win-common", "examples/plugins/echo"]
+members = ["crates/ft-actions-core", "crates/ft-actions-win", "crates/ft-clip-core", "crates/ft-clip-win", "crates/ft-common", "crates/ft-files-core", "crates/ft-launcher-core", "crates/ft-launcher-win", "crates/ft-notes-core", "crates/ft-notes-win", "crates/ft-plugin-core", "crates/ft-plugin-guest", "crates/ft-plugin-host", "crates/ft-plugin-store", "crates/ft-prefs-core", "crates/ft-screenshot", "crates/ft-shot-core", "crates/ft-ui", "crates/ft-update-core", "crates/ft-update-win", "crates/ft-win-common", "examples/plugins/echo"]
 resolver = "3"
 
 [workspace.package]
 edition = "2021"
 rust-version = "1.100"
 license = "Apache-2.0"
+
+# Packing and searching names in unoptimised code makes its tests take minutes.
+[profile.dev.package.ft-files-core]
+opt-level = 2
 
 [profile.release]
 codegen-units = 1
