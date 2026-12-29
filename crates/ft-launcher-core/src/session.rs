@@ -1181,6 +1181,8 @@ struct Files {
     /// The last times lines moved for files that came after the rest, oldest first, until the text changes. Only the last
     /// may not have shown yet.
     late: Vec<Late>,
+    /// When the frame after the oldest view that was dropped showed: what a key from before then was for is not known.
+    dropped: Option<u32>,
 }
 
 /// Left out until the answer to a question from `until` on, which is asked after the files changed.
@@ -1196,14 +1198,18 @@ struct Late {
     shown_at: Option<u32>,
 }
 
-/// How many frames back a key that waits in the queue may have been made.
+/// How many frames back it is known what a key that waits in the queue was for.
 const MAX_LATE: usize = 4;
 
 impl Late {
     fn before(&self, made: Option<u32>) -> bool {
-        // Of a key without a time nothing is known: it is for what is selected now.
-        made.is_some_and(|made| self.shown_at.is_none_or(|at| made.wrapping_sub(at) as i32 <= 0))
+        self.shown_at.map_or(made.is_some(), |at| no_later(made, at))
     }
+}
+
+/// Of a key without a time nothing is known: it is for what is selected now.
+fn no_later(made: Option<u32>, at: u32) -> bool {
+    made.is_some_and(|made| made.wrapping_sub(at) as i32 <= 0)
 }
 
 /// What a pick is, so a rebuild can find it again. A front row is the same pick whatever folder it carries.
@@ -1699,7 +1705,7 @@ impl Session {
             self.files.late.push(Late { view: seen, shown_at: None });
         }
         if self.files.late.len() > MAX_LATE {
-            self.files.late.remove(0);
+            self.files.dropped = self.files.late.remove(0).shown_at;
         }
     }
 
@@ -1722,7 +1728,7 @@ impl Session {
         }
         let stays = self.files.moved || self.view.picks_above_files() > 0;
         if stays {
-            let n = was.as_ref().and_then(|id| self.find_pick(id)).or(before.selected);
+            let n = was.as_ref().and_then(|id| self.find_pick(id)).or(before.selected).or(self.view.selected);
             self.view.selected = n.map(|n| n.min(self.view.pick_count().saturating_sub(1))).filter(|_| self.view.pick_count() > 0);
             self.view.top = before.top.min(self.view.lines.len().saturating_sub(self.visible_lines()));
             self.view.reveal(self.visible_lines());
@@ -2425,6 +2431,10 @@ impl Session {
 
     /// A key made at `made` on the message clock, `None` when its time is unknown.
     fn key_made(&mut self, now: u64, key: Key, made: Option<u32>, out: &mut Vec<Effect>) {
+        let choice = !matches!(key, Key::Escape | Key::Backspace);
+        if choice && self.files.dropped.is_some_and(|at| no_later(made, at)) {
+            return;
+        }
         match key {
             Key::Down | Key::Up | Key::Left | Key::Right => {
                 if self.view.selected.is_some() {

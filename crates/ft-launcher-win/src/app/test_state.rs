@@ -198,7 +198,8 @@ pub(super) fn write_test_state() {
                     out.push_str(&trf!("action\t{:?}\t{}\t{}\t截图与贴图\n", "action\t{:?}\t{}\t{}\tScreenshots & Pins\n", row.section, row.extension.display, row.extension.key.as_str()));
                 }
                 Line::Note(j) => out.push_str(&format!("note\tNotes\t{}\t{}\n", v.notes[*j].name, v.notes[*j].text)),
-                Line::File(j) => out.push_str(&format!("file\tFiles\t{}\t{}\n", v.files[*j].name, v.files[*j].folder)),
+                // Which file it is a test sees by its place: names stay out of every file the program writes.
+                Line::File(j) => out.push_str(&format!("file\tFiles\t{j}\t{}\n", u8::from(v.files[*j].is_folder))),
                 Line::MoreFiles => out.push_str("more\tFiles\n"),
                 // 03: one line per action, the second line it shows as its target.
                 Line::Action(j) => {

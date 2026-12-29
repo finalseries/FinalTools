@@ -530,6 +530,45 @@ fn keys_from_before_earlier_frames() {
     }
 }
 
+/// A key that waited for more frames than are kept does nothing, as nobody knows what it was for.
+#[test]
+fn a_key_from_before_all_that_is_known_does_nothing() {
+    let after = |frames: u32| {
+        let mut h = H::new(&[]);
+        h.type_text("报告");
+        for n in 0..frames {
+            h.ev(Event::FilesChanged);
+            h.found("报告", false, 1, &[&format!("报告 {n}.docx")]);
+            h.drawn(100 + n * 10);
+        }
+        h
+    };
+    assert!(!after(4).key(Key::Enter, 90).is_empty());
+    let mut h = after(5);
+    let was = h.selected();
+    assert!(h.key(Key::Enter, 90).is_empty() && h.key(Key::Down, 90).is_empty());
+    assert_eq!(h.selected(), was);
+    assert_eq!(launched(&h.key(Key::Enter, 105)), Some(&opened("报告 0.docx")));
+}
+
+/// Files that come after there were none are selected, also when the person had moved among those before.
+#[test]
+fn files_after_none_are_selected() {
+    let mut h = H::new(&[]);
+    let mut off = ActionSettings::default();
+    for k in [ContentKind::WebSearch, ContentKind::SaveAsNote] {
+        off.disabled.insert(k.into());
+    }
+    h.ev(Event::ActionSettingsChanged(off));
+    h.type_with("报告", &["报告 1.docx", "报告 2.docx"]);
+    h.key(Key::Down, 5);
+    for names in [&[][..], &["报告 3.docx"][..]] {
+        h.ev(Event::FilesChanged);
+        h.found("报告", false, names.len() as u64, names);
+        assert_eq!(h.selected(), names.first().copied().unwrap_or_default());
+    }
+}
+
 /// An arrow that led nowhere is no choice of the person.
 #[test]
 fn an_arrow_that_stays_does_not_hold_the_selection() {
