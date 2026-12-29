@@ -507,6 +507,97 @@ fn req_261_thumbnails_keep_the_aspect_and_are_rebuilt_when_missing() {
     assert_eq!(store.disk_bytes(), history_bytes(dir.path(), &held_ids(&mut history)));
 }
 
+// ---- REQ-294 ----------------------------------------------------------------------------------------------------
+
+#[test]
+fn an_interrupted_inline_clear_keeps_the_whole_debt_until_retry_or_reopen() {
+    use ft_clip_core::store::frame::HEADER_LEN;
+    use ft_clip_core::store::load::load;
+
+    for phase in [step::ZERO, step::OVERWRITE] {
+        for retry in [false, true] {
+            let dir = TempDir::new("clear-torn");
+            let path = dir.path().join("history.log");
+            let watch = Watch::default();
+            let Opened { mut store, mut history, .. } = FileStore::open_with(dir.path(), settings(10), watch.options(true));
+            let a = id_of(copy(&mut history, &mut store, &text("clear-first"), T0));
+            let pin = id_of(copy(&mut history, &mut store, &text("retained"), T0));
+            history.pin(pin, T0, &mut store).unwrap();
+            let b = id_of(copy(&mut history, &mut store, &text("clear-second"), T0));
+            let mut expected = fs::read(&path).unwrap();
+            let before = load(&expected, &[]).unwrap();
+            let first = before.ledger.get(b).unwrap().add;
+            let second = before.ledger.get(a).unwrap().add;
+
+            // The newest Add is written in full. Tear the next one inside its payload or header.
+            let cut = 12;
+            let payload = |s: ft_clip_core::store::ledger::Span| s.at as usize + HEADER_LEN..s.zero_end as usize;
+            let budget = if phase == step::ZERO {
+                expected[payload(first)].fill(0);
+                expected[payload(second)][..cut].fill(0);
+                payload(first).len() + cut
+            } else {
+                for (s, n) in [(first, HEADER_LEN), (second, cut)] {
+                    expected[payload(s)].fill(0);
+                    let at = s.at as usize;
+                    expected[at..at + n].copy_from_slice(&s.header.dead().encode(before.head.sync)[..n]);
+                }
+                HEADER_LEN + cut
+            };
+            watch.clear();
+            watch.fail(phase, 0, Fault::Partial(budget));
+            let clear = Clear { kind: None, pinned_too: false };
+            assert_eq!(history.clear(clear, T0, &mut store), Ok(2));
+            assert_eq!(store.kills_owed(), 2);
+            assert_eq!(zones(&mut history, &store), (vec!["retained".into()], vec![]));
+            let log = fs::read(&path).unwrap();
+            assert_eq!(&log[..expected.len()], expected);
+            assert!(matches!(records(&log).last(), Some((_, _, Record::Remove { cause: Cause::Clear, ids })) if ids == &[b, a]));
+            let mut trace = vec![FLUSH, step::APPEND];
+            if phase == step::OVERWRITE {
+                trace.extend([FLUSH, step::ZERO]);
+            }
+            assert_eq!(watch.trace(), trace);
+            if retry {
+                watch.clear();
+                assert_eq!(history.clear(Clear { pinned_too: true, ..clear }, T0, &mut store), Ok(1));
+                assert_eq!(store.kills_owed(), 0);
+                assert_eq!(watch.trace().iter().filter(|&&s| s == step::ZERO).count(), 3);
+            }
+            drop(store);
+            let Opened { store, mut history, report } = open(dir.path());
+            assert!(!report.recovery_incomplete);
+            assert_eq!(store.kills_owed(), 0);
+            assert_eq!(held_ids(&mut history), if retry { vec![] } else { vec![pin] });
+            assert!(text_found(dir.path(), "clear-").is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_clear_cannot_erase_an_add_while_its_eviction_is_owed() {
+    let dir = TempDir::new("clear-eviction");
+    let watch = Watch::default();
+    let Opened { mut store, mut history, .. } = FileStore::open_with(dir.path(), settings(2), watch.options(true));
+    id_of(copy(&mut history, &mut store, &text("evicted"), T0));
+    id_of(copy(&mut history, &mut store, &text("other"), T0));
+    watch.fail(step::ZERO, 0, Fault::Fail);
+    id_of(copy(&mut history, &mut store, &text("evicting"), T0));
+    assert_eq!(store.kills_owed(), 1);
+    watch.clear();
+    watch.fail(step::OVERWRITE, 0, Fault::Fail);
+    assert_eq!(history.clear(Clear { kind: None, pinned_too: false }, T0, &mut store), Ok(2));
+    assert_eq!(store.kills_owed(), 3);
+    assert_eq!(watch.trace(), [FLUSH, step::APPEND, FLUSH, step::ZERO]);
+    assert!(text_found(dir.path(), "evicted").is_empty());
+    assert!(!text_found(dir.path(), "evicting").is_empty());
+    drop(store);
+    let Opened { store, mut history, .. } = open(dir.path());
+    assert_eq!(store.kills_owed(), 0);
+    assert!(held_ids(&mut history).is_empty());
+    assert!(text_found(dir.path(), "evict").is_empty());
+}
+
 // ---- compaction, cause ------------------------------------------------------------------------------------------
 
 #[test]

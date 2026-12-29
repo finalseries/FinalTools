@@ -51,17 +51,19 @@ enum Scenario {
     FileRefresh,
     Delete,
     DeleteFiles,
+    ClearInline,
     Clear1000,
     EvictingAdd,
 }
 
-const ALL: [Scenario; 8] = [
+const ALL: [Scenario; 9] = [
     Scenario::InlineCapture,
     Scenario::LargeCapture,
     Scenario::ImageCapture,
     Scenario::FileRefresh,
     Scenario::Delete,
     Scenario::DeleteFiles,
+    Scenario::ClearInline,
     Scenario::Clear1000,
     Scenario::EvictingAdd,
 ];
@@ -117,6 +119,7 @@ impl Scenario {
             Scenario::FileRefresh => "file-refresh",
             Scenario::Delete => "delete",
             Scenario::DeleteFiles => "delete-files",
+            Scenario::ClearInline => "clear-inline",
             Scenario::Clear1000 => "clear-1000",
             Scenario::EvictingAdd => "evicting-add",
         }
@@ -168,6 +171,11 @@ impl Scenario {
                 put(&mut history, &mut store, &doomed_files_refresh());
                 put(&mut history, &mut store, &text("keep-2"));
             }
+            Scenario::ClearInline => {
+                for s in ["clear-first", "clear-second", "clear-third"] {
+                    put(&mut history, &mut store, &text(s));
+                }
+            }
             Scenario::Clear1000 => {
                 let at = put(&mut history, &mut store, &text("pinned-keep"));
                 let first = history.at(T0, &mut Untouched).normal().next().unwrap().id();
@@ -200,6 +208,9 @@ impl Scenario {
                 let id = find(history, store, &label(&doomed_files_refresh()));
                 history.delete(id, now, store).unwrap();
             }
+            Scenario::ClearInline => {
+                assert_eq!(history.clear(Clear { kind: None, pinned_too: false }, now, store), Ok(3));
+            }
             Scenario::Clear1000 => {
                 let n = history.clear(Clear { kind: None, pinned_too: false }, now, store).unwrap();
                 assert_eq!(n, 1_000);
@@ -227,6 +238,8 @@ impl Scenario {
                 [vec!["keep-2".to_string(), l(&doomed_files_refresh()), "keep-1".to_string()], ballast().into_iter().rev().collect()].concat()
             }
             (Scenario::DeleteFiles, true) => [vec!["keep-2".to_string(), "keep-1".to_string()], ballast().into_iter().rev().collect()].concat(),
+            (Scenario::ClearInline, false) => vec!["clear-third".into(), "clear-second".into(), "clear-first".into()],
+            (Scenario::ClearInline, true) => vec![],
             (Scenario::Clear1000, false) => clear_items().iter().rev().map(label).collect(),
             (Scenario::Clear1000, true) => vec![],
             // REQ-232 with 最大条数 3: the oldest leaves.
@@ -252,6 +265,7 @@ impl Scenario {
             Scenario::Delete => [&[APPEND][..], kill_image].concat(),
             // Both records zeroed, then both headers dead.
             Scenario::DeleteFiles => vec![APPEND, ZERO, ZERO, OVERWRITE, OVERWRITE],
+            Scenario::ClearInline => vec![APPEND, ZERO, OVERWRITE, LOG_WRITE, LOG_RENAME],
             Scenario::Clear1000 => {
                 // The intent, then one kill per item, most recent first (the removal list's order), then the
                 // compaction the dead records call for.
@@ -279,6 +293,7 @@ impl Scenario {
             (Scenario::FileRefresh, true) => vec![Needle::Text("c:/FT-KILL-GONE/B.TXT".into())],
             (Scenario::Delete, true) => vec![Needle::Bytes(pixel_window(&doomed_image()))],
             (Scenario::DeleteFiles, true) => vec![Needle::Text("ft-kill-del".into()), Needle::Text("FT-KILL-DEL".into())],
+            (Scenario::ClearInline, true) => vec![Needle::Text("clear-".into())],
             (Scenario::Clear1000, true) => {
                 let mut v = vec![Needle::Text(CLEARED.into())];
                 v.extend(clear_items().iter().filter_map(|c| match c {
@@ -549,6 +564,11 @@ fn kill_between_every_two_steps_of_a_delete_of_an_image() {
 #[test]
 fn kill_between_every_two_steps_of_a_delete_of_a_refreshed_file_item() {
     assert_eq!(kill_everywhere(Scenario::DeleteFiles), 6);
+}
+
+#[test]
+fn kill_between_every_two_steps_of_an_inline_clear() {
+    assert_eq!(kill_everywhere(Scenario::ClearInline), 6);
 }
 
 #[test]
