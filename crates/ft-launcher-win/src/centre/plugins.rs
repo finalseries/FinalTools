@@ -744,7 +744,7 @@ pub fn fold(app: Option<&PluginsNow>, text: &str, folded: bool) -> Option<Fold> 
         let open = !folded && (chosen.is_some() || !matching(now, text).is_empty());
         let ids = if open { rows(now, text) } else { Vec::new() };
         let selected = chosen.and_then(|id| ids.iter().position(|r| r == id));
-        Some(Fold { id: ids::INSTALLED_LIST, open, rows: ids.iter().map(|id| leaf(now, entries, id)).collect(), selected })
+        Some(Fold { id: ids::INSTALLED_LIST, open, rows: leaves(now, entries, &ids), selected })
     };
     // The page's own values, once there is one: they have the list while another is fetched.
     with_live(|l| made(&l.now, &l.entries, l.chosen.as_ref().filter(|_| l.page == PageId::PluginsInstalled))).unwrap_or_else(|| {
@@ -1281,10 +1281,33 @@ fn asks(l: &Live) -> Option<Sheet> {
     })
 }
 
+/// Only a long list of visible rows pays for indexing the folders and the store. Keep the first
+/// occurrence just like the individual lookups, and take the order (including repeats) from `ids`.
+fn leaves(now: &PluginsNow, entries: &[Entry], ids: &[String]) -> Vec<Leaf> {
+    if ids.len() < 256 {
+        return ids.iter().map(|id| leaf(id, icon(now, entries, id), installed_of(now, id), || broken_of(now, id))).collect();
+    }
+
+    fn first_by_id<T>(items: &[T], id: impl Fn(&T) -> &str) -> HashMap<&str, &T> {
+        let mut by_id = HashMap::with_capacity(items.len());
+        for item in items {
+            by_id.entry(id(item)).or_insert(item);
+        }
+        by_id
+    }
+    let installed = first_by_id(&now.installed, |p| &p.id);
+    let broken = first_by_id(&now.broken, |b| &b.id);
+    let store = first_by_id(entries, |e| &e.id);
+    ids.iter().map(|id| {
+        let id = id.as_str();
+        let picture = picture(now, store.get(id).copied(), id);
+        leaf(id, picture, installed.get(id).copied(), || broken.get(id).copied())
+    }).collect()
+}
+
 /// A plug-in as the column lists it: under its name what there is to know of it before its page is opened, if anything.
-fn leaf(now: &PluginsNow, entries: &[Entry], id: &str) -> Leaf {
-    let picture = icon(now, entries, id);
-    if let Some(p) = installed_of(now, id) {
+fn leaf<'a>(id: &str, picture: Option<Picture>, installed: Option<&InstalledNow>, broken: impl FnOnce() -> Option<&'a BrokenNow>) -> Leaf {
+    if let Some(p) = installed {
         let mark = if !p.may_run {
             text::HAND_MADE_MARK.to_string()
         } else if p.enabled.is_none() {
@@ -1298,7 +1321,7 @@ fn leaf(now: &PluginsNow, entries: &[Entry], id: &str) -> Leaf {
         };
         return Leaf { picture, name: p.name.clone(), note: mark };
     }
-    let b = broken_of(now, id);
+    let b = broken();
     Leaf { picture, name: b.map_or(id, broken_name).to_string(), note: b.map(broken_mark).unwrap_or_default().to_string() }
 }
 
@@ -2230,6 +2253,43 @@ pub(crate) mod tests {
                 click(press);
                 assert_eq!(asked(), [PluginsAct::Leave("echo".into(), go)]);
             }
+        });
+    }
+
+    #[test]
+    fn a_long_fold_matches_looking_up_each_row_separately() {
+        let mut n = now();
+        n.installed = (0..260).map(|i| installed_now(&format!("local{i}"), "1.0.0")).collect();
+        n.installed[0].enabled = None;
+        n.installed[1].enabled = Some(false);
+        n.installed[2].may_run = false;
+        n.installed[2].hand_made = true;
+        n.installed[2].keywords = vec!["needle".into()];
+        n.installed.push(InstalledNow { update: Some(paged()), ..installed_now("echo", "0.1.0") });
+        n.installed.push(InstalledNow { name: "second".into(), ..installed_now("echo", "0.2.0") });
+        n.broken = vec![
+            broken_now("echo", None),
+            BrokenNow { outdated: true, ..broken_now("old", Some(entry("old", "1.0.0"))) },
+            broken_now("old", None),
+            broken_now("lost", None),
+        ];
+        let local = Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255]).unwrap();
+        n.icons.insert("echo".into(), local.clone());
+        n.icons.insert("local2".into(), local);
+        n.pictures.insert("a".repeat(64), Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap());
+        let entries = vec![paged(), entry("echo", "0.1.0")];
+        let expected: Vec<_> = super::listed(&n).iter().flat_map(|id| leaves(&n, &entries, std::slice::from_ref(id))).collect();
+        n.index = ready(entries);
+        with_fake(n, move || {
+            enter(PageId::PluginsInstalled);
+            let all = fold(None, "", false).unwrap();
+            assert_eq!(all.selected, Some(0));
+            assert_eq!(all.rows, expected);
+            let filtered = fold(None, "needle", false).unwrap();
+            assert_eq!(filtered.selected, None);
+            assert_eq!(filtered.rows.len(), 1);
+            assert_eq!(filtered.rows[0].name, "local2 tool");
+            assert!(fold(None, "", true).unwrap().rows.is_empty());
         });
     }
 
