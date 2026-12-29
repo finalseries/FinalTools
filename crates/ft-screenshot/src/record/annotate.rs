@@ -1,11 +1,14 @@
 //! 錄屏時標注 (SC-REQ-1120 to 1128). The marks lie in a window over the region,
-//! which lets the mouse through. While the bar with the tools is open, a second
-//! one that cannot be seen takes the mouse there. None of these windows is in
-//! the film: it gets the marks from [`Over`]. The keyboard stays with the
-//! program below, except for the box a text is typed into.
+//! which lets the mouse through. While the tools are unfolded on the bar, a
+//! second one that cannot be seen takes the mouse there. None of these windows
+//! is in the film: it gets the marks from [`Over`]. The keyboard stays with the
+//! program below, except for the box a text is typed into. The tools and the
+//! style panel are on the bar of the recording, which says here what is pressed.
 use super::{
+    controls::{Layer, Marks, Plan, StylePanel},
     job::now,
     left_out,
+    mouse::{self, point, Heard, On},
     over::{local, Over},
 };
 use crate::{
@@ -17,7 +20,7 @@ use crate::{
     capture,
     overlay::{
         focus, layer_shape,
-        toolbar::{self, Bar, Button, Cache, Shown, Slid, Sub},
+        toolbar::{self, Button},
     },
     pin_window::{upload, Class, Window},
 };
@@ -26,28 +29,17 @@ use ft_screenshot::{
     glass::Hsv,
 };
 use ft_shot_core::{
-    annotate::{AnnotatePrefs, AnnotateSession, Color, LocalPoint, LocalRect},
+    annotate::{AnnotatePrefs, AnnotateSession, Color, LocalPoint, LocalRect, Tool},
     notice::Notice,
     record::SECOND,
     region::{DesktopRect, Monitor, Point},
 };
-use std::{
-    cell::{Cell, RefCell},
-    collections::VecDeque,
-    sync::Arc,
-};
+use std::sync::Arc;
 use windows::{
     core::{w, PCWSTR},
     Win32::{
         Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, WPARAM},
-        Graphics::Gdi::ClientToScreen,
-        UI::{
-            Controls::WM_MOUSELEAVE,
-            Input::KeyboardAndMouse::{
-                ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-            },
-            WindowsAndMessaging::*,
-        },
+        UI::WindowsAndMessaging::*,
     },
 };
 
@@ -56,51 +48,12 @@ mod tests;
 
 const MARKS: PCWSTR = w!("FinalTools.Screenshot.Record.Marks");
 const REGION: PCWSTR = w!("FinalTools.Screenshot.Record.Region");
-const TOOLS: PCWSTR = w!("FinalTools.Screenshot.Record.Tools");
 const TIMER: usize = 1;
 /// From one look at what is below a redaction to the next. That is only for the
 /// screen, for the film has its own.
 const EVERY: u64 = SECOND / 15;
-// https://learn.microsoft.com/windows/win32/inputdev/wm-mousemove
-const MK_SHIFT: usize = 4;
 /// One notch of the wheel.
 const NOTCH: i32 = 120;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum On {
-    Region,
-    Tools,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Heard {
-    Down(On, Point, bool),
-    Move(On, Point, bool),
-    Up(On, Point, bool),
-    /// The right button was pressed and let go over the region.
-    Right,
-    Wheel(i32),
-    /// The mouse went elsewhere while a button was held.
-    Lost,
-    /// It is not on the bar any more.
-    Left,
-}
-
-/// The window procedures only leave notes here.
-#[derive(Default)]
-struct Notes {
-    heard: RefCell<VecDeque<Heard>>,
-    right: Cell<bool>,
-    shape: Cell<Option<PCWSTR>>,
-}
-
-thread_local! {
-    static NOTES: Notes = Notes::default();
-}
-
-fn note(heard: Heard) {
-    NOTES.with(|n| n.heard.borrow_mut().push_back(heard));
-}
 
 pub struct Annotate {
     region: DesktopRect,
@@ -117,29 +70,21 @@ pub struct Annotate {
     owed: bool,
     marks: Window,
     catcher: Window,
-    tools: Window,
-    /// The bar of the recording, which stays above the first two.
+    /// The bar of the recording, which stays above both.
     strip: HWND,
-    /// It is open.
-    bar: Option<Bar>,
-    /// Where the user has put it.
-    origin: Option<Point>,
-    /// Where the user has put the bar of the recording.
-    dragged: Option<Point>,
-    cache: Cache,
-    palette: bool,
+    /// The tools are unfolded.
+    open: bool,
+    /// The tool that was used last.
+    last: Tool,
     /// Keeps the hue while a colour has none.
     hsv: Hsv,
     wheel: i32,
-    pressed: Option<Button>,
-    /// Where on the bar it is held.
-    held: Option<Point>,
+    /// Something on the bar follows the pointer.
+    sliding: bool,
     /// The border and the handles of the mark at hand.
     frame: Option<Drawn>,
     /// The marks, or what is around them, are not on the screen yet.
     stale: bool,
-    /// The same for the bar.
-    worn: bool,
     shown: bool,
     /// The recording is over, and nothing is shown any more.
     left: bool,
@@ -157,10 +102,9 @@ impl Annotate {
         over: Arc<Over>,
         strip: HWND,
     ) -> Result<Self, Notice> {
-        static CLASSES: [Class; 3] = [Class::new(), Class::new(), Class::new()];
+        static CLASSES: [Class; 2] = [Class::new(), Class::new()];
         CLASSES[0].register(MARKS, Some(marks_proc))?;
         CLASSES[1].register(REGION, Some(region_proc))?;
-        CLASSES[2].register(TOOLS, Some(tools_proc))?;
         let window = |class, extra| {
             let window = Window::new(class, WS_EX_TOPMOST | extra)?;
             // In the film they would be over what they hide.
@@ -171,7 +115,6 @@ impl Annotate {
         };
         let none = WINDOW_EX_STYLE::default();
         let (marks, catcher) = (window(MARKS, WS_EX_TRANSPARENT)?, window(REGION, none)?);
-        let tools = window(TOOLS, none)?;
         // Without any alpha the mouse would go through it.
         let black = COLORREF(0);
         unsafe { SetLayeredWindowAttributes(catcher.hwnd(), black, 1, LWA_ALPHA) }
@@ -190,11 +133,6 @@ impl Annotate {
             )
         }
         .map_err(|_| Notice::OutOfMemory)?;
-        NOTES.with(|n| {
-            n.heard.borrow_mut().clear();
-            n.right.take();
-            n.shape.take();
-        });
         session.measure = extent;
         session.reach = toolbar_px(monitor.dpi, 6);
         session.set_tool(None);
@@ -210,20 +148,14 @@ impl Annotate {
             owed: false,
             marks,
             catcher,
-            tools,
             strip,
-            bar: None,
-            origin: None,
-            dragged: None,
-            cache: Cache::default(),
-            palette: false,
+            open: false,
+            last: Tool::Arrow,
             hsv: Hsv::default(),
             wheel: 0,
-            pressed: None,
-            held: None,
+            sliding: false,
             frame: None,
             stale: true,
-            worn: false,
             shown: false,
             left: false,
             next: 0,
@@ -237,7 +169,7 @@ impl Annotate {
     }
 
     pub fn is_open(&self) -> bool {
-        self.bar.is_some()
+        self.open
     }
 
     /// The keyboard is for a window of this.
@@ -245,47 +177,54 @@ impl Annotate {
         self.editor.is_some() || self.picker.is_some()
     }
 
+    #[cfg(test)]
+    pub fn editor_hwnd(&self) -> Option<HWND> {
+        self.editor.as_ref().map(TextEdit::hwnd)
+    }
+
     /// There is something that would be lost.
     pub fn unexported(&self) -> bool {
         self.session.marks().unexported
     }
 
-    /// Where the bar is, with everything that belongs to it.
-    pub fn rect(&self) -> Option<DesktopRect> {
-        self.bar.map(Bar::area)
+    /// What the tools show. None while they are folded.
+    pub fn shown(&self) -> Option<Marks> {
+        self.open.then(|| Marks {
+            tool: self.session.selected_tool(),
+            color: toolbar::color_now(&self.session),
+            styled: self.session.style().is_some(),
+            undo: self.enabled(Button::Undo),
+            redo: self.enabled(Button::Redo),
+            clear: self.enabled(Button::Clear),
+        })
     }
 
-    /// `strip` is where the bar of the recording is, and `dragged` where the user
-    /// has put it. This one goes along, unless it has been put elsewhere.
-    pub fn follow(&mut self, strip: DesktopRect, dragged: Option<Point>) {
-        let moved = std::mem::replace(&mut self.dragged, dragged) != dragged;
-        let Some(bar) = &mut self.bar else { return };
-        if bar.avoid.replace(strip) == Some(strip) {
-            return;
-        }
-        self.worn = true;
-        if self.origin.is_some() {
-            return;
-        }
-        // Another width of it alone does not move this one from the pointer.
-        // Dragged, it can be on another side of the region.
-        if moved || bar.rows().intersection(strip).is_some() {
-            let mut new = toolbar::for_film(self.monitor, self.region, strip);
-            (new.sub, new.palette, new.hover) = (bar.sub, bar.palette, bar.hover);
-            *bar = new;
-        }
+    /// What the style panel shows. None if there is nothing it is for.
+    pub fn style(&self) -> Option<StylePanel> {
+        let session = &self.session;
+        let style = session.style().filter(|_| self.open)?;
+        let hsv = toolbar::hsv_now(session, self.hsv);
+        Some(StylePanel {
+            mask: style.mask,
+            size: style.size,
+            color: style.color.map(|color| (color, hsv)),
+            layer: session.selected().map(|at| Layer {
+                at: at + 1,
+                of: session.active_count(),
+                up: self.enabled(Button::LayerUp),
+                down: self.enabled(Button::LayerDown),
+            }),
+        })
     }
 
-    /// `strip` is where the bar of the recording is.
-    pub fn open(&mut self, strip: DesktopRect) -> Result<(), Notice> {
-        if self.is_open() || self.left {
+    /// With the tool that was used last, so that the next press draws.
+    pub fn open(&mut self) -> Result<(), Notice> {
+        if self.open || self.left {
             return Ok(());
         }
-        let bar = toolbar::for_film(self.monitor, self.region, strip);
-        self.bar = Some(self.origin.map_or(bar, |origin| bar.at(origin)));
         self.put_below(&self.catcher)?;
-        (self.stale, self.worn) = (true, true);
-        self.sync_bar();
+        self.session.set_tool(Some(self.last));
+        (self.open, self.stale) = (true, true);
         self.draw()
     }
 
@@ -303,10 +242,9 @@ impl Annotate {
         self.picker = None;
         self.session.cancel_drag();
         self.session.deselect();
-        (self.pressed, self.held, self.palette) = (None, None, false);
-        if self.bar.take().is_some() {
+        self.sliding = false;
+        if std::mem::take(&mut self.open) {
             self.catcher.hide();
-            self.tools.hide();
             self.stale = true;
         }
     }
@@ -338,7 +276,7 @@ impl Annotate {
         if self.session.commit_text_edit() && styled {
             self.session.select_last();
         }
-        (self.stale, self.worn) = (true, true);
+        self.stale = true;
     }
 
     /// The button is up, or what it was pressed for is over.
@@ -357,32 +295,25 @@ impl Annotate {
         }
     }
 
-    /// `busy` is while something else is asked. What the mouse does counts for
-    /// nothing then, but what it held is let go.
-    pub fn poll(&mut self, busy: bool, colors: &mut [u32; 16]) -> Result<(), Notice> {
-        let heard = NOTES.with(|n| n.heard.take());
+    /// Once for each turn of the loop, after what the mouse did.
+    pub fn poll(&mut self, colors: &mut [u32; 16]) -> Result<(), Notice> {
         if self.left {
             return Ok(());
         }
         self.follow_picker(colors);
-        let mut result = Ok(());
-        for heard in heard {
-            if !self.is_open() {
-                continue;
-            }
-            if !busy && self.picker.is_none() {
-                result = result.and(self.hear(heard, *colors));
-            } else if matches!(heard, Heard::Lost) {
-                // The keyboard is for what is asked.
-                self.owed = false;
-                self.let_go();
-            } else if matches!(heard, Heard::Left) {
-                self.hover(None);
-            }
-        }
         self.follow_text();
-        self.sync_bar();
-        result.and(self.draw())
+        self.draw()
+    }
+
+    /// What is asked for takes the mouse, and the keyboard is for that. True if
+    /// what the mouse does counts for nothing here.
+    pub fn held_up(&mut self, busy: bool, heard: Heard) -> bool {
+        let ignored = busy || self.picker.is_some() || !self.open;
+        if ignored && self.open && heard == Heard::Lost {
+            self.owed = false;
+            self.let_go();
+        }
+        ignored
     }
 
     fn local(&self, at: Point) -> LocalPoint {
@@ -390,21 +321,20 @@ impl Annotate {
         LocalPoint { x, y }
     }
 
-    fn hear(&mut self, heard: Heard, colors: [u32; 16]) -> Result<(), Notice> {
+    /// The mouse over the region, while the tools are unfolded.
+    pub fn hear(&mut self, heard: Heard) -> Result<(), Notice> {
         match heard {
-            Heard::Down(On::Region, at, shift) => {
-                self.palette = false;
+            Heard::Down(at, shift) => {
                 if self.editor.is_some() {
                     self.finish_text(false);
                     return Ok(());
                 }
                 let size = (self.region.width() as u32, self.region.height() as u32);
                 self.session.pointer_down(self.local(at), size, shift);
-                // The bar says which layer it is, and what can be undone.
-                (self.stale, self.worn) = (true, true);
+                self.stale = true;
                 self.open_text()?;
             }
-            Heard::Move(On::Region, at, shift) => {
+            Heard::Move(at, shift) => {
                 if self.session.dragging() {
                     self.session.pointer_move(self.local(at), shift);
                     self.stale = true;
@@ -417,24 +347,10 @@ impl Annotate {
                     });
                 }
             }
-            Heard::Up(On::Region, at, shift) => {
+            Heard::Up(at, shift) => {
                 if self.session.dragging() {
                     self.session.pointer_up(self.local(at), shift);
-                    (self.stale, self.worn) = (true, true);
-                }
-            }
-            Heard::Down(On::Tools, at, _) => self.press(at),
-            Heard::Move(On::Tools, at, _) => self.move_on_bar(at),
-            Heard::Up(On::Tools, at, _) => {
-                self.settle();
-                self.held = None;
-                if let Some(button) = self.pressed.take() {
-                    self.worn = true;
-                    if button.slides() {
-                        self.session.end_change();
-                    } else if self.button(at) == Some(button) && self.enabled(button) {
-                        self.act(button, colors)?;
-                    }
+                    self.stale = true;
                 }
             }
             Heard::Right => self.close(),
@@ -442,32 +358,27 @@ impl Annotate {
                 let turned = self.wheel + delta;
                 self.wheel = turned % NOTCH;
                 let steps = turned / NOTCH;
-                if steps != 0 && self.pressed.is_none() && self.session.turn_size(steps) {
-                    (self.stale, self.worn) = (true, true);
+                if steps != 0 && !self.sliding && self.session.turn_size(steps) {
+                    self.stale = true;
                 }
             }
             Heard::Lost => {
                 self.settle();
                 self.let_go();
             }
-            Heard::Left => self.hover(None),
+            Heard::Left => (),
         }
         Ok(())
     }
 
     /// Nothing is held any more.
-    fn let_go(&mut self) {
+    pub fn let_go(&mut self) {
         self.session.end_change();
-        self.held = None;
-        self.worn |= self.pressed.take().is_some();
+        self.sliding = false;
         if self.session.dragging() {
             self.session.cancel_drag();
-            (self.stale, self.worn) = (true, true);
+            self.stale = true;
         }
-    }
-
-    fn button(&self, at: Point) -> Option<Button> {
-        toolbar::hit(self.bar?, at)
     }
 
     fn enabled(&self, button: Button) -> bool {
@@ -486,79 +397,58 @@ impl Annotate {
         }
     }
 
-    fn press(&mut self, at: Point) {
-        let button = self.button(at).filter(|b| self.enabled(*b));
+    /// One of the tools, or of what is in the style panel, is pressed.
+    /// `styles`: it is about the looks of the text that is being typed.
+    pub fn press(&mut self, styles: bool) {
         // With another program in front, Windows would take the mouse from the
         // bar, and the release would never come.
         self.owed = self
             .editor
             .as_ref()
             .is_some_and(|editor| editor.hwnd() == unsafe { GetForegroundWindow() });
-        self.finish_text(button.is_some_and(Button::styles));
-        self.pressed = button;
-        self.worn = true;
-        match (button, self.bar) {
-            (Some(button), _) if button.slides() => self.slide(button, at),
-            (None, Some(bar)) if bar.grips(at) => self.held = Some(bar.rect.local(at)),
-            _ => (),
+        self.finish_text(styles);
+    }
+
+    /// The button of the mouse is up on the bar.
+    pub fn release(&mut self) {
+        self.settle();
+        if std::mem::take(&mut self.sliding) {
+            self.session.end_change();
         }
     }
 
-    fn move_on_bar(&mut self, at: Point) {
-        let Some(bar) = self.bar else { return };
-        if let Some(held) = self.held {
-            let moved = bar.at(Point {
-                x: at.x - held.x,
-                y: at.y - held.y,
-            });
-            self.origin = Some(Point {
-                x: moved.rect.left,
-                y: moved.rect.top,
-            });
-            self.bar = Some(moved);
-            self.worn = true;
+    /// What is held on the panel follows the pointer. `plan` is where that is.
+    pub fn slide(&mut self, button: Button, at: Point, plan: &Plan) {
+        let field = plan.field(super::controls::Button::Mark(button));
+        let style = self.session.style().filter(|_| self.enabled(button));
+        let Some((field, style)) = field.zip(style) else {
             return;
+        };
+        self.sliding = true;
+        if button == Button::Size {
+            let track = (field.left, field.right);
+            let size = toolbar::size_at(style.mask, track, at.x);
+            self.session.set_size(size);
+        } else {
+            let now = toolbar::hsv_now(&self.session, self.hsv);
+            let (hsv, color) = toolbar::picked(button, toolbar::place_in(field, at), now);
+            self.hsv = hsv;
+            self.session.set_color(color);
         }
-        if let Some(button) = self.pressed.filter(|b| b.slides()) {
-            self.slide(button, at);
-            return;
-        }
-        let button = self.button(at);
-        self.hover(button);
-        point(match button {
-            Some(button) if self.enabled(button) => IDC_HAND,
-            None if bar.grips(at) => IDC_SIZEALL,
-            _ => IDC_ARROW,
-        });
+        self.stale = true;
     }
 
-    fn hover(&mut self, button: Option<Button>) {
-        if let Some(bar) = &mut self.bar {
-            if bar.hover != button {
-                bar.hover = button;
-                self.worn = true;
-            }
+    /// A click on one of them.
+    pub fn act(&mut self, button: Button, colors: [u32; 16]) -> Result<(), Notice> {
+        if !self.enabled(button) {
+            return Ok(());
         }
-    }
-
-    fn slide(&mut self, button: Button, at: Point) {
-        let Some(bar) = self.bar else { return };
-        let now = toolbar::hsv_now(&self.session, self.hsv);
-        match toolbar::slide(bar, button, at, now) {
-            Some(Slid::Size(size)) => self.session.set_size(size),
-            Some(Slid::Color(hsv, color)) => {
-                self.hsv = hsv;
-                self.session.set_color(color);
-            }
-            None => return,
-        }
-        (self.stale, self.worn) = (true, true);
-    }
-
-    fn act(&mut self, button: Button, colors: [u32; 16]) -> Result<(), Notice> {
         let session = &mut self.session;
         match button {
-            Button::Tool(tool) => session.select_tool(tool),
+            Button::Tool(tool) => {
+                session.select_tool(tool);
+                self.last = tool;
+            }
             Button::Pointer => session.set_tool(None),
             Button::Undo => {
                 session.undo();
@@ -575,35 +465,31 @@ impl Annotate {
             Button::LayerDelete => {
                 session.delete_selected();
             }
-            Button::Color => self.palette = !self.palette,
             Button::Swatch(color) => self.set_color(color),
             Button::More => {
                 self.back = unsafe { GetForegroundWindow() };
                 let color = toolbar::color_now(session);
-                self.picker = Some(ColorPickerJob::open(self.tools.hwnd(), color, colors)?);
-            }
-            Button::End => {
-                self.close();
-                return Ok(());
+                self.picker = Some(ColorPickerJob::open(self.strip, color, colors)?);
             }
             // These act while they are held down.
             Button::Size | Button::Shade | Button::Hue => (),
             // Not on this bar.
-            Button::Scroll
+            Button::Color
+            | Button::Scroll
             | Button::Record
             | Button::Recognize
             | Button::Output(_)
             | Button::SaveAs
             | Button::Cancel => (),
         }
-        (self.stale, self.worn) = (true, true);
+        self.stale = true;
         Ok(())
     }
 
     fn set_color(&mut self, color: Color) {
         self.session.set_color(color);
         self.session.end_change();
-        (self.stale, self.worn) = (true, true);
+        self.stale = true;
     }
 
     /// The colours of Windows.
@@ -621,7 +507,6 @@ impl Annotate {
             }
             ColorPickerResult::Cancelled { custom_colors } => custom_colors,
         };
-        self.worn = true;
         // The user can have gone on elsewhere already.
         if in_front() {
             self.give_back();
@@ -635,8 +520,7 @@ impl Annotate {
             return Ok(());
         };
         self.back = unsafe { GetForegroundWindow() };
-        let owner = self.tools.hwnd();
-        match TextEdit::left_out(owner, self.region, origin, color, px) {
+        match TextEdit::left_out(self.strip, self.region, origin, color, px) {
             Ok(editor) => {
                 self.editor = Some(editor);
                 Ok(())
@@ -657,7 +541,7 @@ impl Annotate {
             self.session.ime_end_composition();
             if editor.text_changed() {
                 self.session.set_text(editor.text());
-                (self.stale, self.worn) = (true, true);
+                self.stale = true;
             }
         }
         let mut over = false;
@@ -670,23 +554,6 @@ impl Annotate {
         }
         if over {
             self.finish_text(false);
-        }
-    }
-
-    /// The second row and the palette follow from the session.
-    fn sync_bar(&mut self) {
-        let style = self.session.style();
-        self.palette &= style.is_some_and(|s| s.color.is_some());
-        let layer = self.session.selected().is_some();
-        let sub = style.map(|s| Sub {
-            mask: s.mask,
-            layer,
-        });
-        if let Some(bar) = &mut self.bar {
-            if bar.sub != sub || bar.palette != self.palette {
-                (bar.sub, bar.palette) = (sub, self.palette);
-                self.worn = true;
-            }
         }
     }
 
@@ -705,10 +572,6 @@ impl Annotate {
             let done = now();
             self.next = done + EVERY.max(2 * (done - began));
         }
-        if self.worn {
-            self.show_bar()?;
-            self.worn = false;
-        }
         Ok(())
     }
 
@@ -717,7 +580,10 @@ impl Annotate {
     }
 
     fn frame(&self) -> Result<Option<Drawn>, Notice> {
-        let focus = self.bar.and_then(|_| focus(self.region, &self.session));
+        let focus = self
+            .open
+            .then(|| focus(self.region, &self.session))
+            .flatten();
         let dpi = self.monitor.dpi;
         let area = focus.as_ref().and_then(|focus| focus.area(dpi));
         let area = area.and_then(|area| area.intersection(self.region));
@@ -785,23 +651,6 @@ impl Annotate {
         }
         Ok(())
     }
-
-    fn show_bar(&mut self) -> Result<(), Notice> {
-        let Some(bar) = self.bar else {
-            return Ok(());
-        };
-        let mut cache = std::mem::take(&mut self.cache);
-        let shown = Shown {
-            session: &self.session,
-            pressed: self.pressed,
-            enabled: &|button| self.enabled(button),
-            hsv: toolbar::hsv_now(&self.session, self.hsv),
-        };
-        let plates = toolbar::plates(&mut cache, bar, &shown);
-        self.cache = cache;
-        let (area, pixels) = plates?;
-        crate::scroll::show(&self.tools, area, &pixels)
-    }
 }
 
 fn toolbar_px(dpi: u32, n: i32) -> i32 {
@@ -821,11 +670,6 @@ fn in_front() -> bool {
     process == std::process::id()
 }
 
-/// What the pointer looks like from now on.
-fn point(shape: PCWSTR) {
-    NOTES.with(|n| n.shape.set(Some(shape)));
-}
-
 unsafe extern "system" fn marks_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
         WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
@@ -837,68 +681,8 @@ unsafe extern "system" fn marks_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> L
 
 unsafe extern "system" fn region_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
-        // On release, or the menu of the program below would open.
-        WM_RBUTTONDOWN => NOTES.with(|n| n.right.set(true)),
-        WM_RBUTTONUP => {
-            if NOTES.with(|n| n.right.take()) {
-                note(Heard::Right);
-            }
-        }
-        _ => return unsafe { hear(On::Region, h, m, w, l) },
+        WM_CLOSE => LRESULT(0),
+        _ => mouse::hear(On::Region, h, m, w, l)
+            .unwrap_or_else(|| unsafe { crate::session_message(h, m, w, l) }),
     }
-    LRESULT(0)
-}
-
-unsafe extern "system" fn tools_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    unsafe { hear(On::Tools, h, m, w, l) }
-}
-
-unsafe fn hear(on: On, h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    let at = || {
-        let mut at = POINT {
-            x: l.0 as i16 as i32,
-            y: (l.0 >> 16) as i16 as i32,
-        };
-        let _ = ClientToScreen(h, &mut at);
-        Point { x: at.x, y: at.y }
-    };
-    let shift = w.0 & MK_SHIFT != 0;
-    match m {
-        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-        WM_LBUTTONDOWN => {
-            // A release beside the window has to come here as well.
-            SetCapture(h);
-            note(Heard::Down(on, at(), shift));
-        }
-        WM_MOUSEMOVE => {
-            note(Heard::Move(on, at(), shift));
-            if on == On::Tools {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: h,
-                    dwHoverTime: 0,
-                };
-                let _ = TrackMouseEvent(&mut track);
-            }
-        }
-        WM_LBUTTONUP => {
-            note(Heard::Up(on, at(), shift));
-            let _ = ReleaseCapture();
-        }
-        WM_CAPTURECHANGED => note(Heard::Lost),
-        WM_MOUSELEAVE => note(Heard::Left),
-        // https://learn.microsoft.com/windows/win32/inputdev/wm-mousewheel
-        WM_MOUSEWHEEL => note(Heard::Wheel((w.0 >> 16) as i16 as i32)),
-        WM_SETCURSOR => {
-            let shape = NOTES.with(|n| n.shape.get()).unwrap_or(IDC_ARROW);
-            if let Ok(shape) = LoadCursorW(None, shape) {
-                SetCursor(Some(shape));
-            }
-            return LRESULT(1);
-        }
-        WM_CLOSE => (),
-        _ => return crate::session_message(h, m, w, l),
-    }
-    LRESULT(0)
 }

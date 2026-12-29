@@ -48,9 +48,9 @@ const QUIET: u64 = SECOND / 2;
 pub struct Wanted {
     pub keys: Option<Shown>,
     pub pointer: bool,
-    /// Where the bars are, the main one first. What is done on them is not
+    /// Where the bar is, its panel and its notes. What is done on them is not
     /// shown (SC-REQ-1135).
-    pub bars: [Option<DesktopRect>; 2],
+    pub bars: [Option<DesktopRect>; 3],
 }
 
 #[derive(Default)]
@@ -152,7 +152,7 @@ struct Painter {
     on: Monitor,
     ends: Vec<Hotkey>,
     over: Option<Arc<Over>>,
-    bars: [Option<DesktopRect>; 2],
+    bars: [Option<DesktopRect>; 3],
     keys: Option<Keys>,
     marks: Option<Marks>,
     /// Hears the input as well.
@@ -188,7 +188,7 @@ impl Painter {
             on,
             ends,
             over,
-            bars: [None; 2],
+            bars: [None; 3],
             keys: None,
             marks: None,
             hint,

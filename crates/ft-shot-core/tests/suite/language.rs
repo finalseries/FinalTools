@@ -99,3 +99,31 @@ fn every_helper_learns_the_language_of_the_interface_before_anything_else() {
     assert!(host.handle(5, Event::Interface(Lang::En)).is_empty());
     assert_eq!(host.handle(6, Event::Interface(Lang::Zh)), [told(Lang::Zh)]);
 }
+
+/// SC-REQ-1138, 1139: what the sound panel of a recording keeps is stored by
+/// the host, and every helper starts with it.
+#[test]
+fn every_helper_learns_what_the_sound_panel_kept() {
+    use ft_shot_core::record::{Microphone, Sounds, Volume};
+    let sounds = |percent| Sounds {
+        microphone: Some(Microphone { id: "{0.0.1.00000000}.{a}".to_owned(), name: "麦克风".to_owned() }),
+        microphone_volume: Volume::try_from(percent).unwrap(),
+        ..Sounds::default()
+    };
+    let told = |percent| Effect::Send(ToHelper::Sounds(sounds(percent)));
+    let to = ToHelper::Sounds(sounds(150));
+    assert_eq!(ToHelper::decode(&to.encode().unwrap()), Ok(to));
+    let from = FromHelper::Sounds(sounds(0));
+    assert_eq!(FromHelper::decode(&from.encode().unwrap()), Ok(from));
+
+    let mut host = Monitor::new(true);
+    assert!(host.handle(0, Event::Sounds(sounds(150))).is_empty());
+    host.handle(1, Event::Started);
+    assert_eq!(ready(&mut host, 2), [told(150), Effect::Ready]);
+    let said = Event::Message(Ok(FromHelper::Sounds(sounds(80))));
+    assert_eq!(host.handle(3, said), [Effect::Sounds(sounds(80))]);
+    host.handle(4, Event::Message(Ok(FromHelper::Crashing {})));
+    host.handle(5, Event::Exited);
+    host.handle(6, Event::Started);
+    assert_eq!(ready(&mut host, 7), [told(80), Effect::Ready]);
+}

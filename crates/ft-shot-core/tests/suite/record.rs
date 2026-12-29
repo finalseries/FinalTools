@@ -366,7 +366,44 @@ fn two_sources_are_added_and_never_cut_off() {
     assert_eq!(out, vec![[0.5, 0.]; 100]);
 }
 
+/// SC-REQ-1140. A step is a decibel, and what is not heard has none.
 #[test]
-fn the_level_has_a_step_for_each_time_it_is_twice_as_loud() {
-    assert_eq!([0., 0.001, 0.0079, 0.03, 0.5, 0.51, 1., 3.].map(level), [0, 0, 2, 3, 7, 8, 8, 8]);
+fn the_level_has_a_step_for_each_decibel() {
+    assert_eq!([0., 0.0005, 0.001, 0.00101, 0.01, 0.1, 0.5, 1., 3.].map(level), [0, 0, 0, 1, 20, 40, 54, 60, 60]);
+}
+
+/// SC-REQ-1139.
+#[test]
+fn a_volume_is_from_nothing_to_twice_as_loud() {
+    assert_eq!(Volume::default().gain(), 1.);
+    let at = |part| Volume::at(part).percent();
+    assert_eq!([-1., 0., 0.26, 0.49, 0.5, 0.51, 1., 7.].map(at), [0, 0, 50, 100, 100, 100, 200, 200]);
+    for percent in (0..=200).step_by(5) {
+        let volume = Volume::try_from(percent).unwrap();
+        assert_eq!(Volume::at(volume.part()), volume);
+    }
+    assert_eq!(serde_json::from_str::<Volume>("200").unwrap(), Volume::MOST);
+    for bad in ["201", "-1", "0.5", "null"] {
+        assert!(serde_json::from_str::<Volume>(bad).is_err(), "{bad}");
+    }
+    let kept: Sounds = serde_json::from_str(r#"{"system_volume":0}"#).unwrap();
+    assert_eq!((kept.volume(Source::System).gain(), kept.volume(Source::Microphone)), (0., Volume::PLAIN));
+    assert_eq!(kept.microphone, None);
+}
+
+/// SC-REQ-1141.
+#[test]
+fn a_microphone_that_gives_nothing_is_told_until_it_was_heard_once() {
+    let mut quiet = Quiet::default();
+    let at = |tenths: u64| 7 * SECOND + tenths * SECOND / 10;
+    // It takes its time to open, and that does not count.
+    assert!(!quiet.look(at(0), None) && !quiet.look(at(90), Some(0.)));
+    assert!(!quiet.look(at(139), Some(0.0009)) && quiet.look(at(140), Some(0.0009)));
+    assert!(quiet.look(at(300), Some(0.)) && !quiet.look(at(301), Some(0.001)));
+    assert!(!quiet.look(at(900), Some(0.)));
+    // Another one, or the same turned on again.
+    quiet = Quiet::default();
+    assert!(!quiet.look(at(901), Some(0.)) && quiet.look(at(951), Some(0.)));
+    // It was gone for a while, and gets its time again.
+    assert!(!quiet.look(at(960), None) && !quiet.look(at(961), Some(0.)));
 }

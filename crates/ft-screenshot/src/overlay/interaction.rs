@@ -455,7 +455,7 @@ impl<F: Background> Overlay<F> {
                 // These act while they are held down.
                 Button::Size | Button::Shade | Button::Hue => (),
                 // Not on this bar.
-                Button::Clear | Button::End => (),
+                Button::Clear => (),
             }
             self.sync_bar();
             self.repaint_bar(self.toolbar.get());

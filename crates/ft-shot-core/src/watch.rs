@@ -5,7 +5,7 @@ use crate::{
     annotate::AnnotatePrefs,
     notice::{HostNotice, Notice},
     ocr::{Languages, Recognition},
-    record::Switches,
+    record::{Sounds, Switches},
     wire::{Error, FromHelper, QuitReason, SaveFolder, State, ToHelper, VERSION},
 };
 
@@ -96,6 +96,9 @@ pub enum Event {
     /// The language of the interface, at startup and after every change. As
     /// Recognition, before any message already in the pipe.
     Interface(Lang),
+    /// What was stored of the sound panel of a recording, at startup. As
+    /// Recognition, before any message already in the pipe.
+    Sounds(Sounds),
     /// The process asked for by StartHelper or StartForQuery could not be created.
     LaunchFailed,
     EndPlugin,
@@ -135,6 +138,8 @@ pub enum Effect {
     /// Changed on the bar of a recording. Store it. Nothing is answered, for
     /// every Run brings the settings with it.
     RecordSwitches(Switches),
+    /// Changed on the sound panel of a recording. Store it. Nothing is answered.
+    Sounds(Sounds),
     Ready,
     Allow,
     Confirm {
@@ -239,6 +244,8 @@ pub struct Monitor {
     recognition: Option<Recognition>,
     /// None until the host has said it.
     language: Option<Lang>,
+    /// None until the host or a helper has said it.
+    sounds: Option<Sounds>,
     previous: Option<SaveFolder>,
     process: Process,
     status: Status,
@@ -256,6 +263,7 @@ impl Monitor {
             annotate_prefs: None,
             recognition: None,
             language: None,
+            sounds: None,
             previous: None,
             process: Process::Absent,
             status: if enabled {
@@ -361,6 +369,7 @@ impl Monitor {
                     out.push(Effect::Send(ToHelper::Interface { language }));
                 }
             }
+            Event::Sounds(sounds) => self.sounds = Some(sounds),
             Event::LaunchFailed => {
                 self.spare = false;
                 self.answer(None, &mut out);
@@ -471,6 +480,9 @@ impl Monitor {
                 if let Some(prefs) = self.recognition.clone() {
                     out.push(Effect::Send(ToHelper::Recognition(prefs)));
                 }
+                if let Some(sounds) = self.sounds.clone() {
+                    out.push(Effect::Send(ToHelper::Sounds(sounds)));
+                }
                 out.push(Effect::Ready);
                 if let Some(query) = &mut self.query {
                     live.request_list(query, out);
@@ -492,6 +504,10 @@ impl Monitor {
                 out.push(Effect::Recognition(prefs));
             }
             Ok(FromHelper::RecordSwitches(switches)) if live.ready => out.push(Effect::RecordSwitches(switches)),
+            Ok(FromHelper::Sounds(sounds)) if live.ready => {
+                self.sounds = Some(sounds.clone());
+                out.push(Effect::Sounds(sounds));
+            }
             Ok(FromHelper::Mismatch {}) if !live.ready => {
                 self.process = Process::Quitting {
                     since: now,
