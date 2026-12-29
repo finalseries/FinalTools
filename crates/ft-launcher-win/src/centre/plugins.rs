@@ -117,8 +117,6 @@ pub struct InstalledNow {
     /// Whether it is on; `None` when the list of plug-ins turned off could not be read (状态未知: shown neither on nor
     /// off, and 启用 not offered).
     pub enabled: Option<bool>,
-    /// It has something to open.
-    pub panel: bool,
     /// It is made to run all the time.
     pub background: bool,
     /// And does, as far as the person is concerned.
@@ -141,9 +139,9 @@ pub struct InstalledNow {
 }
 
 impl InstalledNow {
-    /// Whether its keyword brings it up.
-    pub(super) fn opens(&self) -> bool {
-        self.panel && self.may_run && self.enabled == Some(true)
+    /// Whether its keyword brings it up, in a panel or in a window of its own.
+    pub(crate) fn opens(&self) -> bool {
+        self.may_run && self.enabled == Some(true)
     }
 }
 
@@ -1171,7 +1169,7 @@ fn page_items(l: &Live) -> Vec<Item> {
         fact(tr!("开发者", "Developer"), e.author.clone()),
         fact(tr!("版本", "Version"), e.version.to_string()),
         fact(tr!("大小", "Size"), text::size(e.size)),
-        installed.map_or(e.panel, |p| p.panel).then(|| Fact { name: tr!("打开方式", "Opens with").into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
+        Some(Fact { name: tr!("打开方式", "Opens with").into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
         fact(tr!("需要", "Requires"), page.needs),
         fact(tr!("联网", "Network"), page.network),
         fact(tr!("后台", "Background"), running),
@@ -1475,7 +1473,6 @@ pub(crate) mod tests {
             keywords: vec![id.into()],
             custom_keywords: false,
             enabled: Some(true),
-            panel: true,
             background: false,
             stays: true,
             in_row: None,
