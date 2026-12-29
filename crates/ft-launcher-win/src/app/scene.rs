@@ -157,7 +157,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         let footer = plugin_footer(a);
         return match a.plugins.panel_scene() {
             Some(panel) => Scene { chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },
-            None => Scene { lines: vec![SceneLine::Status(tr!("插件正在打开……", "Opening plug-in…").into())], chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), ..Scene::default() },
+            None => Scene { lines: vec![SceneLine::Status(tr!("扩展正在打开……", "Opening extension…").into())], chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), ..Scene::default() },
         };
     }
     let chip = chip_label(a);

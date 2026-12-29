@@ -1,10 +1,8 @@
-//! The settings window's edits of 03's settings (REQ-430): 带入时限, the built-in actions' switches, the search
-//! engine list and the terminal. Every rule is 03's own: an engine is built by `Engine::new` (REQ-321), a terminal by
+//! The settings window's edits of 03's settings (REQ-430): 带入时限, the search engine list and the terminal. Every rule is 03's own: an engine is built by `Engine::new` (REQ-321), a terminal by
 //! `TerminalSetting::new` (REQ-333, D7); this module only edits the list and says why something was refused.
 
 use ft_common::lang::Text;
 use ft_common::{tr, trf};
-use ft_actions_core::registry::{Builtin, Named, CONTENT, NAMED};
 use ft_actions_core::search::{default_engines, Engine, EngineError, TemplateError};
 use ft_actions_core::settings::{ActionSettings, BringIn, TerminalSetting};
 use ft_actions_core::terminal::{CommandError, Terminal};
@@ -31,19 +29,10 @@ pub const TERMINALS: [(Terminal, Text); 5] = [
     (Terminal::Custom, Text::new("自定义命令", "Custom Command")),
 ];
 
-/// The built-in actions the page lists with a switch, with the text shown: every named action but 设置, which no
-/// switch turns off (SAFE-401), then the content actions.
-pub fn switches() -> Vec<(Builtin, &'static str)> {
-    let named = NAMED.iter().filter(|r| r.action != Named::Settings).map(|r| (Builtin::Named(r.action), r.display.s()));
-    let content = CONTENT.iter().map(|r| (Builtin::Content(r.kind), r.display.s()));
-    named.chain(content).collect()
-}
-
-/// One change the 动作 page makes.
+/// One change the 动作 or the 搜索引擎 page makes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActionsEdit {
     BringIn(BringIn),
-    Switch(Builtin, bool),
     /// A new engine at the end of the list, enabled.
     AddEngine { name: String, template: String },
     /// The engine at `index` with a new name and template; its switch is kept. Each edit that names a row carries the
@@ -142,16 +131,6 @@ pub fn apply(s: &ActionSettings, edit: &ActionsEdit) -> Result<ActionSettings, R
     let row = |i: usize, was: &Row| if draft::rows(s).get(i) == Some(was) { Ok(i) } else { Err(Refusal::Stale) };
     match edit {
         ActionsEdit::BringIn(b) => out.bring_in = *b,
-        ActionsEdit::Switch(b, on) => {
-            if *b == Builtin::Named(Named::Settings) {
-                return Ok(out);
-            }
-            if *on {
-                out.disabled.remove(b);
-            } else {
-                out.disabled.insert(*b);
-            }
-        }
         ActionsEdit::AddEngine { name, template } => out.engines.push(Engine::new(name, template, true).map_err(Refusal::Engine)?),
         ActionsEdit::SetEngine { index, was, name, template } => {
             let i = row(*index, was)?;
@@ -202,7 +181,6 @@ pub fn engine_row(e: &Engine) -> String {
 mod tests {
     use super::*;
     use ft_common::lang::{with, Lang};
-    use ft_actions_core::registry::ContentKind;
 
     #[test]
     fn k424_a_template_without_q_is_refused_and_the_list_is_unchanged() {
@@ -284,16 +262,6 @@ mod tests {
         for op in [RowOp::Remove, RowOp::Up, RowOp::Down, RowOp::Toggle] {
             assert_eq!(apply(&b, &row_edit(&ab, 0, op.clone()).unwrap()), Err(Refusal::Stale), "{op:?}");
         }
-    }
-
-    #[test]
-    fn settings_has_no_switch_and_cannot_be_switched_off() {
-        assert!(switches().iter().all(|(b, _)| *b != Builtin::Named(Named::Settings)));
-        assert_eq!(switches().len(), NAMED.len() - 1 + CONTENT.len());
-        let s = apply(&ActionSettings::default(), &ActionsEdit::Switch(Builtin::Named(Named::Settings), false)).unwrap();
-        assert!(s.disabled.is_empty());
-        let s = apply(&s, &ActionsEdit::Switch(Builtin::Content(ContentKind::WebSearch), false)).unwrap();
-        assert!(!s.enabled(Builtin::Content(ContentKind::WebSearch)));
     }
 
     #[test]

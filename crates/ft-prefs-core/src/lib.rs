@@ -23,7 +23,7 @@
 //! - [`skin`]: 外观主题 (REQ-443): the one chosen, its colours, and the ground they are drawn on.
 //! - [`bindings`]: command hotkeys as plain data: which equals the summon or history hotkey (D11), which an earlier one.
 //! - [`startup`]: 开机启动 (REQ-410): the Run value's text, the approval states and the test builds' fake entry.
-//! - [`commands`]: the 指令 page's model (REQ-424 to REQ-427); [`bulk`]: its confirm rows, 移除全部失效项's check before it
+//! - [`commands`]: the 应用与动作 page's model (REQ-424 to REQ-427); [`bulk`]: its confirm rows, 移除全部失效项's check before it
 //!   removes anything and the user items' revision rule; [`wrap`]: lines for a label that cuts what it cannot break.
 //!
 //! A type that holds an ft-common [`Hotkey`](ft_common::summon::Hotkey) derives at most `Clone, Copy, Debug,

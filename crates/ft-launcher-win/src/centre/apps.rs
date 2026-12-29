@@ -1,4 +1,4 @@
-//! 插件 › 应用: the plug-ins that work with a service of the person's ([`ft_plugin_core::manifest::App`]), and Composio,
+//! 扩展 › 服务: the plug-ins that work with a service of the person's ([`ft_plugin_core::manifest::App`]), and Composio,
 //! through which they reach it (`docs/08-plugins/apps.md`). One press of 接入 does all that is missing: the plug-in
 //! installed, Composio signed in to, the service agreed to. Showing the page asks Composio nothing.
 //!
@@ -49,7 +49,7 @@ pub mod text {
     use ft_common::lang::Text;
     use ft_common::{tr, trf};
 
-    pub const TITLE: Text = Text::new("应用", "Apps");
+    pub const TITLE: Text = Text::new("服务", "Services");
     pub const ABOUT: Text = Text::new("接入你在用的服务，然后从输入窗使用它。", "Connect the services you use, then use them right from the launcher.");
     pub const COMPOSIO: &str = "Composio";
     pub const COMPOSIO_LINE: Text = Text::new("FinalTools 通过它连接各个应用，只需要登录一次", "FinalTools uses it to connect to apps. You only need to sign in once");
@@ -67,7 +67,7 @@ pub mod text {
     pub const FORGET: Text = Text::new("只在这台电脑登出", "Sign Out on This PC Only");
     pub const NONE_YET: Text = Text::new("商店里还没有可以接入的应用。", "There are no apps to connect to in the store yet.");
 
-    pub const INSTALLING: Text = Text::new("正在安装插件…", "Installing plug-in…");
+    pub const INSTALLING: Text = Text::new("正在安装扩展…", "Installing extension…");
     pub const SIGNING_IN: Text = Text::new("正在登录 Composio…", "Signing in to Composio…");
     pub const JOINING: Text = Text::new("正在接入…", "Connecting…");
     pub const PARTING: Text = Text::new("正在断开…", "Disconnecting…");
@@ -79,7 +79,7 @@ pub mod text {
 
     pub const SIGN_IN_ABOUT: Text = Text::new("会打开浏览器，用你的 Composio 账号登录；没有账号可以在那个网页上注册。FinalTools 看不到你的密码。", "This opens your browser so you can sign in with your Composio account, or create one. FinalTools can’t see your password.");
     /// Before anything is connected.
-    pub const SCOPE: Text = Text::new("授权由 Composio 申请，权限可能比这个插件用到的更大。例如 Gmail 会是整个邮箱。", "Composio requests the permissions, which may be broader than this plug-in needs. For example, access to Gmail covers your entire mailbox.");
+    pub const SCOPE: Text = Text::new("授权由 Composio 申请，权限可能比这个扩展用到的更大。例如 Gmail 会是整个邮箱。", "Composio requests the permissions, which may be broader than this extension needs. For example, access to Gmail covers your entire mailbox.");
     pub const KEPT_THERE: Text = Text::new("经过 Composio 的内容，Composio 可能会保留最多一年。", "Composio may keep data that passes through it for up to a year.");
     pub const PART_ABOUT: Text = Text::new("断开后，Composio 不能再访问这个服务。你其他电脑上的 FinalTools 也会一起断开。", "After you disconnect, Composio can no longer access this service. FinalTools is also disconnected on your other computers.");
     pub const NOT_KEPT: Text = Text::new("没有保存成功，下次启动 FinalTools 后可能要重新登录、重新接入。", "This couldn’t be saved. You may need to sign in and connect again the next time FinalTools opens.");
@@ -87,8 +87,8 @@ pub mod text {
     pub const SIGNED_OUT: Text = Text::new("已登出。", "Signed out.");
     pub const PARTED: Text = Text::new("已断开。", "Disconnected.");
     /// A service whose plug-in is gone, here and from the store.
-    pub const NO_PLUGIN: Text = Text::new("目前没有插件在用这个服务。", "No plug-ins are using this service.");
-    pub const NOT_INSTALLED: Text = Text::new("插件没有安装成功。", "The plug-in couldn’t be installed.");
+    pub const NO_PLUGIN: Text = Text::new("目前没有扩展在用这个服务。", "No extensions are using this service.");
+    pub const NOT_INSTALLED: Text = Text::new("扩展没有安装成功。", "The extension couldn’t be installed.");
 
     /// Composio's page may ask for a project and does not say what for; the person is told which to take, not what to
     /// weigh.
@@ -168,7 +168,7 @@ impl Step {
     /// What the person is told when it came to nothing; nothing after their own 取消.
     fn failed(self, why: Why) -> Option<String> {
         let step = match self {
-            Step::Install => tr!("没有装好插件", "The Plug-in Wasn’t Installed"),
+            Step::Install => tr!("没有装好扩展", "The Extension Wasn’t Installed"),
             Step::SignIn => tr!("没有完成登录", "The Sign-In Wasn’t Completed"),
             Step::Join => tr!("没有完成接入", "The Connection Wasn’t Completed"),
             Step::Part => tr!("没有断开", "Not Disconnected"),
@@ -582,7 +582,7 @@ fn sheet(l: &Live, now: &PluginsNow) -> Option<Sheet> {
                 }
                 return ask(t.picture.clone(), t.name.clone(), text::joined(t.keyword()), vec![kit::text(&t.line), kit::note(text::PART_ABOUT.s())], buttons);
             }
-            let steps = [(t.missing.is_some(), tr!("安装插件", "install the plug-in")), (!l.apps.signed_in(), tr!("打开浏览器登录 Composio", "open your browser to sign in to Composio")), (!connected, tr!("在网页上同意授权", "allow access on the page"))];
+            let steps = [(t.missing.is_some(), tr!("安装扩展", "install the extension")), (!l.apps.signed_in(), tr!("打开浏览器登录 Composio", "open your browser to sign in to Composio")), (!connected, tr!("在网页上同意授权", "allow access on the page"))];
             let steps: Vec<&str> = steps.into_iter().filter(|(due, _)| *due).map(|(_, step)| step).collect();
             let mut texts = vec![kit::text(&t.line), kit::text(&text::steps(&steps))];
             if !connected {

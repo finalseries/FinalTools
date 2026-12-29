@@ -5,7 +5,7 @@
 use std::f32::consts::TAU;
 use std::time::Instant;
 
-use ft_plugin_core::protocol::{GaugeCard, GaugeOther, Glow, Level, Ring};
+use ft_plugin_core::protocol::{GaugeCard, GaugeOther, Glow, Level, Ring, MAX_RINGS};
 use gpui::{canvas, div, fill, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
 
 use crate::glass::{Glassy, ROW_RADIUS};
@@ -19,9 +19,9 @@ pub(crate) const GAP: f32 = 12.0;
 /// The icon's side inside one ring, and inside two.
 const ICON: f32 = 15.0;
 const ICON_IN_TWO: f32 = 12.0;
-/// How thick a ring is, and from the middle of one to the middle of the next.
-const LINE: f32 = 2.2;
-const STEP: f32 = 3.7;
+/// How thick each ring is, the outermost first: that one is what is read at a glance. And what is empty between two.
+const LINES: [f32; MAX_RINGS] = [4.2, 2.2];
+const BETWEEN: f32 = 1.0;
 /// An icon nothing is known of.
 pub(crate) const FAINT: f32 = 0.4;
 /// The badge, and how far left of and above the middle its nearest corner is: outside the rings, of which nothing is covered.
@@ -180,7 +180,7 @@ fn face(icon: Option<&Picture>, of: &[Ring], (says, seen): (&str, f32), (glow, h
         .flex()
         .items_center()
         .justify_center()
-        .child(rings(parts, SIDE, LINE, STEP, t))
+        .child(rings(parts, SIDE, LINES, BETWEEN, t))
         .children(icon.map(|p| img(ImageSource::Render(p.0)).size(px(side)).when(of.is_empty(), |i| i.opacity(FAINT))))
         .children(around)
         .children(halo)
@@ -286,7 +286,8 @@ fn filled(to: f32, mark: Option<f32>, gap: f32, cap: f32) -> Vec<(f32, f32)> {
 }
 
 /// What is drawn from the beginning as far as `to`: all of it, but for `gap` on both sides of the mark. `round`: the end meets
-/// the beginning.
+/// the beginning, and what is on both sides of it is one piece: the round ends of two would lie on each other there, darker
+/// than the rest where the colour lets something through.
 fn beside(to: f32, mark: Option<f32>, gap: f32, round: bool) -> Vec<(f32, f32)> {
     if to <= 0.0 {
         return Vec::new();
@@ -296,7 +297,10 @@ fn beside(to: f32, mark: Option<f32>, gap: f32, round: bool) -> Vec<(f32, f32)> 
         let Some(mark) = mark.map(|m| m + turn) else { break };
         pieces = pieces.into_iter().flat_map(|(from, to): (f32, f32)| [(from, to.min(mark - gap)), (from.max(mark + gap), to)]).filter(|(from, to)| to > from).collect();
     }
-    pieces
+    match pieces[..] {
+        [(first, to), (from, last)] if round && first <= 0.0 && last >= 1.0 => vec![(from, last + to)],
+        _ => pieces,
+    }
 }
 
 /// The way left empty: its colour, and how thick it is on a line this thick. The system's grey may be as bright as its text:
@@ -305,16 +309,25 @@ fn track(line: f32, t: &Theme) -> (Hsla, f32) {
     if t.high_contrast { (t.disabled.into(), 0.8) } else { (t.blank, line) }
 }
 
-/// Rings in a box of this side, over all of it: each a line this thick, `step` from the middle of one to the middle of the
-/// next.
-pub(crate) fn rings(parts: Vec<Part>, side: f32, line: f32, step: f32, t: &Theme) -> Div {
-    let ((track, thin), ink) = (track(line, t), Hsla::from(t.text));
-    let (wide, off) = mark_size(line);
+/// How far from the middle of a box of this side the middle of each ring's line is.
+fn radii(side: f32, lines: [f32; MAX_RINGS], between: f32) -> [f32; MAX_RINGS] {
+    let mut edge = side / 2.0;
+    lines.map(|line| {
+        let radius = edge - line / 2.0;
+        edge -= line + between;
+        radius
+    })
+}
+
+/// Rings in a box of this side, over all of it: each a line as thick as `lines` says, the outermost first, with `between`
+/// empty from one to the next.
+pub(crate) fn rings(parts: Vec<Part>, side: f32, lines: [f32; MAX_RINGS], between: f32, t: &Theme) -> Div {
+    let (tracks, ink) = (lines.map(|line| track(line, t)), Hsla::from(t.text));
     let all = canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            for (k, part) in parts.iter().enumerate() {
-                let radius = side / 2.0 - line / 2.0 - k as f32 * step;
+            for (((part, line), radius), (track, thin)) in parts.iter().zip(lines).zip(radii(side, lines, between)).zip(tracks) {
+                let (wide, off) = mark_size(line);
                 // The ends are round, and reach half a line further.
                 let way = TAU * radius;
                 for piece in beside(1.0, part.mark, (wide / 2.0 + off + thin / 2.0) / way, true) {
@@ -325,7 +338,7 @@ pub(crate) fn rings(parts: Vec<Part>, side: f32, line: f32, step: f32, t: &Theme
                 }
                 if let Some(mark) = part.mark {
                     // Over the ring on both sides, but not as far as the next one.
-                    let far = line / 2.0 + (step - line) / 2.0;
+                    let far = (line + between) / 2.0;
                     let mut path = PathBuilder::stroke(px(wide));
                     path.move_to(on_circle(bounds, radius - far, mark));
                     path.line_to(on_circle(bounds, radius + far, mark));
@@ -418,6 +431,17 @@ mod tests {
         assert_eq!(filled(0.5, Some(0.5), gap, cap).len(), 1);
     }
 
+    /// The icon is as large as it was beside thinner rings.
+    #[test]
+    fn the_rings_leave_room_for_the_icon() {
+        let radii = radii(SIDE, LINES, BETWEEN);
+        for (rings, icon) in [(1, ICON), (2, ICON_IN_TWO)] {
+            let inside = radii[rings - 1] - LINES[rings - 1] / 2.0;
+            assert!(inside >= icon * std::f32::consts::FRAC_1_SQRT_2, "{rings}: {inside}");
+        }
+        assert!(radii[0] + LINES[0] / 2.0 <= SIDE / 2.0 + 1e-4, "nothing outside the box, where the glow is");
+    }
+
     #[test]
     fn another_gauge_in_a_place_comes_and_so_does_a_badge() {
         let of = |whose: &str, badge: &str| Gauge { plugin: "p".into(), badge: badge.into(), card: Some(GaugeCard { subtitle: whose.into(), ..GaugeCard::default() }), ..Gauge::default() };
@@ -446,7 +470,8 @@ mod tests {
         near(beside(0.0, Some(0.5), 0.1, true), &[]);
         near(beside(0.3, Some(0.5), 0.1, true), &[(0.0, 0.3)]);
         near(beside(0.45, Some(0.5), 0.1, true), &[(0.0, 0.4)]);
-        near(beside(1.0, Some(0.5), 0.1, true), &[(0.0, 0.4), (0.6, 1.0)]);
+        near(beside(1.0, Some(0.5), 0.1, true), &[(0.6, 1.4)]);
+        near(beside(1.0, Some(0.5), 0.1, false), &[(0.0, 0.4), (0.6, 1.0)]);
         for mark in [0.0, 1.0] {
             near(beside(1.0, Some(mark), 0.1, true), &[(0.1, 0.9)]);
         }

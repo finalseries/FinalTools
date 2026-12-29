@@ -143,7 +143,7 @@ pub enum HotkeysSaid {
     TakeBack,
     WinTap,
     FullscreenWinTap(FullscreenWinTap),
-    /// To the 指令快捷键 page.
+    /// To the hotkeys of 应用与动作.
     ToCommands,
 }
 
@@ -156,7 +156,7 @@ pub mod text {
     pub const SUMMON: Text = Text::new("呼出快捷键", "Launcher shortcut");
     pub const HISTORY: Text = Text::new("剪贴板历史快捷键", "Clipboard history shortcut");
     pub const COMMANDS: Text = Text::new("给应用、文件和动作绑定的快捷键在管理中心。", "To set shortcuts for apps, files, and actions, open the Management Center.");
-    pub const TO_COMMANDS: Text = Text::new("指令快捷键", "Command Shortcuts");
+    pub const TO_COMMANDS: Text = Text::new("应用与动作", "Apps & Actions");
     pub const DEFAULT: Text = Text::new("恢复默认", "Restore Default");
     pub const TAKE_BACK: Text = Text::new("被其他程序占用时抢回呼出快捷键", "Give FinalTools priority for the launcher shortcut");
     pub const TAKE_BACK_NOTE: Text = Text::new("开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。", "When this is on, FinalTools responds to this shortcut even if another app uses it too. It uses a Windows keyboard hook that only looks for this combination and doesn’t record any keys. It may not work when an app running as administrator is in front.");
@@ -186,7 +186,7 @@ pub mod text {
         trf!("「{key}」需要配合 Ctrl、Alt、Shift 或 Win 使用；只有 F1～F24（F12 除外）可以单独使用。", "Use “{key}” with Ctrl, Alt, Shift, or Win. Only F1 to F24 (except F12) can be used alone.")
     }
 
-    /// The label of a slot, as the other texts name it: a command row is 指令快捷键「target」 (PR 8).
+    /// The label of a slot, as the other texts name it: a command row is 「target」的快捷键 (PR 8).
     pub fn label(slot: ft_prefs_core::table::Slot) -> String {
         match slot {
             ft_prefs_core::table::Slot::Summon => SUMMON.to_string(),

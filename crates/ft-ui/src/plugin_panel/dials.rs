@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use ft_plugin_core::protocol::Level;
+use ft_plugin_core::protocol::{Level, MAX_RINGS};
 use ft_plugin_core::ui::{self, Dial, DialButton};
 use gpui::{div, img, prelude::*, px, AnyElement, BoxShadow, Context, Div, ElementId, FontWeight, Hsla, ImageSource, SharedString, Window};
 
@@ -242,7 +242,7 @@ impl Panel {
             .flex()
             .items_center()
             .justify_center()
-            .child(gauge::rings(drawn, side, line, line * 1.5, t).when(dial.pale, |d| d.opacity(PALE)))
+            .child(gauge::rings(drawn, side, [line; MAX_RINGS], line * 0.5, t).when(dial.pale, |d| d.opacity(PALE)))
             .children(found.map(|p| img(ImageSource::Render(p.0)).size(px(sign)).when(nothing, |i| i.opacity(gauge::FAINT))))
     }
 

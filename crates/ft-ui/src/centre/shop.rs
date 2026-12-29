@@ -19,10 +19,10 @@ const HEAD_ICON: f32 = 48.0;
 const PAGE_ICON: f32 = 72.0;
 /// A screenshot in its row.
 const SHOT: (f32, f32) = (296.0, 185.0);
-/// The facts beside what a plug-in does, and how wide the window is at the least for the two to lie side by side.
+/// The facts beside what a plug-in does, and how wide the page is at the least for the two to lie side by side.
 const FACTS: f32 = 292.0;
 const FACT_NAME: f32 = 62.0;
-const BESIDE: f32 = 800.0;
+const BESIDE: f32 = 760.0;
 const ASK: f32 = 400.0;
 
 /// What lies over the window, as the host hears of it: [`Event::Escape`] and [`Event::Choose`] carry it. No page's

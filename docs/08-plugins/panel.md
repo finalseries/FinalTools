@@ -61,8 +61,8 @@ recorded as the frame is laid out (the headless tests click components by id thr
 
 **The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
 plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
-not of the plug-in's: 插件设置 (its page in 我的插件), 应用连接 (its row in 应用, for one that works with a service), 固定到输入窗 or 取消固定,
-设置, and 关闭插件. At its right end stand the panel's `actions`; where it has none, 返回 `Esc`, but not where the plug-in's own window has
+not of the plug-in's: 扩展设置 (its page in 我的扩展), 应用连接 (its row in 服务, for one that works with a service), 固定到输入窗 or 取消固定,
+设置, and 关闭扩展. At its right end stand the panel's `actions`; where it has none, 返回 `Esc`, but not where the plug-in's own window has
 that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
@@ -232,12 +232,12 @@ after keystrokes.
   (`View::first_is_settled`, asked again at every drawing and key, so an entry found late counts too): then that one
   stays selected, as it does for every other match. At most three
   rows show (`plugins::MAX_ROWS`), and always one line fewer than the placement has, so the session keeps a line.
-- **A word for plug-ins lists them all** (the owner's wish of 2026-12-28). The names of the named action 我的插件
+- **A word for plug-ins lists them all** (the owner's wish of 2026-12-28). The names of the named action 我的扩展
   (`Named::MyPlugins`: `插件`, `扩展`, `外掛`, `plugin`, `extension`, `add-on` and the like), typed whole or in full pinyin, bring up
   a row for every plug-in that can be opened, one with that very keyword first, then in the plug-ins' own order. The first is
   selected, unless a result is learned for the text. The rows take all lines but one here, and the arrow keys and the wheel
-  scroll the others in (`plugins::Rows`); the session's lines come after them, 我的插件 itself among them. It opens the
-  我的插件 page of the settings window, where those switched off are too; it can be pinned and given a shortcut like any named
+  scroll the others in (`plugins::Rows`); the session's lines come after them, 我的扩展 itself among them. It opens the
+  我的扩展 page of the settings window, where those switched off are too; it can be pinned and given a shortcut like any named
   action.
 - **One visible range.** The rows take their lines from the session's: the app tells the session after every event
   how many lines the rows reserve (`Session::set_reserved_lines`, in `ft-launcher-core`), the session's own lines
@@ -319,7 +319,8 @@ after keystrokes.
   what the line there shows (the owner's wish of 2026-12-25), or left of them in the row where the window is the row alone and a card would be cut off. One with a `card` says it one thing under another instead, in a small window
   of its own (`ft_ui::strip::card`): the icon, whose it is, each limit with how much is left as a bar and when it starts anew, and a last
   line in the colour of the glow (the owner's wish of 2026-12-26). It hangs under the gauge, past the input window's end where that is low, and
-  over the row where the screen ends; the pointer goes through it, and it goes when the pointer leaves the gauge. A click opens the plug-in's panel. In high contrast every
+  over the row where the screen ends; the pointer goes through it, and it goes when the pointer leaves the gauge. A click opens the plug-in's panel. The outer
+  of two rings is about twice as thick as the inner one (the owner's wish of 2026-12-29: the week is what is read at a glance). In high contrast every
   ring has the text's colour and the way left empty is a hairline. They go with the plug-in's process. Nothing is asked of
   a plug-in for them while the window comes up: the last ones sent are drawn, and `shown` follows the first frame.
   A `badge` stands at the upper left, outside the rings. A gauge with `others` (the owner's wish of 2026-12-29: one ring for each company, its other
@@ -398,14 +399,14 @@ after keystrokes.
 **Installed plug-ins.** When the program starts it reads the data folder's `plugins/<id>/` folders
 (`plugins::Installed::scan`) through the store's own scan (`ft_plugin_store::install::scan`): each folder named like
 an id, its `plugin.json` within the manifest's limit (64 KiB, read at most one byte past it, never whole) and checked
-by `manifest::decode`, its id the folder's name, its program there. A folder that fails any of these is one the 我的插件 page shows as not loading (`BrokenNow`), and it
-has no row. A plug-in whose id is on the list in `plugins/disabled.txt` (one id a line, which the 我的插件 page's
-停用 writes) is left out too, each with a line in the log. The keywords the person saved on the 我的插件 page
+by `manifest::decode`, its id the folder's name, its program there. A folder that fails any of these is one the 我的扩展 page shows as not loading (`BrokenNow`), and it
+has no row. A plug-in whose id is on the list in `plugins/disabled.txt` (one id a line, which the 我的扩展 page's
+停用 writes) is left out too, each with a line in the log. The keywords the person saved on the 我的扩展 page
 (`plugins.json`, written by the store) are the row's keywords in place of the manifest's, when they belong to this
 installation (the settings name the folder's mark, `.install`) and pass the store's check of keywords again
 (`record::check_keywords`); otherwise, or when `plugins.json` cannot be read (or is longer than 1 MiB), the
 manifest's. A plug-in put into `plugins/` by hand has no mark of the store's: it is left out until the person
-allows it on the 我的插件 page (`store.md`, section 6), and keywords saved for it there are not used by the input window.
+allows it on the 我的扩展 page (`store.md`, section 6), and keywords saved for it there are not used by the input window.
 A `disabled.txt` that is there but cannot be read, or is longer than 64 KiB, leaves the last list read in force
 (`plugins::Disabled`), with the reason in the log, rather than switching every plug-in on; before any list was read
 that is none switched off, and a file that is not there is none switched off.
@@ -417,7 +418,7 @@ end of each step that changes them, whether the step succeeded or not (`plugins:
 - a package installed or updated (`install_package`);
 - a plug-in removed (`remove`);
 - 停用 or 启用 (`set_enabled`);
-- keywords saved on the 我的插件 page.
+- keywords saved on the 我的扩展 page.
 
 It is also called once after the store's start, which may have put back or cleared what an unfinished step left
 after the input window first read the folder.
@@ -621,8 +622,8 @@ all of them at once); a piece past it is refused as one past its own limit is.
   the store's state over a temporary data folder, its completion points counted): a package installed getting its
   row; 停用 closing the plug-in's open panel with it stopped at once (it spins in the host) and taking its row, 启用
   bringing it back, 移除 while its panel is open doing the same as 停用; an update closing the open panel with the
-  old one stopped, the row and the next open the new version's; a folder the 我的插件 page shows as not loading (its
-  program missing) having no row; keywords saved on the 我的插件 page being the row's keywords with the open panel
+  old one stopped, the row and the next open the new version's; a folder the 我的扩展 page shows as not loading (its
+  program missing) having no row; keywords saved on the 我的扩展 page being the row's keywords with the open panel
   staying, and 恢复默认关键字 bringing the manifest's back. Before the store's change (review of #61 on #60): an update
   of the plug-in whose panel is open has the panel closed and the plug-in stopped while the files on disk are still
   the old version's; between the change and the new list the row is neither shown nor opened, by Enter or by its
