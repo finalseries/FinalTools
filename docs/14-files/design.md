@@ -132,7 +132,7 @@ are never taken from the journal. A user without special rights can read it with
 
 **What is not read.** What a link leads to: it has its own place, or is on a drive that is not searched. A folder whose
 names are kept elsewhere, because reading them would fetch them (SAFE-1402). The names of both are in the index. A folder
-the person added is asked about in the same way before it is opened.
+the person added is asked about in the same way before it is opened, and left out when there is no answer.
 
 **Another choice.** A search waits until the choices made before it are in force, so that it never finds what was left
 out just now.

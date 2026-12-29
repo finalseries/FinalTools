@@ -158,11 +158,12 @@ fn main() {
         std::fs::write(&file, "").unwrap();
         found.push(wait(&mut p, 1));
         std::fs::remove_file(&file).unwrap();
-        gone.push(wait(&mut p, 0));
+        // One that was not found is not there now either, which says nothing.
+        gone.push(if found[n].is_some() { wait(&mut p, 0) } else { None });
     }
     let most = |v: &[Option<f64>]| match v.iter().filter(|t| t.is_none()).count() {
         0 => format!("after at most {:.2} s", v.iter().flatten().copied().fold(0.0, f64::max)),
-        n => format!("NOT within 20 s, {n} times of {}", v.len()),
+        n => format!("NOT within 20 s or not known, {n} times of {}", v.len()),
     };
     println!("a new file is found {}, a deleted one gone {}", most(&found), most(&gone));
 

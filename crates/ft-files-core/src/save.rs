@@ -122,8 +122,8 @@ impl Index {
             to.n8(d.journal)?;
             to.n8(d.next as u64)?;
         }
-        let mut unread = std::mem::take(&mut self.unread);
-        unread.retain(|(drive, file)| self.folder(*drive, *file).is_some());
+        let there = |f: &&(u8, u64)| self.folder(f.0, f.1).is_some();
+        let unread: Vec<_> = self.unread.iter().filter(there).copied().collect();
         to.n4(unread.len() as u32)?;
         for (drive, file) in unread {
             to.n4(drive.into())?;

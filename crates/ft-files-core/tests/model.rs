@@ -538,6 +538,23 @@ fn a_smaller_choice_takes_less_memory() {
     compare(&ix, &w, &c, &store);
 }
 
+/// The folders that are still to be read are in every saved index, also after a save that came to nothing.
+#[test]
+fn what_is_still_to_be_read_is_saved_every_time() {
+    let w = big(500);
+    let c = choice(Range::All);
+    let store = Memory::default();
+    let mut ix = new_index(&w, &c, Tier::Packed, &store);
+    let id = ix.folders(0).last().unwrap();
+    let there = ix.file(id).unwrap();
+    ix.unread = vec![there, (0, u64::MAX)];
+    for _ in 0..2 {
+        let mut file = vec![];
+        ix.save(&mut file).unwrap();
+        assert_eq!(Index::load(&file[..], Rules::new(&c), Tier::Packed).unwrap().unread, [there]);
+    }
+}
+
 #[test]
 fn a_full_drive_and_damage() {
     let w = big(20_000);

@@ -66,26 +66,29 @@ pub fn open_folder(path: &[u16]) -> io::Result<File> {
 /// to one who reads the folder over it.
 const AWAY: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 
-/// Whether this folder or one over it is kept elsewhere.
-fn is_away(path: &[u16]) -> bool {
+/// Whether this folder or one over it is kept elsewhere. An error when that cannot be found out.
+fn is_away(path: &[u16]) -> io::Result<bool> {
     // From the drive down, so that nothing is asked about what is in such a folder.
-    let ends = (3..path.len()).filter(|n| path[*n] == u16::from(b'\\')).chain([path.len()]);
-    ends.skip_while(|n| *n < 4).any(|end| {
+    let ends = (4..path.len()).filter(|n| path[*n] == u16::from(b'\\')).chain([path.len()]);
+    for end in ends.skip_while(|n| *n < 4) {
         let name: Vec<u16> = long(&path[..end]).encode_wide().chain([0]).collect();
         let mut found = WIN32_FIND_DATAW::default();
         // SAFETY: the text ends with a NUL and outlives the call, the structure is written whole, and the handle is
         // closed once.
         // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfilew
-        unsafe { FindFirstFileW(PCWSTR(name.as_ptr()), &mut found).map(|h| drop(FindClose(h))) }.is_ok()
-            && found.dwFileAttributes & AWAY != 0
-    })
+        unsafe { FindFirstFileW(PCWSTR(name.as_ptr()), &mut found).map(|h| drop(FindClose(h)))? };
+        if found.dwFileAttributes & AWAY != 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Opens a folder a person or Windows named, to ask what it is and not for its names. An error when it is kept
-/// elsewhere. `follow`: where a link leads to, rather than the link.
+/// elsewhere, or may be. `follow`: where a link leads to, rather than the link.
 pub fn resolve(path: &[u16], follow: bool) -> io::Result<File> {
     let away = || io::Error::from(io::ErrorKind::Unsupported);
-    if is_away(path) {
+    if is_away(path)? {
         return Err(away());
     }
     let link = if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT.0 };
@@ -96,7 +99,7 @@ pub fn resolve(path: &[u16], follow: bool) -> io::Result<File> {
         .open(long(path))?;
     // A link may lead to such a folder.
     match final_path(&f) {
-        Some(p) if follow && is_away(&p) => Err(away()),
+        Some(p) if follow && is_away(&p)? => Err(away()),
         _ => Ok(f),
     }
 }
