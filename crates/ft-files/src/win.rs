@@ -10,14 +10,18 @@ use std::path::Path;
 
 use ft_files_core::block::{Listing, Store};
 use windows::core::{GUID, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
+    ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR,
+};
 use windows::Win32::Storage::FileSystem::{
-    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdType, GetDriveTypeW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLogicalDrives, GetVolumeInformationByHandleW,
-    OpenFileById, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-    FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_LIST_DIRECTORY,
-    FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+    FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileIdType, FindClose, FindFirstFileW, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetLogicalDrives,
+    GetVolumeInformationByHandleW, OpenFileById, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO,
+    FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Ioctl::{
     FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
@@ -49,14 +53,74 @@ fn long(path: &[u16]) -> std::ffi::OsString {
     std::ffi::OsString::from_wide(&out)
 }
 
-/// Opens a folder for reading the names in it. `follow`: where a link leads to, rather than the link.
-pub fn open_folder(path: &[u16], follow: bool) -> io::Result<File> {
-    let link = if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT.0 };
+/// Opens a folder for reading the names in it, a link as the link it is.
+pub fn open_folder(path: &[u16]) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(FILE_LIST_DIRECTORY.0 | SYNCHRONIZE.0)
         .share_mode(EVERYONE)
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | link)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(long(path))
+}
+
+/// The attributes of a folder whose names are kept elsewhere: reading them would fetch them. Windows tells them only
+/// to one who reads the folder over it.
+const AWAY: u32 = FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+
+/// Whether this folder or one over it is kept elsewhere.
+fn is_away(path: &[u16]) -> bool {
+    // From the drive down, so that nothing is asked about what is in such a folder.
+    let ends = (3..path.len()).filter(|n| path[*n] == u16::from(b'\\')).chain([path.len()]);
+    ends.skip_while(|n| *n < 4).any(|end| {
+        let name: Vec<u16> = long(&path[..end]).encode_wide().chain([0]).collect();
+        let mut found = WIN32_FIND_DATAW::default();
+        // SAFETY: the text ends with a NUL and outlives the call, the structure is written whole, and the handle is
+        // closed once.
+        // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-findfirstfilew
+        unsafe { FindFirstFileW(PCWSTR(name.as_ptr()), &mut found).map(|h| drop(FindClose(h))) }.is_ok()
+            && found.dwFileAttributes & AWAY != 0
+    })
+}
+
+/// Opens a folder a person or Windows named, to ask what it is and not for its names. An error when it is kept
+/// elsewhere. `follow`: where a link leads to, rather than the link.
+pub fn resolve(path: &[u16], follow: bool) -> io::Result<File> {
+    let away = || io::Error::from(io::ErrorKind::Unsupported);
+    if is_away(path) {
+        return Err(away());
+    }
+    let link = if follow { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT.0 };
+    let f = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0)
+        .share_mode(EVERYONE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0 | link)
+        .open(long(path))?;
+    // A link may lead to such a folder.
+    match final_path(&f) {
+        Some(p) if follow && is_away(&p) => Err(away()),
+        _ => Ok(f),
+    }
+}
+
+/// What it means that a folder could not be read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    /// There is no such folder any more.
+    Gone,
+    /// This user may not.
+    Denied,
+    /// Another program has it for itself, for example: it may be possible later.
+    NotNow,
+}
+
+pub fn why(e: &io::Error) -> Why {
+    // The code of Windows, by itself or in an HRESULT.
+    let code = e.raw_os_error().map(|c| if c as u32 >> 16 == 0x8007 { c & 0xFFFF } else { c });
+    match code.map(|c| WIN32_ERROR(c as u32)) {
+        // The last one is said of a number no folder has.
+        Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_DIRECTORY | ERROR_INVALID_PARAMETER) => Why::Gone,
+        Some(ERROR_ACCESS_DENIED) => Why::Denied,
+        _ => Why::NotNow,
+    }
 }
 
 /// Opens a folder by its number; `on` is any folder of the drive.
@@ -229,12 +293,11 @@ pub fn list(folder: &File, buf: &mut Buffer, numbers: Numbers) -> io::Result<Lis
         // https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-isreparsetagnamesurrogate
         let leads_away = has(FILE_ATTRIBUTE_REPARSE_POINT.0) && link & 0x2000_0000 != 0;
         let is_folder = has(FILE_ATTRIBUTE_DIRECTORY.0);
-        let away = has(FILE_ATTRIBUTE_RECALL_ON_OPEN.0 | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0);
         let number = match numbers {
             Numbers::Own => number,
             Numbers::Path(over) => number_by_path(over, name),
         };
-        l.push(is_folder, name, (is_folder && !leads_away && !away).then_some(number));
+        l.push(is_folder, name, (is_folder && !leads_away && !has(AWAY)).then_some(number));
     })?;
     Ok(l)
 }

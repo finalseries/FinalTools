@@ -127,8 +127,15 @@ are never taken from the journal. A user without special rights can read it with
 - When it happens twice within half an hour, or the drive has no journal, the drive is read every half hour, and the
   state says so (REQ-1427). On a drive that is not NTFS a folder's number is made from its path.
 
+- A folder that cannot be read just now, because another program has it for itself for example, is tried again after 5
+  seconds, then after 10 and so on up to half an hour. The saved index knows which ones these are.
+
 **What is not read.** What a link leads to: it has its own place, or is on a drive that is not searched. A folder whose
-names are kept elsewhere, because reading them would fetch them (SAFE-1402). The names of both are in the index.
+names are kept elsewhere, because reading them would fetch them (SAFE-1402). The names of both are in the index. A folder
+the person added is asked about in the same way before it is opened.
+
+**Another choice.** A search waits until the choices made before it are in force, so that it never finds what was left
+out just now.
 
 **Open drives.** No folder of a drive stays open while there is nothing to do, so that a drive can be taken off.
 

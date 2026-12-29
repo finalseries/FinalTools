@@ -14,7 +14,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLock
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ft_files_core::block::{Listing, Trouble};
+use ft_files_core::block::{Job, Listing, Trouble};
 use ft_files_core::index::{Drive, Index, Root, ToRead};
 use ft_files_core::name::{to_text, to_wide};
 use ft_files_core::query::{marks, Query};
@@ -22,7 +22,7 @@ use ft_files_core::rules::{secondary, Choice, Range, Rules};
 use ft_files_core::search::{Found, Stopped};
 use ft_files_core::wire::{self, FromFiles, Settings, State, Status};
 
-use crate::win::{self, Disk, GivingWay, Journal, Numbers};
+use crate::win::{self, Disk, GivingWay, Journal, Numbers, Why};
 
 /// What the computer has. The tests have something else.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -53,12 +53,15 @@ pub struct Times {
     pub again: Duration,
     /// The index is saved when something changed.
     pub save: Duration,
+    /// A folder that could not be read is tried again, the first time. Each time after that takes twice as long.
+    pub retry: Duration,
 }
 
 impl Default for Times {
     fn default() -> Times {
         let minutes = |n: u64| Duration::from_secs(60 * n);
-        Times { look: Duration::from_secs(1), places: Duration::from_secs(30), again: minutes(30), save: minutes(30) }
+        let seconds = Duration::from_secs;
+        Times { look: seconds(1), places: seconds(30), again: minutes(30), save: minutes(30), retry: seconds(5) }
     }
 }
 
@@ -88,8 +91,14 @@ enum Order {
 struct Work {
     /// Folders that changed.
     soon: Vec<u32>,
-    /// Folders that are read because the drive is.
-    walk: Vec<u32>,
+    /// Folders that are read because the drive is, with their drives.
+    walk: Vec<(u8, u32)>,
+    /// How many of these there are for each drive, with those being read.
+    walking: [usize; 32],
+    /// Folders that could not be read, how many times in a row, and when they are to be tried again.
+    trouble: HashMap<(u8, u64), (u32, Instant)>,
+    /// One of them was read now.
+    healed: bool,
     reading: HashSet<u32>,
     /// Folders that changed while they were read.
     once_more: HashSet<u32>,
@@ -105,11 +114,18 @@ impl Work {
     fn nothing_to_read(&self) -> bool {
         self.soon.is_empty() && self.walk.is_empty() && self.reading.is_empty()
     }
+    fn walk(&mut self, drive: u8, folders: impl IntoIterator<Item = u32>) {
+        let before = self.walk.len();
+        self.walk.extend(folders.into_iter().map(|id| (drive, id)));
+        self.walking[usize::from(drive)] += self.walk.len() - before;
+    }
 }
 
 #[derive(Default)]
 struct Asked {
     search: Option<(u64, String, usize)>,
+    /// Choices that were made and are not in force yet: a search waits, or it would find what is left out now.
+    choices: usize,
     over: bool,
 }
 
@@ -127,8 +143,9 @@ struct Shared {
     orders: Mutex<Sender<Order>>,
     tell: Mutex<Box<dyn Fn(FromFiles) + Send>>,
     last_search: Mutex<Option<Instant>>,
-    /// How many times a folder was read.
-    reads: AtomicU64,
+    /// How many times the folders in the index changed. Counted while it is locked.
+    changes: AtomicU64,
+    times: Times,
 }
 
 /// No thread leaves a lock behind that another cannot take: a panic ends the program.
@@ -144,6 +161,11 @@ impl Shared {
     }
     fn write(&self) -> RwLockWriteGuard<'_, Index> {
         take!(self.index.write())
+    }
+    fn change<T>(&self, f: impl FnOnce(&mut Index) -> T) -> T {
+        let mut ix = self.write();
+        self.changes.fetch_add(1, Relaxed);
+        f(&mut ix)
     }
     fn work(&self) -> MutexGuard<'_, Work> {
         take!(self.work.lock())
@@ -179,21 +201,23 @@ impl Engine {
         if fresh {
             store.0.set_len(0)?;
         }
-        let index = loaded.unwrap_or_else(|_| Index::new(rules(), setup.settings.tier));
+        let mut index = loaded.unwrap_or_else(|_| Index::new(rules(), setup.settings.tier));
+        let later = std::mem::take(&mut index.unread).into_iter().map(|f| (f, Instant::now())).collect();
         let (orders, rx) = channel();
         let shared = Arc::new(Shared {
             index: RwLock::new(index),
             store,
             work: Mutex::new(Work { settled: true, ..Default::default() }),
             wake: Condvar::new(),
-            asked: Mutex::default(),
+            asked: Mutex::new(Asked { choices: 1, ..Default::default() }),
             asks: Condvar::new(),
             stop: AtomicBool::new(false),
             own_numbers: AtomicU32::new(0),
             orders: Mutex::new(orders),
             tell: Mutex::new(setup.tell),
             last_search: Mutex::new(None),
-            reads: AtomicU64::new(0),
+            changes: AtomicU64::new(0),
+            times: setup.times,
         });
         let mut engine = Engine { shared: shared.clone(), keeper: None, others: Vec::new() };
         let run = |name: &str, f: Box<dyn FnOnce() + Send>| std::thread::Builder::new().name(name.into()).spawn(f);
@@ -223,14 +247,17 @@ impl Engine {
             not_followed: HashMap::new(),
             failed: HashMap::new(),
             paces: HashMap::new(),
-            later: HashMap::new(),
+            later,
+            scanning: HashSet::new(),
             told: None,
         };
         engine.keeper = Some(run("keep", Box::new(move || keeper.run(rx)))?);
         Ok(engine)
     }
 
+    /// In force for every search after this.
     pub fn settings(&self, settings: Settings) {
+        take!(self.shared.asked.lock()).choices += 1;
         self.shared.order(Order::Settings(settings));
     }
 
@@ -278,7 +305,7 @@ fn real(path: &str, drives: &[String], follow: bool) -> String {
     let path = path.replace('/', r"\");
     let path = path.trim().trim_end_matches('\\');
     let here = drives.iter().any(|d| path.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(d)));
-    let found = here.then(|| win::open_folder(&wide(path), follow).ok()).flatten().and_then(|f| win::final_path(&f));
+    let found = here.then(|| win::resolve(&wide(path), follow).ok()).flatten().and_then(|f| win::final_path(&f));
     found.and_then(|p| String::from_utf16(&p).ok()).unwrap_or_else(|| path.to_owned())
 }
 
@@ -301,6 +328,12 @@ fn choice(s: &Settings, places: &Places, range: Range) -> Choice {
 /// nothing to do, so that a drive can be taken off.
 type Last = Option<(u8, File)>;
 
+enum Next {
+    Pack(Job),
+    /// A folder, and its drive if it is read because the drive is.
+    Read(u32, Option<u8>),
+}
+
 fn work(s: &Shared, quick: bool) {
     let mut buf = win::buffer();
     let mut last: Last = None;
@@ -309,23 +342,28 @@ fn work(s: &Shared, quick: bool) {
         turn = turn.wrapping_add(1);
         let mut w = s.work();
         // Blocks are packed now and then while a drive is read, or its names would all be in memory as they are.
-        let (id, soon, pack) = loop {
+        let next = loop {
             if w.over {
                 return;
             }
-            let pack = !quick && w.pack && (turn.is_multiple_of(64) || (w.soon.is_empty() && w.walk.is_empty()));
-            if pack {
-                break (0, false, true);
+            if !quick && w.pack && (turn.is_multiple_of(64) || (w.soon.is_empty() && w.walk.is_empty())) {
+                // Asked with `work` in hand: whoever has something to pack says so after this.
+                if let Some(job) = s.write().job() {
+                    w.packing += 1;
+                    break Next::Pack(job);
+                }
+                w.pack = false;
             }
-            let next = w.soon.pop().map(|id| (id, true));
-            match next.or_else(|| if quick { None } else { w.walk.pop().map(|id| (id, false)) }) {
-                Some((id, _)) if w.reading.contains(&id) => {
+            let next = w.soon.pop().map(|id| (id, None));
+            match next.or_else(|| if quick { None } else { w.walk.pop().map(|(d, id)| (id, Some(d))) }) {
+                Some((id, walk)) if w.reading.contains(&id) => {
+                    walk.iter().for_each(|d| w.walking[usize::from(*d)] -= 1);
                     w.once_more.insert(id);
                 }
-                Some((id, soon)) => {
+                Some((id, walk)) => {
                     w.reading.insert(id);
                     w.settled = false;
-                    break (id, soon, false);
+                    break Next::Read(id, walk);
                 }
                 None => {
                     last = None;
@@ -333,31 +371,38 @@ fn work(s: &Shared, quick: bool) {
                 }
             }
         };
-        if pack {
-            w.packing += 1;
-            drop(w);
-            pack_one(s);
-            continue;
-        }
         drop(w);
-        let listing = read_folder(s, id, soon, quick, &mut buf, &mut last);
-        let to_read = match listing {
-            Some((key, l)) => {
-                s.reads.fetch_add(1, Relaxed);
-                s.write().replace(id, key, &l)
+        let (id, walk) = match next {
+            Next::Read(id, walk) => (id, walk),
+            Next::Pack(job) => {
+                pack_one(s, job);
+                continue;
             }
-            None => ToRead::default(),
+        };
+        let read = read_folder(s, id, walk.is_none(), quick, &mut buf, &mut last);
+        let to_read = match &read {
+            Some((key, Ok(l))) => s.change(|ix| ix.replace(id, *key, l)),
+            _ => ToRead::default(),
         };
         let mut w = s.work();
         w.reading.remove(&id);
+        walk.iter().for_each(|d| w.walking[usize::from(*d)] -= 1);
+        match &read {
+            Some((key, Err(Why::NotNow))) => {
+                let times = w.trouble.get(key).map_or(0, |t| t.0);
+                let wait = (s.times.retry * (1 << times.min(16))).min(s.times.again);
+                w.trouble.insert(*key, (times + 1, Instant::now() + wait));
+            }
+            Some((key, _)) => w.healed |= w.trouble.remove(key).is_some(),
+            None => {}
+        }
         if w.once_more.remove(&id) {
             w.soon.push(id);
         }
         // A new folder with many others in it is like a drive.
-        if soon && to_read.0.len() < 64 {
-            w.soon.extend(to_read.0);
-        } else {
-            w.walk.extend(to_read.0);
+        match &read {
+            Some((key, _)) if walk.is_some() || to_read.0.len() >= 64 => w.walk(key.0, to_read.0),
+            _ => w.soon.extend(to_read.0),
         }
         w.pack = true;
         if w.nothing_to_read() {
@@ -369,7 +414,7 @@ fn work(s: &Shared, quick: bool) {
 }
 
 fn settle(s: &Shared, w: &mut Work) {
-    s.write().settle();
+    s.change(Index::settle);
     w.settled = true;
     w.walk.shrink_to_fit();
     w.reading.shrink_to_fit();
@@ -377,29 +422,25 @@ fn settle(s: &Shared, w: &mut Work) {
 }
 
 /// Work on one block. The caller has counted it in `Work::packing`.
-fn pack_one(s: &Shared) {
-    let job = s.write().job();
-    let more = job.is_some();
-    let done = job.map(|job| {
-        let quiet = GivingWay::begin();
-        let done = job.run(&s.store);
-        drop(quiet);
-        s.write().finish(done)
-    });
+fn pack_one(s: &Shared, job: Job) {
+    let quiet = GivingWay::begin();
+    let done = job.run(&s.store);
+    drop(quiet);
+    let done = s.write().finish(done);
     let mut w = s.work();
     w.packing -= 1;
-    if !more {
-        w.pack = false;
-    }
+    // There may be more of it.
+    w.pack = true;
     drop(w);
     s.wake.notify_all();
-    if let Some(Err(Trouble)) = done {
+    if let Err(Trouble) = done {
         s.order(Order::Damaged);
     }
 }
 
-/// What a folder has now, with the folder's number at the time. `None` when it is not there any more or cannot be
-/// opened just now: then the names stay as they are, and go when the folder over it does not have it any more.
+/// What a folder has now, with the folder's number at the time. `None` when the index does not have it any more. When it
+/// is not on the drive any more or cannot be read just now, the names stay as they are: they go when the folder over it
+/// does not have it any more.
 fn read_folder(
     s: &Shared,
     id: u32,
@@ -407,7 +448,7 @@ fn read_folder(
     quick: bool,
     buf: &mut win::Buffer,
     last: &mut Last,
-) -> Option<((u8, u64), Listing)> {
+) -> Option<((u8, u64), Result<Listing, Why>)> {
     let ix = s.read();
     let key = ix.file(id)?;
     let own = s.numbers(key.0);
@@ -417,25 +458,26 @@ fn read_folder(
     drop(ix);
     let _quiet = (!quick).then(GivingWay::begin);
     let is_it = |f: &File| !own || win::number(f).is_ok_and(|n| n == key.1);
-    let folder = match path.map(|p| win::open_folder(&p, false)) {
+    let folder = match path.map(|p| win::open_folder(&p)) {
         Some(Ok(f)) if is_it(&f) => Ok(f),
         Some(Err(e)) if !own => Err(e),
         _ if own => {
             if last.as_ref().is_none_or(|l| l.0 != key.0) {
-                *last = Some((key.0, win::open_folder(&letter, false).ok()?));
+                match win::open_folder(&letter) {
+                    Ok(f) => *last = Some((key.0, f)),
+                    Err(_) => return Some((key, Err(Why::NotNow))),
+                }
             }
             win::open_numbered(&last.as_ref()?.1, key.1)
         }
-        _ => return None,
+        _ => return Some((key, Err(Why::Gone))),
     };
     let numbers = if own { Numbers::Own } else { Numbers::Path(key.1) };
-    match folder.and_then(|f| win::list(&f, buf, numbers)) {
-        Ok(l) => Some((key, l)),
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-            Some((key, Listing { denied: true, ..Default::default() }))
-        }
-        Err(_) => None,
-    }
+    let listing = folder.and_then(|f| win::list(&f, buf, numbers)).or_else(|e| match win::why(&e) {
+        Why::Denied => Ok(Listing { denied: true, ..Default::default() }),
+        why => Err(why),
+    });
+    Some((key, listing))
 }
 
 // ---- searches
@@ -447,10 +489,12 @@ fn answer(s: &Shared, threads: usize) {
             if asked.over {
                 return;
             }
-            match asked.search.take() {
-                Some(a) => break a,
-                None => asked = take!(s.asks.wait(asked)),
+            if asked.choices == 0 {
+                if let Some(a) = asked.search.take() {
+                    break a;
+                }
             }
+            asked = take!(s.asks.wait(asked));
         };
         s.stop.store(false, Relaxed);
         drop(asked);
@@ -532,7 +576,9 @@ struct Keeper {
     paces: HashMap<(u8, u64), Pace>,
     /// Folders that changed but were read a moment ago, with the time they are to be read again.
     later: HashMap<(u8, u64), Instant>,
-    /// What was told last, and [`Shared::reads`] at that time.
+    /// Drives without a journal that are being read again.
+    scanning: HashSet<u8>,
+    /// What was told last, and [`Shared::changes`] at that time.
     told: Option<(Status, u64)>,
 }
 
@@ -551,6 +597,7 @@ struct Top {
 impl Keeper {
     fn run(mut self, orders: Receiver<Order>) {
         self.choose((self.places)());
+        self.in_force();
         let mut look = Instant::now();
         let mut places = Instant::now();
         loop {
@@ -575,6 +622,7 @@ impl Keeper {
                     if !same {
                         self.choose((self.places)());
                     }
+                    self.in_force();
                     (self.changed, self.save_now) = (true, true);
                 }
                 Ok(Order::Rebuild) => {
@@ -591,6 +639,12 @@ impl Keeper {
 
     // ---- what is searched
 
+    /// A choice that was counted in [`Asked::choices`] is.
+    fn in_force(&self) {
+        take!(self.shared.asked.lock()).choices -= 1;
+        self.shared.asks.notify_all();
+    }
+
     fn choose(&mut self, places: Places) {
         let range = if self.personal_first { Range::Personal } else { self.settings.range };
         let rules = Rules::new(&choice(&self.settings, &places, range));
@@ -605,10 +659,16 @@ impl Keeper {
         self.drives = roots.iter().map(|r| r.drive).collect::<BTreeSet<_>>().into_iter().collect();
         self.not_followed.retain(|d, _| self.drives.contains(d));
         let mut w = self.shared.work();
-        let to_read = self.shared.write().set_rules(rules, &roots);
-        w.walk.extend(to_read.0);
+        self.shared.change(|ix| {
+            for id in ix.set_rules(rules, &roots).0 {
+                ix.file(id).into_iter().for_each(|f| w.walk(f.0, [id]));
+            }
+        });
         if w.nothing_to_read() {
             settle(&self.shared, &mut w);
+        } else {
+            // The end of it is told with an order, which is not looked at before this is done.
+            self.catching_up |= !self.building;
         }
         w.pack = true;
         drop(w);
@@ -618,7 +678,7 @@ impl Keeper {
 
     fn find_roots(&self, rules: &Rules) -> Vec<Top> {
         let find = |path: &str| {
-            let f = win::open_folder(&wide(path), true).ok()?;
+            let f = win::resolve(&wide(path), true).ok()?;
             let path = win::final_path(&f)?;
             let letter = String::from_utf16(path.get(..2)?).ok()?;
             let (serial, ntfs) = win::volume(&f).ok()?;
@@ -684,10 +744,16 @@ impl Keeper {
         let mut ix = self.shared.write();
         let d = &mut ix.drives[usize::from(drive)];
         (d.journal, d.next) = now.map_or((0, 0), |n| (n.id, n.next));
-        w.walk.extend(ix.folders(drive));
-        w.settled &= w.nothing_to_read();
-        drop((ix, w));
+        w.walk(drive, ix.folders(drive));
+        drop(ix);
+        if w.nothing_to_read() {
+            settle(&self.shared, &mut w);
+        } else {
+            w.settled = false;
+        }
+        drop(w);
         self.shared.wake.notify_all();
+        self.scanning.insert(drive);
         (self.catching_up, self.changed) = (true, true);
     }
 
@@ -696,8 +762,12 @@ impl Keeper {
         let mut w = self.shared.work();
         // Nobody may write into the store for the old one any more.
         loop {
-            (w.soon, w.walk, w.pack) = (Vec::new(), Vec::new(), false);
+            (w.soon, w.pack) = (Vec::new(), false);
+            for (d, _) in std::mem::take(&mut w.walk) {
+                w.walking[usize::from(d)] -= 1;
+            }
             w.once_more.clear();
+            w.trouble.clear();
             if w.reading.is_empty() && w.packing == 0 {
                 break;
             }
@@ -710,6 +780,7 @@ impl Keeper {
         w.settled = true;
         drop((ix, w));
         self.later.clear();
+        self.scanning.clear();
         self.not_followed.clear();
         self.failed.clear();
         (self.personal_first, self.building, self.catching_up, self.save_now) = (true, true, false, true);
@@ -742,16 +813,24 @@ impl Keeper {
             let Drive { letter, journal, next, .. } = self.shared.read().drives[usize::from(d)].clone();
             let open = if own { Journal::open(&letter).ok() } else { None };
             let Some((j, now)) = open else {
+                if self.scanning.contains(&d) {
+                    // The wait begins when it is read, so that no drive keeps the others from being read.
+                    if self.shared.work().walking[usize::from(d)] == 0 {
+                        self.scanning.remove(&d);
+                        self.not_followed.insert(d, Instant::now() + self.times.again);
+                    }
+                    continue;
+                }
                 // The first time the drive was read just now, unless the index is one from before.
                 let first = if self.catching_up { Instant::now() } else { Instant::now() + self.times.again };
                 let due = *self.not_followed.entry(d).or_insert(first);
-                if Instant::now() >= due && self.shared.work().nothing_to_read() {
+                if Instant::now() >= due {
                     self.read_drive(d);
-                    self.not_followed.insert(d, Instant::now() + self.times.again);
                 }
                 continue;
             };
             self.not_followed.remove(&d);
+            self.scanning.remove(&d);
             let known = journal == now.id && (now.first..=now.next).contains(&next);
             if !known || self.follow_drive(d, &j, now.id).is_err() {
                 if failed {
@@ -764,7 +843,32 @@ impl Keeper {
         let now = Instant::now();
         let due: Vec<(u8, u64)> = self.later.extract_if(|_, at| *at <= now).map(|(f, _)| f).collect();
         self.read_soon(due, now);
+        self.try_again(now);
         self.paces.retain(|_, p| now - p.read < LONGEST_WAIT * 4);
+    }
+
+    /// Folders that could not be read.
+    fn try_again(&mut self, now: Instant) {
+        let mut w = self.shared.work();
+        self.changed |= std::mem::take(&mut w.healed);
+        if w.trouble.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        let ix = self.shared.read();
+        w.trouble.retain(|f, (_, at)| {
+            let id = ix.folder(f.0, f.1);
+            if *at <= now {
+                due.extend(id);
+                // Not a second time before the first is done.
+                *at = now + self.times.again;
+            }
+            id.is_some()
+        });
+        drop(ix);
+        w.soon.extend(due);
+        drop(w);
+        self.shared.wake.notify_all();
     }
 
     fn follow_drive(&mut self, d: u8, journal: &Journal, id: u64) -> io::Result<()> {
@@ -794,6 +898,7 @@ impl Keeper {
                 (self.changed, w.settled) = (true, false);
                 // The folders they were in are read in any case: no one settles before that.
                 gone.iter().for_each(|f| ix.deleted(d, *f));
+                self.shared.changes.fetch_add(1, Relaxed);
             }
             drop((ix, w));
             let (wait, read): (Vec<_>, Vec<_>) =
@@ -843,8 +948,6 @@ impl Keeper {
         if take!(self.shared.last_search.lock()).is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
             return;
         }
-        let all: Vec<_> = self.later.keys().copied().collect();
-        self.read_soon(all, Instant::now());
         let w = self.shared.work();
         let ready = w.nothing_to_read() && w.settled && !w.pack && w.packing == 0;
         drop(w);
@@ -860,16 +963,18 @@ impl Keeper {
             }
             return;
         }
-        if ready && self.save().is_ok() {
-            (self.changed, self.save_now) = (false, false);
-        }
         if ready {
-            self.saved_at = Instant::now();
+            // When it fails, the drive being full for example, it is done again after the usual time.
+            self.changed = self.save().is_err();
+            (self.save_now, self.saved_at) = (false, Instant::now());
         }
     }
 
     fn save(&self) -> io::Result<()> {
         let (new, old) = (self.folder.join("index.new"), self.folder.join("index"));
+        // The journal is not asked about these changes a second time.
+        let unread = self.shared.work().trouble.keys().chain(self.later.keys()).copied().collect();
+        self.shared.write().unread = unread;
         let write = |new: &Path| {
             let mut f = io::BufWriter::with_capacity(1 << 20, File::create(new)?);
             // Nothing is taken in between this check and the end of the save: only this thread hands out folders.
@@ -889,8 +994,6 @@ impl Keeper {
         if !self.changed || self.building || self.catching_up {
             return;
         }
-        let all: Vec<_> = self.later.keys().copied().collect();
-        self.read_soon(all, Instant::now());
         let end = Instant::now() + Duration::from_secs(1);
         let mut w = self.shared.work();
         while !w.nothing_to_read() || !w.settled {
@@ -912,11 +1015,11 @@ impl Keeper {
             (_, true) => State::CatchingUp,
             _ => State::Current,
         };
-        let reads = self.shared.reads.load(Relaxed);
         let ix = self.shared.read();
+        let changes = self.shared.changes.load(Relaxed);
         let denied = match &self.told {
             // Counting them takes longer than everything else here.
-            Some((t, then)) if *then == reads && t.names == ix.names() => t.denied,
+            Some((t, then)) if *then == changes => t.denied,
             _ => ix.denied(),
         };
         let letter = |d: &u8| ix.drives[usize::from(*d)].letter.clone();
@@ -944,7 +1047,7 @@ impl Keeper {
                 status
             }
         };
-        self.told = Some((status, reads));
+        self.told = Some((status, changes));
     }
 }
 

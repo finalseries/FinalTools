@@ -11,7 +11,7 @@ use crate::rules::Range;
 use crate::tier::Tier;
 
 pub const VERSION: u32 = 1;
-/// 200 results with the longest paths there are fit.
+/// 200 results fit, unless many of them have paths of the greatest length there is.
 const MOST: usize = 32 << 20;
 
 /// What the person chose in the settings.
@@ -113,6 +113,19 @@ pub fn send(to: &mut impl Write, message: &impl Serialize) -> io::Result<()> {
     to.flush()
 }
 
+/// Sends a message from `ft-files.exe`. Results that do not fit into one are left out, the last ones first; `total`
+/// counts them all the same. So an error means that nobody is there to read it.
+pub fn answer(to: &mut impl Write, mut message: FromFiles) -> io::Result<()> {
+    let frame = loop {
+        match (frame(&message), &mut message) {
+            (Err(_), FromFiles::Found { hits, .. }) if !hits.is_empty() => hits.truncate(hits.len() / 2),
+            (done, _) => break done?,
+        }
+    };
+    to.write_all(&frame)?;
+    to.flush()
+}
+
 /// A message as it is sent.
 pub fn frame(message: &impl Serialize) -> io::Result<Vec<u8>> {
     let mut out = vec![0; 4];
@@ -181,5 +194,22 @@ mod tests {
         };
         let found = FromFiles::Found { id: 7, total: 1, hits: vec![file] };
         assert!(receive::<FromFiles>(&mut &frame(&found).unwrap()[..]).unwrap() == found);
+    }
+
+    #[test]
+    fn a_search_is_answered_however_long_the_paths_are() {
+        let file = File {
+            name: "\u{1}".repeat(255),
+            folder: "\u{1}".repeat(32_000),
+            is_folder: false,
+            marks: vec![],
+            exact: Some(vec![0xD800; 32_300]),
+        };
+        let found = FromFiles::Found { id: 7, total: 9_000, hits: vec![file; 200] };
+        assert!(frame(&found).is_err());
+        let mut sent = Vec::new();
+        answer(&mut sent, found).unwrap();
+        let FromFiles::Found { id, total, hits } = receive(&mut &sent[..]).unwrap() else { panic!() };
+        assert_eq!((id, total, hits.len()), (7, 9_000, 50));
     }
 }

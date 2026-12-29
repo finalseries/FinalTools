@@ -61,7 +61,7 @@ impl Run {
         let places =
             Places { drives: vec![room.path("")[..2].into()], personal: vec![room.path("docs")], windows: "".into() };
         let ms = Duration::from_millis;
-        let times = Times { look: ms(50), places: ms(300), again: ms(200), save: ms(200) };
+        let times = Times { look: ms(50), places: ms(300), again: ms(200), save: ms(200), retry: ms(50) };
         let setup = Setup {
             folder: room.0.join("index"),
             settings,
@@ -195,9 +195,11 @@ fn starts_again_with_what_it_had_and_what_changed_since() {
         assert!(room.0.join(r"index\index").is_file());
         fs::remove_dir_all(room.0.join(r"docs\gone")).unwrap();
         room.write(r"docs\new\report three.txt");
-        let mut run = Run::new(&room, settings(Range::Personal), follow);
-        let first = run.search("report one");
-        assert_eq!(first.1, 1, "the index from before is there at once");
+        let mut s = settings(Range::Personal);
+        s.excluded = vec![room.path(r"docs\gone")];
+        let mut run = Run::new(&room, s, follow);
+        assert_eq!(run.search("report two").1, 0, "nor does the first search of all");
+        assert_eq!(run.search("report one").1, 1, "the index from before is there at once");
         run.finds(&room, "report", &[r"docs\report one.txt", r"docs\new\report three.txt"]);
         run.quit();
 
@@ -215,6 +217,41 @@ fn starts_again_with_what_it_had_and_what_changed_since() {
     }
 }
 
+/// Another program has the folder for itself when it is to be read.
+#[test]
+fn a_folder_that_cannot_be_read_just_now() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const LIST: u32 = 1;
+    const PAUSE: Duration = Duration::from_millis(20);
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let room = Room::new("busy");
+    room.write(r"docs\busy\report one.txt");
+    let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
+    run.finds(&room, "report", &[r"docs\busy\report one.txt"]);
+    run.current();
+    let alone = || {
+        let mut o = fs::OpenOptions::new();
+        o.access_mode(LIST).share_mode(0).custom_flags(BACKUP_SEMANTICS);
+        // The file search or a virus scanner may be reading it.
+        let mut tries = (0..100).map(|_| o.open(room.0.join(r"docs\busy")).inspect_err(|_| std::thread::sleep(PAUSE)));
+        tries.find_map(Result::ok).expect("the folder for this test alone")
+    };
+    let busy = alone();
+    room.write(r"docs\busy\report two.txt");
+    std::thread::sleep(Duration::from_secs(1));
+    drop(busy);
+    run.finds(&room, "report", &[r"docs\busy\report one.txt", r"docs\busy\report two.txt"]);
+
+    // Nor is it forgotten when the program ends before that.
+    let busy = alone();
+    room.write(r"docs\busy\report three.txt");
+    std::thread::sleep(Duration::from_secs(1));
+    run.quit();
+    drop(busy);
+    let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
+    run.finds(&room, "three", &[r"docs\busy\report three.txt"]);
+}
+
 #[test]
 fn another_choice_is_in_force_at_once() {
     let room = Room::new("choice");
@@ -229,10 +266,19 @@ fn another_choice_is_in_force_at_once() {
     run.set(s.clone());
     let all = [r"docs\report one.txt", r"docs\private\report two.txt", r"more\report three.txt", r"more\report"];
     run.finds(&room, "report", &all);
+    // Current means that what was added is there.
+    s.added.clear();
+    run.set(s.clone());
+    assert_eq!(run.search("report").1, 2);
+    s.added = vec![room.path("more")];
+    run.set(s.clone());
+    run.search("report");
+    run.status = None;
+    assert_eq!(run.current().names, 6);
     s.excluded = vec![room.path(r"docs\private").to_uppercase(), room.path(r"more\report")];
     run.set(s.clone());
+    assert_eq!(run.search("private").1, 0, "the first search after a choice does not find what is left out");
     run.finds(&room, "report", &[r"docs\report one.txt", r"more\report three.txt"]);
-    run.finds(&room, "private", &[]);
     for tier in Tier::ALL {
         s.tier = tier;
         run.set(s.clone());
@@ -306,7 +352,7 @@ fn a_folder_this_user_may_not_read() {
     let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
     run.finds(&room, "report", &[r"docs\secret\report one.txt", r"docs\report two.txt"]);
     rights(&["/deny", &deny]);
-    if open_folder(&room.path(r"docs\secret").encode_utf16().collect::<Vec<_>>(), false).is_ok() {
+    if open_folder(&room.path(r"docs\secret").encode_utf16().collect::<Vec<_>>()).is_ok() {
         rights(&["/remove:d", &me]);
         eprintln!("this user may read everything: nothing to test");
         return;

@@ -145,10 +145,13 @@ fn main() {
         let name = format!("qxvprobe{}n{n}n", std::process::id());
         let wait = |p: &mut Program, want: u64| {
             let t = Instant::now();
-            while p.search(&name).0 != want && t.elapsed() < Duration::from_secs(20) {
+            while p.search(&name).0 != want {
+                if t.elapsed() > Duration::from_secs(20) {
+                    return None;
+                }
                 std::thread::sleep(Duration::from_millis(20));
             }
-            t.elapsed().as_secs_f64()
+            Some(t.elapsed().as_secs_f64())
         };
         let file = live.join(format!("{n}")).join(format!("{name}.txt"));
         std::fs::create_dir(file.parent().unwrap()).unwrap();
@@ -157,12 +160,11 @@ fn main() {
         std::fs::remove_file(&file).unwrap();
         gone.push(wait(&mut p, 0));
     }
-    let most = |v: &[f64]| v.iter().copied().fold(0.0, f64::max);
-    println!(
-        "a new file is found after at most {:.2} s, a deleted one gone after at most {:.2} s",
-        most(&found),
-        most(&gone)
-    );
+    let most = |v: &[Option<f64>]| match v.iter().filter(|t| t.is_none()).count() {
+        0 => format!("after at most {:.2} s", v.iter().flatten().copied().fold(0.0, f64::max)),
+        n => format!("NOT within 20 s, {n} times of {}", v.len()),
+    };
+    println!("a new file is found {}, a deleted one gone {}", most(&found), most(&gone));
 
     for tier in Tier::ALL {
         settings.tier = tier;

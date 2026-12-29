@@ -108,6 +108,9 @@ pub struct Index {
     pub(crate) rules: Rules,
     pub(crate) tier: Tier,
     pub drives: Vec<Drive>,
+    /// Folders by drive and file number whose changes are not in the index yet, for the program that goes on with it
+    /// after a save. Those that are not in the index are left out when it is saved.
+    pub unread: Vec<(u8, u64)>,
     pub(crate) dirs: Vec<Dir>,
     /// Folders by drive and file number: a sorted part and the ones since.
     pub(crate) sorted: Vec<u32>,
@@ -162,6 +165,7 @@ impl Index {
             rules,
             tier,
             drives: Vec::new(),
+            unread: Vec::new(),
             dirs: Vec::new(),
             sorted: Vec::new(),
             recent: HashMap::new(),

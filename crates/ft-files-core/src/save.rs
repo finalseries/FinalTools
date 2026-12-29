@@ -122,6 +122,13 @@ impl Index {
             to.n8(d.journal)?;
             to.n8(d.next as u64)?;
         }
+        let mut unread = std::mem::take(&mut self.unread);
+        unread.retain(|(drive, file)| self.folder(*drive, *file).is_some());
+        to.n4(unread.len() as u32)?;
+        for (drive, file) in unread {
+            to.n4(drive.into())?;
+            to.n8(file)?;
+        }
         to.n4(self.dirs.len() as u32)?;
         for d in &self.dirs {
             for n in [d.file[0], d.file[1], d.parent, d.name, d.block, d.folders, d.entries, d.state()] {
@@ -199,6 +206,9 @@ impl Index {
         for _ in 0..from.n4()? {
             let letter = String::from_utf8(from.bytes()?).map_err(|_| damaged())?;
             ix.drives.push(Drive { letter, serial: from.n8()?, journal: from.n8()?, next: from.n8()? as i64 });
+        }
+        for _ in 0..from.n4()? {
+            ix.unread.push((from.n4()? as u8, from.n8()?));
         }
         for _ in 0..from.n4()? {
             let mut p = [0; 8];

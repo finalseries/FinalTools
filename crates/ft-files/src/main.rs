@@ -2,10 +2,11 @@
 
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once};
+use std::time::Duration;
 
 use ft_files::engine::{Engine, Places, Setup, Times};
-use ft_files_core::wire::{receive, send, FromFiles, State, Status, ToFiles, VERSION};
+use ft_files_core::wire::{answer, receive, FromFiles, State, Status, ToFiles, VERSION};
 
 fn main() {
     // A thread that is gone would leave the search half alive: FinalTools starts the program again.
@@ -22,8 +23,17 @@ fn run(mut from: impl Read, to: impl Write + Send + 'static) -> io::Result<()> {
     };
     let to = Arc::new(Mutex::new(to));
     let tell = move |m: FromFiles| {
-        // FinalTools is gone when this fails, and the end of the input says so too.
-        let _ = send(&mut *to.lock().unwrap_or_else(|e| e.into_inner()), &m);
+        static DEAF: Once = Once::new();
+        if answer(&mut *to.lock().unwrap_or_else(|e| e.into_inner()), m).is_err() {
+            // FinalTools is gone. The end of the input says so too, and leaves time to save; without it nobody would
+            // ever hear of this program again.
+            DEAF.call_once(|| {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_secs(10));
+                    std::process::exit(1);
+                });
+            });
+        }
     };
     tell(FromFiles::Ready { version: VERSION });
     if version != VERSION {
