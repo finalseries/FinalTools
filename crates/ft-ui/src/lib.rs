@@ -19,6 +19,7 @@ pub mod listing;
 mod native;
 pub mod note_editor;
 pub mod notes_window;
+pub mod own_picture;
 pub mod picture;
 pub mod picture_view;
 pub mod plugin_panel;

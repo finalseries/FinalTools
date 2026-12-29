@@ -1,18 +1,19 @@
-//! 外观主题 (04's REQ-443 to REQ-448): the installed theme in use, read from `themes/<id>/theme.json` in the data folder when
-//! the preferences name another one than before, and kept for every palette after it. `docs/12-themes/design.md`.
+//! 外观主题 (04's REQ-443 to REQ-448): the theme in use, read when the preferences name another one than before and kept for
+//! every palette after it. An installed one is `themes/<id>/theme.json` in the data folder; 我的图片 is the one [`own`] writes.
+//! `docs/12-themes/design.md`.
 
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
-use ft_common::trf;
+use ft_common::{tr, trf};
 use ft_plugin_core::theme::{self as file, Refusal};
 use ft_prefs_core::glass::{Surface, Veil};
 use ft_prefs_core::groups::Value;
 use ft_prefs_core::palette::{self, Palette, Shade, System};
 use ft_prefs_core::prefs::Prefs;
-use ft_prefs_core::skin::{Colours, Skin, SkinChoice, SkinId};
+use ft_prefs_core::skin::{Colours, Skin, SkinChoice};
 
-use super::{hold_or_show, log, with, App};
+use super::{hold_or_show, log, own, with, App};
 
 /// The folder of the installed themes, in the data folder.
 pub(super) const DIR: &str = "themes";
@@ -22,6 +23,8 @@ pub(super) const DIR: &str = "themes";
 pub(super) struct Worn {
     /// The choice it was read for, also when it could not be: it is not read again until another is made.
     choice: SkinChoice,
+    /// Its file is another one since.
+    stale: bool,
     /// `None` for the program's own look.
     skin: Option<Skin>,
     /// Its folder, and what each of its sides draws.
@@ -35,6 +38,16 @@ impl Worn {
         self.skin.as_ref()
     }
 
+    /// Whether it has a character, in one of the modes.
+    pub(super) fn has_character(&self) -> bool {
+        self.skin.is_some() && [&self.light, &self.dark].into_iter().flatten().any(|s| s.character.is_some())
+    }
+
+    /// Its file was written again: it is read once more, though the choice is the same.
+    pub(super) fn changed(&mut self) {
+        self.stale = true;
+    }
+
     /// The pictures for these preferences on this system, made for `palette`; `None` when it has none on this side or the
     /// palette lets none under its texts.
     pub(super) fn pictures(&self, prefs: &Prefs, system: System, palette: &Palette) -> Option<Pictures> {
@@ -44,15 +57,16 @@ impl Worn {
             Shade::Light => self.light.as_ref(),
             Shade::Dark => self.dark.as_ref(),
         }?;
-        let SkinChoice::Installed(id) = &self.choice else { return None };
-        Some(Pictures { id: id.clone(), dir: self.dir.clone(), images: side.images.clone(), character: side.character.clone(), veil })
+        let character = side.character.clone().filter(|_| prefs.show_character);
+        Some(Pictures { of: self.choice.clone(), dir: self.dir.clone(), images: side.images.clone(), character, veil })
     }
 }
 
 /// The pictures of the theme in use, by their files.
 #[derive(Clone, PartialEq)]
 pub(super) struct Pictures {
-    pub(super) id: SkinId,
+    /// The theme they are of.
+    pub(super) of: SkinChoice,
     pub(super) dir: PathBuf,
     pub(super) images: file::Images,
     pub(super) character: Option<file::Character>,
@@ -88,8 +102,18 @@ impl Why {
         }
     }
 
-    fn text(&self, id: &SkinId) -> String {
-        let id = id.as_str();
+    fn text(&self, of: &SkinChoice) -> String {
+        let id = match of {
+            SkinChoice::Installed(id) => id.as_str(),
+            SkinChoice::Own | SkinChoice::Default => {
+                return match self {
+                    Why::Gone => tr!("找不到「我的图片」，已改用默认外观。", "“My pictures” couldn’t be found, so the default theme is in use."),
+                    Why::Newer | Why::Broken(_) => tr!("「我的图片」已损坏，已改用默认外观。", "“My pictures” is damaged, so the default theme is in use."),
+                    Why::Unread(_) => tr!("「我的图片」暂时无法读取，先使用默认外观。", "“My pictures” can’t be read right now, so the default theme is in use for now."),
+                }
+                .to_string()
+            }
+        };
         match self {
             Why::Gone => trf!("找不到外观主题「{}」，已改用默认外观。", "The theme “{}” couldn’t be found, so the default theme is in use.", id),
             Why::Newer => trf!("外观主题「{}」需要更新的 FinalTools，已改用默认外观。", "The theme “{}” requires a newer version of FinalTools, so the default theme is in use.", id),
@@ -130,9 +154,28 @@ fn look_at(dir: &Path, side: &file::Side) -> Result<(), Why> {
     Ok(())
 }
 
-/// Reads the theme `id`, no further than a theme's file may be long.
-fn read(data_dir: &Path, id: &SkinId) -> Result<Worn, Why> {
-    let dir = data_dir.join(DIR).join(id.as_str());
+/// What the log calls it.
+pub(super) fn called(choice: &SkinChoice) -> &str {
+    match choice {
+        SkinChoice::Default => "the default look",
+        SkinChoice::Installed(id) => id.as_str(),
+        SkinChoice::Own => "the person's own pictures",
+    }
+}
+
+fn read(data_dir: &Path, choice: &SkinChoice) -> Result<Worn, Why> {
+    let (dir, id) = match choice {
+        SkinChoice::Default => return Ok(Worn::default()),
+        SkinChoice::Installed(id) => (data_dir.join(DIR).join(id.as_str()), id.as_str()),
+        SkinChoice::Own => (data_dir.join(own::DIR), own::ID),
+    };
+    let theme = theme_in(&dir, id)?;
+    let skin = Skin { light: theme.light.as_ref().map(colours), dark: theme.dark.as_ref().map(colours) };
+    Ok(Worn { choice: choice.clone(), stale: false, skin: Some(skin), dir, light: theme.light, dark: theme.dark })
+}
+
+/// Reads the theme `id` in `dir`, no further than a theme's file may be long, and looks at its pictures.
+pub(super) fn theme_in(dir: &Path, id: &str) -> Result<file::Theme, Why> {
     let path = dir.join(file::FILE);
     let failed = |e: std::io::Error| if missing(&e) { Why::Gone } else { Why::Unread(e) };
     let mut bytes = Vec::new();
@@ -145,14 +188,13 @@ fn read(data_dir: &Path, id: &SkinId) -> Result<Worn, Why> {
         Refusal::Newer(_) => Why::Newer,
         e => Why::Broken(e.to_string()),
     })?;
-    if theme.id != id.as_str() {
+    if theme.id != id {
         return Err(Why::Broken(format!("the file is the theme {}", theme.id)));
     }
     for side in [&theme.light, &theme.dark].into_iter().flatten() {
-        look_at(&dir, side)?;
+        look_at(dir, side)?;
     }
-    let skin = Skin { light: theme.light.as_ref().map(colours), dark: theme.dark.as_ref().map(colours) };
-    Ok(Worn { choice: SkinChoice::Installed(id.clone()), skin: Some(skin), dir, light: theme.light, dark: theme.dark })
+    Ok(theme)
 }
 
 fn colours(side: &file::Side) -> Colours {
@@ -165,30 +207,35 @@ fn colours(side: &file::Side) -> Colours {
 /// The theme `prefs` choose, for the windows to wear. One that cannot be: the program's own look, what to tell the person,
 /// and `prefs` back at 默认 unless the theme may be read another time.
 pub(super) fn wear(data_dir: &Path, prefs: &mut Prefs) -> (Worn, Option<String>) {
-    let SkinChoice::Installed(id) = prefs.skin.clone() else { return (Worn::default(), None) };
-    let why = match read(data_dir, &id) {
+    let choice = prefs.skin.clone();
+    let why = match read(data_dir, &choice) {
         Ok(worn) => {
-            log(&format!("theme: {} is worn", id.as_str()));
+            if choice != SkinChoice::Default {
+                log(&format!("theme: {} is worn", called(&choice)));
+            }
             return (worn, None);
         }
         Err(why) => why,
     };
-    let (worn, told) = refused(prefs, &id, &why);
+    let (worn, told) = refused(prefs, &choice, &why);
     (worn, Some(told))
 }
 
-/// The program's own look in the place of the theme `id`, and what the person is told.
-fn refused(prefs: &mut Prefs, id: &SkinId, why: &Why) -> (Worn, String) {
-    log(&format!("theme: {} is not worn: {}", id.as_str(), why.detail()));
+/// The program's own look in the place of the theme `of`, and what the person is told.
+fn refused(prefs: &mut Prefs, of: &SkinChoice, why: &Why) -> (Worn, String) {
+    log(&format!("theme: {} is not worn: {}", called(of), why.detail()));
+    if *of == SkinChoice::Own {
+        own::forget();
+    }
     if why.lasts() {
         prefs.skin = SkinChoice::Default;
     }
-    (Worn { choice: prefs.skin.clone(), ..Worn::default() }, why.text(id))
+    (Worn { choice: prefs.skin.clone(), ..Worn::default() }, why.text(of))
 }
 
 /// Follows a change of the preferences: the theme they name is read, once, and one that cannot be worn is told.
 pub(super) fn follow() {
-    let Some((mut prefs, seen, dir)) = with(|a| (a.worn.choice != a.prefs.skin).then(|| (a.prefs.clone(), accepted(a), a.store.dir().to_path_buf()))).flatten() else { return };
+    let Some((mut prefs, seen, dir)) = with(|a| (a.worn.stale || a.worn.choice != a.prefs.skin).then(|| (a.prefs.clone(), accepted(a), a.store.dir().to_path_buf()))).flatten() else { return };
     let chosen = prefs.skin.clone();
     let (worn, told) = wear(&dir, &mut prefs);
     put(worn, prefs, &chosen, seen);
@@ -199,11 +246,11 @@ pub(super) fn follow() {
 
 /// A picture of the theme in use cannot be drawn, which is seen only as it is made: the theme is worn no more. Whether it
 /// was still in use.
-pub(super) fn not_drawn(id: &SkinId, why: &Why) -> bool {
-    let of = |a: &mut App| matches!(&a.prefs.skin, SkinChoice::Installed(now) if now == id && a.worn.choice == a.prefs.skin && a.worn.skin.is_some()).then(|| (a.prefs.clone(), accepted(a)));
+pub(super) fn not_drawn(theme: &SkinChoice, why: &Why) -> bool {
+    let of = |a: &mut App| (a.prefs.skin == *theme && a.worn.choice == a.prefs.skin && a.worn.skin.is_some()).then(|| (a.prefs.clone(), accepted(a)));
     let Some((mut prefs, seen)) = with(of).flatten() else { return false };
     let chosen = prefs.skin.clone();
-    let (worn, told) = refused(&mut prefs, id, why);
+    let (worn, told) = refused(&mut prefs, theme, why);
     put(worn, prefs, &chosen, seen);
     hold_or_show(&told);
     true
@@ -234,6 +281,7 @@ mod tests {
     use ft_actions_core::tools::Rgb;
     use ft_prefs_core::palette::SystemColours;
     use ft_prefs_core::prefs::ThemeMode;
+    use ft_prefs_core::skin::SkinId;
 
     const SAKURA: &str = r##"{"format":1,"id":"sakura","name":"樱花","version":"1.0.0","author":"A",
         "light":{"colours":{"background":"#FFF7FA","accent":"#B3326B"}}}"##;
@@ -339,8 +387,25 @@ mod tests {
         assert_eq!((light.images.background.as_deref(), light.character.is_some()), (Some("day.jpg"), false));
         assert_eq!((dark.images.background, dark.character.is_some()), (None, true));
         assert!(light.veil != dark.veil && light.dir == dir);
+        // REQ-445, K-448: without the character, the rest stays.
+        let system = System { dark: false, high_contrast: None, transparency: true };
+        let without = |theme| {
+            let prefs = Prefs { theme, show_character: false, ..choosing("p") };
+            worn.pictures(&prefs, system, &crate::theme::worn(&prefs, system, worn.skin())).unwrap()
+        };
+        assert!(without(ThemeMode::Dark).character.is_none() && without(ThemeMode::Light) == light && worn.has_character());
         let c = SystemColours { window: Rgb(0, 0, 0), window_text: Rgb(255, 255, 255), gray_text: Rgb(0, 255, 0), highlight: Rgb(0, 255, 255), highlight_text: Rgb(0, 0, 0) };
         assert!(of(ThemeMode::Light, Some(c)).is_none());
+    }
+
+    /// REQ-434: a backup brings the choice and not the pictures.
+    #[test]
+    fn own_pictures_that_are_not_there_are_told_by_name() {
+        let f = Folder::new("own");
+        let mut p = Prefs { skin: SkinChoice::Own, ..Prefs::default() };
+        let (worn, told) = ft_common::lang::with(ft_common::lang::Lang::Zh, || wear(&f.0, &mut p));
+        assert!(worn.skin().is_none() && told.is_some_and(|t| t.contains("找不到「我的图片」")));
+        assert_eq!(p, Prefs::default());
     }
 
     /// A file that is only held at the moment does not cost the person their choice.
