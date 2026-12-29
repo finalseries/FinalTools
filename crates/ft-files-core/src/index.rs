@@ -363,6 +363,10 @@ impl Index {
                 id
             }
             None => {
+                if self.dirs.len() == self.dirs.capacity() {
+                    // Not twice as many as there are: that would take as much memory again for one new folder.
+                    self.dirs.reserve_exact(self.dirs.len() / 32 + 1024);
+                }
                 self.dirs.push(dir);
                 self.dirs.len() as u32 - 1
             }

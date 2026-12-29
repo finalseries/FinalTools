@@ -113,6 +113,22 @@ rights of the user and asks for no others.
 to every other program, and one that does not, for folders that changed. One thread answers searches. A worker gives way
 only while it holds no lock. Otherwise a search would wait for a thread that waits for the whole computer.
 
+**Giving way.** Workers have the lowest priority for the processor, and what they read is the first that Windows drops
+from its cache. On a hard disk they give way for the drive too (Windows' background mode). Not on a solid state drive:
+there Windows holds such a read back until no other program has used the drive for a while, and one often does. Measured
+with 8 workers while another program read a page every millisecond:
+
+| | names read in a second | the other program's reads: middle, 95%, 99% |
+| --- | --- | --- |
+| nothing is read | | 0.11, 0.18, 0.45 ms |
+| background mode | 1,500 | 0.11, 0.19, 0.43 ms |
+| lowest priority | 112,000 | 0.11, 0.35, 1.1 ms |
+
+So on a hard disk that another program uses all the time, the first reading waits until that is over.
+
+**Memory** that packing and searching gave back is still held by Windows for the program. A second after the last of
+them it is let go of. The list of folders grows by a thirty-second part at a time, not to twice its size.
+
 **Reading a drive.** The personal folders first, then the rest, each folder by itself, so that what has been read can be
 searched. The place in the change journal is taken before. A folder is opened by its path and its number is compared,
 which takes two thirds of the time that opening by the number takes.
@@ -217,8 +233,8 @@ of several with 8 threads, without the wait for typing to pause and without draw
 | `report`, 6,828 found | 6 ms | 8 ms | 10 ms |
 | `in`, 1.4 million found | 45 ms | 56 ms | 59 ms |
 
-- The packed sizes are too good here, because `C:\Users` has a great many copies of the same packages. The appendix of
-  the specification has the sizes of the whole drive, measured with the prototype.
+- The packed sizes are too good here, because `C:\Users` has a great many copies of the same packages. The whole drive
+  is below.
 - The drive's reads came from the Windows cache.
 - Two million Chinese names, the search by readings: 60 to 170 ms in all tiers, without memory of its own.
 - Taking in 2,000 changed folders: 4 ms. Looking for the folders that went, among a million: less than 60 ms. Packing
@@ -228,3 +244,19 @@ of several with 8 threads, without the wait for typing to pause and without draw
 `cargo build --release -p ft-files`, then `cargo run --release -p ft-files --example files-run -- all packed`, runs the
 program over the drives of the computer: reading, searches from question to answer, how soon a new file is found, the
 tiers, ending and starting again. It prints numbers only and removes its files.
+
+Measured with it on the same day, on the same computer in use, its whole drive C: 16.4 million names in 2 million
+folders. Read for the first time in 81 to 125 seconds. The times are from the question to the answer, the middle of nine:
+
+| | 极速 | 快 | 省内存 |
+| --- | --- | --- | --- |
+| Memory a few seconds after the change of tier (allowed by PERF-1404) | 420 MB (478) | 212 MB (233) | 100 to 104 MB (102) |
+| `report`, 22,355 found | 13 ms | 27 ms | 33 ms |
+| `.json`, 585,000 found | 25 ms | 45 ms | 53 ms |
+| `in`, 2.8 million found | 39 ms | 65 ms | 75 ms |
+
+- A new file was found after at most 1.04 s, a deleted one was gone after at most 1.02 s (PERF-1403).
+- Started again, the program answered after 1.1 s and had taken in what had changed by then.
+- 省内存 started as such has 99 to 100 MB. 65 MB of them are the folders, 32 bytes each, and 8 MB a list of them by
+  number.
+- The index takes 189 MB on the drive. The times of 省内存 are with the drive's blocks in the Windows cache.

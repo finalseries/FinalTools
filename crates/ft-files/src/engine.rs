@@ -22,7 +22,7 @@ use ft_files_core::rules::{secondary, Choice, Range, Rules};
 use ft_files_core::search::{Found, Stopped};
 use ft_files_core::wire::{self, FromFiles, Settings, State, Status};
 
-use crate::win::{self, Disk, GivingWay, Journal, Numbers, Why};
+use crate::win::{self, Disk, GivingWay, Journal, Numbers, Way, Why};
 
 /// What the computer has. The tests have something else.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -141,6 +141,10 @@ struct Shared {
     stop: AtomicBool,
     /// A bit for each drive whose folders have the numbers NTFS gives them.
     own_numbers: AtomicU32,
+    /// A bit for each drive that is a hard disk.
+    hard_disks: AtomicU32,
+    /// How many times something was done that takes memory and gives it back: a block packed, a search.
+    used: AtomicU64,
     orders: Mutex<Sender<Order>>,
     tell: Mutex<Box<dyn Fn(FromFiles) + Send>>,
     last_search: Mutex<Option<Instant>>,
@@ -190,6 +194,13 @@ impl Shared {
     fn numbers(&self, drive: u8) -> bool {
         self.own_numbers.load(Relaxed) >> drive & 1 == 1
     }
+    fn way(&self, drive: u8) -> Way {
+        if self.hard_disks.load(Relaxed) >> drive & 1 == 1 {
+            Way::Drive
+        } else {
+            Way::Processor
+        }
+    }
 }
 
 /// The running file search. When it is dropped, it saves what there is unless that takes long, and ends.
@@ -223,6 +234,8 @@ impl Engine {
             asks: Condvar::new(),
             stop: AtomicBool::new(false),
             own_numbers: AtomicU32::new(0),
+            hard_disks: AtomicU32::new(0),
+            used: AtomicU64::new(0),
             orders: Mutex::new(orders),
             tell: Mutex::new(setup.tell),
             last_search: Mutex::new(None),
@@ -262,6 +275,7 @@ impl Engine {
             scanning: HashSet::new(),
             told: None,
             looking: None,
+            used: [0; 2],
         };
         engine.keeper = Some(run("keep", Box::new(move || keeper.run(rx)))?);
         Ok(engine)
@@ -440,10 +454,11 @@ fn settle(s: &Shared, w: &mut Work) {
 
 /// Work on one block. The caller has counted it in `Work::packing`.
 fn pack_one(s: &Shared, job: Job) {
-    let quiet = GivingWay::begin();
+    let quiet = GivingWay::begin(Way::Processor);
     let done = job.run(&s.store);
     drop(quiet);
     let done = s.write().finish(done);
+    s.used.fetch_add(1, Relaxed);
     let mut w = s.work();
     w.packing -= 1;
     // There may be more of it.
@@ -473,7 +488,7 @@ fn read_folder(
     // Opening by the path takes two thirds of the time. But the path is right only as long as nothing moves.
     let path = if changed && own { None } else { ix.path(id) };
     drop(ix);
-    let _quiet = (!quick).then(GivingWay::begin);
+    let _quiet = (!quick).then(|| GivingWay::begin(s.way(key.0)));
     let is_it = |f: &File| !own || win::number(f).is_ok_and(|n| n == key.1);
     let folder = match path.map(|p| win::open_folder(&p)) {
         Some(Ok(f)) if is_it(&f) => Ok(f),
@@ -536,6 +551,7 @@ fn answer(s: &Shared, threads: usize) {
         *take!(s.answered.lock()) = Some(Answered { changes, at, took: at - began });
         s.tell(FromFiles::Found { id, total: found.total, hits });
         *take!(s.last_search.lock()) = Some(Instant::now());
+        s.used.fetch_add(1, Relaxed);
     }
 }
 
@@ -603,6 +619,8 @@ struct Keeper {
     told: Option<(Status, u64)>,
     /// Since when a folder is read that a gone file was in.
     looking: Option<Instant>,
+    /// [`Shared::used`] when it was looked at last, and when the memory was given back last.
+    used: [u64; 2],
 }
 
 /// Tells one [`Top`] from another: the drive's serial number, the path, the folder's number.
@@ -627,6 +645,7 @@ impl Keeper {
             let now = Instant::now();
             if now >= look {
                 self.look();
+                self.give_back();
                 look = Instant::now() + if self.behind { Duration::ZERO } else { self.times.look };
             }
             if now >= places + self.times.places {
@@ -721,6 +740,7 @@ impl Keeper {
 
     /// The drive's place in the index, a new one if it is not known.
     fn drive(&mut self, f: &Top) -> Option<u8> {
+        let hard_disk = win::hard_disk(&f.letter);
         let mut ix = self.shared.write();
         let at = ix.drives.iter().position(|d| d.letter == f.letter && d.serial == f.serial);
         let at = at.unwrap_or(ix.drives.len());
@@ -737,10 +757,12 @@ impl Keeper {
             ix.drives.push(Drive { letter: f.letter.clone(), serial: f.serial, journal, next });
         }
         let bit = 1 << at;
-        if f.own {
-            self.shared.own_numbers.fetch_or(bit, Relaxed);
-        } else {
-            self.shared.own_numbers.fetch_and(!bit, Relaxed);
+        for (bits, is) in [(&self.shared.own_numbers, f.own), (&self.shared.hard_disks, hard_disk)] {
+            if is {
+                bits.fetch_or(bit, Relaxed);
+            } else {
+                bits.fetch_and(!bit, Relaxed);
+            }
         }
         Some(at as u8)
     }
@@ -1056,9 +1078,9 @@ impl Keeper {
     fn tell_changed(&mut self) {
         let mut answered = take!(self.shared.answered.lock());
         let changes = self.shared.changes.load(Relaxed);
-        let late = answered.as_ref().is_some_and(|a| {
-            a.changes != changes && a.at.elapsed() >= self.times.look.max(a.took * 10)
-        });
+        let late = answered
+            .as_ref()
+            .is_some_and(|a| a.changes != changes && a.at.elapsed() >= self.times.look.max(a.took * 10));
         let read = |since: &mut Instant| {
             since.elapsed() > Duration::from_secs(5) || {
                 let w = self.shared.work();
@@ -1069,6 +1091,17 @@ impl Keeper {
             *answered = None;
             drop(answered);
             self.shared.tell(FromFiles::Changed {});
+        }
+    }
+
+    /// Windows keeps freed memory for the program. When there is a pause, it takes it.
+    fn give_back(&mut self) {
+        let used = self.shared.used.load(Relaxed);
+        let [before, given] = self.used;
+        self.used[0] = used;
+        if used == before && used != given {
+            win::give_back();
+            self.used[1] = used;
         }
     }
 

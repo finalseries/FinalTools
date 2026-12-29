@@ -129,6 +129,9 @@ fn main() {
     let (data, live) = (room.0.join("data"), room.0.join("live"));
     std::fs::create_dir_all(&live).unwrap();
 
+    let drives = ft_files::win::fixed_drives();
+    let hard = drives.iter().filter(|d| ft_files::win::hard_disk(d)).count();
+    println!("{} drives, {hard} of them hard disks", drives.len());
     let t = Instant::now();
     let mut p = Program::start(&data, &settings);
     let Some(s) = p.until(State::Current, Duration::from_secs(400)) else { return println!("not finished in time") };
