@@ -13,7 +13,7 @@ use crate::install::Found;
 use crate::record::Record;
 
 /// The list in hand is fetched again when it is this old.
-pub const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+pub const CHECK_EVERY: Duration = Duration::from_secs(60 * 60);
 /// After a step that failed, the next one waits this long.
 pub const RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 /// One version is tried this often in one run; then it is left to the person, or to the next start.
@@ -128,13 +128,13 @@ mod tests {
     }
 
     #[test]
-    fn the_list_is_fetched_at_first_and_when_it_is_six_hours_old() {
+    fn the_list_is_fetched_at_first_and_when_it_is_an_hour_old() {
         let here = [found("echo", "0.1.0")];
         let (r, a, list) = (placed(&here), Auto::default(), [entry("echo", "0.1.0", false)]);
         assert_eq!(a.next(at(100), &r, &here, None, &none, &free), Some(Next::Check));
         assert_eq!(a.next(at(100), &r, &here, Some((&list, at(100))), &none, &free), None);
-        assert_eq!(a.next(at(99 + 6 * HOUR), &r, &here, Some((&list, at(100))), &none, &free), None);
-        assert_eq!(a.next(at(100 + 6 * HOUR), &r, &here, Some((&list, at(100))), &none, &free), Some(Next::Check));
+        assert_eq!(a.next(at(99 + HOUR), &r, &here, Some((&list, at(100))), &none, &free), None);
+        assert_eq!(a.next(at(100 + HOUR), &r, &here, Some((&list, at(100))), &none, &free), Some(Next::Check));
     }
 
     #[test]

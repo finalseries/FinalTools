@@ -251,8 +251,8 @@ what was updated, what was not and why (every one that was stopped or left alone
 立即更新 in the input window (2026-12-28, `docs/06-update/design.md`, "In the input window") is the same press from there: it shows while the list in hand has such an update. It fetches no list itself.
 
 **自动更新插件** (2026-12-24, the owner's; it replaces "never on a clock"). While it is on, with 允许连接插件商店 on and at least one
-plug-in here that the store installed, the index is fetched when none was in this run, or when the one in hand is six
-hours old (every time here is on a clock nobody can set). The update's timer asks once a minute, so the first is a minute after the start. A newer version is fetched
+plug-in here that the store installed, the index is fetched when none was in this run, or when the one in hand is an
+hour old (the owner's, 2026-12-29; six hours before; every time here is on a clock nobody can set). The update's timer asks once a minute, so the first is a minute after the start. A newer version is fetched
 and installed while the person is away (no key or mouse for a minute, neither the input window nor the history up) and the
 plug-in is not in use (no panel open, not at work, no window of its own): installing ends its process, on the window's
 thread. When the person comes back before the package is here, it waits in memory for the next such minute (so does one whose plug-in is in use by then; either switch turned off lets it go), and then goes in only
