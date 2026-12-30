@@ -1322,6 +1322,9 @@ fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
         dispatch(Event::SettingsChanged(s.clone()));
         files::follow();
         if preview {
+            if let Some(dir) = with(|a| (!a.session.settings().preview_files).then(|| a.store.dir().to_path_buf())).flatten() {
+                setup::forget_preview(&dir);
+            }
             settings::files_changed();
         }
         // The settings window shows the values in effect, in every field with nothing typed or waiting (REQ-406).

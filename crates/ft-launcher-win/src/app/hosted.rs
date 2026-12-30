@@ -43,8 +43,8 @@ impl Window {
 enum Place {
     /// All of it under the input row, but for what is kept free at the bottom.
     Panel { under: u32 },
-    /// Beside the lines.
-    Preview,
+    /// Beside the lines, over the bar and the question over that where one is asked.
+    Preview { asks: bool },
 }
 
 /// What is to be seen now: the window, and its place.
@@ -77,7 +77,7 @@ fn wanted(a: &App) -> Option<Wanted> {
         return None;
     }
     if !panel_shows(a) {
-        return preview::window(a).map(|window| Wanted { window, place: Place::Preview });
+        return preview::window(a).map(|window| Wanted { window, place: Place::Preview { asks: super::files::question_lines(a) > 0 } });
     }
     let under = FOOTER_HEIGHT_DIP + if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 };
     Some(Wanted { window: a.plugins.window()?, place: Place::Panel { under } })
@@ -91,7 +91,7 @@ fn stood() -> Option<(Window, RECT)> {
 /// It, where it is wanted for: a panel's or a file's.
 fn standing(preview: bool) -> Option<Window> {
     let (window, _) = stood()?;
-    WANTED.with(|w| w.get()).filter(|w| w.window == window && (w.place == Place::Preview) == preview).map(|w| w.window)
+    WANTED.with(|w| w.get()).filter(|w| w.window == window && matches!(w.place, Place::Preview { .. }) == preview).map(|w| w.window)
 }
 
 /// The panel may have changed: its window stands there, or goes. Nothing while the app's state is in use: what is changed
@@ -108,7 +108,7 @@ pub(super) fn is_seen(window: Window) -> bool {
     let wanted = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().and_then(wanted)));
     let stands = STANDS.with(|s| s.get());
     // SAFETY: a plain query.
-    wanted.is_some_and(|w| w.window == window && w.place != Place::Preview) && stands.is_some_and(|(w, _)| w == window) && window.is_there() && unsafe { IsWindowVisible(window.hwnd()) }.as_bool()
+    wanted.is_some_and(|w| w.window == window && !matches!(w.place, Place::Preview { .. })) && stands.is_some_and(|(w, _)| w == window) && window.is_there() && unsafe { IsWindowVisible(window.hwnd()) }.as_bool()
 }
 
 /// Whether the plug-in's window has its place under the input row now, and with it the keys that are its.
@@ -130,9 +130,9 @@ pub(super) fn previews() -> bool {
 fn place(input: RECT, place: Place, dpi: Dpi) -> Option<RECT> {
     let r = match place {
         Place::Panel { under } => RECT { top: input.top + dpi.px(INPUT_HEIGHT_DIP), bottom: input.bottom - dpi.px(under), ..input },
-        Place::Preview => {
+        Place::Preview { asks } => {
             let dip = |px: i32| px as f32 * 96.0 / dpi.0 as f32;
-            let b = ft_ui::input_window::preview::place(dip(input.right - input.left), dip(input.bottom - input.top), FOOTER_HEIGHT_DIP as f32);
+            let b = ft_ui::input_window::preview::place(dip(input.right - input.left), dip(input.bottom - input.top), ft_ui::input_window::foot(asks));
             let (at, size) = (b.origin, b.size);
             inside(input, [at.x, at.y, at.x + size.width, at.y + size.height].map(f32::from), dpi)
         }
@@ -185,7 +185,7 @@ pub(super) fn follow() {
     }
     if let Some((window, r)) = at {
         let shown = if stands.is_some() { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW };
-        if stands.is_none() && wanted.is_some_and(|w| w.place == Place::Preview) {
+        if stands.is_none() && wanted.is_some_and(|w| matches!(w.place, Place::Preview { .. })) {
             round(window.hwnd());
         }
         // SAFETY: as above.
