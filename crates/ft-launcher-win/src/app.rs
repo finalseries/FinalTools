@@ -698,6 +698,7 @@ pub fn run(opts: Options) -> i32 {
     // 04's 停用的条目 (REQ-425): the session leaves them out from its first showing.
     let _ = session.handle(0, Event::DisabledEntries(disabled_set(&prefs)));
     let _ = session.handle(0, Event::PinLookChanged(prefs.pin_look));
+    ft_ui::pace::set(prefs.frame_rate);
     // Both registered here, before the window is named (S-01); what came of it is announced once the app exists.
     let mut table = HotkeyTable::start(settings.hotkey, clip_settings.hotkey, &mut crate::hotkeys::System { hwnd: h.hwnd });
     // 04's command hotkeys (REQ-417), after the summon and history, which win an equal value (D11).
@@ -1122,6 +1123,7 @@ fn apply_prefs(p: Prefs) {
         (changed, a.table.take_failed())
     });
     let (verbose, look) = (p.verbose_log, p.pin_look);
+    ft_ui::pace::set(p.frame_rate);
     with(|a| a.prefs = p);
     // A change of the language brings the look along.
     if !language_sync() {

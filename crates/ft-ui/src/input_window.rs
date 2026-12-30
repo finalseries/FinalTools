@@ -26,6 +26,7 @@ use crate::footer::{self, Footer};
 use crate::gauge::{self, Gauge, Stickers};
 use crate::glass::{self, Backdrop, Glassy};
 use crate::listing::{self, Extent, Pointer, Wheel};
+use crate::pace::{self, Again};
 use crate::picture::Picture;
 use crate::plugin_panel::{chat, first_slider, for_window, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::scenery::{self, Around, Decor};
@@ -570,8 +571,8 @@ pub struct InputWindow {
     pins_stamp: u64,
     /// The box each result line of the last frame was drawn in.
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    /// The next picture of what glows is on its way.
-    glowing: bool,
+    /// The next picture of what glows.
+    again: Again,
     fronts: gauge::Fronts,
     /// The plug-in panel's state, kept by component id across trees; empty while no panel is open.
     pub(crate) panel: Panel,
@@ -683,7 +684,7 @@ pub fn open(cx: &mut App, host: Rc<dyn InputHost>, ready: impl FnOnce(gpui::Resu
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,
-        ..Default::default()
+        ..crate::pace::options()
     };
     let for_view = shared.clone();
     let opening = cx.open_window(options, move |window, cx| cx.new(|cx| InputWindow::new(host, for_view, window, cx)));
@@ -699,21 +700,6 @@ pub fn open(cx: &mut App, host: Rc<dyn InputHost>, ready: impl FnOnce(gpui::Resu
 }
 
 impl InputWindow {
-    /// Draws what glows once more in a moment. A hidden window is not drawn, so nothing goes on there.
-    fn glow_on(&mut self, after: std::time::Duration, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.glowing, true) {
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(after).await;
-            let _ = this.update(cx, |this, cx| {
-                this.glowing = false;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn new(host: Rc<dyn InputHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> InputWindow {
         let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx));
         window.focus(&field.focus_handle(cx), cx);
@@ -740,7 +726,7 @@ impl InputWindow {
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
         let host: Rc<dyn InputHost> = Rc::new(Heard { host, shared: shared.clone() });
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), again: Again::default(), fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -1325,7 +1311,7 @@ impl Render for InputWindow {
         }
         if scene.travel.is_some() {
             let host = self.host.clone();
-            window.on_next_frame(move |_, _| host.event(InputEvent::Frame));
+            pace::next(window, move || host.event(InputEvent::Frame));
         }
         let sky = scene.panel.as_ref().and_then(|p| self.panel.sky(p, &t));
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, scene.still, &self.host, &t, window, cx));
@@ -1467,9 +1453,9 @@ impl Render for InputWindow {
         };
         let moving = moving.chain(done.map(|at| fresh::pace(at, scene.still || t.high_contrast, scene.fresh.is_some()))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
         if moving == Some(std::time::Duration::ZERO) {
-            window.request_animation_frame();
+            pace::frame(window);
         } else if let Some(after) = moving {
-            self.glow_on(after, cx);
+            self.again.after(after, window, cx);
         }
         let gauge_row = (gauge_count > 0).then(|| {
             let pin = stickers.map(|s| {
@@ -1489,7 +1475,7 @@ impl Render for InputWindow {
                 let (host, plugin) = (self.host.clone(), g.plugin.clone());
                 let comes = self.fronts.comes(k, now).filter(|_| !scene.still);
                 if comes.is_some() {
-                    window.request_animation_frame();
+                    pace::frame(window);
                 }
                 let gauge = match comes {
                     Some((gauge::Came::All, there)) => gauge::coming(gauge::draw(g, &t, scale, scene.still, 1.0), there),

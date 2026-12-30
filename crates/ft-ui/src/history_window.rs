@@ -285,7 +285,7 @@ pub fn open(cx: &mut App, host: Rc<dyn HistoryHost>, ready: impl FnOnce(gpui::Re
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,
-        ..Default::default()
+        ..crate::pace::options()
     };
     let for_view = shared.clone();
     let opening = cx.open_window(options, move |window, cx| cx.new(|cx| HistoryWindow::new(host, for_view, window, cx)));

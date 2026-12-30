@@ -7,9 +7,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{GaugeCard, GaugeLine};
-use gpui::{div, ease_out_quint, img, prelude::*, px, Animation, AnimationExt, Context, Div, FontWeight, ImageSource, Render, SharedString, Task, Window};
+use gpui::{div, img, prelude::*, px, Context, Div, FontWeight, ImageSource, Render, SharedString, Task, Window};
 
 use super::{one_line, StripEvent, StripHost};
+use crate::pace::{Move, Moves};
 use crate::gauge::{self, Gauge};
 use crate::glass::{self, Backdrop};
 use crate::theme::{Theme, UI_FONT};
@@ -180,8 +181,8 @@ impl Render for CardWindow {
         let says = match self.host.still() {
             true => says.top_0().into_any_element(),
             false => {
-                let comes = Animation::new(COMES).with_easing(ease_out_quint());
-                says.with_animation(("ft-gauge-comes", self.showing.0), comes, |d, k| d.top(px(-COMES_FROM * (1.0 - k))).opacity(k)).into_any_element()
+                let comes = Move::once(COMES).eased();
+                says.moves(("ft-gauge-comes", self.showing.0), comes, |d, k| d.top(px(-COMES_FROM * (1.0 - k))).opacity(k)).into_any_element()
             }
         };
         root.child(says).child(glass::rim(&t, glass::window_radius(self.rounded.get())))

@@ -232,7 +232,7 @@ pub(crate) fn glides(text: SharedString, glide: Glide, rest: Hsla) -> impl IntoE
             let mut gone = shift(till);
             let more = long && gone != glide.sung.map_or(over, |s| shift(Some(end_of(&all, s.all))));
             if glide.goes_on(more) {
-                window.request_animation_frame();
+                crate::pace::frame(window);
             }
             if till.is_none() && long && begins_right(&text) {
                 gone = over - gone;
