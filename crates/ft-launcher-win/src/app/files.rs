@@ -63,6 +63,10 @@ pub(super) fn follow() {
             // The numbers are those of the choice before.
             s.health = if wanted.is_some() { Health::Starting } else { Health::Off };
         }
+        if now.range == FileRange::Unasked && s.told.as_ref().is_some_and(|t| t.range != FileRange::Unasked) {
+            // The settings went back to how they are at first. What is recommended is found out anew, as at the start.
+            s.computer = None;
+        }
         // Both were about the choice before.
         (s.chosen, s.failed) = (None, None);
         s.files.choose(wanted.clone());
@@ -74,7 +78,6 @@ pub(super) fn follow() {
         // What shows may be out of what is searched now. The answer waits for the new choice.
         dispatch(Event::FilesChanged);
         settings::files_changed();
-        // At the start, or the settings went back to how they are at first.
         if asks() && SEARCH.with(|s| s.borrow().as_ref().is_some_and(|s| s.computer.is_none())) {
             look();
         }
