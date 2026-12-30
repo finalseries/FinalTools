@@ -405,8 +405,20 @@ fn another_choice_is_in_force_at_once() {
     run.set(s.clone());
     run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
     // 重新建立索引
+    let index = room.0.join(r"index\index");
+    let saved = |run: &mut Run| {
+        run.current();
+        let end = Instant::now() + SOON;
+        while !index.exists() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::metadata(&index).unwrap().modified().unwrap()
+    };
+    let before = saved(&mut run);
     run.engine.as_ref().unwrap().rebuild();
     run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
+    assert!(saved(&mut run) > before, "the one before is not used any more");
 }
 
 /// More than fits into the buffer the names are read into, and into one block.

@@ -632,7 +632,9 @@ struct Looking {
     at: Vec<u16>,
     /// What is read for it: that folder, and those which other folders below it have become.
     folders: Vec<(u8, u64)>,
-    /// These are read, but not yet all there is to read: what was in a folder that went with the file goes only then.
+    /// `at` is its own folder. What was in a folder that went with the file goes only when all there is to read is read.
+    own: bool,
+    /// Told that something changed meanwhile.
     told: bool,
 }
 
@@ -682,9 +684,12 @@ impl Keeper {
                     (self.changed, self.save_now) = (true, true);
                 }
                 Ok(Order::Rebuild) => {
+                    // It begins from nothing the next time if this is not finished.
+                    let _ = std::fs::remove_file(self.folder.join(wire::INDEX));
+                    (self.changed, self.save_now) = (true, true);
                     self.drives.clone().into_iter().for_each(|d| self.read_drive(d));
                 }
-                Ok(Order::Look(id, path)) => self.look_at(id, &path),
+                Ok(Order::Look(id, path)) => self.look_at(id, &path, true),
                 Ok(Order::Damaged) => self.begin_again(),
                 Ok(Order::Idle) => self.idle(),
                 Ok(Order::Quit) => return self.last_save(),
@@ -979,9 +984,10 @@ impl Keeper {
         }
     }
 
-    /// Reads the folder this gone file was in, or the nearest one above that is still there.
-    fn look_at(&mut self, id: u64, path: &[u16]) {
-        let (mut path, mut at, mut folders) = (path, Vec::new(), Vec::new());
+    /// Reads the folder this gone file was in, or the nearest one above that is still there. `file`: it is the file, and
+    /// not a folder it was in.
+    fn look_at(&mut self, id: u64, path: &[u16], file: bool) {
+        let (gone, mut path, mut at, mut folders) = (path, path, Vec::new(), Vec::new());
         while let Some(end) = path.iter().rposition(|c| *c == u16::from(b'\\')) {
             path = &path[..end];
             let Some((folder, same)) = self.folder_at(path) else { continue };
@@ -997,7 +1003,8 @@ impl Keeper {
         }
         self.read_soon(folders.clone(), Instant::now());
         // Told also when nothing comes of it.
-        self.looking.push(Looking { id, at, folders, told: false });
+        let own = file && !gone[at.len()..].iter().skip(1).any(|c| *c == u16::from(b'\\'));
+        self.looking.push(Looking { id, at, folders, own, told: false });
     }
 
     /// The folder that is at this path now, if the index has it, and whether it has it there: a link can lead to another
@@ -1121,7 +1128,7 @@ impl Keeper {
         drop((ix, w));
         let mut changed = false;
         for mut l in read {
-            if !settled {
+            if !settled && !l.own {
                 changed |= !std::mem::replace(&mut l.told, true);
                 open.push(l);
             } else if l.at.is_empty() || self.folder_at(&l.at).is_some_and(|f| f.1) {
@@ -1132,7 +1139,7 @@ impl Keeper {
                 self.shared.tell(FromFiles::Looked { id: l.id });
             } else {
                 // It went too before it was read: the one above it tells.
-                self.look_at(l.id, &l.at);
+                self.look_at(l.id, &l.at, false);
             }
         }
         self.looking.append(&mut open);

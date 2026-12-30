@@ -364,11 +364,11 @@ impl Keeper {
             self.failures = 0;
         }
         // Asked for, and not heard by the one that ended.
-        self.suspect |= self.waiting.iter().any(|m| matches!(m, ToFiles::Rebuild {}));
+        let unheard = self.rebuild_waits();
         self.stop();
         self.failures += 1;
         self.ends = if why == Why::Ended && !steady { self.ends + 1 } else { 0 };
-        if self.ends == 3 {
+        if self.ends == 3 || unheard {
             self.ends = 0;
             self.suspect = true;
             self.clear();
@@ -377,11 +377,18 @@ impl Keeper {
         self.is(Health::Stopped(why));
     }
 
+    fn rebuild_waits(&self) -> bool {
+        self.waiting.iter().any(|m| matches!(m, ToFiles::Rebuild {}))
+    }
+
     fn end(&mut self) {
         if let Some(mut r) = self.running.take() {
             if !r.program.finish(END) {
                 log("files: it did not end by itself in time");
                 r.program.kill();
+            }
+            if self.rebuild_waits() {
+                self.clear();
             }
         }
     }
@@ -428,13 +435,13 @@ impl Keeper {
     /// Only what the program puts there: whatever else is in the folder stays.
     fn clear(&mut self) {
         let stays = |f: &&&str| std::fs::remove_file(self.folder.join(f)).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
-        let left = [wire::INDEX, wire::NEW_INDEX, wire::NAMES].iter().filter(stays).count();
-        let mark = self.folder.join(GIVEN_UP);
+        let mut left = [wire::INDEX, wire::NEW_INDEX, wire::NAMES].iter().filter(stays).count();
         if left > 0 {
             log("files: the index could not be removed yet");
-            let _ = std::fs::write(mark, "");
+            let _ = std::fs::write(self.folder.join(GIVEN_UP), "");
         } else {
-            let _ = std::fs::remove_file(mark);
+            // With it there the next index would not last.
+            left = [GIVEN_UP].iter().filter(stays).count();
         }
         let _ = std::fs::remove_dir(&self.folder);
         // A virus scanner may have it open.
@@ -774,11 +781,14 @@ mod tests {
         b.files.choose(None);
         b.files.choose(Some(settings(Range::All)));
         assert!(b.started.recv_timeout(LOCKED / 2).is_err());
-        // Nor by another FinalTools that is started now.
+        // Nor by another FinalTools that is started now, which removes what says so before it uses the folder.
         let next = b.again();
         next.files.choose(Some(settings(Range::All)));
         assert!(next.started.recv_timeout(LOCKED / 2).is_err());
+        let mark = std::fs::File::options().read(true).share_mode(1).open(b.folder.join(GIVEN_UP)).unwrap();
         drop(held);
+        assert!(next.started.recv_timeout(LOCKED * 2).is_err() && !b.folder.join(wire::INDEX).exists());
+        drop(mark);
         next.started();
         b.started();
         assert!(!b.folder.exists());
@@ -824,10 +834,17 @@ mod tests {
         b.deaf.store(true, Relaxed);
         b.files.rebuild();
         b.health(&Health::Stopped(Why::Ended));
-        assert!(p.killed.load(Relaxed) && b.folder.join(wire::INDEX).exists());
+        assert!(p.killed.load(Relaxed));
         b.deaf.store(false, Relaxed);
-        b.started();
+        let _q = b.started();
         assert!(!b.folder.exists(), "it begins from nothing");
+        // Nor when FinalTools ends before it could be sent.
+        b.full.store(true, Relaxed);
+        b.files.rebuild();
+        std::fs::create_dir_all(&b.folder).unwrap();
+        std::fs::write(b.folder.join(wire::INDEX), "x").unwrap();
+        b.files.end();
+        b.index_goes();
     }
 
     #[test]
