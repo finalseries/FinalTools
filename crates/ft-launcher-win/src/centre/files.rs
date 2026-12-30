@@ -216,7 +216,7 @@ pub mod text {
     pub const MORE: Text = Text::new("进阶设置", "Advanced");
     pub const RECOMMENDED: Text = Text::new("推荐", "Recommended");
     pub const OFF: Text = Text::new("现在不搜索文件，内存档位和进阶设置不能修改。", "Files are not searched now, so memory use and the advanced settings can’t be changed.");
-    pub const RANGE_WHY: Text = Text::new("推荐「所有文件」：什么都找得到，系统和临时文件排在最后，不会挤掉常用的文件。", "“All files” is recommended: everything can be found, and system and temporary files come last, so they don’t push out the files you use.");
+    pub const RANGE_WHY: Text = Text::new("推荐「所有文件」：什么都找得到，系统和临时文件默认排在最后，不会挤掉常用的文件。", "“All files” is recommended: everything can be found, and system and temporary files come last by default, so they don’t push out the files you use.");
     pub const EXPAND: Text = Text::new("改选后会补上其余的文件，期间原有的结果照常可以搜索。", "After the change, the other files are added. The results there are can be searched meanwhile.");
     pub const NARROW: Text = Text::new("改选后，范围以外的结果马上消失，不需要重新扫描。", "After the change, results outside of it are gone at once, without another scan.");
     pub const OTHER: Text = Text::new("改选后，不再包含的结果马上消失，新包含的会补上，不需要从头扫描。", "After the change, results that are no longer included are gone at once and what is new is added, without scanning everything again.");
@@ -252,8 +252,8 @@ pub mod text {
 
     pub fn range_note(r: FileRange) -> &'static str {
         match r {
-            FileRange::All => tr!("整个硬盘，什么都不跳过。系统和临时文件排在结果的最后，不会挤掉常用的文件。适合想找到任何文件的人。", "The whole drive, with nothing skipped. System and temporary files come last in the results, so they don’t push out the files you use. For finding any file at all."),
-            FileRange::Usual => tr!("整个硬盘，但跳过系统文件、临时文件，以及开发工具自动生成的文件夹；跳过哪些，可以在进阶设置的「次要位置」里修改。适合不想看到这些文件的人。", "The whole drive, except system files, temporary files and the folders that development tools make by themselves; you can change which under Advanced, in “Secondary Places”. For those who don’t want to see these files."),
+            FileRange::All => tr!("整个硬盘，除了你自己排除的文件夹，什么都不跳过。「次要位置」（默认是系统和临时文件等）排在结果的最后，不会挤掉常用的文件。适合想找到任何文件的人。", "The whole drive, with nothing skipped but the folders you leave out yourself. “Secondary Places”, which are system and temporary files and the like by default, come last in the results, so they don’t push out the files you use. For finding any file at all."),
+            FileRange::Usual => tr!("整个硬盘，但跳过「次要位置」：默认是系统文件、临时文件，以及开发工具自动生成的文件夹，可以在进阶设置里修改。适合不想看到这些文件的人。", "The whole drive, except “Secondary Places”: by default system files, temporary files and the folders that development tools make by themselves. You can change them under Advanced. For those who don’t want to see these files."),
             FileRange::Personal => tr!("桌面、文档、下载、图片、音乐、视频和 OneDrive。适合只找自己存的文件；放在其他位置的文件搜不到，可以在进阶设置里添加。", "Desktop, Documents, Downloads, Pictures, Music, Videos and OneDrive. For finding only the files you saved yourself. Files in other places aren’t found; you can add folders under Advanced."),
             FileRange::Off | FileRange::Unasked => tr!("输入窗只找应用、动作和笔记。不扫描硬盘，不占用内存。", "The launcher finds only apps, actions and notes. No drive is scanned, and no memory is used."),
         }
@@ -455,7 +455,7 @@ fn on_list(event: &Event, now: &FilesNow, on: bool) -> FilesSaid {
                 let name = STATE.with(|s| s.borrow().selected[list as usize].clone());
                 return name.map_or(FilesSaid::Nothing, |n| FilesSaid::Edit(FilesEdit::Remove(list, n)));
             }
-            Event::Typed(id, text) if *id == ids.name => STATE.with(|s| s.borrow_mut().name.typed(text.clone())),
+            Event::Typed(id, text) if on && *id == ids.name => STATE.with(|s| s.borrow_mut().name.typed(text.clone())),
             Event::Escape(id) if *id == ids.name => STATE.with(|s| s.borrow_mut().name.show("")),
             Event::Click(id) | Event::Enter(id) if on && (*id == ids.enter || *id == ids.name) => {
                 return match typed(&STATE.with(|s| s.borrow().name.text().to_string())) {
@@ -571,7 +571,11 @@ fn tiers(now: &FilesNow) -> Vec<Offer> {
 pub fn items(now: &FilesNow, out: &mut Vec<Item>) {
     let on = now.choice.wanted().is_some();
     STATE.with(|s| {
-        let s = s.borrow();
+        let mut s = s.borrow_mut();
+        if !on {
+            // Its box is not there now, and has this in it when it is again.
+            let _ = s.name.take_typed();
+        }
         out.extend([kit::text(text::ABOUT.s()), kit::note(text::PRIVACY.s()), Item::Gap]);
         let (line, more) = state(now);
         out.push(kit::text(&line));
@@ -607,9 +611,9 @@ pub fn items(now: &FilesNow, out: &mut Vec<Item>) {
                 buttons.push(kit::button_if(ids.back, text::BACK.s(), on && now.choice.secondary.is_some()));
             }
             out.push(kit::buttons(buttons));
-            if list == List::Secondary {
+            if on && list == List::Secondary {
                 out.push(s.name.wide(ids.name, text::NAME.s(), text::CUE.s()));
-                out.push(kit::buttons([kit::button_if(ids.enter, text::ENTER.s(), on)]));
+                out.push(kit::buttons([kit::button(ids.enter, text::ENTER.s())]));
             }
             out.push(kit::warn(&s.said[list as usize]));
         }
@@ -740,6 +744,10 @@ mod tests {
         let name = || STATE.with(|s| s.borrow().name.text().to_string());
         done(&FilesEdit::Add(List::Secondary, "another".into()));
         assert_eq!(name(), " build/out/ ", "until it is saved");
+        // With nothing searched its box is not there, and it is in it again afterwards.
+        let shown = |n: &FilesNow| page(n).into_iter().find_map(|i| if let Item::Field { value, .. } = i { Some(value) } else { None });
+        assert_eq!(shown(&now(FileRange::Off, Health::Off)), None);
+        assert_eq!(shown(&n).as_deref(), Some(" build/out/ "));
         done(&edit);
         assert_eq!(name(), "");
         // What is there already, or is not, leaves the list the one that FinalTools comes with.
