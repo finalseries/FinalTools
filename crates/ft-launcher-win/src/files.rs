@@ -2,7 +2,7 @@
 //! something is to be searched, is started again when it ends, and its index goes when nothing is searched any more.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -93,7 +93,7 @@ impl Files {
     /// `folder` is the index's own.
     pub fn new(folder: PathBuf, launch: Launch, tell: impl Fn(News) + Send + 'static) -> io::Result<Files> {
         let (orders, rx) = channel();
-        let suspect = folder.join(GIVEN_UP).exists();
+        let suspect = given_up(&folder).exists();
         let mut keeper = Keeper {
             folder,
             launch,
@@ -105,6 +105,7 @@ impl Files {
             failures: 0,
             ends: 0,
             suspect,
+            rebuild: false,
             again: None,
             clear: None,
             asked: None,
@@ -175,8 +176,10 @@ struct Keeper {
     /// How many of these ended by themselves in a row.
     ends: u32,
     /// Nothing is started with the index there is: it was given up, or may be what makes the program end. The file
-    /// [`GIVEN_UP`] says so to the next FinalTools, as long as some of the index is left.
+    /// [`given_up`] says so to the next FinalTools, as long as some of the index is left.
     suspect: bool,
+    /// 重新建立索引 was chosen, and the program has not said yet that it does it.
+    rebuild: bool,
     /// When it is started again.
     again: Option<Instant>,
     /// When the index is to be removed.
@@ -202,7 +205,10 @@ const LONGEST: Duration = Duration::from_secs(300);
 /// When a file that another program has open is tried again.
 const LOCKED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
-const GIVEN_UP: &str = "given-up";
+/// Beside the folder of the index, which may be what cannot be written to.
+fn given_up(folder: &Path) -> PathBuf {
+    folder.with_extension("given-up")
+}
 
 /// How long to wait after so many failures in a row.
 fn pause(failures: u32) -> Duration {
@@ -240,7 +246,7 @@ impl Keeper {
                 self.wanted = None;
                 self.asked = None;
                 self.gone.clear();
-                self.ends = 0;
+                (self.ends, self.rebuild) = (0, false);
                 self.stop();
                 self.suspect = true;
                 self.clear = Some(Instant::now());
@@ -278,7 +284,11 @@ impl Keeper {
                 (self.suspect, self.failures, self.ends) = (true, 0, 0);
                 self.start();
             }
-            Order::Rebuild => self.wait(ToFiles::Rebuild {}),
+            Order::Rebuild if self.wanted.is_some() => {
+                self.rebuild = true;
+                self.wait(ToFiles::Rebuild {});
+            }
+            Order::Rebuild => {}
             Order::Heard(run, said) if run == self.runs && self.running.is_some() => self.heard(said),
             Order::Heard(..) | Order::End => {}
         }
@@ -304,6 +314,7 @@ impl Keeper {
                 let known = self.gone.iter().position(|g| g.0 == id).map(|at| self.gone.remove(at).1);
                 (self.tell)(known.map_or(News::Changed, |path| News::Known(FilePath(path))));
             }
+            Some(FromFiles::Rebuilding {}) => self.rebuild = false,
             None => self.failed(Why::Ended),
         }
     }
@@ -363,12 +374,10 @@ impl Keeper {
         if steady {
             self.failures = 0;
         }
-        // Asked for, and not heard by the one that ended.
-        let unheard = self.rebuild_waits();
         self.stop();
         self.failures += 1;
         self.ends = if why == Why::Ended && !steady { self.ends + 1 } else { 0 };
-        if self.ends == 3 || unheard {
+        if self.ends == 3 || self.rebuild {
             self.ends = 0;
             self.suspect = true;
             self.clear();
@@ -377,17 +386,13 @@ impl Keeper {
         self.is(Health::Stopped(why));
     }
 
-    fn rebuild_waits(&self) -> bool {
-        self.waiting.iter().any(|m| matches!(m, ToFiles::Rebuild {}))
-    }
-
     fn end(&mut self) {
         if let Some(mut r) = self.running.take() {
             if !r.program.finish(END) {
                 log("files: it did not end by itself in time");
                 r.program.kill();
             }
-            if self.rebuild_waits() {
+            if self.rebuild {
                 self.clear();
             }
         }
@@ -434,19 +439,21 @@ impl Keeper {
 
     /// Only what the program puts there: whatever else is in the folder stays.
     fn clear(&mut self) {
-        let stays = |f: &&&str| std::fs::remove_file(self.folder.join(f)).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
-        let mut left = [wire::INDEX, wire::NEW_INDEX, wire::NAMES].iter().filter(stays).count();
-        if left > 0 {
+        let stays = |f: &PathBuf| std::fs::remove_file(f).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
+        let mark = given_up(&self.folder);
+        let mut left = [wire::INDEX, wire::NEW_INDEX, wire::NAMES].map(|f| self.folder.join(f)).iter().any(stays);
+        let _ = std::fs::remove_dir(&self.folder);
+        if left {
             log("files: the index could not be removed yet");
-            let _ = std::fs::write(self.folder.join(GIVEN_UP), "");
+            let _ = std::fs::write(mark, "");
         } else {
             // With it there the next index would not last.
-            left = [GIVEN_UP].iter().filter(stays).count();
+            left = stays(&mark);
         }
-        let _ = std::fs::remove_dir(&self.folder);
         // A virus scanner may have it open.
-        self.clear = (left > 0).then(|| Instant::now() + LOCKED);
-        self.suspect &= left > 0;
+        self.clear = left.then(|| Instant::now() + LOCKED);
+        self.suspect &= left;
+        self.rebuild &= left;
     }
 }
 
@@ -617,6 +624,7 @@ mod tests {
     impl Drop for Bench {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.folder);
+            let _ = std::fs::remove_file(given_up(&self.folder));
         }
     }
 
@@ -785,7 +793,7 @@ mod tests {
         let next = b.again();
         next.files.choose(Some(settings(Range::All)));
         assert!(next.started.recv_timeout(LOCKED / 2).is_err());
-        let mark = std::fs::File::options().read(true).share_mode(1).open(b.folder.join(GIVEN_UP)).unwrap();
+        let mark = std::fs::File::options().read(true).share_mode(1).open(given_up(&b.folder)).unwrap();
         drop(held);
         assert!(next.started.recv_timeout(LOCKED * 2).is_err() && !b.folder.join(wire::INDEX).exists());
         drop(mark);
@@ -836,13 +844,29 @@ mod tests {
         b.health(&Health::Stopped(Why::Ended));
         assert!(p.killed.load(Relaxed));
         b.deaf.store(false, Relaxed);
-        let _q = b.started();
+        let mut p = b.started();
+        p.is_started_with(&settings(Range::All));
         assert!(!b.folder.exists(), "it begins from nothing");
-        // Nor when FinalTools ends before it could be sent.
-        b.full.store(true, Relaxed);
+        let index = || {
+            std::fs::create_dir_all(&b.folder).unwrap();
+            std::fs::write(b.folder.join(wire::INDEX), "x").unwrap();
+        };
+        // Sent, and answered or not when it ends.
+        for answered in [true, false] {
+            index();
+            b.files.rebuild();
+            assert!(matches!(p.gets(), ToFiles::Rebuild {}));
+            if answered {
+                p.says(FromFiles::Rebuilding {});
+            }
+            p.ends();
+            p = b.started();
+            p.is_started_with(&settings(Range::All));
+            assert_eq!(b.folder.exists(), answered);
+        }
+        // Nor when FinalTools ends.
+        index();
         b.files.rebuild();
-        std::fs::create_dir_all(&b.folder).unwrap();
-        std::fs::write(b.folder.join(wire::INDEX), "x").unwrap();
         b.files.end();
         b.index_goes();
     }

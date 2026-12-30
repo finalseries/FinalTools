@@ -50,7 +50,7 @@ pub enum ToFiles {
         text: String,
         limit: u32,
     },
-    /// 重新建立索引
+    /// 重新建立索引. Answered with `Rebuilding` when the old one is not used any more.
     Rebuild {},
     /// The file with this path, in UTF-16, turned out to be gone. Its folder is read again, and `Looked` says when that
     /// is done.
@@ -79,6 +79,7 @@ pub enum FromFiles {
     Looked {
         id: u64,
     },
+    Rebuilding {},
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -685,7 +685,10 @@ impl Keeper {
                 }
                 Ok(Order::Rebuild) => {
                     // It begins from nothing the next time if this is not finished.
-                    let _ = std::fs::remove_file(self.folder.join(wire::INDEX));
+                    let old = std::fs::remove_file(self.folder.join(wire::INDEX));
+                    if old.is_ok() || old.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                        self.shared.tell(FromFiles::Rebuilding {});
+                    }
                     (self.changed, self.save_now) = (true, true);
                     self.drives.clone().into_iter().for_each(|d| self.read_drive(d));
                 }

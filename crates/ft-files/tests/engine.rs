@@ -417,6 +417,7 @@ fn another_choice_is_in_force_at_once() {
     };
     let before = saved(&mut run);
     run.engine.as_ref().unwrap().rebuild();
+    while !matches!(run.from.recv_timeout(SOON).expect("an answer"), FromFiles::Rebuilding {}) {}
     run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
     assert!(saved(&mut run) > before, "the one before is not used any more");
 }

@@ -7,15 +7,16 @@
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 use ft_launcher_core::catalog::{Entry, EntryKey, LaunchTarget};
-use windows::core::{Interface, HSTRING};
+use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    DeleteObject, GetDC, GetDIBits, ReleaseDC, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
 };
 use windows::Win32::UI::Shell::{
-    ILFree, IShellItem, IShellItemImageFactory, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHSimpleIDListFromPath, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
+    ILFree, IShellItem, IShellItemImageFactory, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHDefExtractIconW, SHGetStockIconInfo,
+    SHSimpleIDListFromPath, SHGSI_ICONLOCATION, SHSTOCKICONINFO, SIID_FOLDER, SIIGBF_ICONONLY, SIIGBF_RESIZETOFIT,
 };
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, PostMessageW, HICON, ICONINFO};
 
 use crate::sources::app_parsing_name;
 use crate::util::{guarded, Apartment};
@@ -69,7 +70,7 @@ pub fn spawn(hwnd: isize, msg: u32) -> (Sender<IconRequest>, Receiver<IconReady>
     let _ = std::thread::Builder::new().name("icons".into()).spawn(move || {
         let _apartment = Apartment::enter();
         while let Ok(r) = req_rx.recv() {
-            let pixels = guarded("icon extraction", || extract(&item(&r.of, &r.source)?, r.px)).flatten();
+            let pixels = guarded("icon extraction", || extract(&r.of, &r.source, r.px)).flatten();
             if done_tx.send(IconReady { of: r.of, px: r.px, pixels }).is_err() {
                 break;
             }
@@ -82,38 +83,73 @@ pub fn spawn(hwnd: isize, msg: u32) -> (Sender<IconRequest>, Receiver<IconReady>
     (req_tx, done_rx)
 }
 
-fn item(of: &IconOf, source: &str) -> Option<IShellItem> {
-    let named = |name: &HSTRING| {
-        // SAFETY: a plain call with a string that outlives it.
-        unsafe { SHCreateItemFromParsingName(name, None) }.ok()
-    };
+fn extract(of: &IconOf, source: &str, px: u32) -> Option<Vec<u8>> {
     match of {
-        IconOf::Entry(_) => named(&HSTRING::from(source)),
-        // A folder like any other.
-        IconOf::Folder => named(&HSTRING::from(std::env::current_exe().ok()?.parent()?.as_os_str())),
+        // SAFETY: a plain call with a string that outlives it.
+        IconOf::Entry(_) => of_item(&unsafe { SHCreateItemFromParsingName(&HSTRING::from(source), None) }.ok()?, px),
+        IconOf::Folder => of_folders(px),
         IconOf::Type(ext) => {
             // For a file that need not be there: nothing is looked for on the drive.
             // https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shsimpleidlistfrompath
             // SAFETY: the list is used while it is there and freed once.
-            unsafe {
+            let item: IShellItem = unsafe {
                 let list = SHSimpleIDListFromPath(&HSTRING::from(format!(r"C:\file{ext}")));
                 if list.is_null() {
                     return None;
                 }
                 let item = SHCreateItemFromIDList(list);
                 ILFree(Some(list));
-                item.ok()
-            }
+                item.ok()?
+            };
+            of_item(&item, px)
         }
     }
 }
 
-fn extract(item: &IShellItem, px: u32) -> Option<Vec<u8>> {
+fn of_item(item: &IShellItem, px: u32) -> Option<Vec<u8>> {
     let side = i32::try_from(px).ok()?;
-    // SAFETY: COM and GDI calls on objects created here; the bitmap is deleted and the DC released.
+    // SAFETY: COM calls on objects created here; the bitmap is handed on once.
     unsafe {
         let factory: IShellItemImageFactory = item.cast().ok()?;
-        let hbm = factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT).ok()?;
+        pixels(factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_ICONONLY | SIIGBF_RESIZETOFIT).ok()?, px)
+    }
+}
+
+/// The icon of folders in general: one that is there can have its own.
+// https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shgetstockiconinfo
+// https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shdefextracticonw
+fn of_folders(px: u32) -> Option<Vec<u8>> {
+    // SAFETY: valid places for the results. The icon and its bitmaps are ours: each is destroyed once.
+    let mut bgra = unsafe {
+        let mut at = SHSTOCKICONINFO { cbSize: size_of::<SHSTOCKICONINFO>() as u32, ..Default::default() };
+        SHGetStockIconInfo(SIID_FOLDER, SHGSI_ICONLOCATION, &mut at).ok()?;
+        let mut icon = HICON::default();
+        let _ = SHDefExtractIconW(PCWSTR(at.szPath.as_ptr()), at.iIcon, 0, Some(&mut icon), None, px);
+        if icon.is_invalid() {
+            return None;
+        }
+        let mut parts = ICONINFO::default();
+        let known = GetIconInfo(icon, &mut parts);
+        let _ = DestroyIcon(icon);
+        known.ok()?;
+        let _ = DeleteObject(parts.hbmMask.into());
+        if parts.hbmColor.is_invalid() {
+            return None;
+        }
+        pixels(parts.hbmColor, px)?
+    };
+    for p in bgra.as_chunks_mut::<4>().0 {
+        let alpha = u16::from(p[3]);
+        p[..3].iter_mut().for_each(|c| *c = (u16::from(*c) * alpha / 255) as u8);
+    }
+    Some(bgra)
+}
+
+/// Of a bitmap of `px` x `px`, which is deleted.
+unsafe fn pixels(hbm: HBITMAP, px: u32) -> Option<Vec<u8>> {
+    let side = i32::try_from(px).ok()?;
+    // SAFETY: the buffer has the size that is asked for, and the DC is released.
+    unsafe {
         let mut bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -154,7 +190,7 @@ mod tests {
     #[test]
     fn types_have_icons_without_a_file() {
         let _apartment = Apartment::enter();
-        let icon = |name: &str, folder| extract(&item(&IconOf::found(name, folder), "")?, 32);
+        let icon = |name: &str, folder| extract(&IconOf::found(name, folder), "", 32);
         let all = [icon("a.txt", false), icon("a.exe", false), icon("a.png", false), icon("a", false), icon("a", true)];
         for (n, i) in all.iter().enumerate() {
             let i = i.as_ref().unwrap_or_else(|| panic!("{n} has none"));
@@ -162,5 +198,9 @@ mod tests {
         }
         assert_ne!(all[0], all[3], "text");
         assert_ne!(all[0], all[4], "a folder");
+        // Premultiplied, with a place to look through and one not.
+        let folder = all[4].as_ref().unwrap();
+        assert!(folder.chunks(4).all(|p| p[..3].iter().all(|c| *c <= p[3])));
+        assert!(folder.chunks(4).any(|p| p[3] == 0) && folder.chunks(4).any(|p| p[3] == 255));
     }
 }
