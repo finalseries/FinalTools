@@ -328,6 +328,28 @@ pub mod text {
         format!("{:.1}%", bytes as f64 * 100.0 / of.max(1) as f64)
     }
 
+    // The question in the input window (REQ-1409, REQ-1433).
+    pub const ASKS: Text = Text::new("现在可以搜索这台电脑上的文件", "You can now search the files on this PC");
+    pub const ASKS_ON: Text = Text::new("开启", "Turn On");
+    pub const ASKS_OTHER: Text = Text::new("改选…", "Change…");
+    pub const ASKS_OFF: Text = Text::new("不搜索文件", "Don’t Search");
+    pub const TURNED_ON: Text = Text::new("已开启，正在扫描硬盘", "On. The drives are being scanned");
+    pub const TURNED_OFF: Text = Text::new("不搜索文件，可以在设置里开启", "Off. You can turn it on in Settings");
+
+    pub fn asks_note(c: &Computer) -> String {
+        let best = c.recommended();
+        let (range, tier) = (range(FileRange::All), tier(best));
+        let first = match c.names {
+            Some(n) => {
+                let most = mb(best.most(n));
+                trf!("推荐「{range}」和「{tier}」，最多约用 {most} 内存。", "“{range}” and “{tier}” are recommended: up to about {most} of memory. ")
+            }
+            None => trf!("推荐「{range}」和「{tier}」，文件越多，占用的内存越多。", "“{range}” and “{tier}” are recommended: the more files, the more memory. "),
+        };
+        let then = tr!("开启后才扫描硬盘，文件名保存在这台电脑的索引里。以后可以在设置里更改。", "Turning it on scans the drives. File names are kept in an index on this PC. You can change it in Settings.");
+        format!("{first}{then}")
+    }
+
     /// Why the tier is recommended, with the numbers of this computer (REQ-1431).
     pub fn tier_why(c: &Computer) -> String {
         let best = c.recommended();
@@ -729,6 +751,22 @@ mod tests {
             assert_eq!(edited(&FileSearch { secondary: Some(vec![]), ..n.choice.clone() }, &edit, Tier::Plain), None, "{edit:?}");
         }
         assert_eq!(said(&Event::Choose(ID_RANGE, 0), &n), FilesSaid::Edit(FilesEdit::Range(FileRange::All)));
+    }
+
+    /// REQ-1433: the question in the input window recommends what the page does, with the same number.
+    #[test]
+    fn the_question_says_what_the_page_says() {
+        for lang in [Lang::Zh, Lang::En] {
+            lang::with(lang, || {
+                let c = computer(32);
+                let (note, n) = (text::asks_note(&c), now(FileRange::Unasked, Health::Off));
+                let (_, offers) = (ranges(&n), tiers(&n));
+                let best = offers.iter().find(|o| !o.mark.is_empty()).unwrap();
+                let most = text::mb(c.recommended().most(c.names.unwrap()));
+                assert!(best.cost.contains(&most) && note.contains(&most) && note.contains(&best.label) && note.contains(text::range(FileRange::All)), "{note}");
+                assert!(!text::asks_note(&unknown()).contains("MB"));
+            });
+        }
     }
 
     #[test]

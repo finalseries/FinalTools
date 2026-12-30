@@ -14,7 +14,7 @@ fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
             let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32 + FOOTER_HEIGHT_DIP;
             p.dpi.px(dip).min(p.max_height).max(least)
         }
-        None => window_height(p, shown_lines(a)),
+        None => window_height(p, shown_lines(a) + files::question_lines(a)),
     }
 }
 

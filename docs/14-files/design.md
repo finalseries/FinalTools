@@ -239,7 +239,19 @@ beside FinalTools.
 - **An edit** is made over the choice in effect, not over what the page showed, and is saved like any other setting.
 - **恢复默认设置** takes the choice back too: nothing is searched and the index goes, as before the first choice.
 
-## 11. Measuring
+## 11. The question in the input window
+
+While nothing was chosen yet and `ft-files.exe` is there, an empty input window asks (REQ-1409): what is recommended, the
+memory it takes at most, and three answers: 不搜索文件, 改选… (the settings page) and 开启.
+
+- It has the room of two result lines over the bar, and the results get two fewer. With something typed, attached or
+  opened it is not there.
+- It takes no key and marks nothing: typing and Enter do what they always do.
+- The computer is looked at once at the start of FinalTools, so that the question is there with the window and not a
+  moment later. Nothing is scanned for it.
+- What was chosen is said in the bar for a few seconds, and the question does not come back.
+
+## 12. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
 twelve times and prints memory and times. `-- han 2` makes up two million Chinese names. It prints and leaves no names.

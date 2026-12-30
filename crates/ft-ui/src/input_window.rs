@@ -162,6 +162,9 @@ pub use crate::centre::Travel;
 
 mod cards;
 mod fresh;
+mod question;
+
+pub use question::{Question, LINES as QUESTION_LINES};
 
 /// Everything one frame draws below and beside the input box.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -178,6 +181,8 @@ pub struct Scene {
     /// Another number whenever other icons are pinned or in another order, also on lines that are scrolled away.
     pub pins_stamp: u64,
     pub pin_look: PinLook,
+    /// What the program asks the person, over the bar. The host leaves [`QUESTION_LINES`] result lines free for it.
+    pub question: Option<Question>,
     /// The bar at the bottom.
     pub footer: Footer,
     /// What plug-ins show at the end of the input row, the host's word that the box is empty and its own; not in a window too
@@ -267,6 +272,8 @@ pub enum InputEvent {
     /// A click on 立即更新, in that bar.
     /// With [`Footer::asks`] as it was drawn.
     RenewClicked(u64),
+    /// An answer to [`Scene::question`], by its place.
+    Answered(usize),
     /// A click on what Enter does, in that bar.
     FooterEnter,
     /// Ctrl+K with no panel drawn, or a click on what says so in the bar: the selected line's menu.
@@ -1366,8 +1373,9 @@ impl Render for InputWindow {
             .enumerate()
             .filter_map(|(k, l)| if let Line::Cells { columns, cells } = l { Some((k, *columns, cells.iter().map(|c| c.key.clone()).collect())) } else { None })
             .collect();
-        // The bar at the bottom hides what a window too low for its lines has under it.
-        let bar_top = f32::from(client.height) - footer::HEIGHT;
+        // The bar at the bottom hides what a window too low for its lines has under it, and so does the question over the bar.
+        let foot = footer::HEIGHT + if scene.question.is_some() { question::HEIGHT } else { 0.0 };
+        let bar_top = f32::from(client.height) - foot;
         let line_at = Rc::new(move |p: gpui::Point<Pixels>| -> (Option<usize>, Option<usize>, Option<String>) {
             let frames = frames.borrow();
             let line = frames.iter().position(|b| b.contains(&p)).filter(|_| f32::from(p.y) < bar_top);
@@ -1676,7 +1684,7 @@ impl Render for InputWindow {
                         .flex()
                         .flex_col()
                         .map(|d| match scene.travel {
-                            Some(to) => d.w(px(to.width_px as f32 / scale)).h(px((to.height_px as f32 / scale - input_height - footer::HEIGHT).max(0.0))).opacity(to.seen),
+                            Some(to) => d.w(px(to.width_px as f32 / scale)).h(px((to.height_px as f32 / scale - input_height - foot).max(0.0))).opacity(to.seen),
                             None => d.size_full(),
                         })
                         .children(panel)
@@ -1694,6 +1702,10 @@ impl Render for InputWindow {
                         })),
                 ),
             )
+            .children(scene.question.as_ref().map(|q| question::draw(q, &t, {
+                let host = self.host.clone();
+                move |answer| host.event(answer)
+            })))
             .child(bottom)
             .children(under_icon.filter(|_| scene.travel.is_none()))
             .children(scene.travel.is_none().then(|| listing::bar(extent, INPUT_HEIGHT + lines.len().saturating_sub(extent.shown) as f32 * LINE_HEIGHT, extent.shown as f32 * LINE_HEIGHT, &t)).flatten())
@@ -2635,6 +2647,7 @@ mod tests {
                 extent: Extent::default(),
                 chip: tree.as_ref().map(|_| "扩展".to_string()),
                 chip_close: tree.is_some(),
+                question: None,
                 hint: None,
                 pins_stamp: 0,
                 gauges: self.gauges.borrow().clone(),
@@ -4897,7 +4910,7 @@ mod tests {
     impl InputHost for Shows {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
             let s = self.0.borrow();
-            Scene { lines: s.lines.clone(), extent: s.extent, footer: s.footer.clone(), pin_look: s.pin_look, ..Scene::default() }
+            Scene { lines: s.lines.clone(), extent: s.extent, footer: s.footer.clone(), pin_look: s.pin_look, question: s.question.clone(), ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -4911,6 +4924,34 @@ mod tests {
         fn logo(&self, _: u32) -> Option<Picture> {
             None
         }
+    }
+
+    /// A question stands right over the bar and hides what is under it; each answer tells its place, and Enter is none.
+    #[gpui::test]
+    fn a_question_takes_a_press_and_no_key(cx: &mut TestAppContext) {
+        let row = |name: &str| Line::Row { selected: false, name: Marked::plain(name), second: None, flag: None, icon: None, pinned: false };
+        let question = Question { title: "可以搜索文件".into(), note: "说明".repeat(80), failed: None, answers: vec!["不搜索".into(), "改选…".into(), "开启".into()] };
+        let lines = (0..20).map(|k| row(&k.to_string())).collect();
+        let host = Rc::new(Shows(RefCell::new(Scene { lines, question: Some(question), ..Scene::default() }), RefCell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let place = |cx: &mut TestAppContext, id: &'static str| gpui::VisualTestContext::from_window(window, cx).debug_bounds(id).unwrap_or_else(|| panic!("{id} is drawn"));
+        let (all, bar) = (place(cx, "ft-question"), place(cx, "ft-footer"));
+        assert_eq!((all.bottom(), all.size.height, all.size.width), (bar.top(), px(QUESTION_LINES as f32 * LINE_HEIGHT), bar.size.width));
+        let note = place(cx, "ft-question-note");
+        assert!(note.top() > all.top() && note.bottom() <= all.bottom(), "{note:?} in {all:?}");
+        let mut right = note.right();
+        for (k, id) in ["ft-answer/0", "ft-answer/1", "ft-answer/2"].into_iter().enumerate() {
+            let at = place(cx, id);
+            assert!(at.left() > right && at.right() < all.right() && at.top() > all.top() && at.bottom() < all.bottom(), "{id}: {at:?}");
+            right = at.right();
+            host.1.borrow_mut().clear();
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at.center(), Modifiers::none());
+            let told = host.1.borrow().clone();
+            assert!(told.contains(&InputEvent::Answered(k)) && !told.iter().any(|e| matches!(e, InputEvent::LeftDown { line: Some(_), .. })), "{told:?}");
+        }
+        host.1.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(*host.1.borrow(), [InputEvent::Key { key: Key::Enter, composing: false, held: false }]);
     }
 
     /// Each part of the bar at the bottom tells what was pressed, Ctrl+K is its 操作, and a part with nothing to do is not
