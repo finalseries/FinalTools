@@ -220,6 +220,9 @@ impl Desk {
 
     /// The notes in the list, in its order (REQ-1128).
     pub fn list(&self) -> Vec<NoteId> {
+        if self.open && self.place == Place::All && self.search.query.is_none() {
+            return self.library().window_all().map(|h| h.id).collect();
+        }
         let heads = self.library().list(self.scope()).into_iter().map(|h| h.id);
         match self.search.query {
             Some(_) => heads.filter(|id| self.search.hits.contains(id)).collect(),
@@ -253,6 +256,10 @@ impl Desk {
     /// Chooses a note of the list, and shows it.
     pub fn choose(&mut self, id: NoteId, how: Choice) {
         let list = self.list();
+        self.choose_from(&list, id, how);
+    }
+
+    fn choose_from(&mut self, list: &[NoteId], id: NoteId, how: Choice) {
         let Some(at) = list.iter().position(|n| *n == id) else {
             return;
         };
@@ -292,7 +299,8 @@ impl Desk {
         };
         let at = self.shown.and_then(|id| list.iter().position(|n| *n == id));
         let to = at.map_or(0, |at| at.saturating_add_signed(by).min(last));
-        self.choose(
+        self.choose_from(
+            &list,
             list[to],
             if extend {
                 Choice::Through
