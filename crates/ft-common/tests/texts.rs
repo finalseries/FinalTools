@@ -27,6 +27,7 @@ const CRATES: &[&str] = &[
     "ft-plugin-store",
     "ft-prefs-core",
     "ft-screenshot",
+    "ft-shots-core",
     "ft-shot-core",
     "ft-ui",
     "ft-update-core",
@@ -49,9 +50,12 @@ const NOT_SHOWN: &[&str] = &[
     "ft-launcher-win/src/app/plugins/amount.rs",
     "ft-launcher-win/src/app/plugins/mock.rs",
     "ft-launcher-win/src/app/shot/launcher.rs",
+    "ft-launcher-win/src/shots/system.rs",
     "ft-screenshot/src/acceptance.rs",
     "ft-screenshot/src/acceptance/ocr.rs",
     "ft-screenshot/src/ocr/fake.rs",
+    "ft-shots-core/src/class.rs",
+    "ft-shots-core/src/query.rs",
     "ft-shot-core/src/ocr/names.rs",
 ];
 
