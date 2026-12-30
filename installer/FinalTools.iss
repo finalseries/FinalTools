@@ -182,7 +182,7 @@ en.FilesText=Type in the launcher to find the files and folders on this PC. Only
 en.FilesRange=Where to Search
 en.FilesTier=Memory Use
 en.FilesPreview=File Preview
-en.FilesPreviewText=This extension shows the selected file beside the results. It reads only that file and uploads nothing. It’s downloaded after FinalTools opens, and you can remove it later.
+en.FilesPreviewText=An extension that shows the selected file beside the results. It reads only that file and uploads nothing. Downloaded after FinalTools opens, and can be removed.
 en.KeysCaption=Shortcuts and Default Screenshot App
 en.KeysText=Check whether these are ready to use. You can skip any of them and change them later in Settings › Quick Setup.
 en.Summon=Launcher shortcut
@@ -644,17 +644,25 @@ begin
   Result := MessageBox(0, Said(Name), Said('UninstallTitle'), Flags or MB_SETFOREGROUND);
 end;
 
-{ One line for the window that runs this Setup silently (/TOLD=<file>): a word, a tab, what it is about. }
+{ One line for the window that runs this Setup silently (/TOLD=<file>): a word, a tab, what it is about. While that window
+  reads the file it cannot be written, for a moment: without another try the line would be lost, and without the one that
+  says where the program is, the window says that the installation did not complete. }
 procedure Tell(const Name, Value: String);
 var
   Line: TArrayOfString;
+  Tries: Integer;
 begin
   if ExpandConstant('{param:TOLD|}') = '' then
     Exit;
   SetArrayLength(Line, 1);
   Line[0] := Name + #9 + Value;
-  if not SaveStringsToUTF8FileWithoutBOM(ExpandConstant('{param:TOLD|}'), Line, True) then
-    Log('the window of this installation could not be told: ' + Name);
+  for Tries := 1 to 100 do
+  begin
+    if SaveStringsToUTF8FileWithoutBOM(ExpandConstant('{param:TOLD|}'), Line, True) then
+      Exit;
+    Sleep(5);
+  end;
+  Log('the window of this installation could not be told: ' + Name);
 end;
 
 { /NOSTART=1 on Setup's command line: FinalTools is not started at the end (an update installed as it exits). }

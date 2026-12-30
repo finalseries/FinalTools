@@ -14,7 +14,7 @@ pub const ABOUT: Text = Text::new("在输入窗直接打字，就能找到这台
 pub const LATER: Text = Text::new("以后可以在「设置 › 搜索文件」里更改。", "You can change this later in Settings › File Search.");
 
 pub const PREVIEW: Text = Text::new("文件预览", "File Preview");
-pub const PREVIEW_TEXT: Text = Text::new("在结果旁边显示选中文件的内容，只读取这一个文件，不会上传。这是一个扩展，FinalTools 启动后下载，以后可以移除。", "This extension shows the selected file beside the results. It reads only that file and uploads nothing. It’s downloaded after FinalTools opens, and you can remove it later.");
+pub const PREVIEW_TEXT: Text = Text::new("在结果旁边显示选中文件的内容，只读取这一个文件，不会上传。这是一个扩展，FinalTools 启动后下载，以后可以移除。", "An extension that shows the selected file beside the results. It reads only that file and uploads nothing. Downloaded after FinalTools opens, and can be removed.");
 
 fn recommended(name: &str, is: bool) -> String {
     if is { trf!("{name}（{}）", "{name} ({})", text::RECOMMENDED.s().to_lowercase()) } else { name.to_string() }
