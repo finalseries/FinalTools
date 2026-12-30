@@ -36,7 +36,7 @@ use ft_clip_core::content::{Content, ImageBody, PathKind};
 use ft_clip_core::history::{Clear, History, Readouts};
 use ft_clip_core::model::ItemId;
 use ft_clip_core::settings::ClipSettings;
-use ft_clip_win::store::{label as step, FileStore, Opened, Options, Probe};
+use ft_clip_win::store::{label as step, Fault, FileStore, Opened, Options, Probe};
 use support::*;
 
 const ENV_SCENARIO: &str = "FT_CLIP_KILL_SCENARIO";
@@ -53,10 +53,11 @@ enum Scenario {
     DeleteFiles,
     ClearInline,
     Clear1000,
+    Clear1000WithDebt,
     EvictingAdd,
 }
 
-const ALL: [Scenario; 9] = [
+const ALL: [Scenario; 10] = [
     Scenario::InlineCapture,
     Scenario::LargeCapture,
     Scenario::ImageCapture,
@@ -65,6 +66,7 @@ const ALL: [Scenario; 9] = [
     Scenario::DeleteFiles,
     Scenario::ClearInline,
     Scenario::Clear1000,
+    Scenario::Clear1000WithDebt,
     Scenario::EvictingAdd,
 ];
 
@@ -121,6 +123,7 @@ impl Scenario {
             Scenario::DeleteFiles => "delete-files",
             Scenario::ClearInline => "clear-inline",
             Scenario::Clear1000 => "clear-1000",
+            Scenario::Clear1000WithDebt => "clear-1000-with-debt",
             Scenario::EvictingAdd => "evicting-add",
         }
     }
@@ -176,7 +179,7 @@ impl Scenario {
                     put(&mut history, &mut store, &text(s));
                 }
             }
-            Scenario::Clear1000 => {
+            Scenario::Clear1000 | Scenario::Clear1000WithDebt => {
                 let at = put(&mut history, &mut store, &text("pinned-keep"));
                 let first = history.at(T0, &mut Untouched).normal().next().unwrap().id();
                 history.pin(first, at, &mut store).unwrap();
@@ -190,6 +193,22 @@ impl Scenario {
                 put(&mut history, &mut store, &Content::Image(picture(904, 20, 20)));
             }
         }
+    }
+
+    /// Leave only an earlier blob deletion outstanding before arming the probe. The 1,000 targets are unchanged.
+    fn prepare(self, history: &mut History, store: &mut FileStore, watch: &Watch) {
+        assert_eq!(store.kills_owed(), 0);
+        if self == Scenario::Clear1000WithDebt {
+            let now = T0.plus(500_000);
+            let ft_clip_core::capture::Decision::Added(id) = copy(history, store, &text(&large("prior-debt")), now) else {
+                panic!("expected a new large text");
+            };
+            assert!(store.text_in_blob(id));
+            watch.fail(step::DELETE, 0, Fault::Fail);
+            history.delete(id, now, store).unwrap();
+            assert_eq!(store.kills_owed(), 1);
+        }
+        watch.clear();
     }
 
     /// The operation, at a time after the starting folder's.
@@ -211,9 +230,10 @@ impl Scenario {
             Scenario::ClearInline => {
                 assert_eq!(history.clear(Clear { kind: None, pinned_too: false }, now, store), Ok(3));
             }
-            Scenario::Clear1000 => {
+            Scenario::Clear1000 | Scenario::Clear1000WithDebt => {
                 let n = history.clear(Clear { kind: None, pinned_too: false }, now, store).unwrap();
                 assert_eq!(n, 1_000);
+                assert_eq!(store.kills_owed(), 0);
             }
             Scenario::EvictingAdd => drop(copy(history, store, &new_inline(), now)),
         }
@@ -240,13 +260,16 @@ impl Scenario {
             (Scenario::DeleteFiles, true) => [vec!["keep-2".to_string(), "keep-1".to_string()], ballast().into_iter().rev().collect()].concat(),
             (Scenario::ClearInline, false) => vec!["clear-third".into(), "clear-second".into(), "clear-first".into()],
             (Scenario::ClearInline, true) => vec![],
-            (Scenario::Clear1000, false) => clear_items().iter().rev().map(label).collect(),
-            (Scenario::Clear1000, true) => vec![],
+            (Scenario::Clear1000 | Scenario::Clear1000WithDebt, false) => clear_items().iter().rev().map(label).collect(),
+            (Scenario::Clear1000 | Scenario::Clear1000WithDebt, true) => vec![],
             // REQ-232 with 最大条数 3: the oldest leaves.
             (Scenario::EvictingAdd, false) => vec![image(picture(904, 20, 20)), "keep-1".to_string(), large("evicted")],
             (Scenario::EvictingAdd, true) => vec![l(&new_inline()), image(picture(904, 20, 20)), "keep-1".to_string()],
         };
-        let pinned = if self == Scenario::Clear1000 { vec!["pinned-keep".to_string()] } else { vec![] };
+        let pinned = match self {
+            Scenario::Clear1000 | Scenario::Clear1000WithDebt => vec!["pinned-keep".to_string()],
+            _ => vec![],
+        };
         (pinned, normal)
     }
 
@@ -267,9 +290,19 @@ impl Scenario {
             Scenario::DeleteFiles => vec![APPEND, ZERO, ZERO, OVERWRITE, OVERWRITE],
             Scenario::ClearInline => vec![APPEND, ZERO, OVERWRITE, LOG_WRITE, LOG_RENAME],
             Scenario::Clear1000 => {
-                // The intent, then one kill per item, most recent first (the removal list's order), then the
-                // compaction the dead records call for.
+                // Newest first. Images at 900 and 300, large texts at 600 and 100 split five runs.
                 let mut v = vec![APPEND];
+                for blob in [kill_image, kill_large, kill_image, kill_large] {
+                    v.extend_from_slice(kill_inline);
+                    v.extend_from_slice(blob);
+                }
+                v.extend_from_slice(kill_inline);
+                v.extend_from_slice(&[LOG_WRITE, LOG_RENAME]);
+                v
+            }
+            Scenario::Clear1000WithDebt => {
+                // The intent, then the outstanding delete, then one kill per item, most recent first.
+                let mut v = vec![APPEND, DELETE];
                 for c in clear_items().iter().rev() {
                     v.extend_from_slice(match c {
                         Content::Image(_) => kill_image,
@@ -294,8 +327,12 @@ impl Scenario {
             (Scenario::Delete, true) => vec![Needle::Bytes(pixel_window(&doomed_image()))],
             (Scenario::DeleteFiles, true) => vec![Needle::Text("ft-kill-del".into()), Needle::Text("FT-KILL-DEL".into())],
             (Scenario::ClearInline, true) => vec![Needle::Text("clear-".into())],
-            (Scenario::Clear1000, true) => {
+            (Scenario::Clear1000WithDebt, false) => vec![Needle::Text("<prior-debt>".into())],
+            (Scenario::Clear1000 | Scenario::Clear1000WithDebt, true) => {
                 let mut v = vec![Needle::Text(CLEARED.into())];
+                if self == Scenario::Clear1000WithDebt {
+                    v.push(Needle::Text("<prior-debt>".into()));
+                }
                 v.extend(clear_items().iter().filter_map(|c| match c {
                     Content::Image(i) => Some(Needle::Bytes(pixel_window(i))),
                     _ => None,
@@ -335,10 +372,15 @@ fn find(history: &mut History, store: &FileStore, want: &str) -> ItemId {
 struct KillAt {
     at: Option<usize>,
     armed: Arc<Mutex<bool>>,
+    setup: Watch,
     done: usize,
 }
 
 impl Probe for KillAt {
+    fn fault(&mut self, step: &'static str) -> Option<Fault> {
+        self.setup.fault(step)
+    }
+
     fn durable(&mut self, step: &'static str) {
         if !*self.armed.lock().unwrap() {
             return;
@@ -367,9 +409,11 @@ fn kill_child() {
     let scenario = Scenario::from_name(&name);
     let at = std::env::var(ENV_AT).ok().map(|s| s.parse::<usize>().unwrap());
     let armed = Arc::new(Mutex::new(false));
-    let probe = KillAt { at, armed: armed.clone(), done: 0 };
+    let setup = Watch::default();
+    let probe = KillAt { at, armed: armed.clone(), setup: setup.clone(), done: 0 };
     let Opened { mut store, mut history, .. } =
         FileStore::open_with(Path::new(&dir), scenario.settings(), Options { flush: false, probe: Some(Box::new(probe)) });
+    scenario.prepare(&mut history, &mut store, &setup);
     *armed.lock().unwrap() = true;
     if at == Some(0) {
         stop_here(0);
@@ -573,8 +617,13 @@ fn kill_between_every_two_steps_of_an_inline_clear() {
 
 #[test]
 fn kill_between_every_two_steps_of_a_clear_of_1000_items() {
-    // 1 intent, 996 inline kills of 2 steps, 2 large-text kills of 3, 2 image kills of 4, 2 compaction steps.
-    assert_eq!(kill_everywhere(Scenario::Clear1000), 1 + 996 * 2 + 2 * 3 + 2 * 4 + 2 + 1);
+    assert_eq!(kill_everywhere(Scenario::Clear1000), 1 + 5 * 2 + 2 * 3 + 2 * 4 + 2 + 1);
+}
+
+#[test]
+fn kill_between_every_two_steps_of_a_clear_of_1000_items_with_an_earlier_delete_owed() {
+    // The prior delete runs after the clear intent. All 996 individual inline kills remain interruptible.
+    assert_eq!(kill_everywhere(Scenario::Clear1000WithDebt), 1 + 1 + 996 * 2 + 2 * 3 + 2 * 4 + 2 + 1);
 }
 
 #[test]
@@ -592,7 +641,7 @@ fn flushes_come_before_every_next_step() {
         scenario.build(&dir);
         let watch = Watch::default();
         let Opened { mut store, mut history, .. } = FileStore::open_with(&dir, scenario.settings(), watch.options(true));
-        watch.clear();
+        scenario.prepare(&mut history, &mut store, &watch);
         scenario.run(&mut history, &mut store);
         let trace = watch.trace();
         let steps: Vec<&str> = trace.iter().copied().filter(|s| *s != FLUSH).collect();
