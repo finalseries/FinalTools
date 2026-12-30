@@ -234,8 +234,8 @@ pub mod text {
     pub const WHOLE_DRIVE: Text = Text::new("整个磁盘不能当作次要位置。不想搜索它，请加到「不搜索的文件夹」。", "A whole drive can’t be a secondary place. If you don’t want it searched, add it to “Folders Not to Search”.");
     pub const UNKNOWN: Text = Text::new("没能检测这台电脑的磁盘。重新打开这一页会再检测一次。", "The drives of this PC couldn’t be checked. Open this page again to check once more.");
     pub const NOT_SAVED: Text = Text::new("设置未保存。", "Your change wasn’t saved.");
-    pub const LEFT_OUT: Text = Text::new("没有包含的磁盘", "Drives That Are Not Searched");
-    pub const NONE_LEFT_OUT: Text = Text::new("这台电脑上的磁盘都包含在内。", "All drives of this PC are included.");
+    pub const LEFT_OUT: Text = Text::new("不能搜索的磁盘", "Drives That Can’t Be Searched");
+    pub const NONE_LEFT_OUT: Text = Text::new("没有：这台电脑上的磁盘都能搜索。", "None: all drives of this PC can be searched.");
 
     pub fn range(r: FileRange) -> &'static str {
         match r {

@@ -219,7 +219,7 @@ pub fn look() -> io::Result<Computer> {
     let (searched, left_out): (Vec<_>, Vec<_>) = drives()?.into_iter().partition(|d| d.1.is_ok());
     let records = searched.iter().map(|d| records(&d.0)).sum::<Option<u64>>();
     Ok(Computer {
-        memory: installed(),
+        memory: installed()?,
         names: records.map(names_from_records),
         hard_disk: searched.iter().any(|d| hard_disk(&d.0)),
         searched: searched.into_iter().map(|d| d.0).collect(),
@@ -228,18 +228,18 @@ pub fn look() -> io::Result<Computer> {
 }
 
 /// The memory built in, or what Windows can use of it when the computer does not say.
-fn installed() -> u64 {
+fn installed() -> io::Result<u64> {
     use windows::Win32::System::SystemInformation::{
         GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
     };
     let mut kb = 0;
     // SAFETY: both calls fill what they are given, whose size the second reads from it.
     if unsafe { GetPhysicallyInstalledSystemMemory(&mut kb) }.is_ok() {
-        return kb << 10;
+        return Ok(kb << 10);
     }
     let mut s = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-    let _ = unsafe { GlobalMemoryStatusEx(&mut s) };
-    s.ullTotalPhys
+    unsafe { GlobalMemoryStatusEx(&mut s)? };
+    Ok(s.ullTotalPhys)
 }
 
 /// How many file records an NTFS drive has room for in its table.
