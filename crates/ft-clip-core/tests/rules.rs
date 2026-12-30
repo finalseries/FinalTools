@@ -342,6 +342,12 @@ fn html_with_a_picture_is_from_a_page_unless_the_picture_is_a_local_file() {
         r#"<imgs src="file:///C:/a.png"> < img src="file:///C:/a.png">"#,
         r#"<!--><img src="https://example.com/b.png">"#,
         r#"<style></style><img src="file:///C:/a.png"><img src="https://example.com/b.png">"#,
+        r#"<!--a-->text<img src="https://example.com/a.png"><img src="file:///C:/b.png">"#,
+        r#"<!--a--!><img src="https://example.com/a.png"><img src="file:///C:/b.png">"#,
+        r#"<img src="file:///C:/a.png"><textarea></textareax><style></textarea><img src="https://example.com/b.png">"#,
+        r#"</p a='<img src="file:///C:/a.png">'>"#,
+        r#"<!DOCTYPE <img src="file:///C:/a.png">"#,
+        r#"<noembed><img src="file:///C:/a.png"></noembed>"#,
         "",
         "<img",
         "<img src",
@@ -360,6 +366,9 @@ fn html_with_a_picture_is_from_a_page_unless_the_picture_is_a_local_file() {
         r#"<!-- <img src="https://example.com/b.png"> --><img src="file:///C:/a.png">"#,
         r#"<!--[if gte vml 1]><v:shape/><![endif]--><![if !vml]><img src="file:///C:/a.png"><![endif]>"#,
         r#"<title><img></title><img/src="file:///C:/a.png">"#,
+        r#"<!--a-->text<img src="file:///C:/a.png">"#,
+        r#"<title><img></titles></TITLE ><img src="file:///C:/a.png">"#,
+        r#"<style></style/><p></p><img src="file:///C:/a.png">"#,
         r#"<img src="file:///C:/a.png"><a href="https://example.com">https://example.com</a>"#,
     ] {
         assert!(!web_picture(html(local).as_bytes()), "{local}");

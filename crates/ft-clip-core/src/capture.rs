@@ -49,9 +49,19 @@ pub fn web_picture(html: &[u8]) -> bool {
     while let Some(at) = rest.iter().position(|b| *b == b'<') {
         rest = &rest[at + 1..];
         if rest.starts_with(b"!--") {
-            // `<!-->` is a whole comment.
-            rest = &rest[1..];
-            rest = find(rest, b"-->").map_or(&[], |end| &rest[end + 3..]);
+            rest = after_comment(rest);
+            continue;
+        }
+        if let Some(b'!' | b'?') = rest.first() {
+            rest = find(rest, b">").map_or(&[], |end| &rest[end..]);
+            continue;
+        }
+        if let [b'/', b, ..] = rest {
+            // What an end tag holds is no tag of its own.
+            if b.is_ascii_alphabetic() {
+                rest = &rest[tag_end(rest)..];
+            }
+            continue;
         }
         if !rest.first().is_some_and(u8::is_ascii_alphabetic) {
             continue;
@@ -66,15 +76,24 @@ pub fn web_picture(html: &[u8]) -> bool {
             local = true;
         } else if TEXT_ALONE.iter().any(|t| name.eq_ignore_ascii_case(t)) {
             // Up to the end tag; one of another name is part of the text.
-            let ends = |w: &[u8]| w.starts_with(b"</") && w[2..].eq_ignore_ascii_case(name);
-            rest = rest.windows(name.len() + 2).position(ends).map_or(&[], |end| &rest[end..]);
+            let ends = |w: &[u8]| {
+                let after = w[name.len() + 2];
+                w.starts_with(b"</") && w[2..name.len() + 2].eq_ignore_ascii_case(name) && (after.is_ascii_whitespace() || matches!(after, b'/' | b'>'))
+            };
+            rest = rest.windows(name.len() + 3).position(ends).map_or(&[], |end| &rest[end..]);
         }
     }
     !local || !whole
 }
 
 /// The elements in which a `<` begins no tag.
-const TEXT_ALONE: [&[u8]; 6] = [b"script", b"style", b"textarea", b"title", b"xmp", b"iframe"];
+const TEXT_ALONE: [&[u8]; 8] = [b"script", b"style", b"textarea", b"title", b"xmp", b"iframe", b"noembed", b"noframes"];
+
+/// What comes after the comment that begins at this `!--`. `<!-->` and `<!--->` are whole ones, and `--!>` ends one too.
+fn after_comment(html: &[u8]) -> &[u8] {
+    let ends = [find(&html[1..], b"-->").map(|at| at + 4), find(&html[3..], b"--!>").map(|at| at + 7)];
+    ends.into_iter().flatten().min().map_or(&[], |end| &html[end..])
+}
 
 fn find(html: &[u8], what: &[u8]) -> Option<usize> {
     html.windows(what.len()).position(|w| w == what)
