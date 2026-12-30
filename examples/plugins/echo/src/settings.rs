@@ -141,7 +141,7 @@ fn busy() -> Kind {
 
 /// The same moment of the same song in each look.
 fn layout(look: &str) -> Layout {
-    use ft_plugin_guest::core::blocks::Kind as Block;
+    use ft_plugin_guest::core::blocks::{Kind as Block, Stack};
     let words = |three| Node::new(Block::Lines { three, fallback: Box::default() }).fill();
     let bar = || Node::new(Block::Progress { remaining: false, times: true }).fill();
     let (height, root) = match look {
@@ -149,6 +149,7 @@ fn layout(look: &str) -> Layout {
         "line" => (44, words(false)),
         _ => (52, Node::column(4, vec![Node::text("月光码头", TextStyle::Strong), bar()]).fill()),
     };
+    let root = Node::new(Block::Row(Stack { children: vec![root], pad: [0, 14, 0, 14], ..Stack::default() }));
     let line = |at, text: &str| Line { at, text: text.into(), ..Line::default() };
     Layout { progress: Some(Progress { at: 61_000, of: 254_000, moves: false, seeks: false }), lines: vec![line(55_000, "灯塔慢慢亮起来"), line(60_000, "风把船名念了一遍"), line(66_000, "你说再等一等")], ..Layout::new(height, root) }
 }

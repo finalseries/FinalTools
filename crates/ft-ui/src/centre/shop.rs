@@ -78,6 +78,9 @@ pub struct Hero {
     /// Each in a small frame, after the note.
     pub tags: Vec<String>,
     pub buttons: Vec<Button>,
+    /// What it is about is on or off, before the buttons: its number, what it says, whether it is on and whether it can be
+    /// turned.
+    pub switch: Option<(Id, String, bool, bool)>,
     /// A page of its own; else the head of a pane.
     pub large: bool,
 }
@@ -359,6 +362,7 @@ impl Centre {
                     .children((!hero.line.is_empty()).then(|| div().text_color(t.text).child(shared(&hero.line))))
                     .children(note),
             )
+            .children(hero.switch.as_ref().map(|(id, says, on, enabled)| self.head_switch(*id, says, (*on, *enabled), look)))
             .children((!buttons.is_empty()).then(|| div().flex_none().flex().flex_row().gap(px(8.0)).children(buttons)))
             .into_any_element()
     }

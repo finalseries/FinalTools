@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    canvas, div, img, point, prelude::*, px, relative, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
     FontWeight, Focusable, Hsla, ImageId, ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
@@ -28,11 +28,13 @@ use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
 mod offers;
 mod roster;
+mod setting;
 mod shop;
 pub(crate) mod sign;
 
 pub use offers::Offer;
 pub use roster::{Entering, Member, PickRow, Roster, RosterLine, Token};
+pub use setting::{Bar, Comes, Group, Set, Setting, Stage, View};
 pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Strip, Ware, SHEET};
 pub use sign::Sign;
 
@@ -204,6 +206,8 @@ pub enum Item {
     Fact { label: String, text: String },
     /// A text to read, in a box `rows` lines high that scrolls.
     Box { text: String, rows: u8 },
+    /// Settings, each a row, with what they come to over them.
+    Group(Group),
 }
 
 impl Item {
@@ -213,6 +217,7 @@ impl Item {
             Item::Buttons(buttons) => buttons.iter().collect(),
             Item::Hero(hero) => hero.buttons.iter().collect(),
             Item::Tokens { button, .. } => button.iter().collect(),
+            Item::Group(group) => group.all_buttons(),
             Item::Shelf { rows, empty, .. } if rows.is_empty() => empty.iter().flat_map(Item::all_buttons).collect(),
             _ => Vec::new(),
         }
@@ -315,6 +320,10 @@ pub struct Scene {
     /// The button, the text field or the column's rows to give the keyboard to and bring into view, once for each new number: a
     /// question's 取消, as it is asked.
     pub focus: Option<(Id, u32)>,
+    /// Over the page and not scrolled with it.
+    pub bar: Option<Bar>,
+    /// How this page takes the place of the one before.
+    pub comes: Comes,
 }
 
 impl Scene {
@@ -327,7 +336,12 @@ impl Scene {
             Some(Sheet::Pick { field, .. }) => field.as_ref(),
             _ => None,
         };
-        self.items.iter().chain(self.roster.iter().filter_map(|r| r.field.as_ref())).chain(entered).chain(over).filter(|i| matches!(i, Item::Field { .. }))
+        let set = self.groups().flat_map(Group::fields);
+        self.items.iter().chain(self.roster.iter().filter_map(|r| r.field.as_ref())).chain(entered).chain(over).chain(set).filter(|i| matches!(i, Item::Field { .. }))
+    }
+
+    fn groups(&self) -> impl Iterator<Item = &Group> {
+        self.items.iter().filter_map(|i| if let Item::Group(group) = i { Some(group) } else { None })
     }
 
     /// Whether shelf `id` has a row with this key.
@@ -576,6 +590,8 @@ pub struct Centre {
     typed: u32,
     /// The keyboard's place on a page with nothing else for it.
     ground: FocusHandle,
+    /// Has the keyboard while nothing else does: the keys that lead on or out go on working.
+    nowhere: FocusHandle,
     /// The same of a [`Roster`], the keyboard's place on its rows, and whether the page shows in its place.
     roster_scroll: ScrollHandle,
     roster_shown: Option<usize>,
@@ -599,11 +615,14 @@ pub struct Centre {
     _search_heard: [Subscription; 3],
     /// The system rounds the native window's corners.
     rounded: bool,
+    /// What the rows of [`Item::Group`]s keep.
+    rows: setting::Rows,
     /// A row of a sortable list being dragged.
     drag: Option<Dragging>,
     backdrop: Backdrop,
     /// The window's activation watched: a drag ends when it goes.
     _activation: Subscription,
+    _astray: Subscription,
 }
 
 /// The host's hold on the window. Main thread only.
@@ -736,8 +755,14 @@ fn shared(text: &str) -> SharedString {
 
 /// A control the Tab key stops at and a click (or Enter, or Space) acts on.
 fn pressable(id: (&'static str, usize), look: &Look, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+    pressable_at(id, look, move |_, _, cx| act(cx))
+}
+
+/// [`pressable`] for what opens where it was pressed: the click says where. From the keyboard, which GPUI makes a click
+/// of too, that is the control's lower left corner.
+fn pressable_at(id: (&'static str, usize), look: &Look, act: impl Fn(gpui::Point<Pixels>, &Window, &mut App) + 'static) -> Stateful<Div> {
     let accent = look.accent;
-    div().id(id).tab_index(0).cursor_pointer().focus_visible(move |s| s.border_color(accent)).on_click(move |_, _, cx| act(cx))
+    div().id(id).tab_index(0).cursor_pointer().focus_visible(move |s| s.border_color(accent)).on_click(move |event, window, cx| act(event.position(), window, cx))
 }
 
 /// [`pressable`] for one of several of which one is selected. The selected one is filled with the accent, on which a
@@ -820,6 +845,11 @@ enum Part {
     Own(usize),
 }
 
+/// What a page is called, before the buttons beside it.
+fn page_title(title: &str) -> Div {
+    div().flex_1().min_w_0().pl(px(2.0)).text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(title))
+}
+
 /// The parts of a page, each with whether a new block begins at it. The items between two titles, gaps, lists or
 /// boxes make one card when a setting is among them, or a text its buttons act on, with what comes before the first of
 /// those above the card; nothing an item says is left out but an empty text.
@@ -860,7 +890,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 flush(&mut run, &mut apart, items, &mut out);
                 apart = true;
             }
-            Item::List { .. } | Item::Box { .. } | Item::Offers { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
+            Item::List { .. } | Item::Box { .. } | Item::Offers { .. } | Item::Group(_) | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -918,6 +948,12 @@ impl Centre {
                 this.cancel_drag(window, cx);
             }
         });
+        // What had the keyboard is gone or off, such as the row that led to another page: without one that has it no key comes
+        // to anything, not even Esc or Tab.
+        let astray = cx.on_focus_lost(window, |this, window, cx| {
+            let to = if this.under_sheet.is_some() { this.sheet_focus.clone() } else { this.nowhere.clone() };
+            window.focus(&to, cx);
+        });
         Centre {
             host,
             page: u32::MAX,
@@ -931,6 +967,7 @@ impl Centre {
             left: Vec::new(),
             typed: 0,
             ground: cx.focus_handle(),
+            nowhere: cx.focus_handle(),
             roster_scroll: ScrollHandle::new(),
             roster_shown: None,
             roster_focus: button_focus(cx),
@@ -946,9 +983,11 @@ impl Centre {
             search,
             _search_heard: [typed, got, lost],
             rounded: false,
+            rows: Default::default(),
             drag: None,
             backdrop: Backdrop::default(),
             _activation: activation,
+            _astray: astray,
         }
     }
 
@@ -1017,9 +1056,13 @@ impl Centre {
         for item in scene.fields() {
             let Item::Field { id, value, epoch, placeholder, limit, .. } = item else { continue };
             let id = *id;
+            let masked = scene.groups().any(|g| g.masks(id));
             match self.fields.get_mut(&id) {
                 Some(slot) => {
-                    slot.field.update(cx, |f, cx| f.set_placeholder(placeholder, cx));
+                    slot.field.update(cx, |f, cx| {
+                        f.set_placeholder(placeholder, cx);
+                        f.set_masked(masked, cx);
+                    });
                     if slot.epoch != *epoch {
                         slot.epoch = *epoch;
                         slot.field.update(cx, |f, cx| f.set_text(value, cx));
@@ -1033,6 +1076,7 @@ impl Centre {
                             f = f.limit(units as usize);
                         }
                         f.set_text(value, cx);
+                        f.set_masked(masked, cx);
                         f
                     });
                     let host = self.host.clone();
@@ -1483,11 +1527,16 @@ impl Centre {
 
     /// A switch's track with its knob.
     fn track(on: bool, look: &Look) -> Div {
+        Self::track_at(on, f32::from(u8::from(on)), look)
+    }
+
+    /// The same with the knob on its way, from 0 (off) to 1.
+    fn track_at(on: bool, at: f32, look: &Look) -> Div {
         let t = look.t;
         // On, the pair of a selected row, which reads in every accent. Off, an empty track: under high contrast an
         // outline alone, in the system's colours.
         let bead = if on { look.on_accent } else if t.high_contrast { t.text.into() } else { gpui::white() };
-        let knob = div().size(px(16.0)).rounded_full().bg(bead).shadow(vec![BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(2.0))]);
+        let knob = div().size(px(16.0)).ml(px(18.0 * at)).rounded_full().bg(bead).shadow(vec![BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(2.0))]);
         div()
             .w(px(40.0))
             .h(px(22.0))
@@ -1499,7 +1548,7 @@ impl Centre {
             .border_1()
             .border_color(t.edge)
             .when(!on && !t.high_contrast, |d| d.bg(t.blank))
-            .when(on, |d| d.accented(&t).justify_end())
+            .when(on, |d| d.accented(&t))
             .child(knob)
     }
 
@@ -1879,6 +1928,7 @@ impl Centre {
                 Item::Offers { id, offers, selected, enabled } => Some(self.offers(*id, offers, *selected, *enabled, look)),
                 Item::Shelf { id, rows, empty } => Some(self.shelf(*id, rows, empty, look, window, cx)),
                 Item::Strip(strip) => Some(self.strip(strip, look, window, cx)),
+                Item::Group(group) => Some(self.group(group, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
                 Item::Shots { id, shots } => Some(self.shots(*id, shots, look, window.scale_factor())),
                 Item::About { blocks, facts } => Some(self.about(blocks, facts, look, f32::from(window.viewport_size().width) - NAV)),
@@ -1972,6 +2022,7 @@ impl Render for Centre {
             self.fields.clear();
             self.lists.clear();
             self.buttons.clear();
+            self.rows.page_turned();
             self.follow = None;
             self.turn_to(&scene, window, cx);
         }
@@ -2013,10 +2064,11 @@ impl Render for Centre {
         self.reveal = scene.focus.filter(|_| asked).map(|(id, _)| id);
         // The page's children, top to bottom: the title, then each part that draws something.
         let lead = self.buttons_as(&scene.lead, Kind::Ground, &look, window, cx);
-        let title = (!scene.title.is_empty()).then(|| {
-            let name = div().flex_1().min_w_0().text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&scene.title));
-            div().px(px(2.0)).pb(px(4.0)).flex().flex_row().items_center().gap(px(8.0)).child(name).children(lead).into_any_element()
-        });
+        let (bar, title) = match &scene.bar {
+            Some(b) => (Some(self.page_bar(b, &scene.title, lead, &look, scale)), None),
+            None if scene.title.is_empty() => (None, None),
+            None => (None, Some(div().pb(px(4.0)).flex().flex_row().items_center().gap(px(8.0)).child(page_title(&scene.title)).children(lead).into_any_element())),
+        };
         let back = scene.roster.as_ref().filter(|_| turned).map(|r| self.way_back(&r.back, &look, cx));
         let mut children: Vec<AnyElement> = back.into_iter().chain(title).collect();
         for (apart, part) in parts(&scene.items) {
@@ -2025,10 +2077,11 @@ impl Render for Centre {
             let apart = apart && !children.is_empty();
             children.push(div().when(apart, |d| d.pt(px(10.0))).child(made).into_any_element());
         }
+        self.rows.finish_frame(window);
         self.follow = None;
         // Rows bring their own space beside them.
         let rows = scene.items.iter().any(|i| matches!(i, Item::Shelf { .. }));
-        let (pad, pad_top) = if rows { (bar::MARGIN, 12.0) } else { (PAGE_PAD, PAGE_PAD) };
+        let (pad, pad_top) = if rows { (bar::MARGIN, 12.0) } else if scene.bar.as_ref().is_some_and(|b| b.back.is_none()) { (PAGE_PAD, 8.0) } else { (PAGE_PAD, PAGE_PAD) };
         let foot = self.page_foot(&scene.foot, &look, window, cx);
         let wide = f32::from(window.viewport_size().width);
         let roster = scene.roster.as_ref().filter(|_| !turned).map(|r| self.roster(r, &look, window, cx));
@@ -2070,9 +2123,9 @@ impl Render for Centre {
             .px(px(pad))
             .pt(px(pad_top))
             .pb(px(PAGE_PAD))
-            .children(children.into_iter().map(|child| div().w_full().max_w(px(PAGE_WIDE)).flex_none().child(child)));
-        div()
-            .id("ft-centre")
+            .children(Self::coming(scene.page, scene.comes, children.into_iter().map(|child| div().w_full().max_w(px(PAGE_WIDE)).flex_none().child(child)).collect()));
+        // Not from under a question, which is about the page it stands over.
+        Self::goes_back(div().id("ft-centre"), scene.bar.as_ref().filter(|_| scene.sheet.is_none()), &self.host)
             .key_context("FtCentre")
             .relative()
             .size_full()
@@ -2115,6 +2168,7 @@ impl Render for Centre {
                     cx.stop_propagation();
                 }
             }))
+            .child(div().absolute().size_0().track_focus(&self.nowhere))
             .child(scenery::ground(&t, |d| d.centre.as_ref(), Around { row: bar::HEIGHT, foot: 0.0, tallest: 0.0, by: scenery::CHARACTER_BY_CENTRE }, cx))
             .child(top)
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(
@@ -2134,6 +2188,7 @@ impl Render for Centre {
                             .h_full()
                             .flex()
                             .flex_col()
+                            .children(bar)
                             .child(div().relative().flex_1().min_h_0().w_full().flex().child(page).child(listing::bar_of_scroll(self.scroll.clone(), &t)))
                             .children(foot)
                     })),

@@ -87,7 +87,7 @@ pub(crate) fn stroke(lines: Lines, weight: f32, origin: Point<Pixels>, side: f32
 
 impl Sign {
     /// The sign in the colour of the text around it, `side` units wide.
-    fn drawn(self, side: f32, t: &Theme) -> AnyElement {
+    pub(super) fn drawn(self, side: f32, t: &Theme) -> AnyElement {
         let track = t.blank;
         let ring = move |gone: f32| {
             canvas(|_, _, _| (), move |bounds, _, window, _| {
