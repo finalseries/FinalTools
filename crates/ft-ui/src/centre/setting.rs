@@ -286,13 +286,8 @@ impl Centre {
             Set::Menu(chosen) => {
                 let host = self.host.clone();
                 let base = if row.off { still(div()) } else {
-                    let accent = look.accent;
-                    line(div().id(("ft-setting", id as usize)))
+                    line(pressable_at(("ft-setting", id as usize), look, move |place, window, _| host.event(Event::Menu { id, row: 0, at: menu_at(place, window.scale_factor()) })))
                         .debug_selector(move || format!("ft-item-{id}"))
-                        .tab_index(0)
-                        .cursor_pointer()
-                        .focus_visible(move |s| s.border_color(accent))
-                        .on_click(move |event, window, _| host.event(Event::Menu { id, row: 0, at: menu_at(event.position(), window.scale_factor()) }))
                         .hover(|s| glass::lit(s, &t, look.hover))
                 };
                 let chosen = roster::cut(chosen).max_w(px(VALUE_WIDE)).text_color(t.secondary);

@@ -748,8 +748,14 @@ fn shared(text: &str) -> SharedString {
 
 /// A control the Tab key stops at and a click (or Enter, or Space) acts on.
 fn pressable(id: (&'static str, usize), look: &Look, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
+    pressable_at(id, look, move |_, _, cx| act(cx))
+}
+
+/// [`pressable`] for what opens where it was pressed: the click says where. From the keyboard, which GPUI makes a click
+/// of too, that is the control's lower left corner.
+fn pressable_at(id: (&'static str, usize), look: &Look, act: impl Fn(gpui::Point<Pixels>, &Window, &mut App) + 'static) -> Stateful<Div> {
     let accent = look.accent;
-    div().id(id).tab_index(0).cursor_pointer().focus_visible(move |s| s.border_color(accent)).on_click(move |_, _, cx| act(cx))
+    div().id(id).tab_index(0).cursor_pointer().focus_visible(move |s| s.border_color(accent)).on_click(move |event, window, cx| act(event.position(), window, cx))
 }
 
 /// [`pressable`] for one of several of which one is selected. The selected one is filled with the accent, on which a
