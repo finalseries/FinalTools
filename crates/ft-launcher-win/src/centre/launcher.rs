@@ -1,14 +1,15 @@
-//! The 输入窗 page: 01's settings (REQ-409). Two choices, two switches and two number fields, each number field with
-//! a line under it for the reason a value was refused.
+//! The 输入窗 page: 01's settings (REQ-409) and 11's (REQ-439). How it opens, then what it shows; a number field says on
+//! its row why a value was refused.
 
 use ft_common::lang::Text;
+use ft_common::{tr, trf};
 use std::cell::RefCell;
 
 use ft_launcher_core::settings::Settings;
 use ft_prefs_core::fields::{position_index, position_label, retention_index, retention_label, Change, LauncherEdit, LauncherField, LimitField, POSITIONS};
 use ft_prefs_core::groups::RETENTION;
 
-use super::kit::{self, FieldText, Id, Item};
+use super::kit::{self, FieldText, Id, Item, Says as _, Set};
 
 pub const ID_POSITION: Id = 110;
 pub const ID_RETENTION: Id = 111;
@@ -41,9 +42,10 @@ thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
 }
 
-fn hint_text(f: LimitField) -> String {
-    let r = f.range();
-    format!("{}～{}", r.start(), r.end())
+/// What number field `f` takes.
+fn range_text(f: LimitField) -> String {
+    let (least, most) = (*f.range().start(), *f.range().end());
+    trf!("可以填 {least}～{most}。", "Enter a number from {least} to {most}.")
 }
 
 fn side(f: LimitField) -> usize {
@@ -160,9 +162,9 @@ pub const LABELS: [Text; 7] = [
     Text::new("输入保留时间", "Keep typed text for"),
     Text::new("搜索本机应用", "Search apps on this PC"),
     Text::new("显示最近区", "Show Recent"),
-    Text::new("在输入窗显示笔记", "Show notes in the launcher"),
-    Text::new("固定区显示数量", "Number of pinned items shown"),
     Text::new("最近区显示数量", "Number of recent items shown"),
+    Text::new("固定区显示数量", "Number of pinned items shown"),
+    Text::new("在输入窗显示笔记", "Show notes in the launcher"),
 ];
 
 /// 04's REQ-439: said where the notes' setting is.
@@ -171,20 +173,24 @@ const NOTES_ARE_FILES: Text = Text::new("笔记以普通文件保存在本机的
 pub fn items(now: &Settings, out: &mut Vec<Item>) {
     let positions: Vec<&str> = POSITIONS.iter().map(|p| position_label(*p)).collect();
     let retentions: Vec<&str> = RETENTION.iter().map(|r| retention_label(*r)).collect();
-    out.push(kit::choice(ID_POSITION, LABELS[0].s(), &positions, Some(position_index(now.summon_position))));
-    out.push(kit::choice(ID_RETENTION, LABELS[1].s(), &retentions, retention_index(now.input_retention)));
-    out.push(Item::Gap);
-    out.push(kit::switch(ID_SEARCH, LABELS[2].s(), now.search_local_apps));
-    out.push(kit::switch(ID_RECENTS, LABELS[3].s(), now.show_recents));
-    out.push(kit::switch(ID_NOTES, LABELS[4].s(), now.show_notes));
-    out.push(kit::note(NOTES_ARE_FILES.s()));
-    out.push(Item::Gap);
+    let opens = [
+        kit::row(ID_POSITION, LABELS[0].s(), kit::pick(&positions, Some(position_index(now.summon_position)))).detail(tr!("拖动输入窗后，会自动改成「上次拖放的位置」。", "Dragging the launcher changes this to “Last position”.")),
+        kit::row(ID_RETENTION, LABELS[1].s(), kit::pick(&retentions, retention_index(now.input_retention))).detail(tr!("在这段时间内再次呼出，上次输入的文字还在。", "Open the launcher again within this time and your text is still there.")),
+    ];
+    out.push(Item::Group(kit::group(tr!("呼出", "Opening"), opens)));
     STATE.with(|s| {
         let s = s.borrow();
-        out.push(s.pinned.hinted(ID_PINNED, LABELS[5].s(), &hint_text(LimitField::Pinned)));
-        out.push(kit::warn(&s.reasons[0]));
-        out.push(s.recents.hinted(ID_RECENTS_LIMIT, LABELS[6].s(), &hint_text(LimitField::Recents)));
-        out.push(kit::warn(&s.reasons[1]));
+        let number = |f: LimitField, id: Id, label: Text, text: &FieldText| kit::row(id, label.s(), kit::field(text.item(id, ""))).detail(&range_text(f)).warns(&s.reasons[side(f)]);
+        let recents = number(LimitField::Recents, ID_RECENTS_LIMIT, LABELS[4], &s.recents);
+        let recents = if now.show_recents { recents } else { recents.enabled(false).detail(tr!("打开「显示最近区」后可以修改。", "Turn on “Show Recent” to change this.")) };
+        let shows = [
+            kit::row(ID_SEARCH, LABELS[2].s(), Set::Switch(now.search_local_apps)).detail(tr!("在结果里列出这台电脑上安装的应用。", "Includes the apps installed on this PC in the results.")),
+            kit::row(ID_RECENTS, LABELS[3].s(), Set::Switch(now.show_recents)).detail(tr!("还没有输入文字时，列出最近打开过的项目。", "Lists what you opened recently while the launcher is empty.")),
+            recents,
+            number(LimitField::Pinned, ID_PINNED, LABELS[5], &s.pinned),
+            kit::row(ID_NOTES, LABELS[6].s(), Set::Switch(now.show_notes)).detail(tr!("搜索时，在结果里列出内容相符的笔记。", "Includes matching notes in the results.")),
+        ];
+        out.push(Item::Group(kit::noted(kit::group(tr!("显示内容", "What to show"), shows), NOTES_ARE_FILES.s())));
     });
 }
 
@@ -200,9 +206,9 @@ pub const ALL: [LauncherField; 7] = [
     LauncherField::Retention,
     LauncherField::SearchApps,
     LauncherField::ShowRecents,
-    LauncherField::ShowNotes,
-    LauncherField::PinnedLimit,
     LauncherField::RecentsLimit,
+    LauncherField::PinnedLimit,
+    LauncherField::ShowNotes,
 ];
 
 fn differs(f: LauncherField, a: &Settings, b: &Settings) -> bool {
@@ -232,9 +238,9 @@ mod tests {
     }
 
     #[test]
-    fn hints_name_the_store_ranges() {
-        assert_eq!(hint_text(LimitField::Pinned), "1～50");
-        assert_eq!(hint_text(LimitField::Recents), "1～50");
+    fn details_name_the_store_ranges() {
+        assert_eq!(range_text(LimitField::Pinned), "可以填 1～50。");
+        assert_eq!(range_text(LimitField::Recents), "可以填 1～50。");
     }
 
     #[test]
@@ -251,11 +257,34 @@ mod tests {
     }
 
     #[test]
-    fn the_notes_switch_says_that_notes_are_ordinary_files() {
+    fn the_card_of_the_notes_switch_says_that_notes_are_ordinary_files() {
+        let groups = groups(&Settings::default());
+        let card = groups.iter().find(|g| g.rows.iter().any(|r| r.id == ID_NOTES)).unwrap();
+        assert_eq!(card.note, NOTES_ARE_FILES);
+    }
+
+    fn groups(now: &Settings) -> Vec<kit::Group> {
         let mut out = Vec::new();
-        items(&Settings::default(), &mut out);
-        let at = out.iter().position(|i| matches!(i, Item::Switch { id: ID_NOTES, .. })).unwrap();
-        assert!(matches!(&out[at + 1], Item::Text { text, .. } if text == NOTES_ARE_FILES));
+        items(now, &mut out);
+        out.into_iter().map(|i| if let Item::Group(g) = i { g } else { panic!("{i:?}") }).collect()
+    }
+
+    /// REQ-405: the reason stands on the row of its field, with the range; how many recent items show is set while they do.
+    #[test]
+    fn a_number_says_its_range_and_its_reason_on_its_row() {
+        let now = Settings::default();
+        enter(&now);
+        show(LauncherField::RecentsLimit, &now, Reason::Say("refused"));
+        let rows = |now: &Settings| {
+            let all: Vec<_> = groups(now).into_iter().flat_map(|g| g.rows).collect();
+            assert_eq!(all.iter().map(|r| r.title.as_str()).collect::<Vec<_>>(), LABELS.map(Text::s), "the search brings each into sight by its name");
+            [ID_RECENTS_LIMIT, ID_PINNED].map(|id| all.iter().find(|r| r.id == id).cloned().unwrap())
+        };
+        let [recents, pinned] = rows(&now);
+        assert_eq!([recents.detail, pinned.detail], [LimitField::Recents, LimitField::Pinned].map(range_text));
+        assert_eq!((recents.warns.as_str(), pinned.warns.as_str(), recents.off), ("refused", "", false));
+        let [recents, pinned] = rows(&Settings { show_recents: false, ..now });
+        assert!(recents.off && !pinned.off && matches!(recents.set, Set::Field { .. }));
     }
 
     #[test]

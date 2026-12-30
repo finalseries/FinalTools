@@ -1,6 +1,6 @@
 //! PR 6 (shape): the 免打扰 page (04-preferences' REQ-420 to REQ-422). It has a switch, 全屏免打扰; the
-//! 不呼出名单 list with 移除; an edit for a program file name with 加入; and 从当前有窗口的程序中选择…. Like the
-//! 常规 page, the page holds no value of its own. What it shows comes from the app through [`QuietHooks`], and each
+//! 不呼出名单 list with 从当前有窗口的程序中选择… and 移除, and under it on the same card a box for a program file name
+//! with 加入. Like the 常规 page, the page holds no value of its own. What it shows comes from the app through [`QuietHooks`], and each
 //! edit goes back through them and is answered with the values as they stand after it.
 //!
 //! The page's controls follow `general.rs`'s pattern. The 程序文件名 box is the argument of 加入, not a setting's value
@@ -11,7 +11,7 @@ use std::cell::RefCell;
 
 use ft_prefs_core::prefs::{NameError, NoSummonList, ProgramName};
 
-use super::kit::{self, Event, FieldText, Id, Item, Row};
+use super::kit::{self, Event, FieldText, Id, Item, Row, Says as _, Set};
 
 pub const ID_FULLSCREEN: Id = 180;
 pub const ID_LIST: Id = 184;
@@ -67,10 +67,11 @@ pub mod text {
 
     pub const TITLE: Text = Text::new("免打扰", "Do Not Disturb");
     pub const FULLSCREEN: Text = Text::new("全屏免打扰", "Do Not Disturb in full screen");
-    pub const FULLSCREEN_NOTE: Text = Text::new("开启后，前台是全屏程序时，全局快捷键不生效，按键交给那个程序。刚切换窗口或刚离开全屏时可能例外。", "When this is on, global shortcuts don’t work while a full-screen app is in front, and the keys go to that app. There may be exceptions right after you switch windows or leave full screen.");
+    pub const FULLSCREEN_NOTE: Text = Text::new("前台是全屏程序时，全局快捷键不生效，按键交给那个程序。", "While a full-screen app is in front, global shortcuts don’t work and the keys go to that app.");
+    pub const FULLSCREEN_LATE: Text = Text::new("刚切换窗口或刚离开全屏时可能例外。", "There may be exceptions right after you switch windows or leave full screen.");
     pub const LIST: Text = Text::new("不呼出名单", "Do-Not-Summon List");
-    pub const LIST_NOTE: Text = Text::new("前台是名单里的程序时，呼出快捷键和剪贴板历史快捷键不生效，按键交给那个程序。刚切换窗口时可能例外。按程序文件名判断，不区分大小写。", "When an app in this list is in front, the launcher and clipboard history shortcuts don’t work, and the keys go to that app. There may be exceptions right after you switch windows. Apps are identified by file name, and capitalization doesn’t matter.");
-    pub const EMPTY: Text = Text::new("名单是空的。", "No Apps");
+    pub const LIST_NOTE: Text = Text::new("前台是名单里的程序时，呼出和剪贴板历史的快捷键不生效，按键交给那个程序。只看程序文件名，不区分大小写。刚切换窗口时可能例外。", "When an app in this list is in front, the launcher and clipboard history shortcuts don’t work, and the keys go to that app. Apps are identified by file name, and capitalization doesn’t matter. There may be exceptions right after you switch windows.");
+    pub const EMPTY: Text = Text::new("名单是空的", "No apps in the list");
     pub const REMOVE: Text = Text::new("移除", "Remove");
     pub const NAME_LABEL: Text = Text::new("程序文件名", "App file name");
     pub const NAME_CUE: Text = Text::new("例如 game.exe", "For example, game.exe");
@@ -160,7 +161,12 @@ struct State {
     name: FieldText,
     /// The list's selected name: 移除 acts on it.
     selected: Option<ProgramName>,
+    /// What came of the last edit.
     line: String,
+    /// It was done; else the line says why not.
+    done: bool,
+    /// The last edit asked for was the switch's: the line is on its row, not on the box's.
+    on_switch: bool,
 }
 
 thread_local! {
@@ -174,11 +180,20 @@ pub fn enter() {
         s.name.show("");
         s.selected = None;
         s.line.clear();
+        s.on_switch = false;
     });
 }
 
 /// What `event` means on values `now`. Text typed in the box, a row selected and Esc in the box are the page's own.
 pub fn said(event: &Event, now: &QuietNow) -> QuietSaid {
+    if let Event::Click(id) | Event::Enter(id) = event {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.on_switch = *id == ID_FULLSCREEN;
+            // What was said of the edit before.
+            s.line.clear();
+        });
+    }
     match event {
         Event::Click(ID_FULLSCREEN) => QuietSaid::Fullscreen(!now.fullscreen_dnd),
         Event::Click(ID_ADD) | Event::Enter(ID_NAME) => QuietSaid::Add,
@@ -240,8 +255,20 @@ pub fn set_typed(text: &str) {
     STATE.with(|s| s.borrow_mut().name.show(text));
 }
 
+/// Why the last edit was not made.
 pub fn say(text: &str) {
-    STATE.with(|s| s.borrow_mut().line = text.to_string());
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        (s.line, s.done) = (text.to_string(), false);
+    });
+}
+
+/// What the last edit did.
+pub fn did(text: &str) {
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        (s.line, s.done) = (text.to_string(), true);
+    });
 }
 
 pub fn line_text() -> String {
@@ -249,19 +276,22 @@ pub fn line_text() -> String {
 }
 
 pub fn items(now: &QuietNow, out: &mut Vec<Item>) {
-    out.push(kit::switch(ID_FULLSCREEN, text::FULLSCREEN.s(), now.fullscreen_dnd));
-    out.push(kit::note(text::FULLSCREEN_NOTE.s()));
-    out.push(Item::Gap);
-    out.push(kit::heading(text::LIST.s()));
-    out.push(kit::note(text::LIST_NOTE.s()));
     STATE.with(|s| {
         let s = s.borrow();
+        let on = |switch: bool, done: bool| if (s.on_switch, s.done) == (switch, done) { s.line.as_str() } else { "" };
+        let full = kit::row(ID_FULLSCREEN, text::FULLSCREEN.s(), Set::Switch(now.fullscreen_dnd)).detail(text::FULLSCREEN_NOTE.s()).warns(on(true, false));
+        out.push(Item::Group(kit::noted(kit::group("", [full]), text::FULLSCREEN_LATE.s())));
+
         let row = s.selected.as_ref().and_then(|k| now.list.iter().position(|n| n == k));
-        out.push(kit::list(ID_LIST, now.list.iter().map(|n| Row::plain(n.as_str())).collect(), row, 6, text::EMPTY.s()));
-        out.push(kit::buttons([kit::button_if(ID_REMOVE, text::REMOVE.s(), row.is_some())]));
-        out.push(s.name.wide(ID_NAME, text::NAME_LABEL.s(), text::NAME_CUE.s()));
-        out.push(kit::buttons([kit::button(ID_ADD, text::ADD.s()), kit::button(ID_PICK, text::PICK.s())]));
-        out.push(kit::warn(&s.line));
+        let names: Vec<Row> = now.list.iter().map(|n| Row::plain(n.as_str())).collect();
+        let shown = names.len().clamp(1, 6) as u8;
+        let list = Box::new(kit::list(ID_LIST, names, row, shown, text::EMPTY.s()));
+        let name = Set::Field { field: Box::new(s.name.wide(ID_NAME, "", text::NAME_CUE.s())), masked: false, clears: false, buttons: vec![kit::button(ID_ADD, text::ADD.s())] };
+        let rows = [
+            kit::row(ID_LIST, "", Set::List { list, buttons: vec![kit::button(ID_PICK, text::PICK.s()), kit::button_if(ID_REMOVE, text::REMOVE.s(), row.is_some())] }),
+            kit::row(ID_NAME, text::NAME_LABEL.s(), name).detail(on(false, true)).warns(on(false, false)),
+        ];
+        out.push(Item::Group(kit::noted(kit::group(text::LIST.s(), rows), text::LIST_NOTE.s())));
     });
 }
 
@@ -294,6 +324,31 @@ mod tests {
         let shown: Vec<String> = menu(names, &list).iter().map(|n| n.as_str().to_string()).collect();
         assert_eq!(shown.len(), 2, "{shown:?}");
         assert!(shown.contains(&"\u{c9}.exe".to_string()) && shown.contains(&"tool.exe".to_string()), "the first spelling kept: {shown:?}");
+    }
+
+    /// REQ-405: why an edit was not made stands on the row it was about, and what one did is no warning.
+    #[test]
+    fn what_came_of_an_edit_is_said_on_its_row() {
+        enter();
+        let now = QuietNow { fullscreen_dnd: true, list: NoSummonList::new([ProgramName::new("game.exe").unwrap()]) };
+        let row = |id: Id| {
+            let mut out = Vec::new();
+            items(&now, &mut out);
+            let row = out.into_iter().find_map(|i| if let Item::Group(g) = i { g.rows.into_iter().find(|r| r.id == id) } else { None }).unwrap();
+            (row.detail, row.warns)
+        };
+        let (switch, name) = (row(ID_FULLSCREEN), row(ID_NAME));
+        said(&Event::Enter(ID_NAME), &now);
+        say("no");
+        assert_eq!((row(ID_FULLSCREEN), row(ID_NAME)), (switch.clone(), (String::new(), "no".into())));
+        did("done");
+        assert_eq!(row(ID_NAME), ("done".into(), String::new()));
+        said(&Event::Click(ID_FULLSCREEN), &now);
+        say("not saved");
+        assert_eq!((row(ID_FULLSCREEN), row(ID_NAME)), ((switch.0.clone(), "not saved".into()), name.clone()));
+        said(&Event::Click(ID_PICK), &now);
+        assert_eq!((row(ID_FULLSCREEN), row(ID_NAME)), (switch, name), "not on another row while the menu is up");
+        enter();
     }
 
     #[test]
