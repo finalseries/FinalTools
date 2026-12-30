@@ -12,7 +12,7 @@ use ft_common::name::IndexedName;
 use ft_common::text::Query;
 use ft_launcher_core::settings::Settings;
 
-use super::{appearance, apps, files, guide, hotkeys, more, plugins, quiet};
+use super::{appearance, apps, files, guide, hotkeys, more, plugins, quiet, shots};
 
 /// A side of the centre. The column shows one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,7 +100,7 @@ impl Section {
             Section::Commands => &[PageId::Commands, PageId::Engines],
             Section::Plugins => &[PageId::PluginStore, PageId::PluginsInstalled, PageId::Apps],
             Section::System => &[PageId::General, PageId::Guide, PageId::Appearance, PageId::Hotkeys, PageId::Quiet],
-            Section::Functions => &[PageId::Launcher, PageId::Files, PageId::ActionSettings, PageId::Clipboard, PageId::Screenshot],
+            Section::Functions => &[PageId::Launcher, PageId::Files, PageId::Shots, PageId::ActionSettings, PageId::Clipboard, PageId::Screenshot],
             Section::Upkeep => &[PageId::Data, PageId::About],
         }
     }
@@ -142,6 +142,8 @@ pub enum PageId {
     Guide,
     /// 搜索文件 (14's REQ-1429).
     Files,
+    /// 搜索截图与录屏 (REQ-454).
+    Shots,
     /// Who uses the program: reached by the picture at the column's foot, on neither side.
     Account,
 }
@@ -164,6 +166,7 @@ impl PageId {
             PageId::Screenshot => tr!("截图与贴图", "Screenshots & Pins"),
             PageId::Guide => guide::text::TITLE.s(),
             PageId::Files => files::text::TITLE.s(),
+            PageId::Shots => shots::text::TITLE.s(),
             PageId::Apps => apps::text::TITLE.s(),
             PageId::PluginStore => ft_plugin_store::text::STORE.s(),
             PageId::PluginPage => ft_plugin_store::text::STORE_TITLE.s(),
@@ -181,6 +184,8 @@ impl PageId {
             PageId::Guide => '\u{E9D5}',
             // FolderHorizontal.
             PageId::Files => '\u{F12B}',
+            // Pictures.
+            PageId::Shots => '\u{E8B9}',
             PageId::Appearance => '\u{E790}',
             PageId::Hotkeys => '\u{E765}',
             PageId::Quiet => '\u{E708}',
@@ -227,6 +232,7 @@ impl PageId {
             PageId::PluginStore => vec![tr!("安装扩展", "Install Extensions"), ft_plugin_store::text::STORE_TITLE.s()],
             PageId::Guide => vec![hotkeys::text::SUMMON.s(), guide::text::DEFAULT.s(), guide::text::PLUGINS.s(), tr!("引导", "Guide")],
             PageId::Files => files::words(),
+            PageId::Shots => shots::words(),
             PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES.s(), ft_plugin_store::text::KEYWORDS.s()],
         }
     }
@@ -302,7 +308,7 @@ mod tests {
         assert_eq!(titles(Side::Manage), [("扩展", vec!["商店", "我的扩展", "服务"]), ("搜索", vec!["应用与动作", "搜索引擎"])]);
         assert_eq!(
             titles(Side::Settings),
-            [("系统", vec!["常规", "快速设置", "外观", "快捷键", "免打扰"]), ("功能", vec!["输入窗", "搜索文件", "动作", "剪贴板历史", "截图与贴图"]), ("维护", vec!["数据", "关于"])]
+            [("系统", vec!["常规", "快速设置", "外观", "快捷键", "免打扰"]), ("功能", vec!["输入窗", "搜索文件", "搜索截图与录屏", "动作", "剪贴板历史", "截图与贴图"]), ("维护", vec!["数据", "关于"])]
         );
         let mut keys: Vec<u32> = all().chain([PageId::Account, PageId::PluginPage]).map(PageId::key).collect();
         keys.sort_unstable();
@@ -324,6 +330,7 @@ mod tests {
         assert!(find("开机").contains(&(PageId::General, "开机启动")));
         assert!(find("抢回").contains(&(PageId::Hotkeys, hotkeys::text::TAKE_BACK.s())));
         assert!(find("放大镜").contains(&(PageId::Screenshot, "放大镜")));
+        assert!(find("识别").contains(&(PageId::Shots, "识别图里的文字")) && find("录屏").contains(&(PageId::Shots, "")));
         assert_eq!(find("没有这样的设置"), []);
         for page in all() {
             let (zh, en) = (page.title(), lang::with(Lang::En, || page.title()));

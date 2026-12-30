@@ -151,6 +151,7 @@ pub struct DataNow {
     pub notes: String,
     /// An export of notes runs; `None` while they are being read, when none can begin.
     pub exporting_notes: Option<bool>,
+    pub shots: String,
     pub log: String,
     pub verbose: bool,
 }
@@ -971,6 +972,8 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(kit::text(&d.notes));
                 let export = if d.exporting_notes == Some(true) { text::EXPORTING_NOTES } else { text::EXPORT_NOTES };
                 out.push(kit::buttons([kit::button_if(ids::EXPORT_NOTES, export.s(), d.exporting_notes == Some(false))]));
+                out.push(Item::Gap);
+                out.push(kit::text(&d.shots));
                 out.push(Item::Gap);
                 out.push(kit::text(&d.log));
                 out.push(kit::buttons([kit::button(ids::CLEAR_LOG, text::CLEAR_LOG.s())]));
