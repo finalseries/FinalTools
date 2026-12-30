@@ -575,6 +575,120 @@ fn an_interrupted_inline_clear_keeps_the_whole_debt_until_retry_or_reopen() {
 }
 
 #[test]
+fn a_torn_middle_run_keeps_its_whole_debt_and_the_untouched_tail() {
+    use ft_clip_core::store::frame::HEADER_LEN;
+    use ft_clip_core::store::load::load;
+    use step::{APPEND, DELETE, OVERWRITE, ZERO};
+
+    for phase in [ZERO, OVERWRITE] {
+        for retry in [false, true] {
+            let dir = TempDir::new("mixed-torn");
+            let path = dir.path().join("history.log");
+            let watch = Watch::default();
+            let Opened { mut store, mut history, .. } = FileStore::open_with(dir.path(), settings(10), watch.options(true));
+            let mut put = |s: &str| id_of(copy(&mut history, &mut store, &text(s), T0));
+            put(&large("clear-tail"));
+            let second = put("clear-second");
+            let pin = put("retained");
+            let first = put("clear-first");
+            put(&large("clear-blob"));
+            put("clear-newer");
+            put("clear-newest");
+            history.pin(pin, T0, &mut store).unwrap();
+
+            let before = fs::read(&path).unwrap();
+            let loaded = load(&before, &[]).unwrap();
+            let a = loaded.ledger.get(first).unwrap().add;
+            let b = loaded.ledger.get(second).unwrap().add;
+            let cut = 12;
+            let budget = if phase == ZERO { a.header.len as usize } else { HEADER_LEN };
+            watch.clear();
+            watch.fail(phase, 2, Fault::Partial(budget + cut));
+            assert_eq!(history.clear(Clear { kind: None, pinned_too: false }, T0, &mut store), Ok(6));
+            assert_eq!(store.kills_owed(), 3);
+            let mut trace = vec![FLUSH, APPEND, FLUSH, ZERO, FLUSH, OVERWRITE, FLUSH, ZERO, FLUSH, OVERWRITE, DELETE];
+            if phase == OVERWRITE {
+                trace.extend([FLUSH, ZERO]);
+            }
+            assert_eq!(watch.trace(), trace);
+            assert!(text_found(dir.path(), "clear-new").is_empty());
+            assert!(text_found(dir.path(), "clear-blob").is_empty());
+            assert!(!text_found(dir.path(), "clear-tail").is_empty());
+            let log = fs::read(&path).unwrap();
+            for (span, partial) in [(a, false), (b, true)] {
+                let at = span.at as usize;
+                let mut expected = before[at..span.zero_end as usize].to_vec();
+                let payload = &mut expected[HEADER_LEN..];
+                let n = if partial && phase == ZERO { cut } else { payload.len() };
+                payload[..n].fill(0);
+                if phase == OVERWRITE {
+                    let n = if partial { cut } else { HEADER_LEN };
+                    expected[..n].copy_from_slice(&span.header.dead().encode(loaded.head.sync)[..n]);
+                }
+                assert_eq!(&log[at..span.zero_end as usize], expected);
+            }
+            if retry {
+                watch.clear();
+                id_of(copy(&mut history, &mut store, &text("next"), T0));
+                assert_eq!(store.kills_owed(), 0);
+                let mut expected = vec![FLUSH, APPEND];
+                for _ in 0..3 {
+                    expected.extend([FLUSH, ZERO, FLUSH, OVERWRITE]);
+                }
+                expected.push(DELETE);
+                assert!(watch.trace().starts_with(&expected));
+            }
+            drop(store);
+            let Opened { store, mut history, report } = open(dir.path());
+            assert!(!report.recovery_incomplete);
+            assert_eq!(store.kills_owed(), 0);
+            assert_eq!(zones(&mut history, &store), (vec!["retained".into()], if retry { vec!["next".into()] } else { vec![] }));
+            assert!(text_found(dir.path(), "clear-").is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_locked_blob_stops_a_mixed_clear_before_the_next_run() {
+    use step::{APPEND, DELETE, OVERWRITE, ZERO};
+
+    let dir = TempDir::new("mixed-locked");
+    let watch = Watch::default();
+    let Opened { mut store, mut history, .. } = FileStore::open_with(dir.path(), settings(10), watch.options(false));
+    for s in ["clear-oldest", "clear-older"] {
+        id_of(copy(&mut history, &mut store, &text(s), T0));
+    }
+    let id = id_of(copy(&mut history, &mut store, &text(&large("clear-locked")), T0));
+    let blob = dir.path().join("blobs").join(BlobName::new(id, BlobKind::Text).file_name());
+    let lock = OpenOptions::new().read(true).share_mode(0).open(&blob).unwrap();
+    for s in ["clear-newer", "clear-newest"] {
+        id_of(copy(&mut history, &mut store, &text(s), T0));
+    }
+    watch.clear();
+    assert_eq!(history.clear(Clear { kind: None, pinned_too: false }, T0, &mut store), Ok(5));
+    assert_eq!(watch.trace(), [APPEND, ZERO, OVERWRITE, ZERO, OVERWRITE]);
+    assert_eq!(store.kills_owed(), 3);
+    assert!(text_found(dir.path(), "clear-new").is_empty());
+    assert!(!text_found(dir.path(), "clear-oldest").is_empty());
+    assert!(!text_found(dir.path(), "clear-older").is_empty());
+    watch.clear();
+    id_of(copy(&mut history, &mut store, &text("during-lock"), T0));
+    assert_eq!(watch.trace(), [APPEND]);
+    assert_eq!(store.kills_owed(), 3);
+    drop(lock);
+    watch.clear();
+    id_of(copy(&mut history, &mut store, &text("after-lock"), T0));
+    assert!(watch.trace().starts_with(&[APPEND, DELETE, ZERO, OVERWRITE, ZERO, OVERWRITE]));
+    assert_eq!(store.kills_owed(), 0);
+    assert!(!blob.exists());
+    drop(store);
+    let Opened { store, mut history, report } = open(dir.path());
+    assert!(!report.recovery_incomplete);
+    assert_eq!(zones(&mut history, &store).1, ["after-lock", "during-lock"]);
+    assert!(text_found(dir.path(), "clear-").is_empty());
+}
+
+#[test]
 fn a_clear_cannot_erase_an_add_while_its_eviction_is_owed() {
     let dir = TempDir::new("clear-eviction");
     let watch = Watch::default();

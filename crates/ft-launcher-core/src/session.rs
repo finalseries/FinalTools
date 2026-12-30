@@ -1116,6 +1116,8 @@ pub struct Session {
     swallow_release: bool,
     /// The last confirm step's number.
     steps: u64,
+    /// Hash state after the saved pin order. Only command and take_places can change that list.
+    saved_pin_hash: Option<DefaultHasher>,
     /// What is pinned and shows of it, hashed, after the last event, and how often that has changed.
     pins_seen: u64,
     pins_stamp: u64,
@@ -1285,6 +1287,7 @@ impl Session {
             asking: None,
             swallow_release: false,
             steps: 0,
+            saved_pin_hash: None,
             pins_seen: 0,
             pins_stamp: 0,
             attaches: true,
@@ -1361,6 +1364,7 @@ impl Session {
                 continue;
             }
             came = true;
+            self.saved_pin_hash = None;
             match self.user.pinned.contains(&own) {
                 true => _ = self.user.pinned.remove(at),
                 false => self.user.pinned[at] = own,
@@ -1406,8 +1410,13 @@ impl Session {
         self.pins_stamp
     }
     fn stamp_pins(&mut self) {
-        let mut h = DefaultHasher::new();
-        self.user.pinned.hash(&mut h);
+        let saved = self.saved_pin_hash.get_or_insert_with(|| {
+            let mut h = DefaultHasher::new();
+            self.user.pinned.hash(&mut h);
+            h
+        });
+        // A query or a change of which entries are available can change just the visible part.
+        let mut h = saved.clone();
         self.view.picks().take(self.view.pins.len()).for_each(|(_, p)| p.pin_key().hash(&mut h));
         let seen = h.finish();
         if std::mem::replace(&mut self.pins_seen, seen) != seen {
@@ -2953,6 +2962,8 @@ impl Session {
     /// The in-process commands; a settings module calls the same ones. A command about an entry that is not
     /// there does nothing.
     fn command(&mut self, c: Command, out: &mut Vec<Effect>) {
+        // Removing items and replacing command data can also change pins.
+        self.saved_pin_hash = None;
         let pin_change = matches!(c, Command::Pin(_) | Command::Unpin(_));
         let mut set_changed = false;
         let exists = |s: &Self, k: &EntryKey| s.set.get(k).is_some();
@@ -3679,6 +3690,82 @@ mod tests {
         check_notes(&mut s, "two", &[1]);
         assert_eq!(s.view.rows.len(), 1);
         assert!(s.view.notes.is_empty());
+    }
+
+    fn check_stamp(s: &Session, expected: u64) {
+        let mut full = DefaultHasher::new();
+        s.user.pinned.hash(&mut full);
+        for n in 0..s.view.pins.len() {
+            s.pin_key(n).hash(&mut full);
+        }
+        assert_eq!(s.pins_seen, full.finish());
+        assert_eq!(s.pins_stamp(), expected);
+    }
+
+    #[test]
+    fn pin_stamp_tracks_saved_order_and_visible_keys_independently() {
+        for extra in [0, 2048] {
+            let mut s = catalog_session(&[r"C:\one", r"C:\two", r"C:\three", r"C:\four"]);
+            let [a, b, c, d] = [r"C:\one", r"C:\two", r"C:\three", r"C:\four"].map(EntryKey::for_user_item);
+            s.user.record_open(Some("one"), &a);
+            s.handle(0, Event::Hotkey { focused: false, at: AT });
+            check_stamp(&s, 1);
+            let mut pinned = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+            pinned.extend((0..extra).map(|i| EntryKey::new(format!("missing{i}"))));
+            let replace = Command::ReplaceCommandData { user_items: s.user.user_items.clone(), aliases: BTreeMap::new(), pinned };
+            let limit = Settings { pinned_limit: 2, ..s.settings.clone() };
+            let mut stamp = 1;
+            for (event, changed) in [
+                (Event::Command(Command::Pin(a.clone())), true),
+                (Event::Command(Command::Pin(a.clone())), false),
+                (Event::Command(Command::Unpin(a.clone())), true),
+                (Event::Command(replace), true),
+                (Event::SettingsChanged(limit), true),
+                (Event::DisabledEntries([a.clone()].into()), true),
+                (Event::DisabledEntries(BTreeSet::new()), true),
+                (Event::TextChanged("one".into()), true),
+                (Event::KeyMade { key: Key::Up, composing: false, held: true, made: 1 }, false),
+                (Event::Command(Command::ClearHistory), false),
+                (Event::TextChanged(String::new()), true),
+            ] {
+                s.handle(1, event);
+                stamp += u64::from(changed);
+                check_stamp(&s, stamp);
+            }
+            // Swapping two pins past the limit leaves both drag endpoints in place.
+            let drag = |stamp| Event::PinDragged { key: a.clone(), to: b.clone(), stamp };
+            s.handle(2, Event::Command(Command::MovePinned { key: d.clone(), to: 2 }));
+            check_stamp(&s, stamp + 1);
+            assert!(s.handle(3, drag(stamp)).is_empty());
+            check_stamp(&s, stamp + 1);
+            s.handle(4, drag(stamp + 1));
+            check_stamp(&s, stamp + 2);
+            assert_eq!(&s.user.pinned[..2], &[b, a]);
+            s.handle(5, Event::Command(Command::RemoveUserItem(c)));
+            check_stamp(&s, stamp + 3);
+            s.handle(6, Event::Command(Command::RemoveUserItems([d].into())));
+            check_stamp(&s, stamp + 4);
+        }
+    }
+
+    #[test]
+    fn resolving_a_hidden_plugin_place_updates_the_saved_pin_hash() {
+        let key = plugin_key("test");
+        let plugin = Extension { key: key.clone(), display: "Test".into(), aliases: &[], glyph: 'T', leads: &[] };
+        for already_pinned in [false, true] {
+            let mut s = catalog_session(&[]);
+            s.user.pinned.push(EntryKey::new(format!("{PIN_PLACE}test")));
+            if already_pinned {
+                s.user.pinned.push(key.clone());
+            }
+            s.handle(0, Event::TextChanged("other".into()));
+            check_stamp(&s, 1);
+            assert!(s.replace_plugins(vec![plugin.clone()]));
+            assert_eq!(s.user.pinned, std::slice::from_ref(&key));
+            check_stamp(&s, 2);
+            assert!(!s.replace_plugins(Vec::new()));
+            check_stamp(&s, 2);
+        }
     }
 
     // Compare the complete view with the old refresh, including the second selection for a hand pin.

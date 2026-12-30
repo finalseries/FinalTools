@@ -136,6 +136,68 @@ fn a_mark_over_any_picture_looks_as_if_it_was_painted_there() {
 }
 
 #[test]
+fn live_segments_match_two_pass_pixels_and_keep_their_padding() {
+    let area = rect(0, 0, 160, 120);
+    let mut stack = Stack::new(SIZE);
+    let ink = Color {
+        r: 43,
+        g: 125,
+        b: 209,
+    };
+    for (start, end, stroke, color) in [
+        (p(32, 28), p(115, 83), 6, ink),
+        (p(130, 88), p(28, 49), 1, Color::BLACK),
+        (p(-50, 85), p(170, 0), 24, Color::WHITE),
+        (p(37, 40), p(36, 41), 7, ink),
+        (p(60, 60), p(60, 60), 2, ink),
+        (p(130, 3), p(20, 3), 4, ink),
+        (p(156, 130), p(156, 2), 9, ink),
+    ] {
+        for mark in [
+            Mark::Arrow {
+                start,
+                end,
+                color,
+                stroke,
+            },
+            Mark::Line {
+                start,
+                end,
+                color,
+                stroke,
+            },
+        ] {
+            stack
+                .set(std::slice::from_ref(&mark), &Font, measure)
+                .unwrap();
+            let pad = match mark {
+                Mark::Arrow { .. } => (2 * stroke).max(9) + 2,
+                _ => stroke / 2 + 3,
+            } as i32;
+            let bounds = rect(
+                start.x.min(end.x) - pad,
+                start.y.min(end.y) - pad,
+                start.x.max(end.x) + 1 + pad,
+                start.y.max(end.y) + 1 + pad,
+            );
+            assert_eq!(stack.bounds(), bounds.clip(SIZE.0, SIZE.1));
+            let layer = Drawn::of(area, |pixels| {
+                apply_mark(SIZE.0, SIZE.1, pixels, &mark, &Font)
+            })
+            .unwrap();
+            let mut want = vec![0; COUNT * 4];
+            layer.lay(&mut want, area);
+            assert!(stack.over(area, None).unwrap() == want, "{mark:?}");
+            let mut got = picture(1);
+            let mut want = got.clone();
+            layer.lay(&mut want, area);
+            stack.paint(&mut got).unwrap();
+            assert!(got == want, "{mark:?}");
+        }
+    }
+}
+
+#[test]
 fn live_rectangles_match_two_pass_layers_pixel_for_pixel() {
     let area = rect(0, 0, 32, 24);
     let mut stack = Stack::new((32, 24));

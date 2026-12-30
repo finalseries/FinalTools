@@ -96,7 +96,7 @@ use crate::centre::plugins::{BrokenNow, GettingNow, IndexNow, InstalledNow, Last
 use crate::composio::Apps;
 use crate::util::log;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
@@ -9396,6 +9396,8 @@ const STOP_WITHIN: Duration = Duration::from_secs(2);
 fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
     let index = l.index.as_ref().map(|i| i.plugins.as_slice()).unwrap_or(&[]);
     let (mut loaded, mut broken) = (Vec::new(), Vec::new());
+    // Index a long disabled list only after enough plug-ins load to make repeated scans costly.
+    let mut disabled_ids = None;
     for f in &l.found {
         match &f.plugin {
             Ok(p) => {
@@ -9408,7 +9410,13 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     description: p.description.clone(),
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
-                    enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
+                    enabled: l.disabled.as_ref().map(|d| {
+                        if d.len() < 64 || loaded.len() < 32 {
+                            return !d.contains(&f.id);
+                        }
+                        let ids = disabled_ids.get_or_insert_with(|| d.iter().collect::<HashSet<_>>());
+                        !ids.contains(&f.id)
+                    }),
                     background: p.background,
                     stays: l.record.in_background(&f.id, f.mark.as_deref()),
                     settings: p.settings,
@@ -10064,6 +10072,26 @@ mod tests {
             auto: auto::Unasked::default(),
             together: together::Together::default(),
             farewell: None,
+        }
+    }
+
+    #[test]
+    fn installed_rows_follow_the_current_disabled_list_even_when_many_are_off() {
+        let dir = std::env::temp_dir().join(format!("ft-plugins-enabled-{}", std::process::id()));
+        let mut live = live_at(&dir, R, Index { generated: 0, plugins: Vec::new() });
+        std::fs::remove_dir(&dir).unwrap();
+        for i in 0..160 {
+            let id = format!("plug-{i}");
+            let plugin = if i % 7 == 0 { Err("broken".into()) } else { Ok(panel_tests::plugin(&id, &["edit"])) };
+            live.found.push(Found { id, plugin, removal: None, outdated: false, outdated_version: None, mark: None, kept: None, place: None });
+        }
+        let disabled = |start| (start..160).step_by(2).map(|i| format!("plug-{i}")).collect::<Vec<_>>();
+        for ids in [Some(disabled(0)), Some(disabled(1)), Some(vec!["plug-159".into()]), None, Some(Vec::new())] {
+            live.disabled = ids;
+            let (loaded, broken) = installed_now(&live);
+            assert_eq!(broken.len(), 23);
+            let expected = live.found.iter().filter(|f| f.plugin.is_ok()).map(|f| (&f.id, live.disabled.as_ref().map(|d| !d.contains(&f.id))));
+            assert!(loaded.iter().map(|p| (&p.id, p.enabled)).eq(expected));
         }
     }
 
