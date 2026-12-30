@@ -336,6 +336,7 @@ impl Notes {
     /// The window is closed: everything is saved at once, and the undo steps go (REQ-1113), with the pictures only they
     /// used (REQ-1123).
     pub fn close(&mut self) {
+        self.library.forget_order();
         for id in self.contents.keys().copied().collect::<Vec<_>>() {
             if self.is_unused(id) {
                 self.drop_blank(id);
