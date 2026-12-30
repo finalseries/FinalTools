@@ -256,12 +256,12 @@ pub mod text {
 
     /// So many files, about: 约 1,636 万个.
     pub fn about(n: u64) -> String {
-        let zh = current() == Lang::Zh;
-        if zh && n >= 10_000 {
-            return format!("约 {} 万个", grouped(n.div_ceil(5_000) / 2));
-        }
-        if !zh && n >= 1_000_000 {
-            return format!("about {:.1} million", n as f64 / 1e6);
+        let (from, short) = match current() {
+            Lang::Zh => (10_000, grouped(n.div_ceil(5_000) / 2)),
+            Lang::En => (1_000_000, format!("{:.1}", n as f64 / 1e6)),
+        };
+        if n >= from {
+            return trf!("约 {} 万个", "about {} million", short);
         }
         trf!("{} 个", "{}", grouped(n))
     }

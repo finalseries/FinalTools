@@ -179,8 +179,8 @@ impl PageId {
             PageId::Launcher => '\u{E721}',
             // CheckList.
             PageId::Guide => '\u{E9D5}',
-            // Folder.
-            PageId::Files => '\u{E8B7}',
+            // FolderHorizontal.
+            PageId::Files => '\u{F12B}',
             PageId::Appearance => '\u{E790}',
             PageId::Hotkeys => '\u{E765}',
             PageId::Quiet => '\u{E708}',
