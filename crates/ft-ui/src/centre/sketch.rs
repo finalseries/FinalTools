@@ -8,6 +8,7 @@ use crate::input_window::PinLook;
 
 const WIDE: f32 = 128.0;
 const HIGH: f32 = 84.0;
+const ROUND: f32 = 9.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sketch {
@@ -32,7 +33,13 @@ impl Paint {
             Shade::Light => (gpui::rgb(0xfbfbfd), gpui::black()),
             Shade::Dark => (gpui::rgb(0x25282f), gpui::white()),
         };
-        Paint { ground: ground.into(), text: text.opacity(0.26), raised: text.opacity(0.09), accent: look.accent }
+        // The accent is made for the theme in use; in the other it is as far from the ground as it would be there.
+        let accent = match shade {
+            Shade::Dark if !look.t.dark => Hsla { l: look.accent.l.max(0.62), ..look.accent },
+            Shade::Light if look.t.dark => Hsla { l: look.accent.l.min(0.42), ..look.accent },
+            _ => look.accent,
+        };
+        Paint { ground: ground.into(), text: text.opacity(0.26), raised: text.opacity(0.09), accent }
     }
 
     /// In the system's own colours, where those are asked for.
@@ -47,15 +54,17 @@ impl Sketch {
         let t = look.t;
         let now = if t.dark { Shade::Dark } else { Shade::Light };
         let paint = |shade| if t.high_contrast { Paint::system(look) } else { Paint::of(shade, look) };
-        let frame = || div().relative().flex_none().w(px(WIDE)).h(px(HIGH)).rounded(px(9.0)).overflow_hidden().border_1().border_color(t.edge);
+        let frame = || div().relative().flex_none().w(px(WIDE)).h(px(HIGH)).rounded(px(ROUND)).overflow_hidden().border_1().border_color(t.edge);
+        // What is cut off is cut off square: the ground has the frame's corners itself.
+        let round = px(ROUND - 1.0);
         match self {
-            Sketch::Shade(Some(shade)) => frame().child(window(paint(shade), PinLook::Tray)).into_any_element(),
+            Sketch::Shade(Some(shade)) => frame().child(window(paint(shade), PinLook::Tray).rounded(round)).into_any_element(),
             Sketch::Shade(None) => frame()
-                .child(window(paint(Shade::Light), PinLook::Tray))
+                .child(window(paint(Shade::Light), PinLook::Tray).rounded(round))
                 // The right half of the same window, dark.
-                .child(div().absolute().top_0().right_0().w(relative(0.5)).h_full().overflow_hidden().child(div().absolute().top_0().right_0().w(px(WIDE - 2.0)).h_full().child(window(paint(Shade::Dark), PinLook::Tray))))
+                .child(div().absolute().top_0().right_0().w(relative(0.5)).h_full().overflow_hidden().child(div().absolute().top_0().right_0().w(px(WIDE - 2.0)).h_full().child(window(paint(Shade::Dark), PinLook::Tray).rounded_r(round))))
                 .into_any_element(),
-            Sketch::Pins(pins) => frame().child(window(paint(now), pins)).into_any_element(),
+            Sketch::Pins(pins) => frame().child(window(paint(now), pins).rounded(round)).into_any_element(),
         }
     }
 }

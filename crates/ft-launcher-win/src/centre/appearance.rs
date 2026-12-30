@@ -1,17 +1,17 @@
-//! The 外观 page (04-preferences' REQ-412, REQ-413, REQ-443 to REQ-447): 主题模式, 外观主题 with what 我的图片 is made of,
-//! 主题色 with its eight presets and 自定义, the 自定义颜色 field with 选择颜色…, the lines under them, 固定区样式 and 动画帧率. As the 常规 page, it holds no value of its own: what it
-//! shows comes from the app through [`AppearanceHooks`], and an edit goes back through them.
+//! The 外观 page (04-preferences' REQ-412, REQ-413, REQ-443 to REQ-447), a group each for 主题模式 with 主题色 and 自定义颜色,
+//! 外观主题 with what 我的图片 is made of, 固定区样式, and 动画帧率 with what it costs. As the 常规 page, it holds no value of its
+//! own: what it shows comes from the app through [`AppearanceHooks`], and an edit goes back through them.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use ft_launcher_core::settings::PinLook;
 use ft_plugin_core::theme::Corner;
-use ft_prefs_core::palette::{colour_refusal_text, parse_colour_text, AccentUse, BadColour};
+use ft_prefs_core::palette::{colour_refusal_text, parse_colour_text, AccentUse, BadColour, Shade};
 use ft_prefs_core::prefs::{Accent, FrameRate, Preset, ThemeMode};
 use ft_prefs_core::skin::{Ground, SkinChoice};
 
-use super::kit::{self, Event, FieldText, Id, Item, Opt};
+use super::kit::{self, Event, FieldText, Group, Id, Item, Offer, Opt, Says, Set, Sketch};
 use crate::theme::Rgb;
 
 pub const ID_THEME: Id = 141;
@@ -327,6 +327,22 @@ pub fn choose(
     if stored_already {
         return Chose::Skipped;
     }
+    let row = match edit {
+        AppearanceEdit::Theme(_) => ID_THEME,
+        AppearanceEdit::Accent(_) => ID_ACCENT,
+        AppearanceEdit::Pins(_) => ID_PINS,
+        AppearanceEdit::Frames(_) => ID_FRAMES,
+        AppearanceEdit::Look(_) => ID_LOOK,
+        AppearanceEdit::Character(_) => ID_SHOW_CHARACTER,
+    };
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.editing = row;
+        // What was said of the last try goes; what is said of another row stays.
+        if s.reason_of == row {
+            s.reason.clear();
+        }
+    });
     Chose::Applied(apply(edit, base).is_some())
 }
 
@@ -335,6 +351,7 @@ pub fn choose(
 /// a colour equal to the shown colour on the base pair is kept; any other colour is applied against the base pair
 /// (S5). The window and the unit tests both commit through this.
 pub fn commit(cell: &Cell<TypedEdit>, text: &str, shown: Option<&AppearanceNow>) -> Commit {
+    editing(ID_CUSTOM);
     let typed = TypedEdit::take(cell);
     let Some(base) = typed.base() else { return Commit::Nothing };
     let parsed = if typed.is_cut() { Err(BadColour::NotColour) } else { parse_colour_text(text) };
@@ -367,13 +384,26 @@ pub mod text {
     pub const LOOK: Text = Text::new("外观主题", "Appearance theme");
     /// In the order of `LOOKS`.
     pub const LOOK_ROWS: [Text; 3] = [Text::new("默认", "Default"), Text::new("我的图片", "My pictures"), Text::new("已安装的主题", "Installed theme")];
+    /// What each of them is, in the same order.
+    pub const LOOK_NOTES: [Text; 3] = [
+        Text::new("没有图片，用程序自己的颜色。", "No images, in the app’s own colors."),
+        Text::new("用自己的图片作背景，也可以再加一张人物图。", "Your own image as the background, and a character if you want one."),
+        Text::new("背景、人物和颜色都由这个主题决定。", "The theme sets the background, character, and colors."),
+    ];
+    pub const BACKGROUND: Text = Text::new("背景图", "Background");
+    pub const CHARACTER: Text = Text::new("人物图", "Character");
+    pub const CHARACTER_NOTE: Text = Text::new("透明背景的 PNG 效果最好。", "A PNG with a transparent background works best.");
+    pub const CHOOSE: Text = Text::new("选择…", "Choose…");
+    pub const REMOVE: Text = Text::new("移除", "Remove");
+    pub const NO_CHARACTER_NOTE: Text = Text::new("只删除程序保存的副本，原文件不受影响。", "Only the app’s copy is deleted. Your original file stays.");
     pub const PICK_BACKGROUND: Text = Text::new("选择背景图…", "Choose Background…");
     pub const PICK_CHARACTER: Text = Text::new("选择人物图…", "Choose Character…");
-    pub const NO_CHARACTER: Text = Text::new("移除人物", "Remove Character");
+    pub const NO_CHARACTER: Text = Text::new("移除人物", "Remove character");
     pub const CORNER: Text = Text::new("人物位置", "Character position");
     pub const CORNER_ROWS: [Text; 2] = [Text::new("左下", "Bottom left"), Text::new("右下", "Bottom right")];
     pub const SHOW_CHARACTER: Text = Text::new("显示人物", "Show character");
-    pub const OWN_NOTE: Text = Text::new("人物图最好是透明背景的 PNG。程序会保存副本，移走原文件不受影响。", "A PNG with a transparent background works best for the character. Copies are kept, so you can move or delete the original files.");
+    pub const SHOW_CHARACTER_NOTE: Text = Text::new("窗口太窄时会自动隐藏。", "Hidden automatically when a window is too narrow.");
+    pub const OWN_NOTE: Text = Text::new("程序会保存图片的副本，移走原文件不受影响。", "Copies of your images are kept, so you can move or delete the original files.");
     pub const COPYING: Text = Text::new("正在处理图片…", "Preparing the image…");
     pub const ACCENT: Text = Text::new("主题色", "Accent color");
     pub const CUSTOM_ROW: Text = Text::new("自定义", "Custom");
@@ -390,11 +420,18 @@ pub mod text {
     pub const FRAMES: Text = Text::new("动画帧率", "Animation frame rate");
     /// In the order of `FrameRate::ALL`.
     pub const FRAME_ROWS: [Text; 3] = [Text::new("省电", "Save power"), Text::new("平衡", "Balanced"), Text::new("极致", "Smoothest")];
+    /// How often each draws, and what it is for.
+    pub const FRAME_COSTS: [Text; 3] = [Text::new("每秒约 30 帧", "About 30 fps"), Text::new("每秒约 60 帧", "About 60 fps"), Text::new("跟随屏幕刷新", "Matches your display")];
+    pub const FRAME_NOTES: [Text; 3] = [
+        Text::new("适合笔记本用电池时。", "Good for a laptop on battery."),
+        Text::new("流畅和耗电都适中。", "Between the two in smoothness and power use."),
+        Text::new("屏幕每刷新一次就换一张画面，最流畅，也最耗电。", "A new image every time the display refreshes. Uses the most power."),
+    ];
+    pub const COST: Text = Text::new("在这台电脑上的消耗", "Resource use on this PC");
     pub const MEASURE: Text = Text::new("测量", "Measure");
-    pub const COST_NOTE: Text = Text::new("动画播放时本程序占整台电脑的比例，每次测量会有浮动，显卡更明显。有些电脑读不到显卡占用，就只显示 CPU。动画停下后不再消耗。", "This app’s share of the whole PC while an animation plays. Results vary each time, GPU use most of all. Some PCs don’t report GPU use, so only CPU is shown. Nothing is used once the animation stops.");
     pub const FRAMES_NOTE: Text = Text::new(
-        "省电：每秒约 30 张画面，适合笔记本用电池时。\n平衡：每秒约 60 张画面，流畅和耗电都适中。\n极致：屏幕每刷新一次就换一张画面，最流畅，也最耗电。\n实际帧率由屏幕决定，点「测量」可以看到。打字不受影响。Windows 开启节能模式时最多约 30 帧。",
-        "Save power: about 30 images a second. Good for a laptop on battery.\nBalanced: about 60 images a second.\nSmoothest: a new image every time the display refreshes. Uses the most power.\nThe actual rate depends on your display. Choose Measure to see it. Typing isn’t affected. When energy saver is on in Windows, the limit is about 30 fps.",
+        "实际帧率由屏幕决定，测量后可以看到；Windows 开启节能模式时最多约 30 帧。打字不受影响，动画停下后不再消耗。\n消耗是动画播放时本程序占整台电脑的比例，每次测量会有浮动，显卡更明显。有些电脑读不到显卡占用，就只显示 CPU。",
+        "The actual rate depends on your display; measure to see it. When energy saver is on in Windows, the limit is about 30 fps. Typing isn’t affected, and nothing is used once the animation stops.\nResults are this app’s share of the whole PC while an animation plays. They vary each time, GPU use most of all. Some PCs don’t report GPU use, so only CPU is shown.",
     );
     pub const HIGH_CONTRAST: Text = Text::new("系统已开启高对比度，主题模式、外观主题与主题色暂不生效；关闭高对比度后恢复。", "High contrast is turned on in Windows, so the theme, appearance theme, and accent color aren’t in use. They return when you turn off high contrast.");
 
@@ -498,8 +535,13 @@ pub enum AppearanceSaid {
 struct State {
     custom: FieldText,
     reason: String,
+    /// The row the reason is about, and the one an edit is being made on.
+    reason_of: Id,
+    editing: Id,
     /// Why a picture did not become one of 我的图片.
     picture: String,
+    /// The row that last asked something of 我的图片.
+    asked: Id,
 }
 
 thread_local! {
@@ -516,8 +558,18 @@ pub fn enter(now: &AppearanceNow) {
     });
 }
 
+/// The edit now made is of row `id`: a reason that comes of it is shown there.
+fn editing(id: Id) {
+    STATE.with(|s| s.borrow_mut().editing = id);
+}
+
 /// What `event` means on values `now`.
 pub fn said(event: &Event, now: &AppearanceNow) -> AppearanceSaid {
+    match event {
+        Event::Click(id @ (ID_BACKGROUND | ID_CHARACTER | ID_NO_CHARACTER)) | Event::Choose(id @ (ID_LOOK | ID_CORNER), _) => STATE.with(|s| s.borrow_mut().asked = *id),
+        Event::Click(ID_PICK) => editing(ID_CUSTOM),
+        _ => {}
+    }
     match event {
         Event::Choose(ID_THEME, r) => match THEMES.get(*r) {
             Some(t) if *t != now.theme => AppearanceSaid::Edit(AppearanceEdit::Theme(*t)),
@@ -588,7 +640,11 @@ pub fn typed() -> String {
 
 /// Sets the reason line; empty clears it.
 pub fn say(text: &str) {
-    STATE.with(|s| s.borrow_mut().reason = text.to_string());
+    STATE.with(|s| {
+        let mut s = s.borrow_mut();
+        s.reason = text.to_string();
+        s.reason_of = s.editing;
+    });
 }
 
 /// Sets the line for what came of a picture; empty clears it.
@@ -600,69 +656,95 @@ pub fn reason_text() -> String {
     STATE.with(|s| s.borrow().reason.clone())
 }
 
-/// 外观主题, what 我的图片 is made of while it is the one in use, and 显示人物 while there is one.
-fn look_items(now: &AppearanceNow, out: &mut Vec<Item>) {
-    let shown = if now.look == Look::Installed { 3 } else { 2 };
-    out.push(kit::choice(ID_LOOK, text::LOOK.s(), &text::LOOK_ROWS.map(|t| t.s())[..shown], LOOKS.iter().position(|l| *l == now.look)));
-    let own = now.look == Look::Own;
-    if own {
-        let button = |id, label: ft_common::lang::Text| kit::button_if(id, label.s(), !now.own.copying);
-        let mut buttons = vec![button(ID_BACKGROUND, text::PICK_BACKGROUND), button(ID_CHARACTER, text::PICK_CHARACTER)];
-        if now.own.character.is_some() {
-            buttons.push(button(ID_NO_CHARACTER, text::NO_CHARACTER));
-        }
-        out.push(kit::buttons(buttons));
-    }
-    out.push(kit::note(if now.own.copying {
-        text::COPYING.s()
-    } else if own {
-        text::OWN_NOTE.s()
-    } else {
-        ""
-    }));
-    out.push(kit::warn(&STATE.with(|s| s.borrow().picture.clone())));
-    if now.has_character {
-        out.push(kit::switch(ID_SHOW_CHARACTER, text::SHOW_CHARACTER.s(), now.character));
-    }
-    if let Some(corner) = now.own.character.filter(|_| own) {
-        out.push(kit::choice_if(ID_CORNER, text::CORNER.s(), &text::CORNER_ROWS.map(|t| t.s()), CORNERS.iter().position(|c| *c == corner), !now.own.copying));
-    }
+/// Why the last edit of row `id` was not made; empty when it was.
+fn reason(id: Id) -> String {
+    STATE.with(|s| if s.borrow().reason_of == id { s.borrow().reason.clone() } else { String::new() })
 }
 
-pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rgb>, out: &mut Vec<Item>) {
-    out.push(kit::choice(ID_THEME, text::THEME.s(), &text::THEME_ROWS.map(|t| t.s()), Some(theme_row(now.theme))));
-    look_items(now, out);
-    let accents = (0..=CUSTOM_ROW)
+fn offers<const N: usize>(labels: [&str; N], costs: [&str; N], notes: [&str; N]) -> Vec<Offer> {
+    (0..N).map(|i| Offer { label: labels[i].to_string(), mark: String::new(), cost: costs[i].to_string(), text: notes[i].to_string() }).collect()
+}
+
+/// 主题模式, 主题色 and 自定义颜色, which is always there: a colour can be typed whatever is chosen.
+fn colours(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rgb>) -> Group {
+    let shades = [None, Some(Shade::Light), Some(Shade::Dark)];
+    let themes = text::THEME_ROWS.iter().zip(shades).map(|(name, shade)| (name.to_string(), kit::sketch(Sketch::Shade(shade)))).collect();
+    let accents: Vec<Opt> = (0..=CUSTOM_ROW)
         .map(|row| Opt {
             label: Preset::ALL.get(row).map_or(text::CUSTOM_ROW.s(), |p| text::preset_label(*p)).to_string(),
             swatch: swatch(row, now, last_custom).map(|c| (c.0, c.1, c.2)),
         })
         .collect();
-    out.push(Item::Choice { id: ID_ACCENT, label: text::ACCENT.to_string(), options: accents, selected: Some(accent_row(now.accent)), enabled: true });
-    STATE.with(|s| {
-        let s = s.borrow();
-        out.push(s.custom.limited(ID_CUSTOM, text::CUSTOM.s(), CUSTOM_UNITS));
-        out.push(kit::buttons([kit::button(ID_PICK, text::PICK.s())]));
-        out.push(kit::warn(&s.reason));
-    });
-    out.push(kit::note(&note_text(now)));
-    out.push(kit::note(if now.high_contrast { text::HIGH_CONTRAST.s() } else { "" }));
+    let chosen = accent_row(now.accent);
+    let name = accents[chosen].label.clone();
+    let field = STATE.with(|s| s.borrow().custom.limited(ID_CUSTOM, text::CUSTOM.s(), CUSTOM_UNITS));
+    let field = Set::Field { field: Box::new(field), masked: false, clears: false, buttons: vec![kit::button(ID_PICK, text::PICK.s())] };
+    let rows = [
+        kit::row(ID_THEME, text::THEME.s(), Set::Styles(themes, Some(theme_row(now.theme)))).warns(&reason(ID_THEME)),
+        kit::row(ID_ACCENT, text::ACCENT.s(), Set::Swatches(accents, Some(chosen))).detail(&name).warns(&reason(ID_ACCENT)),
+        kit::row(ID_CUSTOM, text::CUSTOM.s(), field).detail(&note_text(now)).warns(&reason(ID_CUSTOM)),
+    ];
+    Group { warns: if now.high_contrast { text::HIGH_CONTRAST.to_string() } else { String::new() }, ..kit::group("", rows) }
+}
+
+/// 外观主题, what 我的图片 is made of while it is the one in use, and 显示人物 while there is one.
+fn looks(now: &AppearanceNow) -> Group {
+    let (own, copying) = (now.look == Look::Own, now.own.copying);
+    let (asked, picture) = STATE.with(|s| (s.borrow().asked, s.borrow().picture.clone()));
+    // The rows of 我的图片 say what comes of a picture themselves; before they are there, its option and the group do.
+    let there = own && asked != ID_LOOK;
+    let mut options = offers(text::LOOK_ROWS.map(|t| t.s()), ["", if copying && !there { text::COPYING.s() } else { "" }, ""], text::LOOK_NOTES.map(|t| t.s()));
+    options.truncate(if now.look == Look::Installed { 3 } else { 2 });
+    let mut rows = vec![kit::row(ID_LOOK, "", Set::Offers(options, LOOKS.iter().position(|l| *l == now.look)))];
+    let why = |id| if there && asked == id { picture.as_str() } else { "" };
+    if own {
+        let pick = |id, title: ft_common::lang::Text, says: &str| {
+            let busy = copying && asked == id;
+            let set = Set::Button { label: text::CHOOSE.to_string(), danger: false, busy };
+            kit::row(id, title.s(), set).detail(if busy { text::COPYING.s() } else { says }).warns(why(id)).enabled(!copying || busy)
+        };
+        rows.extend([pick(ID_BACKGROUND, text::BACKGROUND, ""), pick(ID_CHARACTER, text::CHARACTER, text::CHARACTER_NOTE.s())]);
+        if let Some(corner) = now.own.character {
+            let corners = kit::pick(&text::CORNER_ROWS.map(|t| t.s()), CORNERS.iter().position(|c| *c == corner));
+            rows.push(kit::row(ID_CORNER, text::CORNER.s(), corners).warns(why(ID_CORNER)).enabled(!copying));
+        }
+    }
+    if now.has_character {
+        rows.push(kit::row(ID_SHOW_CHARACTER, text::SHOW_CHARACTER.s(), Set::Switch(now.character)).detail(text::SHOW_CHARACTER_NOTE.s()).warns(&reason(ID_SHOW_CHARACTER)));
+    }
+    if own && now.own.character.is_some() {
+        rows.push(kit::row(ID_NO_CHARACTER, text::NO_CHARACTER.s(), kit::danger(text::REMOVE.s())).detail(text::NO_CHARACTER_NOTE.s()).warns(why(ID_NO_CHARACTER)).enabled(!copying));
+    }
+    let warns = [reason(ID_LOOK), if there { String::new() } else { picture.clone() }].into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>().join("\n");
+    Group { warns, note: if own { text::OWN_NOTE.to_string() } else { String::new() }, ..kit::group(text::LOOK.s(), rows) }
+}
+
+/// The pinned area's look, drawn; the note is on the one chosen.
+fn pins(now: &AppearanceNow) -> Group {
     let look = pins_row(now.pins);
-    out.push(kit::choice(ID_PINS, text::PINS.s(), &text::PIN_ROWS.map(|t| t.s()), Some(look)));
-    out.push(kit::note(text::PIN_NOTES[look].s()));
-    out.push(kit::choice(ID_FRAMES, text::FRAMES.s(), &text::FRAME_ROWS.map(|t| t.s()), FrameRate::ALL.iter().position(|f| *f == now.frames)));
-    out.push(kit::note(text::FRAMES_NOTE.s()));
+    let drawn = PinLook::ALL.iter().zip(text::PIN_ROWS).map(|(pins, name)| (name.to_string(), kit::sketch(Sketch::Pins(*pins)))).collect();
+    Group { warns: reason(ID_PINS), note: text::PIN_NOTES[look].to_string(), ..kit::group(text::PINS.s(), [kit::row(ID_PINS, "", Set::Styles(drawn, Some(look)))]) }
+}
+
+/// 动画帧率, and what the one in use costs on this computer.
+fn frames(now: &AppearanceNow) -> Group {
+    let options = offers(text::FRAME_ROWS.map(|t| t.s()), text::FRAME_COSTS.map(|t| t.s()), text::FRAME_NOTES.map(|t| t.s()));
     // The ring of the busy button is what moves while it is measured.
-    let sign = super::cost::is_under_way().then_some(ft_ui::centre::Sign::Busy);
-    out.push(Item::Text { text: super::cost::says(), tone: kit::Tone::Text });
-    out.push(kit::buttons([kit::Button { sign, ..kit::button(ID_MEASURE, text::MEASURE.s()) }]));
-    out.push(kit::note(text::COST_NOTE.s()));
+    let measure = Set::Button { label: text::MEASURE.to_string(), danger: false, busy: super::cost::is_under_way() };
+    let rows = [
+        kit::row(ID_FRAMES, "", Set::Offers(options, FrameRate::ALL.iter().position(|f| *f == now.frames))),
+        kit::row(ID_MEASURE, text::COST.s(), measure).detail(&super::cost::says()),
+    ];
+    Group { warns: reason(ID_FRAMES), note: text::FRAMES_NOTE.to_string(), ..kit::group(text::FRAMES.s(), rows) }
+}
+
+pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rgb>, out: &mut Vec<Item>) {
+    out.extend([colours(now, last_custom), looks(now), pins(now), frames(now)].map(Item::Group));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_prefs_core::palette::Shade;
 
     fn now(theme: ThemeMode, accent: Accent, shade: Shade, high_contrast: bool) -> AppearanceNow {
         AppearanceNow { theme, accent, chosen: Some(accent), pins: PinLook::Tray, frames: FrameRate::Screen, look: Look::Default, own: OwnNow::default(), character: true, has_character: false, ground: Ground::plain(shade), high_contrast }
@@ -682,6 +764,7 @@ mod tests {
         let shown = now(ThemeMode::System, BLUE, Shade::Light, false);
         let mut page = Vec::new();
         items(&shown, None, &mut page);
+        let page = kit::plain(page);
         let field = page.iter().find_map(|i| match i {
             Item::Field { id: ID_CUSTOM, limit, .. } => Some(*limit),
             _ => None,
@@ -702,6 +785,7 @@ mod tests {
         assert_eq!(after_drain(base, &shown), AfterDrain::Conflict, "changed in the file meanwhile");
         let mut page = Vec::new();
         items(&shown, None, &mut page);
+        let page = kit::plain(page);
         assert!(page.iter().any(|i| matches!(i, Item::Choice { id: ID_FRAMES, selected: Some(0), .. })));
     }
 
@@ -974,6 +1058,7 @@ mod tests {
     fn looks(now: &AppearanceNow) -> (Vec<String>, Option<usize>) {
         let mut page = Vec::new();
         items(now, None, &mut page);
+        let page = kit::plain(page);
         page.iter()
             .find_map(|i| match i {
                 Item::Choice { id: ID_LOOK, options, selected, .. } => Some((options.iter().map(|o| o.label.clone()).collect(), *selected)),
@@ -985,11 +1070,82 @@ mod tests {
     fn has(now: &AppearanceNow, id: Id) -> Option<bool> {
         let mut page = Vec::new();
         items(now, None, &mut page);
+        let page = kit::plain(page);
         page.iter().find_map(|i| match i {
             Item::Switch { id: at, enabled, .. } | Item::Choice { id: at, enabled, .. } if *at == id => Some(*enabled),
             Item::Buttons(all) => all.iter().find(|b| b.id == id).map(|b| b.enabled),
             _ => None,
         })
+    }
+
+    fn groups(now: &AppearanceNow) -> Vec<Group> {
+        let mut page = Vec::new();
+        items(now, None, &mut page);
+        page.into_iter().map(|i| if let Item::Group(g) = i { g } else { panic!("only groups: {i:?}") }).collect()
+    }
+
+    /// What is wrong is said on the row it is about, or under its group where that row has no title.
+    #[test]
+    fn a_reason_stands_where_the_edit_was_made() {
+        let shown = now(ThemeMode::Light, BLUE, Shade::Light, false);
+        let warned = || groups(&shown).iter().flat_map(|g| g.rows.iter().map(|r| (r.id, r.warns.clone())).chain([(g.rows[0].id, g.warns.clone())])).filter(|(_, w)| !w.is_empty()).collect::<Vec<_>>();
+        enter(&shown);
+        assert_eq!(warned(), []);
+        let Commit::Refuse(why) = commit(&cell_with(&[typed], &shown), "abc", Some(&shown)) else { panic!("no colour") };
+        say(&why);
+        assert_eq!(warned(), [(ID_CUSTOM, why.clone())]);
+        // Another row goes through: what was said of the colour stays.
+        let mut f = FakeApply::new(&[Some(stored(ThemeMode::Dark, Some(BLUE)))]);
+        assert_eq!(f.run(Commit::Nothing, AppearanceEdit::Theme(ThemeMode::Dark), shown.stored(), None), Chose::Applied(true));
+        assert_eq!(warned(), [(ID_CUSTOM, why)]);
+        for (edit, id) in [(AppearanceEdit::Theme(ThemeMode::Dark), ID_THEME), (AppearanceEdit::Accent(GREEN), ID_ACCENT), (AppearanceEdit::Pins(PinLook::Focus), ID_PINS), (AppearanceEdit::Frames(FrameRate::Sixty), ID_FRAMES), (AppearanceEdit::Look(Look::Own), ID_LOOK)] {
+            assert_eq!(FakeApply::new(&[None]).run(Commit::Nothing, edit, shown.stored(), None), Chose::Applied(false));
+            say("not saved");
+            assert_eq!(warned(), [(id, "not saved".to_string())]);
+            // The next try of the same row begins without it.
+            let _ = FakeApply::new(&[None]).run(Commit::Nothing, edit, shown.stored(), None);
+            assert_eq!(warned(), []);
+        }
+        // The colour dialog's colour is the field's.
+        assert_eq!(said(&Event::Click(ID_PICK), &shown), AppearanceSaid::Pick);
+        say("not saved");
+        assert_eq!(warned(), [(ID_CUSTOM, "not saved".to_string())]);
+        say("");
+        assert_eq!(warned(), []);
+    }
+
+    /// REQ-413: under high contrast every row stays, and the page says why the colours are not in use.
+    #[test]
+    fn high_contrast_is_told_and_takes_no_row_away() {
+        let custom = Accent::Custom(ft_actions_core::tools::Rgb(0xFF, 0xFF, 0xFF));
+        let light = now(ThemeMode::Light, custom, Shade::Light, false);
+        let ids = |now: &AppearanceNow| groups(now).iter().flat_map(|g| g.rows.iter().map(|r| (r.id, r.off))).collect::<Vec<_>>();
+        let high = AppearanceNow { high_contrast: true, ..light };
+        assert_eq!(ids(&light), ids(&high));
+        let custom_row = |now: &AppearanceNow| groups(now)[0].rows[2].clone();
+        assert_eq!((custom_row(&light).id, custom_row(&light).detail), (ID_CUSTOM, note_text(&light)));
+        assert_eq!((custom_row(&high).detail.as_str(), groups(&high)[0].warns.as_str()), ("", text::HIGH_CONTRAST.s()));
+        assert_eq!(groups(&light)[0].warns, "");
+    }
+
+    /// The one asked for has the ring; what went wrong with it is said on its row, or by the group while it has none.
+    #[test]
+    fn a_picture_on_its_way_and_one_refused_are_told_at_their_row() {
+        let plain = now(ThemeMode::Light, BLUE, Shade::Light, false);
+        let own = AppearanceNow { look: Look::Own, own: OwnNow { there: true, character: Some(Corner::Left), copying: false }, has_character: true, ..plain };
+        let copying = AppearanceNow { own: OwnNow { copying: true, ..own.own }, ..own };
+        enter(&own);
+        let _ = said(&Event::Click(ID_CHARACTER), &own);
+        let row = |now: &AppearanceNow, id| groups(now)[1].rows.iter().find(|r| r.id == id).cloned().expect("the row");
+        assert!(matches!(row(&copying, ID_CHARACTER).set, Set::Button { busy: true, .. }) && row(&copying, ID_CHARACTER).detail == text::COPYING.s());
+        assert!(matches!(row(&copying, ID_BACKGROUND).set, Set::Button { busy: false, .. }) && row(&copying, ID_BACKGROUND).off);
+        say_picture("too large");
+        assert_eq!((row(&own, ID_CHARACTER).warns.as_str(), row(&own, ID_BACKGROUND).warns.as_str(), groups(&own)[1].warns.as_str()), ("too large", "", ""));
+        let _ = said(&Event::Choose(ID_LOOK, 1), &plain);
+        assert_eq!(groups(&plain)[1].warns, "too large");
+        let first = AppearanceNow { own: OwnNow { copying: true, ..OwnNow::default() }, ..plain };
+        assert!(matches!(&row(&first, ID_LOOK).set, Set::Offers(all, Some(0)) if all[1].cost == text::COPYING.s()));
+        say_picture("");
     }
 
     /// REQ-443, REQ-447: 我的图片 asks for a picture while there is none, and is chosen when there is one; an installed theme
