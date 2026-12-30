@@ -225,7 +225,7 @@ impl Keeper {
                 Some(at) => orders.recv_timeout(at.saturating_duration_since(Instant::now())),
             };
             match order {
-                Ok(Order::End) | Err(RecvTimeoutError::Disconnected) => return self.end(),
+                Ok(Order::End) | Err(RecvTimeoutError::Disconnected) => return self.end(orders),
                 Ok(order) => self.take(order),
                 Err(RecvTimeoutError::Timeout) => {}
             }
@@ -386,11 +386,20 @@ impl Keeper {
         self.is(Health::Stopped(why));
     }
 
-    fn end(&mut self) {
+    fn end(&mut self, orders: &Receiver<Order>) {
         if let Some(mut r) = self.running.take() {
             if !r.program.finish(END) {
                 log("files: it did not end by itself in time");
                 r.program.kill();
+            }
+            // What it said before it ended is still to be read.
+            while self.rebuild {
+                match orders.recv_timeout(KILL) {
+                    Ok(Order::Heard(run, Some(FromFiles::Rebuilding {}))) if run == self.runs => self.rebuild = false,
+                    Ok(Order::Heard(run, None)) if run == self.runs => break,
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
             }
             if self.rebuild {
                 self.clear();
@@ -441,11 +450,13 @@ impl Keeper {
     fn clear(&mut self) {
         let stays = |f: &PathBuf| std::fs::remove_file(f).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
         let mark = given_up(&self.folder);
-        let mut left = [wire::INDEX, wire::NEW_INDEX, wire::NAMES].map(|f| self.folder.join(f)).iter().any(stays);
+        let mut left = [wire::INDEX, wire::NEW_INDEX, wire::NAMES].map(|f| self.folder.join(f)).iter().filter(|f| stays(f)).count() > 0;
         let _ = std::fs::remove_dir(&self.folder);
         if left {
             log("files: the index could not be removed yet");
-            let _ = std::fs::write(mark, "");
+            if std::fs::write(mark, "").is_err() {
+                log("files: nor could that be noted for the next start");
+            }
         } else {
             // With it there the next index would not last.
             left = stays(&mark);
@@ -867,8 +878,29 @@ mod tests {
         // Nor when FinalTools ends.
         index();
         b.files.rebuild();
+        assert!(matches!(p.gets(), ToFiles::Rebuild {}));
         b.files.end();
+        p.ends();
         b.index_goes();
+        // What it answers only then counts.
+        index();
+        let b = b.again();
+        b.files.choose(Some(settings(Range::All)));
+        let mut p = b.started();
+        p.is_started_with(&settings(Range::All));
+        b.files.rebuild();
+        assert!(matches!(p.gets(), ToFiles::Rebuild {}));
+        b.files.end();
+        let end = Instant::now() + SOON;
+        while !p.finished.load(Relaxed) {
+            assert!(Instant::now() < end);
+        }
+        p.says(FromFiles::Rebuilding {});
+        p.ends();
+        while !b.files.thread.as_ref().unwrap().is_finished() {
+            assert!(Instant::now() < end);
+        }
+        assert!(b.folder.join(wire::INDEX).exists());
     }
 
     #[test]

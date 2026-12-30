@@ -83,17 +83,20 @@ pub fn spawn(hwnd: isize, msg: u32) -> (Sender<IconRequest>, Receiver<IconReady>
     (req_tx, done_rx)
 }
 
+/// No file has this name.
+const NO_FILE: &str = "{6b0f3c52-1d0e-4c0b-9a57-c1f2e7d84a93}";
+
 fn extract(of: &IconOf, source: &str, px: u32) -> Option<Vec<u8>> {
     match of {
         // SAFETY: a plain call with a string that outlives it.
         IconOf::Entry(_) => of_item(&unsafe { SHCreateItemFromParsingName(&HSTRING::from(source), None) }.ok()?, px),
         IconOf::Folder => of_folders(px),
         IconOf::Type(ext) => {
-            // For a file that need not be there: nothing is looked for on the drive.
+            // For a file that is not there, so that it cannot have its own: nothing is looked for on the drive.
             // https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shsimpleidlistfrompath
             // SAFETY: the list is used while it is there and freed once.
             let item: IShellItem = unsafe {
-                let list = SHSimpleIDListFromPath(&HSTRING::from(format!(r"C:\file{ext}")));
+                let list = SHSimpleIDListFromPath(&HSTRING::from(format!(r"C:\{NO_FILE}{ext}")));
                 if list.is_null() {
                     return None;
                 }

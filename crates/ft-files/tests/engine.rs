@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ft_files::engine::{Engine, Places, Setup, Times};
 use ft_files::win::{open_folder, Journal};
@@ -415,11 +415,14 @@ fn another_choice_is_in_force_at_once() {
         }
         fs::metadata(&index).unwrap().modified().unwrap()
     };
-    let before = saved(&mut run);
+    saved(&mut run);
+    // Some drives do not tell two times apart that are this close.
+    let before = SystemTime::now() - Duration::from_secs(3600);
+    fs::File::options().write(true).open(&index).unwrap().set_modified(before).unwrap();
     run.engine.as_ref().unwrap().rebuild();
     while !matches!(run.from.recv_timeout(SOON).expect("an answer"), FromFiles::Rebuilding {}) {}
     run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
-    assert!(saved(&mut run) > before, "the one before is not used any more");
+    assert!(saved(&mut run) > before + Duration::from_secs(1800), "the one before is not used any more");
 }
 
 /// More than fits into the buffer the names are read into, and into one block.
