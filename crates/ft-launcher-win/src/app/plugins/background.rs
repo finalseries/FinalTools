@@ -327,16 +327,17 @@ impl Plugins {
             let edited = matches!(&r.state, State::Runs { status, .. } if status.is_edited());
             let ends = now.is_none() || r.kept && !kept && r.run != open && !edited;
             if ends {
-                ending.push((r.run, r.plugin.id.clone(), std::mem::replace(&mut r.state, State::Down)));
+                ending.push((r.plugin.id.clone(), std::mem::replace(&mut r.state, State::Down)));
             } else if kept {
                 r.kept = true;
             }
             !ends
         });
-        for (run, id, state) in ending {
+        for (id, state) in ending {
             log(&format!("plugin {id}: no longer kept in the background"));
-            // One that is gone, or another by now: the page asks for its settings again.
-            self.own.take_if(|o| o.run == run);
+            // One that is gone, or another by now, or that waited and is not started any more: the page asks for its settings
+            // again.
+            self.own_news |= self.own.take_if(|o| o.id == id).is_some();
             self.let_end(&id, state);
         }
         let shown = self.open_plugin().map(|p| p.id.clone());
@@ -1202,6 +1203,33 @@ mod tests {
         assert!(p.withdraw("echo").1 && p.own_now().is_none());
         p.open_own("echo", false);
         assert!(p.own_now().is_none(), "not from the list as it was read");
+        drop(p);
+        gone(&data);
+    }
+
+    /// One that waits to be started again is not any more once it is not kept: the page is told, and asks for its settings anew.
+    #[test]
+    fn settings_do_not_wait_for_one_that_is_kept_no_more() {
+        let data = echo("own-switch", r#","settings":true,"background":true"#);
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), System::real());
+        assert!(p.rescan());
+        rescanned(&mut p);
+        p.background.waits = [Duration::from_secs(60); 3];
+        open(&mut p, "echo !exit");
+        seen(&mut p, |p| p.background.list.iter().any(|r| matches!(r.state, State::Waits)));
+        p.close();
+        p.open_own("echo", false);
+        assert_eq!(p.own_now(), Some(("echo".into(), OwnNow::Coming)));
+        let file = data.join(record::FILE);
+        let mut record = install::read_record(&StdFs, &file).unwrap().unwrap_or_default();
+        install::set_background(&StdFs, &data.join("plugins"), &mut record, "echo", false).unwrap();
+        install::write_record(&StdFs, &file, &record).unwrap();
+        p.own_news = false;
+        assert!(p.rescan());
+        rescanned(&mut p);
+        assert!(p.own_now().is_none() && p.background.list.is_empty());
+        p.open_own("echo", false);
+        seen(&mut p, |p| shown(p).is_some());
         drop(p);
         gone(&data);
     }

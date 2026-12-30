@@ -1182,12 +1182,9 @@ fn own_did(did: Did) {
         Did::Asks(cancel) => super::focus_on(cancel),
         Did::Records => super::own_record(),
         // The page is not held while the menu is up: what it shows may come meanwhile.
-        Did::Menu { id, entries, at } => {
-            if let Some(i) = super::popup(&entries, at) {
-                let did = with_live(|l| l.own.event(&Event::Choose(id, i))).flatten();
-                if let Some(Did::Acts(acts)) = did {
-                    tell(Some(acts));
-                }
+        Did::Menu { of, row, options, entries, at } => {
+            if let Some(option) = super::popup(&entries, at).and_then(|i| options.get(i)) {
+                tell(with_live(|l| l.own.chose(&of, &row, option).into_iter().collect()));
             }
         }
     }

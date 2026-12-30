@@ -163,8 +163,13 @@ fn what_is_set_shows_at_once_until_the_plug_in_answers() {
 fn a_menu_marks_what_is_chosen() {
     let mut at = At::new(page());
     let id = at.id("room");
-    let Some(Did::Menu { id: of, entries, at: place }) = at.own.event(&Event::Menu { id, row: 0, at: (3, 4) }) else { panic!("no menu") };
-    assert_eq!((of, entries, place), (id, vec![MenuEntry::plain("客厅"), MenuEntry::with_glyph("书房", '\u{E73E}')], (3, 4)));
+    let Some(Did::Menu { of, row, options, entries, at: place }) = at.own.event(&Event::Menu { id, row: 0, at: (3, 4) }) else { panic!("no menu") };
+    assert_eq!((entries, options, place), (vec![MenuEntry::plain("客厅"), MenuEntry::with_glyph("书房", '\u{E73E}')], vec!["a".to_string(), "b".into()], (3, 4)));
+    // The page may be another by the time one is chosen.
+    let mut chose = |option: &str| sets(at.own.chose(&of, &row, option).into_iter().collect());
+    assert_eq!((chose("b"), chose("a"), chose("a"), chose("gone")), (vec![], vec![("room".into(), Value::Chosen("a".into()))], vec![], vec![]));
+    at.comes(Page::new().group(Part::new().choice("room", "音箱", &[("b", "书房"), ("a", "客厅")], "b")));
+    assert_eq!((sets(at.own.chose("echo", "room", "a").into_iter().collect()), at.own.chose("other", "room", "b")), (vec![("room".into(), Value::Chosen("a".into()))], None));
 }
 
 #[test]
@@ -291,6 +296,13 @@ fn a_button_that_asks_first_acts_once_it_was_confirmed() {
     }
     at.own.event(&Event::Click(clear));
     assert_eq!((at.told(Event::Click(DO)), at.own.sheet(None).is_none()), (vec![("clear".into(), Value::Pressed)], true));
+    // Another page comes while it asks: the same question stays, one that says something else has to be asked anew.
+    at.own.event(&Event::Click(clear));
+    at.comes(page());
+    assert!(at.own.sheet(None).is_some());
+    at.comes(Page::new().group(Part::new().danger("clear", "清空…", "连备份一起清空。", "清空")));
+    assert!(at.own.sheet(None).is_none());
+    at.comes(page());
     // It is gone from the page while it asks.
     at.own.event(&Event::Click(clear));
     at.comes(Page::new().group(Part::new().toggle("rings", "圆环", true)));

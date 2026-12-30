@@ -1041,9 +1041,13 @@ impl Centre {
         for item in scene.fields() {
             let Item::Field { id, value, epoch, placeholder, limit, .. } = item else { continue };
             let id = *id;
+            let masked = scene.groups().any(|g| g.masks(id));
             match self.fields.get_mut(&id) {
                 Some(slot) => {
-                    slot.field.update(cx, |f, cx| f.set_placeholder(placeholder, cx));
+                    slot.field.update(cx, |f, cx| {
+                        f.set_placeholder(placeholder, cx);
+                        f.set_masked(masked, cx);
+                    });
                     if slot.epoch != *epoch {
                         slot.epoch = *epoch;
                         slot.field.update(cx, |f, cx| f.set_text(value, cx));
@@ -1057,9 +1061,7 @@ impl Centre {
                             f = f.limit(units as usize);
                         }
                         f.set_text(value, cx);
-                        if scene.groups().any(|g| g.masks(id)) {
-                            f.set_masked(true, cx);
-                        }
+                        f.set_masked(masked, cx);
                         f
                     });
                     let host = self.host.clone();
@@ -2106,7 +2108,8 @@ impl Render for Centre {
             .pt(px(pad_top))
             .pb(px(PAGE_PAD))
             .children(Self::coming(scene.page, scene.comes, children.into_iter().map(|child| div().w_full().max_w(px(PAGE_WIDE)).flex_none().child(child)).collect()));
-        Self::goes_back(div().id("ft-centre"), scene.bar.as_ref(), &self.host)
+        // Not from under a question, which is about the page it stands over.
+        Self::goes_back(div().id("ft-centre"), scene.bar.as_ref().filter(|_| scene.sheet.is_none()), &self.host)
             .key_context("FtCentre")
             .relative()
             .size_full()

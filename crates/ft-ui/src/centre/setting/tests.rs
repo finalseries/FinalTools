@@ -24,6 +24,7 @@ struct Page {
     items: RefCell<Vec<Item>>,
     title: Cell<&'static str>,
     bar: RefCell<Option<Bar>>,
+    sheet: RefCell<Option<Sheet>>,
     visit: Cell<u32>,
     comes: Cell<Comes>,
     told: RefCell<Vec<Event>>,
@@ -31,7 +32,7 @@ struct Page {
 
 impl CentreHost for Page {
     fn scene(&self) -> Rc<Scene> {
-        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), ..Scene::default() })
+        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), sheet: self.sheet.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), ..Scene::default() })
     }
 
     fn event(&self, event: Event) {
@@ -102,7 +103,7 @@ fn shown(cx: &mut TestAppContext, items: Vec<Item>) -> (Rc<Page>, gpui::Entity<C
         crate::theme::install(cx);
         crate::text_field::bind_keys(cx);
     });
-    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), bar: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), told: RefCell::default() });
+    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), bar: RefCell::default(), sheet: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), told: RefCell::default() });
     let for_view = host.clone() as Rc<dyn CentreHost>;
     let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
     let view = window.root(cx).expect("the window's view");
@@ -212,6 +213,18 @@ fn a_secret_shows_no_letter_of_itself(cx: &mut TestAppContext) {
     assert_eq!(host.told().last(), Some(&Event::Typed(SECRET, "key-1".into())));
 }
 
+/// A row that becomes a secret, or is one no more, has a field that shows as much.
+#[gpui::test]
+fn a_field_is_masked_as_its_row_says(cx: &mut TestAppContext) {
+    let (host, view, mut cx) = shown(cx, vec![group(vec![row(SECRET, secret())])]);
+    for on in [false, true] {
+        let Set::Field { field, .. } = secret() else { panic!("no field") };
+        *host.items.borrow_mut() = vec![group(vec![row(SECRET, Set::Field { field, masked: on, clears: false, buttons: Vec::new() })])];
+        again(&view, &mut cx);
+        assert_eq!(view.update(&mut cx, |v, cx| v.fields[&SECRET].field.read(cx).is_masked()), on);
+    }
+}
+
 /// The stage lies over the rows' card, as wide as it, and nothing on it is pressed.
 #[gpui::test]
 fn a_stage_is_looked_at_only(cx: &mut TestAppContext) {
@@ -268,6 +281,12 @@ fn a_page_below_the_first_leads_back(cx: &mut TestAppContext) {
     let place = at(&mut cx, "ft-item-1").center();
     cx.simulate_mouse_down(place, MouseButton::Navigate(NavigationDirection::Back), Modifiers::default());
     assert_eq!(host.told(), [Event::Click(BACK)]);
+    // Not from under a question.
+    *host.sheet.borrow_mut() = Some(Sheet::Ask { picture: None, icon: None, title: "清空".into(), note: String::new(), texts: Vec::new(), buttons: vec![Button::new(LEAD, "取消")] });
+    again(&view, &mut cx);
+    cx.simulate_keystrokes("alt-left");
+    cx.simulate_mouse_down(place, MouseButton::Navigate(NavigationDirection::Back), Modifiers::default());
+    assert_eq!(host.told(), []);
 }
 
 /// The title and the buttons beside it stay where they are while the page is scrolled, and what the page is about takes the

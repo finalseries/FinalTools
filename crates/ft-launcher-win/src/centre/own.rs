@@ -125,11 +125,13 @@ impl Own {
             self.at = None;
             self.comes = Comes::There;
         }
-        if self.asks.as_ref().is_some_and(|id| !p.takes(id, &Value::Pressed)) {
+        let was = self.page.take();
+        // What is agreed to is what was asked.
+        let question = |page: &settings::Page, id: &str| page.row(id).filter(|row| !row.off).and_then(|row| if let Kind::Button { confirm, .. } = &row.kind { confirm.clone() } else { None });
+        if self.asks.as_ref().is_some_and(|id| !p.takes(id, &Value::Pressed) || was.as_ref().and_then(|was| question(&was.page, id)) != question(p, id)) {
             self.asks = None;
         }
         // What was typed as one kind of text is not told as the other.
-        let was = self.page.take();
         let secret = |page: &settings::Page, id: &str| page.row(id).map(|row| matches!(row.kind, Kind::Secret { .. }));
         self.fields.retain(|id, field| {
             if was.as_ref().and_then(|was| secret(&was.page, id)) != secret(p, id) {
@@ -333,7 +335,7 @@ impl Own {
     pub(super) fn step_back(&mut self) -> bool {
         let below = self.at.take().is_some();
         if below {
-            self.comes = Comes::Left;
+            (self.comes, self.asks) = (Comes::Left, None);
         }
         below
     }
@@ -409,7 +411,8 @@ impl Own {
                 let chosen = current(chosen);
                 // CheckMark.
                 let entries = options.iter().map(|o| if o.id == chosen { MenuEntry::with_glyph(&o.title, '\u{E73E}') } else { MenuEntry::plain(&o.title) }).collect();
-                Some(Did::Menu { id, entries, at: *at })
+                let options = options.iter().map(|o| o.id.clone()).collect();
+                Some(Did::Menu { of: self.of.clone(), row: row.id, options, entries, at: *at })
             }
             (Event::Press(..), Kind::Secret { .. } | Kind::Hotkey { .. }) => {
                 self.said = None;
@@ -436,6 +439,17 @@ impl Own {
             }
             _ => nothing,
         }
+    }
+
+    /// `option` was chosen in the menu of `row`, a setting of plug-in `of`: by their names, as another page may have come while
+    /// the menu was up.
+    pub(super) fn chose(&mut self, of: &str, row: &str, option: &str) -> Option<PluginsAct> {
+        let Kind::Choice { chosen, .. } = &self.page.as_ref().filter(|_| self.of == of)?.page.row(row)?.kind else { return None };
+        let now = self.flipped(row).and_then(Value::text).unwrap_or(chosen);
+        if now == option {
+            return None;
+        }
+        self.set(row, Value::Chosen(option.to_string()))
     }
 
     /// Keys were pressed for the row that records. `taken`: the program has them itself.
@@ -471,8 +485,8 @@ pub(super) enum Did {
     Asks(Id),
     /// The keys pressed next are recorded ([`Own::recorded`]).
     Records,
-    /// A menu comes up; the entry chosen is [`Event::Choose`] of the same row.
-    Menu { id: Id, entries: Vec<MenuEntry>, at: (i32, i32) },
+    /// A menu comes up; the entry chosen is one of the `options` of the row ([`Own::chose`]).
+    Menu { of: String, row: String, options: Vec<String>, entries: Vec<MenuEntry>, at: (i32, i32) },
 }
 
 /// What `preview` of a plug-in, with its own icon, shows, drawn by what draws it in earnest.
