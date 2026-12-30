@@ -496,6 +496,23 @@ fn the_list_of_plug_ins_turned_off_is_one_id_a_line_written_whole() {
     }
 }
 
+#[test]
+fn a_long_disabled_list_keeps_the_first_occurrence_of_each_valid_id_in_order() {
+    let fs = Fake::default();
+    fs.create_dir_all(&plugins()).unwrap();
+    let list = plugins().join(DISABLED);
+    let ids: Vec<_> = (0..80).rev().map(|i| format!("tool{i}")).collect();
+    let mut bytes = Vec::new();
+    for id in &ids {
+        bytes.extend_from_slice(format!("\u{3000}{id}\t\r\n {id} \ntool79\n").as_bytes());
+        bytes.extend_from_slice(b"bad\xffid\ncon\nNot-an-id\n");
+    }
+    fs.write(&list, &bytes).unwrap();
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ids);
+    fs.write(&list, b"tool2\ntool79\n").unwrap();
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["tool2", "tool79"]);
+}
+
 /// An update keeps a plug-in turned off; a removal takes it off the list; a removal whose write of the list failed
 /// leaves the id, which the next new installation takes off before it places anything (and places nothing if it
 /// cannot); a start takes off an id whose folder is gone.
