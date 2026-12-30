@@ -3390,6 +3390,33 @@ mod tests {
         assert_eq!(press(cx, 2), vec![], "the first was on no row");
     }
 
+    /// A list beside something leaves what is typed next to the box, after a press that is not taken too.
+    #[gpui::test]
+    fn a_double_press_on_a_row_of_a_side_list_leaves_the_box_the_focus(cx: &mut TestAppContext) {
+        let tree = |id: &str| {
+            let beside = node("c", Kind::Column { children: vec![node("t", Kind::Text { text: "一".into(), style: TextStyle::Body })] });
+            Tree { root: node("root", Kind::Row { children: vec![node("l", Kind::List { rows: vec![row(id, id, &[])] }), beside] }) }
+        };
+        let host = PanelHost::open(tree("a"));
+        host.room.set(Some(552.0));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        redraw(cx, &view, window);
+        let position = centre_of(cx, &view, "l/a");
+        let press = |cx: &mut TestAppContext, click_count| {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            cx.simulate_event(MouseDownEvent { position, modifiers: Modifiers::none(), button: MouseButton::Left, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { position, modifiers: Modifiers::none(), button: MouseButton::Left, click_count });
+            host.told()
+        };
+        host.told();
+        assert_eq!(press(cx, 1), [PanelEvent::Component(pui::Event::RowClicked { list: "l".into(), row: "a".into() })]);
+        assert!(box_focused(cx, &view, window));
+        *host.tree.borrow_mut() = Some(Rc::new(tree("in a")));
+        redraw(cx, &view, window);
+        assert_eq!(press(cx, 2), []);
+        assert!(box_focused(cx, &view, window), "a press that is not taken");
+    }
+
     /// The rings are one stop. The arrows go round and from ring to ring, Enter and Space press, and Backspace is the middle, where
     /// that leads back; the box has its own.
     #[gpui::test]

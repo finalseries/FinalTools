@@ -1928,16 +1928,17 @@ impl Panel {
                             .on_click(move |e, window, cx| {
                                 let (list, row) = (list_id.clone(), row_id.clone());
                                 let meant = view.update(cx, |this, cx| {
-                                    if !this.panel.meant(&list, &row, e.click_count() > 1) {
-                                        return false;
+                                    let meant = this.panel.meant(&list, &row, e.click_count() > 1);
+                                    if meant {
+                                        this.panel.choose_row(&list, &row, None, window, cx);
                                     }
-                                    this.panel.choose_row(&list, &row, None, window, cx);
                                     if aside {
-                                        // It changed what is beside it, and what is typed next is for that.
+                                        // It changed what is beside it, and what is typed next is for that. A press that is not
+                                        // meant has given the list the focus too.
                                         window.focus(&this.panel.box_focus, cx);
                                     }
                                     cx.notify();
-                                    true
+                                    meant
                                 });
                                 if !meant {
                                     return;
