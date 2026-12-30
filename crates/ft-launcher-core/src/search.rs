@@ -1,5 +1,4 @@
-//! One search entry point for the session: every name of every entry is matched once and the hits are
-//! ranked (REQ-40 to REQ-58).
+//! Match and rank launcher entries (REQ-40 to REQ-58).
 
 use std::cmp::{Ordering, Reverse};
 use std::collections::{HashMap, HashSet};
@@ -37,6 +36,38 @@ impl SearchItem {
     fn names(&self) -> impl Iterator<Item = &IndexedName> {
         std::iter::once(&self.entry.name).chain(self.aliases.iter().map(|a| &a.name)).chain(&self.entry.synonyms)
     }
+
+    /// Possible first characters of a query across all names. A literal can start anywhere in
+    /// the folded text. Initials and mixed forms start at the first unit (REQ-82), so the only
+    /// extra characters are the starts of *all* its Han readings, including uncommon ones.
+    fn starts(&self) -> u64 {
+        let mut mask = 0;
+        for name in self.names() {
+            for c in name.flat.chars() {
+                mask |= bit(c);
+            }
+            if let Some(readings) = name.chars.first().and_then(|c| c.readings()) {
+                for syllable in &readings.syllables {
+                    let Some(c) = syllable.chars().next() else { return u64::MAX };
+                    mask |= bit(c);
+                    if c == 'ü' {
+                        mask |= bit('u') | bit('v');
+                    }
+                }
+            }
+        }
+        mask
+    }
+}
+
+// Keep letters distinct for English and pinyin. Collisions only send more items to the matcher.
+fn bit(c: char) -> u64 {
+    let index = match c {
+        'a'..='z' => c as u32 - 'a' as u32,
+        '0'..='9' => 26 + c as u32 - '0' as u32,
+        _ => 36 + c as u32 % 28,
+    };
+    1 << index
 }
 
 /// Everything a query can find: the catalog snapshot's entries, then the user items, each with its aliases.
@@ -67,7 +98,7 @@ impl SearchSet {
         self.items.push(SearchItem { entry, aliases });
     }
 
-    pub(crate) fn append_user_items(&mut self, user: &UserData, start: usize, missing: &HashSet<EntryKey>) {
+    fn append_user_items(&mut self, user: &UserData, start: usize, missing: &HashSet<EntryKey>) {
         for u in &user.user_items[start..] {
             let mut entry = user_entry(&u.path, u.is_dir, true);
             entry.broken = missing.contains(&entry.key);
@@ -75,19 +106,70 @@ impl SearchSet {
         }
     }
 
+    pub fn get(&self, key: &EntryKey) -> Option<&SearchItem> {
+        self.by_key.get(key).map(|&i| &self.items[i])
+    }
+}
+
+/// Only the session controls edits to this set. Expose it read-only so that items and their
+/// masks stay in step. Public callers of search can freely edit SearchSet::items.
+pub(crate) struct SessionSearch {
+    set: SearchSet,
+    starts: Vec<u64>,
+}
+
+impl std::ops::Deref for SessionSearch {
+    type Target = SearchSet;
+
+    fn deref(&self) -> &SearchSet {
+        &self.set
+    }
+}
+
+impl SessionSearch {
+    pub(crate) fn new(catalog: &CatalogSnapshot, user: &UserData, missing: &HashSet<EntryKey>) -> Self {
+        let set = SearchSet::new(catalog, user, missing);
+        let starts = set.items.iter().map(SearchItem::starts).collect();
+        Self { set, starts }
+    }
+
+    pub(crate) fn search(&self, q: &Query, history: &History, include_apps: bool, matcher: &mut Matcher) -> Vec<Hit> {
+        debug_assert_eq!(self.items.len(), self.starts.len());
+        let first = bit(q.chars[0]);
+        // A shared extension, for example, can leave every item in play. In that case
+        // keep the ordinary matching loop. Otherwise this check stops at the first miss.
+        if self.starts.iter().all(|mask| mask & first != 0) {
+            return search(q, &self.set, history, include_apps, matcher);
+        }
+        let candidates = self.items.iter().zip(&self.starts).filter_map(|(item, mask)| (mask & first != 0).then_some(item));
+        search_items(q, candidates, history, include_apps, matcher)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn check_masks(&self) {
+        assert!(self.starts.iter().copied().eq(self.items.iter().map(SearchItem::starts)));
+    }
+
+    pub(crate) fn append_user_items(&mut self, user: &UserData, start: usize, missing: &HashSet<EntryKey>) {
+        self.set.append_user_items(user, start, missing);
+        self.starts.extend(self.set.items[self.starts.len()..].iter().map(SearchItem::starts));
+    }
+
     /// Only when no key was hidden. A collision could leave a catalog item whose aliases changed.
     pub(crate) fn remove_user_items(&mut self, removed: &HashSet<EntryKey>) {
         for key in removed {
-            self.by_key.remove(key);
+            self.set.by_key.remove(key);
         }
         // Retain in input order and fix each surviving lookup as its item moves.
         let mut next = 0;
-        self.items.retain(|item| {
-            let Some(index) = self.by_key.get_mut(&item.entry.key) else { return false };
+        self.set.items.retain(|item| {
+            let Some(index) = self.set.by_key.get_mut(&item.entry.key) else { return false };
+            self.starts[next] = self.starts[*index];
             *index = next;
             next += 1;
             true
         });
+        self.starts.truncate(next);
     }
 
     /// Catalog entries come first. Only when no duplicate was skipped does the suffix
@@ -106,34 +188,31 @@ impl SearchSet {
             return;
         }
 
-        for item in &self.items[..old] {
-            self.by_key.remove(&item.entry.key);
+        for item in &self.set.items[..old] {
+            self.set.by_key.remove(&item.entry.key);
         }
         if old != catalog.entries.len() {
-            for index in self.by_key.values_mut() {
+            for index in self.set.by_key.values_mut() {
                 *index = *index - old + catalog.entries.len();
             }
         }
         for (index, entry) in catalog.entries.iter().enumerate() {
-            if self.by_key.insert(entry.key.clone(), index).is_some() {
+            if self.set.by_key.insert(entry.key.clone(), index).is_some() {
                 // A new catalog key hides a user item or duplicates an earlier catalog key.
                 *self = Self::new(catalog, user, missing);
                 return;
             }
         }
-        self.items.splice(..old, catalog.entries.iter().map(|entry| SearchItem {
+        self.set.items.splice(..old, catalog.entries.iter().map(|entry| SearchItem {
             entry: entry.clone(),
             aliases: indexed_aliases(user, &entry.key),
         }));
-    }
-
-    pub fn get(&self, key: &EntryKey) -> Option<&SearchItem> {
-        self.by_key.get(key).map(|&i| &self.items[i])
+        self.starts.splice(..old, self.set.items[..catalog.entries.len()].iter().map(SearchItem::starts));
     }
 
     pub(crate) fn set_user_broken(&mut self, catalog: &CatalogSnapshot, key: &EntryKey, broken: bool) {
         let Some(&i) = self.by_key.get(key) else { return };
-        let entry = &mut self.items[i].entry;
+        let entry = &mut self.set.items[i].entry;
         // A catalog entry can hide this path. Its original position is i or later if duplicates
         // were skipped. For ordinary user items the catalog iterator is already empty at i.
         if !catalog.entries.iter().skip(i).any(|e| Arc::ptr_eq(e, entry)) {
@@ -144,12 +223,14 @@ impl SearchSet {
     /// An imported alias may still belong to an entry that is gone (REQ-427).
     pub(crate) fn refresh_aliases(&mut self, user: &UserData, key: &EntryKey) {
         if let Some(&i) = self.by_key.get(key) {
-            self.items[i].aliases = indexed_aliases(user, key);
+            self.set.items[i].aliases = indexed_aliases(user, key);
+            self.starts[i] = self.set.items[i].starts();
         }
     }
 }
 
 #[derive(Clone, Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Hit {
     pub entry: Arc<Entry>,
     /// The user alias the best match went through (REQ-34).
@@ -187,8 +268,12 @@ fn winner<'a>(q: &Query, names: impl Iterator<Item = &'a IndexedName>, matcher: 
 
 /// Ranks the entries that match `q`. `include_apps` is the "search local apps" setting (REQ-29).
 pub fn search(q: &Query, set: &SearchSet, history: &History, include_apps: bool, matcher: &mut Matcher) -> Vec<Hit> {
+    search_items(q, set.items.iter(), history, include_apps, matcher)
+}
+
+fn search_items<'a>(q: &Query, items: impl Iterator<Item = &'a SearchItem>, history: &History, include_apps: bool, matcher: &mut Matcher) -> Vec<Hit> {
     let mut hits = Vec::new();
-    for item in set.items.iter().filter(|i| include_apps || !i.entry.is_system()) {
+    for item in items.filter(|i| include_apps || !i.entry.is_system()) {
         if let Some((w, m)) = winner(q, item.names(), matcher) {
             hits.push(Hit {
                 entry: item.entry.clone(),
@@ -406,6 +491,52 @@ mod tests {
     use crate::user::UserItem;
     use ft_actions_core::content::{Attached, Context};
     use ft_actions_core::offer::{offer, Offer};
+
+    #[test]
+    fn session_candidates_preserve_exhaustive_hits_and_skip_impossible_names() {
+        let mut app = user_entry(r"C:\App", false, true);
+        app.source = Some(crate::catalog::SourceId::StartMenuUser);
+        app.synonyms.push(IndexedName::new("合同"));
+        let catalog = CatalogSnapshot { entries: vec![Arc::new(app)], ..Default::default() };
+        let mut user = UserData::default();
+        for name in ["行", "行-A", "A-行", "银行客户", "音乐", "绿", "Ａlpha Beta", "İtem", "File５.xlsx", "🌸花", "Book"] {
+            user.add_user_item(&format!(r"C:\{name}"), false);
+        }
+        let key = EntryKey::for_user_item(r"C:\Book");
+        user.add_alias(&key, "行程");
+        user.record_open(Some("hang"), &key);
+        user.record_open(Some("hang"), &key);
+        let set = SessionSearch::new(&catalog, &user, &HashSet::new());
+        let (mut filtered, mut exhaustive) = (Matcher::new(), Matcher::new());
+        for text in [
+            "hang", "xing", "h", "hc", "hang-a", "ha", "a-xing", "ax", "银 行", "行客", "客户", "yy", "yinyue",
+            "lü", "lv", "lu", "ab", "ＢＥＴＡ", "\u{307}", "5", "ｘｌｓｘ", "🌸", "合同", "hetong", "missing",
+        ] {
+            let q = Query::parse(text).unwrap();
+            for apps in [true, false] {
+                let expected = search(&q, &set, &user.history, apps, &mut exhaustive);
+                assert_eq!(set.search(&q, &user.history, apps, &mut filtered), expected, "{text}, apps={apps}");
+            }
+        }
+        assert!(filtered.steps() < exhaustive.steps());
+    }
+
+    #[test]
+    fn public_search_sees_replacements_and_reordering() {
+        let mut user = UserData::default();
+        user.add_user_item(r"C:\Alpha", false);
+        let mut set = SearchSet::new(&CatalogSnapshot::default(), &user, &HashSet::new());
+        let replacement = Arc::new(user_entry(r"C:\Finance", false, true));
+        set.items[0].entry = replacement.clone();
+        let find = |set: &SearchSet, text| search(&Query::parse(text).unwrap(), set, &user.history, true, &mut Matcher::new());
+        assert!(Arc::ptr_eq(&find(&set, "finance")[0].entry, &replacement));
+        set.items.push(SearchItem { entry: Arc::new(user_entry(r"C:\Finance tools", false, true)), aliases: vec![] });
+        set.items.reverse();
+        assert_eq!(find(&set, "finance").len(), 2);
+        Arc::make_mut(&mut set.items[0].entry).name = IndexedName::new("合同");
+        assert_eq!(find(&set, "finance").len(), 1);
+        assert_eq!(find(&set, "hetong").len(), 1);
+    }
 
     #[test]
     fn merging_sorted_hits_agrees_with_a_stable_sort() {
