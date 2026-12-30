@@ -100,6 +100,7 @@ pub(super) fn attach_engine() {
     // 04's PR 9: the stored settings reach it through the hold, as at any arrival; the pages refresh after.
     pr9::attached(&engine, start.settings);
     engine.notify(handles().hwnd.0 as isize, WM_HISTORY_CHANGED);
+    shots::history(engine.clone());
     let remembered = engine.remembered();
     let ops = Ops::start(engine.clone(), (handles().hwnd.0 as isize, WM_HISTORY_OPS));
     if ops.is_none() {

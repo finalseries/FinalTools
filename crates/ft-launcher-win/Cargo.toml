@@ -45,6 +45,9 @@ shot-test-actions = ["ft-shot-core/shot-test-actions"]
 [dependencies.windows]
 version = "0.101"
 features = [
+    # The order of the languages of Windows, for the one text in pictures is read in (15-shots).
+    "Foundation_Collections",
+    "System_UserProfile",
     "Win32_Foundation",
     # Unicode normalisation of a typed amount and its unit.
     "Win32_Globalization",
@@ -55,14 +58,20 @@ features = [
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    # Folders that are watched without standing in the way of who moves them (15-shots).
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_LibraryLoader",
     "Win32_System_Performance",
     "Win32_System_Pipes",
+    # Text in pictures is not read while Windows saves energy (15-shots).
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
