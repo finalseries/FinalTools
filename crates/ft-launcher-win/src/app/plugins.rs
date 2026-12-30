@@ -1426,7 +1426,7 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             Action::Front => Some(Step::Front),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
-            Action::Gauges(_) | Action::Strip(_) | Action::Stay { .. } | Action::Opened => None,
+            Action::Gauges(_) | Action::Strip(_) | Action::Preview { .. } | Action::Stay { .. } | Action::Opened => None,
             // Taken out before, as those.
             Action::Settings { .. } => None,
             // Nobody asked it: that is [`farewell`]'s, whose plug-in has no panel.
@@ -3999,6 +3999,7 @@ mod panel_tests {
             gauges: false,
             strip: false,
             settings: false,
+            previews: false,
             hosted: false,
             icon: None,
             app: None,
@@ -9933,6 +9934,7 @@ mod tests {
             gauges: false,
             strip: false,
             settings: false,
+            previews: false,
             hosted: false,
             icon: None,
             app: None,

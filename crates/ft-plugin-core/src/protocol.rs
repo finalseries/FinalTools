@@ -341,6 +341,17 @@ pub enum FromPlugin {
     /// the input window comes to the front, and has the keyboard again. The plug-in lets it first (the SDK does), for it is
     /// the one that was pressed. Passed over while the panel is no such window.
     Front,
+    /// `window`, one of the plug-in's own, shows something of the file of the [`crate::process::ToProcess::Preview`] with this
+    /// `number`: its content, or why there is none. The host puts the window beside the results, gives it its size and shows it; the
+    /// plug-in does none of that. 0 where there is no window to show, for `trouble`, a sentence that says so. With a panel open or
+    /// not. Passed over when another file is wanted by then. Only to a host whose `Hello` said `previews`, from a plug-in whose
+    /// manifest says so.
+    Preview {
+        number: u32,
+        window: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        trouble: String,
+    },
     /// The answer to [`crate::process::ToProcess::Removing`], after everything the plug-in had to do for it: whether it is to be
     /// removed. The host ends it. Passed over where nothing was asked.
     Removal { go: bool },
@@ -675,7 +686,7 @@ impl FromPlugin {
             FromPlugin::Picture { .. } => (payload_len > 0).then_some(()).ok_or(Fault::Payload),
             FromPlugin::Tool { tool, .. } if !crate::manifest::is_tool(tool) => Err(Fault::Tool),
             FromPlugin::Tool { .. } => (payload_len > 0).then_some(()).ok_or(Fault::Payload),
-            FromPlugin::Notify { text, .. } => {
+            FromPlugin::Preview { trouble: text, .. } | FromPlugin::Notify { text, .. } => {
                 let ok = text.chars().count() <= MAX_NOTICE && !text.chars().any(char::is_control);
                 ok.then_some(()).ok_or(Fault::Notice)
             }

@@ -60,6 +60,7 @@ impl MockRuntime {
             gauges: false,
             strip: false,
             settings: false,
+            previews: false,
             hosted: false,
             icon: None,
             app: None,
