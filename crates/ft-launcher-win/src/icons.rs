@@ -96,7 +96,9 @@ fn whole(px: u32, bgra: Vec<u8>) -> (u32, Vec<u8>) {
     let Some((left, top, right, bottom)) = edges else { return (px, bgra) };
     // One that is only small stands in the middle.
     let aside = |first: u32, last: u32| px - 1 - last > first + px / 8;
-    let corner = SMALLER.into_iter().find(|s| *s < px && right < *s && bottom < *s);
+    // Which size it is: the one in whose middle it stands.
+    let off = |s: &u32| (left + right).abs_diff(s - 1) + (top + bottom).abs_diff(s - 1);
+    let corner = SMALLER.into_iter().filter(|s| *s < px && right < *s && bottom < *s).min_by_key(off);
     match corner.filter(|_| aside(left, right) && aside(top, bottom)) {
         Some(s) => (s, bgra.chunks(px as usize * 4).take(s as usize).flat_map(|line| &line[..s as usize * 4]).copied().collect()),
         None => (px, bgra),
@@ -231,6 +233,7 @@ mod tests {
             }
         }
         assert_eq!(whole(96, square(96, (7, 3, 38, 44))).0, 48);
+        assert_eq!(whole(96, square(96, (16, 16, 31, 31))).0, 48, "a small one in the middle of its 48, though it is inside 32 too");
         for (px, at) in [(48, (8, 3, 39, 44)), (48, (16, 16, 31, 31)), (48, (2, 6, 44, 38)), (32, page), (48, (2, 20, 44, 27))] {
             let all = square(px, at);
             assert!(whole(px, all.clone()) == (px, all), "{px} {at:?}");
