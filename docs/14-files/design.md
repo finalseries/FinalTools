@@ -247,8 +247,8 @@ memory it takes at most, and three answers: 不搜索文件, 改选… (the sett
 - It has the room of two result lines over the bar, and the results get two fewer. With something typed, attached or
   opened it is not there.
 - It takes no key and marks nothing: typing and Enter do what they always do.
-- The computer is looked at once at the start of FinalTools, so that the question is there with the window and not a
-  moment later. Nothing is scanned for it.
+- The computer is looked at once, at the start of FinalTools or when 恢复默认设置 took the choice back, so that the question
+  is there with the window and not a moment later. Nothing is scanned for it.
 - What was chosen is said in the bar for a few seconds, and the question does not come back.
 
 ## 12. Measuring

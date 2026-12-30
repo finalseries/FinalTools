@@ -47,9 +47,6 @@ pub(super) fn start(hwnd: HWND, data_dir: &std::path::Path) {
                 settings::install_files(settings::FilesHooks { current, apply, rebuild, look });
             }
             follow();
-            if asks() {
-                look();
-            }
         }
         Err(_) => log("files: the thread could not be started"),
     }
@@ -75,6 +72,10 @@ pub(super) fn follow() {
         // What shows may be out of what is searched now. The answer waits for the new choice.
         dispatch(Event::FilesChanged);
         settings::files_changed();
+        // At the start, or the settings went back to how they are at first.
+        if asks() && SEARCH.with(|s| s.borrow().as_ref().is_some_and(|s| s.computer.is_none())) {
+            look();
+        }
         question_changed();
     }
 }
