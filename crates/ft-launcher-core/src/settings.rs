@@ -90,6 +90,45 @@ impl FileSearch {
     }
 }
 
+/// 识别图里的文字
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReadPictures {
+    /// Off, and the person is asked where only that could find what they look for (15's REQ-1518).
+    #[default]
+    Unasked,
+    /// 不用了, or switched off in the settings.
+    Off,
+    On,
+}
+
+/// 15's settings.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShotSearch {
+    /// 搜索截图与录屏
+    pub on: bool,
+    /// 识别图里的文字
+    pub read: ReadPictures,
+    /// 识别语言: the tag of a language, `None` for 自动.
+    pub language: Option<String>,
+    /// 另外搜索的文件夹
+    pub added: Vec<String>,
+}
+
+impl Default for ShotSearch {
+    fn default() -> ShotSearch {
+        ShotSearch { on: true, read: ReadPictures::Unasked, language: None, added: Vec::new() }
+    }
+}
+
+impl fmt::Debug for ShotSearch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ShotSearch { on, read, language, added } = self;
+        write!(f, "ShotSearch({on}, {read:?}, {language:?}, {} added)", added.len())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -103,6 +142,7 @@ pub struct Settings {
     /// 11's REQ-1138.
     pub show_notes: bool,
     pub files: FileSearch,
+    pub shots: ShotSearch,
 }
 
 impl Default for Settings {
@@ -117,6 +157,7 @@ impl Default for Settings {
             recents_limit: 10,
             show_notes: true,
             files: FileSearch::default(),
+            shots: ShotSearch::default(),
         }
     }
 }

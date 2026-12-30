@@ -13,6 +13,7 @@ ft-actions-win = { path = "../ft-actions-win", version = "0.0.0" }
 ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-clip-win = { path = "../ft-clip-win", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
+ft-shots-core = { path = "../ft-shots-core", version = "0.0.0" }
 # What is said to the program that finds files (14-files).
 ft-files-core = { path = "../ft-files-core", version = "0.0.0" }
 ft-launcher-core = { path = "../ft-launcher-core", version = "0.0.0" }
