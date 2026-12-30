@@ -56,7 +56,7 @@ fn put_icon<K: Eq + std::hash::Hash, V>(icons: &mut HashMap<(K, u32), Option<V>>
 pub(super) fn drain_icons() {
     with(|a| {
         while let Ok(r) = a.icon_rx.try_recv() {
-            let picture = r.pixels.and_then(|p| ft_ui::picture::Picture::from_premultiplied_bgra(r.px, r.px, &p));
+            let picture = r.pixels.and_then(|(side, p)| ft_ui::picture::Picture::from_premultiplied_bgra(side, side, &p));
             put_icon(&mut a.icons, &a.icons_asked, (r.of, r.px), picture);
         }
     });
