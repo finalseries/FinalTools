@@ -2512,6 +2512,10 @@ impl Open {
         self.busy = 0;
         self.newest.clear();
         self.decoding.clear();
+        // Esc closes the panel again: what it would have done is off, for the key, the bar and the menu alike.
+        if let Some(tree) = self.tree.as_mut().filter(|t| t.esc_action().is_some()) {
+            esc_off(&mut Rc::make_mut(tree).root);
+        }
     }
 
     /// The tests' look at the books: within every limit, and the pictures counted at least as the pictures kept.
@@ -3949,6 +3953,15 @@ fn names(tree: &Tree, picture: pui::Picture) -> bool {
     found
 }
 
+/// Turns off the action that Esc does, of the tree of a plug-in that stopped.
+fn esc_off(node: &mut Node) {
+    match &mut node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter_mut().for_each(esc_off),
+        Kind::Actions { actions } => actions.iter_mut().filter(|a| a.shortcut == pui::ESC).for_each(|a| a.enabled = false),
+        _ => {}
+    }
+}
+
 /// Every picture the tree names: `picture` and `icon` components, galleries' tiles, and dials' and list rows' icons.
 fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     match &node.kind {
@@ -5106,6 +5119,25 @@ mod panel_tests {
         h.p.settle();
         assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Event(out)));
         assert_eq!((h.p.on_esc(), super::super::scene::esc_closes(h.p.panel_scene().as_ref())), (None, true), "outermost");
+    }
+
+    /// Once the plug-in stopped, Esc closes the panel and the bar says so: the action that had it is off with it.
+    #[test]
+    fn esc_closes_the_panel_of_a_plugin_that_stopped() {
+        let out = |enabled| node("do", Kind::Actions { actions: vec![pui::Action { id: "out".into(), label: "x".into(), shortcut: pui::ESC.into(), enabled, danger: false }] });
+        let all = move || node("all", Kind::Column { children: vec![node("d", Kind::Divider), out(true)] });
+        let mut h = scripted(Box::new(move |m, _| match m {
+            Got::Event(pui::Event::Acted { .. }) => Err(Fault::Host(ft_plugin_host::Fault::Replies)),
+            _ => Ok(vec![ui(all())]),
+        }));
+        assert!(h.p.open_row(0, "p").is_some());
+        h.p.settle();
+        let does = h.p.on_esc().expect("it runs");
+        h.p.panel_event(does);
+        h.p.settle();
+        let scene = h.p.panel_scene().expect("what it showed stays");
+        assert!(scene.tree.find("do").is_some());
+        assert_eq!((h.p.on_esc(), scene.tree.esc_action(), super::super::scene::esc_closes(Some(&scene))), (None, None, true));
     }
 
     /// #61, Stop: an idle plug-in is told `Close`; one that does not finish its `Close` is stopped after the grace,
