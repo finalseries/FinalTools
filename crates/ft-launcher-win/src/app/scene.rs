@@ -2,13 +2,17 @@ use super::*;
 
 /// The plug-in rows over the session's lines for the typed text ([`plugins::Plugins::rows`]), a line always left
 /// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
-/// in a confirm step or while a panel is open.
+/// in a confirm step, while a panel is open, or over what a sum comes to (03's REQ-338).
 pub(super) fn plugin_rows(a: &App) -> plugins::Rows {
-    if a.session.confirm().is_some() || a.plugins.is_open() {
+    rows_over(&a.session, &a.plugins)
+}
+
+pub(super) fn rows_over(session: &Session, plugins: &plugins::Plugins) -> plugins::Rows {
+    if session.confirm().is_some() || plugins.is_open() || session.view().leads_with_sum() {
         return plugins::Rows::default();
     }
-    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    a.plugins.rows(a.session.text(), max)
+    let max = session.placement().map_or(1, |p| p.max_lines as usize);
+    plugins.rows(session.text(), max)
 }
 
 /// How many of them the window shows.
@@ -130,9 +134,9 @@ fn plugin_footer(a: &App) -> Footer {
     Footer { plugin, back: esc_closes(a.plugins.panel_scene().as_ref()), ..Footer::default() }
 }
 
-/// Esc closes the open plug-in, and is not its own window's.
+/// Esc closes the open plug-in, and is neither its own window's nor for one of its actions.
 pub(super) fn esc_closes(panel: Option<&ft_ui::plugin_panel::PanelScene>) -> bool {
-    !panel.is_some_and(|s| matches!(s.tree.root.kind, ft_plugin_core::ui::Kind::Window { back, keys, .. } if back || keys))
+    !panel.is_some_and(|s| matches!(s.tree.root.kind, ft_plugin_core::ui::Kind::Window { back, keys, .. } if back || keys) || s.tree.esc_action().is_some())
 }
 
 /// What Enter does with the selected line, and whether it has a menu.
@@ -263,7 +267,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             }
             Line::Header(section @ (Section::Shots | Section::Films | Section::OtherPictures)) => SceneLine::Header(shot_results::heading(*section, v)),
             Line::Header(
-                Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
+                Section::Sum | Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
             ) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
             Line::Extension(j) => {
@@ -416,6 +420,26 @@ mod tests {
         assert_eq!(name.text, "系统截图工具");
         let marked: String = name.marks.iter().map(|&i| name.text.chars().nth(i as usize).unwrap()).collect();
         assert!(name.marks.is_empty() || marked == original, "marks {:?} spell {marked:?} in {:?}", name.marks, name.text);
+    }
+
+    /// 03's REQ-338, REQ-345: the first line is the result over the sum, on one line where it was attached.
+    #[test]
+    fn a_sum_is_the_first_line() {
+        let first = |s: &Session| {
+            let v = s.view();
+            let Some(Line::Action(first)) = v.lines.first() else { panic!("{:?}", v.lines) };
+            let (name, second, glyph) = displayed_action(s, &v.actions[*first]);
+            assert_eq!((v.selected, glyph), (Some(0), content_glyph(ft_actions_core::registry::ContentKind::Calculate)));
+            (name.text, shown_target(second.text, s.attachment().is_some()))
+        };
+        let (mut s, _) = shown_session();
+        s.handle(3, Event::TextChanged("1200*1.5".into()));
+        assert_eq!(first(&s), ("1,800".into(), "1200*1.5 =".into()));
+        s.handle(4, Event::TextChanged(String::new()));
+        s.handle(5, Event::Hotkey { focused: true, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        s.handle(6, Event::LastCopy(ft_launcher_core::session::Copied { age_ms: 100, content: ft_launcher_core::session::Attachment::text(" 20/3\r\n".into()) }));
+        s.handle(7, Event::Hotkey { focused: false, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        assert_eq!(first(&s), ("6.66666666666667".into(), "20/3 ≈".into()));
     }
 
     /// Only lines wholly inside the client area count as shown: a short area lowers the count.

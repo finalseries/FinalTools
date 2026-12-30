@@ -11,12 +11,15 @@ use crate::recognize::PathForm;
 use crate::registry::{ContentKind, NamedRow, CONTENT, NAMED};
 use crate::search::shown_name;
 use crate::settings::{ActionSettings, TerminalSetting};
+use crate::sum::Sum;
 use crate::terminal::start_folder;
 
 /// A content action ready to run, carrying what running it needs. Only [`offer`] builds one, so its data
 /// always agrees with the rule that offered it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentAction {
+    /// What a sum comes to, to put on the clipboard (REQ-338, REQ-346).
+    Calculate(Sum),
     OpenUrl(OpenUrl),
     GoToPath(GoToPath),
     WebSearch(WebSearch),
@@ -169,6 +172,7 @@ impl fmt::Debug for SaveAsNote {
 impl ContentAction {
     pub fn kind(&self) -> ContentKind {
         match self {
+            ContentAction::Calculate(_) => ContentKind::Calculate,
             ContentAction::OpenUrl(_) => ContentKind::OpenUrl,
             ContentAction::GoToPath(_) => ContentKind::GoToPath,
             ContentAction::WebSearch(_) => ContentKind::WebSearch,
@@ -178,15 +182,18 @@ impl ContentAction {
         }
     }
 
-    /// The name shown in the result list; a web search shows as 用〈名称〉搜索 (REQ-323).
+    /// The name shown in the result list; a web search shows as 用〈名称〉搜索 (REQ-323), and a sum as what it comes to
+    /// (REQ-345).
     pub fn display(&self) -> Cow<'static, str> {
         match self {
+            ContentAction::Calculate(s) => Cow::Owned(s.shown()),
             ContentAction::WebSearch(s) => Cow::Owned(trf!("用{}搜索", "Search with {}", shown_name(&s.engine, &s.lookup))),
             _ => Cow::Borrowed(self.kind().row().display.s()),
         }
     }
 
-    /// Every name it is found by (REQ-302, REQ-303), the display name first. A web search is found by 用〈名称〉搜索,
+    /// Every name it is found by (REQ-302, REQ-303), the display name first; of a sum the name of the action, never what it
+    /// comes to (REQ-338). A web search is found by 用〈名称〉搜索,
     /// its engine's name, its template's lookup name (so `bing` finds 用必应搜索) and the names of web search
     /// itself.
     pub fn names(&self) -> Vec<Cow<'_, str>> {
@@ -217,7 +224,8 @@ pub enum Offer {
     /// Empty input with content attached: only these show, and no pinned or recent zone (REQ-302).
     Attached(Vec<ContentAction>),
     /// Text in the input. `searched` join the entries and named actions in the name search (REQ-302, REQ-303);
-    /// `after` follow the name matches in this order (REQ-301 sections 2, 4 and 5).
+    /// `after` follow the name matches in this order (REQ-301 sections 2, 4 and 5), except for the result of a sum, which
+    /// is the first of them and stands above the name matches (REQ-338).
     Query { searched: Vec<ContentAction>, after: Vec<ContentAction> },
 }
 
@@ -251,6 +259,7 @@ fn content_actions(facts: &Facts, settings: &ActionSettings) -> Vec<ContentActio
             continue;
         };
         match (row.kind, selected) {
+            (ContentKind::Calculate, Selected::Sum(sum)) => out.push(ContentAction::Calculate(sum)),
             (ContentKind::OpenUrl, Selected::Url(address)) => out.push(ContentAction::OpenUrl(OpenUrl { address })),
             (ContentKind::GoToPath, Selected::Path(form, text)) => {
                 out.push(ContentAction::GoToPath(GoToPath { text: text.to_owned(), form }));

@@ -206,7 +206,7 @@ impl Host {
         let mut session = Session::new(limits);
         session.may_stay = launch.stays.is_some();
         let host = Host { process, job, out: started.outgoing, inbox, session, limits, state: State::Starting(Instant::now() + limits.time_to_start), handling: None, handed: 0 };
-        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, host: std::process::id(), stays: launch.stays }, &[]));
+        host.say(wire::encode(&ToProcess::Hello { api: API, data_dir, dark: launch.dark, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: launch.settings, moving: true, rings: true, host: std::process::id(), stays: launch.stays }, &[]));
         Ok(host)
     }
 

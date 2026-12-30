@@ -12,6 +12,7 @@ pub mod recognize;
 pub mod registry;
 pub mod search;
 pub mod settings;
+pub mod sum;
 pub mod terminal;
 pub mod tools;
 

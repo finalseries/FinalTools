@@ -78,6 +78,7 @@ fn req_305_ids_are_stable_and_name_one_action_each() {
         assert_eq!(Builtin::from(action).id(), id);
     }
     let content_ids = [
+        (ContentKind::Calculate, "calculate"),
         (ContentKind::OpenUrl, "open-url"),
         (ContentKind::GoToPath, "go-to-path"),
         (ContentKind::WebSearch, "web-search"),

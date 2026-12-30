@@ -46,6 +46,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `actions` | In the window's bar at the bottom, at its right end: the first action (a `danger` one in the warning colour) with `Ctrl+Enter`, and after it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
 | a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
 | `dials` | Three or more: cards of one width and height side by side, everything in the middle under the rings. One or two: cards that lie, the rings at the left, the words beside them and the buttons in one row. A ring turns to a new number in 0.7 seconds, or at once where the system does not animate. A button is a pill over the card's width; a `strong` one is filled in the accent. A `glow` is drawn around it and under its words (section 5). With `stays` the panel is as high as the tree before it made it, and the cards fill that (the first that say so, where several do); one alone has larger rings then. With a `rest` the cards always stand and are less high, and the small ones are under them, four side by side, each a button |
+| `rings` | A round middle and up to six rings around it (`plugin_panel/rings.rs`), the first the thickest, each further one thinner and paler. A slice is a piece of a ring with a gap of 1.5 units to the next, as wide everywhere. Eight colours for a light ground and eight for a dark one, the same whatever the accent is; the slices of a `rest` are grey, and under high contrast all are outlines on the system's ground. 260 units high; alone in a large panel as high as everything else leaves room for, at least 240, with a circle of at most 460. The slice that is on, by the pointer or the keyboard, and those it is in keep their colour while the others go faint, and the middle says its label and value; `chosen` has a line in the text colour around it, the keyboard one in the accent. In the `list` the row of `chosen` has the mark of a selected row, or while the keyboard is on another row a frame in the accent. The middle with `back` is a button with an arrow; while `busy` a light goes around it (a faint ring where the system does not animate). To another tree the slices go in 0.45 seconds, from wherever they are; new ones come out of the edge of the one they are in. Where the system does not animate they are there at once |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus; with none chosen the focus is a frame around them all. It does not scroll by itself |
 | `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there. Its `spots` lie on the picture as it is drawn, not on the room beside it, and there are none until it is there: the pointer over one is a hand and a tint, and the focus is a frame in the accent while the keyboard is what is used. A press counts when it is let go on the spot it began on |
 | `icon` | Scaled down to fit a box of 40 by 24 units, the same for all, so that rows of them line up; the box is empty until the picture is there |
@@ -62,7 +63,7 @@ recorded as the frame is laid out (the headless tests click components by id thr
 **The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
 plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
 not of the plug-in's: 扩展设置 (its page in 我的扩展), 应用连接 (its row in 服务, for one that works with a service), 固定到输入窗 or 取消固定,
-设置, and 关闭扩展. At its right end stand the panel's `actions`; where it has none, 返回 `Esc`, but not where the plug-in's own window has
+设置, and 关闭扩展. At its right end stand the panel's `actions`, the one that has the key `esc` last; where it has none, 返回 `Esc`, but not where the plug-in's own window has
 that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
@@ -121,11 +122,11 @@ panel opens does not move, and with 动画效果 off in Windows nothing does.
 
 ## 3. Keyboard and focus
 
-The focus is GPUI's own. The input box, the enabled buttons, sliders, choices, selects and toggles, the text fields and areas, the lists with rows and the galleries with tiles are the stops,
+The focus is GPUI's own. The input box, the enabled buttons, sliders, choices, selects and toggles, the text fields and areas, the lists with rows, the galleries with tiles and the rings are the stops,
 in the tree's order, each control with a focus handle the panel keeps by its id. The input window takes every key
 first (as it did before) and, while a panel is open:
 
-- **Esc** goes to the host wherever the focus is; the host closes the panel.
+- **Esc** goes to the host wherever the focus is; the host closes the panel, or does the action whose shortcut is `esc` (`design.md`, section 4).
 - **Tab** and **Shift+Tab** move through the box and the controls round and round.
 - **Down** and **Up** do the same from the box, a button, a slider or a text field; inside a list they move the selected row
   (and stop at the ends).
@@ -144,6 +145,12 @@ first (as it did before) and, while a panel is open:
   below, which is brought into sight; Up from its first row and Down from its last go on to the next control. Both go from
   what the tree says is chosen. **Enter** in a gallery tells the chosen tile again, once it is in sight, and in a choice does nothing; with none chosen neither tells anything.
 - **Tab** stops at each spot of a picture, in their order, and **Enter** presses the focused one, as a button.
+- **Rings** are one stop. **Left** and **Right** go from slice to slice in a ring, round and round, **Up** outwards to the largest slice in this one, **Down** inwards and
+  from the first ring to the middle, where that leads `back`. They stop at the ends; **Tab** goes on. **Enter** and **Space** press what the keyboard is on, and
+  **Backspace** is the middle, where that leads `back`: the Backspace that leaves a panel is the input box's, and that has not the focus then.
+  With the focus on their `list`, its selected row has its slice on. The keyboard begins on the `chosen` slice, or on the largest of the first ring.
+  A press with the pointer leaves the focus in the input box, as one on the list at the side does. It takes only what is drawn there and stays
+  there while the slices move, and the second press of a double one only the slice that the first was on: so a double click goes one step.
 - **Space** and **Enter** switch a focused toggle and open a focused select's menu, once however long they are held, and only
   while it is in sight, as for a button below.
 - **The first action** is done by **Ctrl+Enter** from anywhere, and by **Enter** in the input box; **Ctrl+K** opens the menu of
