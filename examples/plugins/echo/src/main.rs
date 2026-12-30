@@ -3,6 +3,11 @@
 
 #[cfg(windows)]
 fn main() {
+    use ft_plugin_echo::window;
+    let mut arguments = std::env::args().skip(1);
+    if arguments.next().as_deref() == Some(window::ALONE) {
+        window::alone(arguments.next().and_then(|ms| ms.parse().ok()).unwrap_or(0));
+    }
     ft_plugin_guest::run::<ft_plugin_echo::Echo>()
 }
 

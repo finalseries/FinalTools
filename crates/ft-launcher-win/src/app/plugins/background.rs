@@ -74,7 +74,20 @@ struct Resident {
     gauges: Vec<Gauge>,
     /// And over the input window.
     strip: Option<Shown>,
+    /// A file is to be seen beside the results, and this shows it ([`preview`]).
+    previews: bool,
+    /// It was stopped for doing nothing any more, which counts as a crash.
+    hung: bool,
     state: State,
+}
+
+/// What a process is started for.
+#[derive(Clone, Copy, PartialEq)]
+enum For {
+    /// A panel, its own windows, or being kept.
+    Itself,
+    Settings,
+    Preview,
 }
 
 /// The process a plug-in has, for its settings ([`own`]).
@@ -100,7 +113,7 @@ impl Resident {
     /// Whether it has nothing to do; `None` when it does not run.
     fn rests(&self) -> Option<bool> {
         let State::Runs { status, .. } = &self.state else { return None };
-        Some(status.stays() && !status.is_edited() && status.is_idle() && !status.windows.load(Ordering::Acquire))
+        Some(status.stays() && !status.is_edited() && !self.previews && status.is_idle() && !status.windows.load(Ordering::Acquire))
     }
 }
 
@@ -187,6 +200,40 @@ impl Background {
         status.own.lock().unwrap_or_else(PoisonError::into_inner).take()
     }
 
+    /// The preview in process `run` is over: it is told, once.
+    pub(super) fn preview_over(&mut self, run: u64) {
+        if let Some(r) = self.list.iter_mut().find(|r| r.run == run) {
+            r.previews = false;
+        }
+        self.tell_one(run, Call::PreviewOver);
+    }
+
+    fn previewing(&self, run: u64) -> Option<&preview::Shared> {
+        let State::Runs { status, .. } = &self.list.iter().find(|r| r.run == run)?.state else { return None };
+        Some(&status.preview)
+    }
+
+    /// What process `run` said of its preview since the last time.
+    pub(super) fn preview_said(&self, run: u64) -> Option<(u32, preview::Said)> {
+        self.previewing(run)?.take()
+    }
+
+    /// Whether process `run` was ready for something once, and the number of the file it was handed last; 0 for none.
+    pub(super) fn preview_handed(&self, run: u64) -> (bool, u32) {
+        self.previewing(run).map_or((false, 0), |p| (p.ready.load(Ordering::Acquire), p.handed.load(Ordering::Acquire)))
+    }
+
+    /// None is started again by itself within a test.
+    #[cfg(test)]
+    pub(super) fn slow_restarts(&mut self) {
+        self.waits = [Duration::from_secs(3_600); 3];
+    }
+
+    /// Nothing is started any more.
+    pub(super) fn is_over(&self) -> bool {
+        self.over
+    }
+
     /// Whether plug-in `id` runs for its settings alone, as nobody but the page that shows them has to know.
     pub(super) fn runs_for_own(&self, id: &str, open: u64) -> bool {
         self.list.iter().any(|r| r.plugin.id == id && r.run != open && matches!(&r.state, State::Runs { status, .. } if status.is_edited() && !keeps(status)))
@@ -209,7 +256,7 @@ impl Background {
 
 /// Whether a process has something to go on for besides a panel and its settings.
 fn keeps(status: &Status) -> bool {
-    status.stays.load(Ordering::Acquire) || status.windows.load(Ordering::Acquire)
+    status.stays.load(Ordering::Acquire) || status.windows.load(Ordering::Acquire) || status.is_previewing()
 }
 
 /// The first [`MAX_GAUGES`] of what `each` shows, with whose they are; those that have no room for any are left out.
@@ -281,7 +328,7 @@ impl Plugins {
         }
         // One that waited, was left stopped or has just ended: the person starts it, and its crashes count no more.
         self.background.list.retain(|r| r.plugin.id != id);
-        let started = self.start_background(index, gen, books, 0, false);
+        let started = self.start_background(index, gen, books, 0, For::Itself);
         // Settings that waited for it, or say that it is over, open in this one.
         if started.is_some() {
             self.own_again(&id);
@@ -296,7 +343,7 @@ impl Plugins {
         // What an earlier process of it still had to save may not be written over what this one reads.
         self.gens += 1;
         self.newest.entry(id).or_default().store(self.gens, Ordering::Release);
-        let (run, calls, _) = self.start_background(index, 0, &Arc::default(), 0, true)?;
+        let (run, calls, _) = self.start_background(index, 0, &Arc::default(), 0, For::Settings)?;
         calls.send(Call::OwnOpen { session }).ok().map(|()| run)
     }
 
@@ -316,6 +363,70 @@ impl Plugins {
         self.let_end(&r.plugin.id, r.state);
     }
 
+    /// Gives plug-in `index` the file, in the process it has or in one started now, whatever it ended for; which one that is. Its
+    /// crashes before this count on: they say how soon it is started again when no file asks for it.
+    pub(super) fn give_preview(&mut self, index: usize, file: preview::File) -> Option<u64> {
+        let id = self.runtime.plugins().get(index)?.id.clone();
+        let mut crashes = 0;
+        if let Some(r) = self.background.list.iter_mut().find(|r| r.plugin.id == id) {
+            if let State::Runs { calls, status, .. } = &r.state {
+                status.preview.wanted.store(true, Ordering::Release);
+                // One of an earlier file that nobody took: the new one would come after it without a wake.
+                status.preview.take();
+                if calls.send(Call::Preview(file.clone())).is_ok() {
+                    r.previews = true;
+                    return Some(r.run);
+                }
+            }
+            crashes = r.crashes;
+        }
+        self.background.list.retain(|r| r.plugin.id != id);
+        // As for its settings.
+        self.gens += 1;
+        self.newest.entry(id.clone()).or_default().store(self.gens, Ordering::Release);
+        let (run, calls, _) = self.start_background(index, 0, &Arc::default(), crashes, For::Preview)?;
+        let given = calls.send(Call::Preview(file)).is_ok();
+        self.own_again(&id);
+        given.then_some(run)
+    }
+
+    /// Process `run` is there for no preview any more. It ends unless something else keeps it.
+    pub(super) fn leave_preview(&mut self, run: u64) {
+        let panel = self.open.as_ref().is_some_and(|o| o.run == run && o.calls.is_some());
+        let Some(at) = self.background.list.iter().position(|r| r.run == run) else { return };
+        self.background.list[at].previews = false;
+        let State::Runs { status, .. } = &self.background.list[at].state else { return };
+        status.preview.wanted.store(false, Ordering::Release);
+        if panel || status.is_edited() || keeps(status) {
+            return;
+        }
+        let r = self.background.list.remove(at);
+        self.let_end(&r.plugin.id, r.state);
+    }
+
+    /// Stops process `run`, which was to have done something for a preview by now, if it has been at one thing for `limit`. When to
+    /// look again, if it is at it and may still be done in time. Not where the person has something else of it open, nor
+    /// before it was ready once: a start may take longer.
+    pub(super) fn stop_hung(&mut self, run: u64, limit: Duration) -> Option<Duration> {
+        let panel = self.open.as_ref().is_some_and(|o| o.run == run && o.calls.is_some());
+        let r = self.background.list.iter_mut().find(|r| r.run == run)?;
+        let State::Runs { stop, status, .. } = &r.state else { return None };
+        if panel || status.is_edited() || status.windows.load(Ordering::Acquire) || status.is_idle() {
+            return None;
+        }
+        if !status.preview.ready.load(Ordering::Acquire) {
+            return Some(limit);
+        }
+        let left = limit.saturating_sub(status.preview.at_it());
+        if !left.is_zero() {
+            return Some(left);
+        }
+        log(&format!("plugin {}: does nothing any more; stopped", r.plugin.id));
+        r.hung = true;
+        stop.stop();
+        None
+    }
+
     /// A plug-in whose panel closed itself while its settings were open, and those since, has nothing left to run for.
     pub(super) fn end_idle(&mut self) {
         let open = self.open.as_ref().map_or(0, |o| o.run);
@@ -325,22 +436,28 @@ impl Plugins {
         }
     }
 
-    fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize, for_own: bool) -> Option<(u64, Calls, Stop)> {
+    fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize, what_for: For) -> Option<(u64, Calls, Stop)> {
         let plugin = self.runtime.plugins().get(index)?.clone();
         self.background.runs += 1;
         let run = self.background.runs;
         let alone = !plugin.opens_panel();
-        if !for_own {
+        if what_for != For::Settings {
             // One that was there for its settings and is on its way out saves nothing over what this one reads.
             self.edited.entry(plugin.id.clone()).or_default().store(0, Ordering::Release);
         }
-        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(for_own), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
+        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(what_for == For::Settings), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
+        status.preview.wanted.store(what_for == For::Preview, Ordering::Release);
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
-        let what = if for_own { " for its settings" } else if plugin.background { " in the background" } else { "" };
+        let what = match what_for {
+            For::Settings => " for its settings",
+            For::Preview => " for a preview",
+            For::Itself if plugin.background => " in the background",
+            For::Itself => "",
+        };
         log(&format!("plugin {}: started{what}", plugin.id));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
         let mark = self.runtime.mark(&plugin.id);
-        self.background.list.push(Resident { mark, kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
+        self.background.list.push(Resident { mark, kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, previews: what_for == For::Preview, hung: false, state });
         Some((run, calls, stop))
     }
 
@@ -360,7 +477,7 @@ impl Plugins {
                 status.stays.store(kept, Ordering::Release);
                 fence(Ordering::SeqCst);
             }
-            let edited = matches!(&r.state, State::Runs { status, .. } if status.is_edited());
+            let edited = matches!(&r.state, State::Runs { status, .. } if status.is_edited() || status.is_previewing());
             // The person is at work in its window, and may have turned it off there: it goes on as one that was only opened.
             let shown = r.plugin.may_stay && matches!(&r.state, State::Runs { status, .. } if status.windows.load(Ordering::Acquire));
             let unread = r.owed.is_some_and(|(_, scan)| scan > read);
@@ -385,14 +502,16 @@ impl Plugins {
             // One that is gone, or another by now, or that waited and is not started any more: the page asks for its settings
             // again.
             self.own_news |= self.own.take_if(|o| o.id == id).is_some();
+            self.reset_preview(&id);
             self.let_end(&id, state);
         }
         let shown = self.open_plugin().map(|p| p.id.clone());
         let missing = |p: &Plugin| p.background && !self.is_withheld(&p.id) && shown.as_ref() != Some(&p.id) && !self.background.list.iter().any(|r| r.plugin.id == p.id);
         let missing: Vec<usize> = self.runtime.plugins().iter().enumerate().filter(|(_, p)| missing(p)).map(|(i, _)| i).collect();
         for index in missing {
-            self.start_background(index, 0, &Arc::default(), 0, false);
+            self.start_background(index, 0, &Arc::default(), 0, For::Itself);
         }
+        self.follow_preview();
     }
 
     /// The process is told to end, and stopped if it has not in [`CLOSE_GRACE`].
@@ -410,6 +529,7 @@ impl Plugins {
         // What it asked was for this installation: the next is not to have it. What it still sent is passed over, as its process is
         // none of these any more ([`Background::asked`]).
         self.background.asks.retain(|a| a.what.plugin.id != id);
+        self.reset_preview(id);
         let Some(at) = self.background.list.iter().position(|r| r.plugin.id == id) else { return };
         let r = self.background.list.remove(at);
         self.own.take_if(|o| o.id == id);
@@ -448,16 +568,22 @@ impl Plugins {
     /// Process `run` ended. One the program did not tell to is started again in a moment if it is kept in the background.
     pub(super) fn over(&mut self, run: u64, fault: Option<Fault>) -> Outcome {
         let mut outcome = Outcome::default();
+        let hung = self.background.list.iter().any(|r| r.run == run && r.hung);
+        let fault = if hung { Some(Fault::Time) } else { fault };
         // Its panel had asked for something that it did not get as far as.
         if self.open.as_ref().is_some_and(|o| o.run == run && o.calls.is_some()) {
             outcome = self.fault(fault.clone().unwrap_or(Fault::Cancelled));
         }
         let edited = self.own.as_ref().is_some_and(|o| o.run == run);
         self.own_over(run, fault.as_ref());
+        let previewed = self.preview_ended(run, fault.as_ref());
         let Some(at) = self.background.list.iter().position(|r| r.run == run) else { return outcome };
         let r = &mut self.background.list[at];
         let State::Runs { stop, status, since, .. } = std::mem::replace(&mut r.state, State::Down) else { return outcome };
         let (id, name) = (r.plugin.id.clone(), r.plugin.name.clone());
+        // The place beside the results says it, or nobody saw anything.
+        let quiet = previewed && !status.windows.load(Ordering::Acquire);
+        (r.previews, r.hung) = (false, false);
         let fault = fault.filter(|f| *f != Fault::Cancelled);
         // One with windows of its own is done when it says that all is well, however soon; one that is stopped never does. So is
         // one the person may have kept, which is where they end it.
@@ -489,7 +615,7 @@ impl Plugins {
                 }
             }
         }
-        if let Some(said) = said {
+        if let Some(said) = said.filter(|_| !quiet) {
             self.background.said.push(trf!("{name}：{said}", "{name}: {said}"));
         }
         if let Some(wait) = wait {
@@ -529,7 +655,7 @@ impl Plugins {
         let r = self.background.list.remove(at);
         if let Some(index) = self.runtime.plugins().iter().position(|p| p.id == r.plugin.id) {
             log(&format!("plugin {}: started again after {} crash(es) in a row", r.plugin.id, r.crashes));
-            self.start_background(index, 0, &Arc::default(), r.crashes, false);
+            self.start_background(index, 0, &Arc::default(), r.crashes, For::Itself);
             self.own_again(&r.plugin.id);
         }
     }
@@ -549,6 +675,7 @@ impl Plugins {
                 }
                 self.let_end(id, state);
                 self.own_over(run, None);
+                self.preview_ended(run, None);
                 if open {
                     self.live.store(0, Ordering::Release);
                     self.open = None;
@@ -559,7 +686,7 @@ impl Plugins {
                 if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
                     self.background.runs += 1;
                     self.background.list.retain(|r| r.plugin.id != id);
-                    self.background.list.push(Resident { mark: None, plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, state: State::Down });
+                    self.background.list.push(Resident { mark: None, plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, previews: false, hung: false, state: State::Down });
                 }
                 self.close();
             }
@@ -588,6 +715,7 @@ impl Plugins {
     pub fn quit_all(&mut self) -> Vec<Stop> {
         self.background.over = true;
         self.own = None;
+        self.forget_preview_process();
         let (down, list): (Vec<_>, Vec<_>) = std::mem::take(&mut self.background.list).into_iter().partition(|r| matches!(r.state, State::Down));
         self.background.list = down;
         if self.open.as_ref().is_some_and(|o| o.calls.is_some() && list.iter().any(|r| r.run == o.run)) {
@@ -1483,7 +1611,7 @@ mod tests {
         assert_ne!(p.edited["echo"].load(Ordering::SeqCst), 0);
         p.close_own();
         let index = p.runtime.plugins().iter().position(|p| p.id == "echo").unwrap();
-        p.start_background(index, 0, &Arc::default(), 0, false).unwrap();
+        p.start_background(index, 0, &Arc::default(), 0, For::Itself).unwrap();
         assert_eq!(p.edited["echo"].load(Ordering::SeqCst), 0, "another process is there for something else");
         drop(p);
         gone(&data);

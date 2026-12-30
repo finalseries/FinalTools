@@ -327,4 +327,8 @@ file itself: it knows only the path, the size and the date.
 - **The window is not trusted.** It is shown only when it belongs to a process in the plug-in's job.
 - **It never has the keyboard.** The window is never active. What it does with the pointer is its own.
 - **When it is over** (`PreviewOver`) the plug-in stops what plays and lets go of the file. A plug-in that is not kept in the background is
-  started for the first file and told to end when the input window goes.
+  started for the first file and told to end half a minute after the last one, so that the next look at a file is soon there.
+- **When it fails** the place says why, and the next file tries again. The same file is tried again only when it is asked for, after 1, 10
+  and 60 seconds. Nothing seen in 10 seconds counts as no answer, though a late one still shows. A plug-in that has not come back from one
+  message for that long, or for 1.8 seconds once the preview is over, is stopped, unless its panel, its settings or a window of its own is
+  open. For one kept in the background a crash counts as any other, but the next file starts it even after the last of them.

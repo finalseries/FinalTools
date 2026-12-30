@@ -55,6 +55,11 @@ pub(super) fn process_of(hwnd: HWND) -> u32 {
     pid
 }
 
+/// The process that window is of; 0 for none.
+pub(super) fn owner(window: u64) -> u32 {
+    process_of(HWND(window as usize as *mut _))
+}
+
 fn wanted(a: &App) -> Option<Wanted> {
     let free = panel_shows(a) && a.surface.shown() != Some(Mode::History);
     let window = a.plugins.window().filter(|_| free)?;
