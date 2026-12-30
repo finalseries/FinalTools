@@ -697,25 +697,52 @@ pub(super) fn picture(now: &PluginsNow, entry: Option<&Entry>, id: &str) -> Opti
 
 /// The installed plug-ins in the order the column lists them: those an update waits for, then the others, the folders that
 /// do not load last.
-fn listed(now: &PluginsNow) -> Vec<String> {
+fn listed_ids(now: &PluginsNow) -> impl Iterator<Item = &String> {
     let installed = |updated: bool| now.installed.iter().filter(move |p| p.update.is_some() == updated).map(|p| &p.id);
     let broken = |outdated: bool| now.broken.iter().filter(move |b| waits(b) == outdated).map(|b| &b.id);
-    installed(true).chain(broken(true)).chain(installed(false)).chain(broken(false)).cloned().collect()
+    installed(true).chain(broken(true)).chain(installed(false)).chain(broken(false))
 }
 
-/// Those of them that `text`, from the box over the column, finds: by the name, the id or a keyword.
+fn listed(now: &PluginsNow) -> Vec<String> {
+    listed_ids(now).cloned().collect()
+}
+
+/// Keep the first occurrence, just like the individual lookups.
+fn first_by_id<T>(items: &[T], id: impl Fn(&T) -> &str) -> HashMap<&str, &T> {
+    let mut by_id = HashMap::with_capacity(items.len());
+    for item in items {
+        by_id.entry(id(item)).or_insert(item);
+    }
+    by_id
+}
+
+/// Search in column order by id, name or keyword. Page navigation only needs the first match.
+fn matching_ids(now: &PluginsNow, q: Query) -> impl Iterator<Item = &String> {
+    let mut matcher = Matcher::new();
+    let mut lookups = 0usize;
+    let mut index = None;
+    listed_ids(now).filter(move |id| {
+        let mut hit = |s: &str| matcher.match_name(&q, &IndexedName::new(s)).is_some();
+        if hit(id) {
+            return true;
+        }
+        // As in leaves, index only after enough rows need a lookup. Even a long list can match on ids alone.
+        lookups += 1;
+        if lookups == 256 {
+            index = Some((first_by_id(&now.installed, |p| &p.id), first_by_id(&now.broken, |b| &b.id)));
+        }
+        let installed = index.as_ref().map_or_else(|| installed_of(now, id), |(installed, _)| installed.get(id.as_str()).copied());
+        if let Some(p) = installed {
+            return hit(&p.name) || p.keywords.iter().any(|k| hit(k));
+        }
+        let broken = index.as_ref().map_or_else(|| broken_of(now, id), |(_, broken)| broken.get(id.as_str()).copied());
+        broken.is_some_and(|b| hit(broken_name(b)))
+    })
+}
+
 fn matching(now: &PluginsNow, text: &str) -> Vec<String> {
     let Some(q) = Query::parse(text.trim()) else { return Vec::new() };
-    let mut matcher = Matcher::new();
-    let mut hit = |s: &str| matcher.match_name(&q, &IndexedName::new(s)).is_some();
-    let mut rows = listed(now);
-    rows.retain(|id| {
-        hit(id) || match installed_of(now, id) {
-            Some(p) => hit(&p.name) || p.keywords.iter().any(|k| hit(k)),
-            None => broken_of(now, id).is_some_and(|b| hit(broken_name(b))),
-        }
-    });
-    rows
+    matching_ids(now, q).cloned().collect()
 }
 
 /// The rows under 我的扩展 for `text` in the box: what it finds, and all of them when it finds none (it is empty, or it is
@@ -724,9 +751,12 @@ fn rows(now: &PluginsNow, text: &str) -> Vec<String> {
     Some(matching(now, text)).filter(|m| !m.is_empty()).unwrap_or_else(|| listed(now))
 }
 
-/// The installed plug-ins that `text` in the box over the column finds.
-pub(super) fn found(text: &str) -> Vec<String> {
-    if text.trim().is_empty() { Vec::new() } else { current().map(|now| matching(&now, text)).unwrap_or_default() }
+/// The first installed plug-in that `text` in the box over the column finds.
+pub(super) fn first_found(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    current().and_then(|now| matching_ids(&now, Query::parse(text.trim())?).next().cloned())
 }
 
 /// The plug-in on this row under 我的扩展, for the same text.
@@ -741,8 +771,14 @@ pub fn fold(app: Option<&PluginsNow>, text: &str, folded: bool) -> Option<Fold> 
         if now.installed.is_empty() && now.broken.is_empty() {
             return None;
         }
-        let open = !folded && (chosen.is_some() || !matching(now, text).is_empty());
-        let ids = if open { rows(now, text) } else { Vec::new() };
+        let ids = if folded {
+            Vec::new()
+        } else if chosen.is_some() {
+            rows(now, text)
+        } else {
+            matching(now, text)
+        };
+        let open = !ids.is_empty();
         let selected = chosen.and_then(|id| ids.iter().position(|r| r == id));
         Some(Fold { id: ids::INSTALLED_LIST, open, rows: leaves(now, entries, &ids), selected })
     };
@@ -1288,13 +1324,6 @@ fn leaves(now: &PluginsNow, entries: &[Entry], ids: &[String]) -> Vec<Leaf> {
         return ids.iter().map(|id| leaf(id, icon(now, entries, id), installed_of(now, id), || broken_of(now, id))).collect();
     }
 
-    fn first_by_id<T>(items: &[T], id: impl Fn(&T) -> &str) -> HashMap<&str, &T> {
-        let mut by_id = HashMap::with_capacity(items.len());
-        for item in items {
-            by_id.entry(id(item)).or_insert(item);
-        }
-        by_id
-    }
     let installed = first_by_id(&now.installed, |p| &p.id);
     let broken = first_by_id(&now.broken, |b| &b.id);
     let store = first_by_id(entries, |e| &e.id);
@@ -2293,6 +2322,21 @@ pub(crate) mod tests {
         });
     }
 
+    #[test]
+    fn a_long_search_keeps_the_first_name_and_keywords_in_list_order() {
+        let mut n = now();
+        n.installed = (0..260).map(|i| installed_now(&format!("local{i}"), "1.0.0")).collect();
+        n.installed.push(InstalledNow { keywords: vec!["needle".into()], ..installed_now("echo", "0.1.0") });
+        n.installed.push(InstalledNow { update: Some(paged()), name: "second".into(), ..installed_now("echo", "0.2.0") });
+        n.installed.push(InstalledNow { name: "needle".into(), ..installed_now("unit", "1.0.0") });
+        let named = |id, name: &str| broken_now(id, Some(Entry { name: name.into(), ..entry(id, "1.0.0") }));
+        n.broken = vec![named("old", "needle"), named("old", "second"), named("echo", "second"), broken_now("lost", None)];
+
+        assert_eq!(matching(&n, "needle"), ["echo", "echo", "unit", "old", "old", "echo"]);
+        assert!(matching(&n, "second").is_empty());
+        assert_eq!(matching(&n, "lost"), ["lost"]);
+    }
+
     /// The box over the column finds the installed ones by name and keyword; one that finds none leaves them all, and the one
     /// chosen stays through it.
     #[test]
@@ -2307,16 +2351,23 @@ pub(crate) mod tests {
                 (f.open, f.rows.into_iter().map(|r| r.name).collect::<Vec<_>>().join(", "), f.selected)
             };
             assert_eq!(listed("yl"), (true, "unit tool".into(), None), "by a keyword's initials");
-            assert_eq!((found("yl"), on_row("yl", 0)), (vec!["unit".to_string()], Some("unit".to_string())));
+            assert_eq!(first_found("tool").as_deref(), Some("echo"));
+            assert_eq!(first_found("yl").as_deref(), Some("unit"));
+            assert_eq!(on_row("yl", 0).as_deref(), Some("unit"));
             assert_eq!(listed("lost"), (true, "lost".into(), None), "one that does not load, too");
             assert_eq!(listed("zzz"), (true, "echo tool, unit tool, lost".into(), Some(0)));
-            assert_eq!((found("zzz"), found(" "), on_row("", 3)), (vec![], vec![], None));
+            assert_eq!((first_found("zzz"), first_found(" "), on_row("", 3)), (None, None, None));
             assert_eq!(says("echo tool"), 1);
             // On another page the list is closed until the box finds some of them.
             forget();
             let app = current();
             let open = |text| fold(app.as_ref(), text, false).map(|f| (f.open, f.rows.len(), f.selected));
             assert_eq!((open(""), open("zzz"), open("tool")), (Some((false, 0, None)), Some((false, 0, None)), Some((true, 2, None))));
+            let filtered = fold(app.as_ref(), "yl", false).unwrap();
+            assert_eq!(filtered.rows.len(), 1);
+            assert_eq!(filtered.rows[0].name, "unit tool");
+            let closed = fold(app.as_ref(), "yl", true).unwrap();
+            assert!(!closed.open && closed.rows.is_empty());
         });
     }
 
