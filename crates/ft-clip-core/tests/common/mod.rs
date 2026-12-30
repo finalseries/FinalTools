@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use ft_clip_core::capture::{Clipboard, Decision, Shape};
 use ft_clip_core::content::{Alpha, Content, FilePath, FilesBody, ImageBody, Lexical, PathKind, TextBody, TextShape};
 use ft_clip_core::history::{Change, Clear, History, Op, Readouts, Refusal, Store, StoreFailed, Written};
-use ft_clip_core::model::{Entry, ItemId, Kind, SourceId, Time};
+use ft_clip_core::model::{Entry, FirstCopy, ItemId, Kind, SourceId, Time};
 use ft_clip_core::settings::ClipSettings;
 
 pub const SPEC: &str = include_str!("../../../../specs/02-clipboard.md");
@@ -106,6 +106,7 @@ pub struct FakeClip {
     bitmap_only: Option<(u32, u32)>,
     unreadable: bool,
     source: Option<SourceId>,
+    wrote: Option<(Option<String>, bool)>,
     pub reads: Cell<u32>,
 }
 
@@ -143,6 +144,11 @@ impl FakeClip {
     }
     pub fn source(mut self, s: SourceId) -> FakeClip {
         self.source = Some(s);
+        self
+    }
+    /// The program that wrote it, and whether web content came with it.
+    pub fn wrote(mut self, writer: Option<&str>, web: bool) -> FakeClip {
+        self.wrote = Some((writer.map(str::to_string), web));
         self
     }
     /// The content cannot be read (REQ-204).
@@ -185,6 +191,9 @@ impl Clipboard for FakeClip {
     fn source(&self) -> SourceId {
         self.count();
         self.source.unwrap_or(SourceId(1))
+    }
+    fn first_copy(&self, at: Time) -> Option<FirstCopy> {
+        self.wrote.clone().map(|(writer, web)| FirstCopy { at, writer, web })
     }
 }
 

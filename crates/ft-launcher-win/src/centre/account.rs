@@ -16,7 +16,7 @@ use ft_plugin_core::protocol::{AccountState, PassOutcome};
 use ft_ui::centre::{Act, Person, Ware};
 use ft_ui::picture::Picture;
 
-use super::kit::{self, Event, Id, Item, Tone};
+use super::kit::{self, Event, Id, Item, Says as _, Set, Tone};
 use super::{dirty, open_address, Waker};
 use crate::account::{self, Cancel, Kept, Lent, Site, Standing, Store, Why};
 use crate::util::log;
@@ -27,13 +27,16 @@ pub const ID_PAGE_AGAIN: Id = 172;
 pub const ID_SIGN_OUT: Id = 173;
 pub const ID_SITE_SETTINGS: Id = 174;
 pub const ID_ALLOWED: Id = 175;
+/// The row that says who is signed in, or how far it is.
+const ID_PERSON: Id = 176;
 
 pub mod text {
     use ft_common::lang::Text;
 
     pub const SIGNED_OUT: Text = Text::new("未登录", "Not Signed In");
     pub const LOCAL: Text = Text::new("本机使用", "On This PC");
-    pub const NOTE: Text = Text::new("用 yohaneowo.com 的账号登录，这里会显示你的名称和头像，扩展经你允许后可以用它发文件。其他功能不登录也能使用。", "Sign in with a yohaneowo.com account to show your name and picture here. With your permission, extensions can use it to send files. Everything else works without signing in.");
+    pub const NOTE: Text = Text::new("登录后，这里会显示你的名称和头像，扩展经你允许后可以用这个账号发文件。", "After you sign in, your name and picture show here. With your permission, extensions can send files with this account.");
+    pub const OPTIONAL: Text = Text::new("使用 yohaneowo.com 的账号。其他功能不登录也能使用。", "Uses a yohaneowo.com account. Everything else works without signing in.");
     pub const SIGN_IN: Text = Text::new("用浏览器登录", "Sign In with Browser");
     pub const IN_BROWSER: Text = Text::new("请在浏览器里继续", "Continue in Your Browser");
     pub const WAITING: Text = Text::new("等待允许", "Waiting for Approval");
@@ -41,8 +44,11 @@ pub mod text {
     pub const PAGE_AGAIN: Text = Text::new("重新打开网页", "Reopen Page");
     pub const CANCEL: Text = Text::new("取消", "Cancel");
     pub const SIGNED_IN: Text = Text::new("已登录", "Signed In");
-    pub const SCOPE: Text = Text::new("已用 yohaneowo.com 账号登录。FinalTools 读取你的名称和头像，并让你允许的扩展用这个账号发文件；设置、剪贴板记录和扩展都留在这台电脑。", "Signed in with your yohaneowo.com account. FinalTools reads your name and picture, and lets the extensions you allow send files with this account. Your settings, clipboard history, and extensions stay on this PC.");
+    pub const WITH: Text = Text::new("已用 yohaneowo.com 账号登录。", "Signed in with your yohaneowo.com account.");
+    pub const SCOPE: Text = Text::new("FinalTools 读取你的名称和头像，并让你允许的扩展用这个账号发文件；设置、剪贴板记录和扩展都留在这台电脑。", "FinalTools reads your name and picture, and lets the extensions you allow send files with this account. Your settings, clipboard history, and extensions stay on this PC.");
     pub const SITE_SETTINGS: Text = Text::new("管理账号", "Manage Account");
+    pub const SITE_SETTINGS_NOTE: Text = Text::new("在浏览器里打开网站的账号设置。", "Opens your account settings on the website in your browser.");
+    pub const OPEN_PAGE: Text = Text::new("打开网页", "Open Web Page");
     pub const SIGN_OUT: Text = Text::new("退出登录", "Sign Out");
     pub const ALLOWED: Text = Text::new("可以使用账号的扩展", "Extensions That Can Use Your Account");
     pub const MAY_SEND: Text = Text::new("可以用这个账号发文件，查看和删除发过的文件", "Can send files with this account, and view and delete files sent with it");
@@ -82,7 +88,7 @@ struct Account {
     state: State,
     /// Counts the sign-ins and sign-outs: news of an earlier one is dropped.
     turn: u32,
-    /// Said under the buttons until the next press.
+    /// Said on the first row until the next press.
     said: Option<Text>,
     asked: Option<Instant>,
     /// What an earlier run kept is being read: until then it is not known whether the person is signed in.
@@ -517,31 +523,31 @@ pub fn person(selected: bool) -> Person {
 
 pub fn items(out: &mut Vec<Item>) {
     with(|a| {
+        let said = a.said.map_or("", |t| t.s());
+        let person = |title: &str, buttons: Vec<kit::Button>, detail: &str| kit::row(ID_PERSON, title, Set::Buttons(buttons)).detail(detail).warns(said);
         match &a.state {
             State::Out => {
-                out.push(kit::heading(text::SIGNED_OUT.s()));
-                out.push(kit::note(text::NOTE.s()));
-                out.push(kit::buttons([kit::button_if(ID_SIGN_IN, text::SIGN_IN.s(), a.can_sign_in())]));
+                let row = person(text::SIGNED_OUT.s(), vec![kit::button_if(ID_SIGN_IN, text::SIGN_IN.s(), a.can_sign_in())], text::NOTE.s());
+                out.push(Item::Group(kit::noted(kit::group("", [row]), text::OPTIONAL.s())));
             }
             State::Waiting(..) => {
-                out.push(kit::heading(text::IN_BROWSER.s()));
-                out.push(kit::note(text::COMES_BACK.s()));
-                out.push(kit::buttons([kit::button(ID_PAGE_AGAIN, text::PAGE_AGAIN.s()), kit::button(ID_CANCEL, text::CANCEL.s())]));
+                let row = person(text::IN_BROWSER.s(), vec![kit::button(ID_PAGE_AGAIN, text::PAGE_AGAIN.s()), kit::button(ID_CANCEL, text::CANCEL.s())], text::COMES_BACK.s());
+                out.push(Item::Group(kit::group("", [row])));
             }
             State::In(kept, _) => {
-                out.push(kit::heading(&kept.profile.name));
-                out.push(kit::note(text::SCOPE.s()));
-                out.push(kit::buttons([kit::button(ID_SITE_SETTINGS, text::SITE_SETTINGS.s()), kit::button(ID_SIGN_OUT, text::SIGN_OUT.s())]));
-            }
-        }
-        out.push(kit::warn(a.said.map_or("", |t| t.s())));
-        if let State::In(kept, _) = &a.state {
-            if !kept.allowed.is_empty() {
-                let end = || Some(Act { label: text::TAKE_BACK.s().into(), enabled: true, ..Act::default() });
-                let row = |(id, name): (&String, &String)| Ware { key: id.clone(), picture: None, name: name.clone(), line: text::MAY_SEND.s().into(), tone: Tone::Secondary, end: end() };
-                out.push(kit::heading(text::ALLOWED.s()));
-                out.push(kit::note(text::ALLOWED_NOTE.s()));
-                out.push(Item::Shelf { id: ID_ALLOWED, rows: kept.allowed.iter().map(row).collect(), empty: Vec::new() });
+                let rows = [
+                    kit::row(ID_PERSON, &kept.profile.name, kit::info("")).detail(text::WITH.s()).warns(said),
+                    kit::row(ID_SITE_SETTINGS, text::SITE_SETTINGS.s(), kit::act(text::OPEN_PAGE.s())).detail(text::SITE_SETTINGS_NOTE.s()),
+                ];
+                out.push(Item::Group(kit::noted(kit::group("", rows), text::SCOPE.s())));
+                if !kept.allowed.is_empty() {
+                    let end = || Some(Act { label: text::TAKE_BACK.s().into(), enabled: true, ..Act::default() });
+                    let row = |(id, name): (&String, &String)| Ware { key: id.clone(), picture: None, name: name.clone(), line: text::MAY_SEND.s().into(), tone: Tone::Secondary, end: end() };
+                    out.push(kit::heading(text::ALLOWED.s()));
+                    out.push(kit::note(text::ALLOWED_NOTE.s()));
+                    out.push(Item::Shelf { id: ID_ALLOWED, rows: kept.allowed.iter().map(row).collect(), empty: Vec::new() });
+                }
+                out.push(Item::Group(kit::group("", [kit::row(ID_SIGN_OUT, text::SIGN_OUT.s(), kit::danger(""))])));
             }
         }
     });
@@ -725,7 +731,7 @@ mod tests {
     fn shown() -> Vec<Item> {
         let mut all = Vec::new();
         items(&mut all);
-        all
+        kit::plain(all)
     }
 
     fn waiting() -> Arc<Cancel> {
@@ -742,10 +748,11 @@ mod tests {
         alone(|| {
             assert_eq!(person(false).name, text::SIGNED_OUT);
             waiting();
-            assert!(shown().contains(&kit::heading(text::IN_BROWSER.s())));
+            assert!(shown().contains(&kit::text(text::IN_BROWSER.s())));
             assert_eq!(person(false).note, text::WAITING);
             hear(1, News::SignedIn(account::kept_for_tests("夜羽"), None));
             assert_eq!((person(false).name.as_str(), person(false).note.as_str()), ("夜羽", text::SIGNED_IN.s()));
+            assert_eq!(shown().last(), Some(&kit::buttons([kit::button(ID_SIGN_OUT, text::SIGN_OUT.s())])), "the last row");
             // The folder is not there, so nothing could be saved, and that is said.
             assert!(shown().contains(&kit::warn(text::NOT_KEPT.s())));
             hear(1, News::Gone);

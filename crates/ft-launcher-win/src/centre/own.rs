@@ -270,15 +270,15 @@ impl Own {
                 let looks = options.iter().enumerate().map(|(i, o)| (o.title.clone(), self.stages.get(&(row.id.clone(), i)).cloned())).collect();
                 Set::Styles(looks, place(options.iter().map(|o| o.id.as_str()).collect(), chosen))
             }
-            Kind::Text { hint, .. } => Set::Field { field: field(hint), masked: false, clears: false, buttons: Vec::new() },
+            Kind::Text { hint, .. } => Set::Field { field: field(hint), masked: false, clears: false, short: false, buttons: Vec::new() },
             Kind::Secret { filled, hint } => {
                 let filled = flipped.and_then(Value::text).map_or(*filled, |text| !text.is_empty());
-                Set::Field { field: field(if filled { text::FILLED.s() } else { hint }), masked: true, clears: filled, buttons: Vec::new() }
+                Set::Field { field: field(if filled { text::FILLED.s() } else { hint }), masked: true, clears: filled, short: false, buttons: Vec::new() }
             }
             Kind::Hotkey { value } => {
                 let value = flipped.and_then(Value::text).unwrap_or(value);
                 let recording = recording && self.records.as_deref() == Some(&row.id);
-                Set::Hotkey { keys: caps(value), says: if recording { text::PRESS } else { text::NOT_SET }.to_string(), recording }
+                Set::Hotkey { keys: caps(value), says: if recording { text::PRESS } else { text::NOT_SET }.to_string(), recording, clears: true }
             }
             Kind::Button { label, danger, busy, .. } => Set::Button { label: label.clone(), danger: *danger, busy: *busy },
             Kind::Link { value, level, .. } => Set::Link(value.clone(), *level),
@@ -289,7 +289,7 @@ impl Own {
                 Set::default()
             }
         };
-        Setting { id, title: row.title.clone(), detail, off, set }
+        Setting { id, title: row.title.clone(), detail, off, set, ..Setting::default() }
     }
 
     /// What is asked before a button of the plug-in's does what it does.

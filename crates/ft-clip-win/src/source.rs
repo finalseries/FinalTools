@@ -30,6 +30,11 @@ impl Names {
     }
 }
 
+/// The file name of a process's executable, such as `SnippingTool.exe`.
+pub(crate) fn file_name(pid: u32) -> Option<String> {
+    Path::new(&image_path(pid)?).file_name().map(|f| f.to_string_lossy().into_owned())
+}
+
 /// The full path of a process's executable.
 pub(crate) fn image_path(pid: u32) -> Option<String> {
     // SAFETY: a process handle opened for a limited query and closed before returning; the buffer and its

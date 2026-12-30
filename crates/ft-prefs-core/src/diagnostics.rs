@@ -109,8 +109,8 @@ pub struct Facts {
 /// 剪贴板历史's counts, as the diagnostics and the 数据 page say them.
 fn clip_counts(k: ClipCounts) -> String {
     trf!(
-        zh: ("剪贴板历史：共 {} 条（文本 {}、图片 {}、文件 {}），置顶 {} 条", k.total, k.text, k.image, k.files, k.pinned),
-        en: ("Clipboard history: {} in total ({} text, {}, {}), {} pinned", k.total, k.text, count(k.image, "image", "images"), count(k.files, "file", "files"), k.pinned)
+        zh: ("共 {} 条（文本 {}、图片 {}、文件 {}），置顶 {} 条", k.total, k.text, k.image, k.files, k.pinned),
+        en: ("{} in total ({} text, {}, {}), {} pinned", k.total, k.text, count(k.image, "image", "images"), count(k.files, "file", "files"), k.pinned)
     )
 }
 
@@ -150,7 +150,7 @@ pub fn text(f: &Facts) -> String {
     }
     out.push_str(&trf!("  搜索引擎：{}（启用 {}）\n", "  Search engines: {} ({} on)\n", c.engines, c.engines_enabled));
     match c.clipboard {
-        Some(k) => out.push_str(&format!("  {}\n", clip_counts(k))),
+        Some(k) => out.push_str(&trf!("  剪贴板历史：{}\n", "  Clipboard history: {}\n", clip_counts(k))),
         None => out.push_str(tr!("  剪贴板历史：不可用\n", "  Clipboard history: unavailable\n")),
     }
     match c.notes {
@@ -166,7 +166,7 @@ pub fn usage_bytes(user: &UserData) -> u64 {
     serde_json::to_vec(&(&user.recents, &user.history)).map_or(0, |v| v.len() as u64)
 }
 
-/// The 数据 page's readouts (REQ-431), one line each.
+/// The 数据 page's readouts (REQ-431), one line each, without what they are of: the page says that over them.
 pub mod readout {
     use ft_common::lang::count;
     use ft_common::{tr, trf};
@@ -179,11 +179,11 @@ pub mod readout {
         let size = readout_size(bytes);
         trf!(
             zh: (
-                "设置，以及应用与动作的数据：自添条目 {} 项，别名 {} 个，固定 {} 项，停用的条目 {} 项，停用的动作 {} 个，快捷键 {} 个；约 {size}",
+                "自添条目 {} 项，别名 {} 个，固定 {} 项，停用的条目 {} 项，停用的动作 {} 个，快捷键 {} 个；约 {size}",
                 c.user_items, c.aliases, c.pinned, c.disabled_entries, c.disabled_actions, c.command_hotkeys
             ),
             en: (
-                "Settings, apps, and actions: {} added, {}, {} pinned, {} off, {} off, {}; about {size}",
+                "{} added, {}, {} pinned, {} off, {} off, {}; about {size}",
                 count(c.user_items, "item", "items"),
                 count(c.aliases, "alias", "aliases"),
                 c.pinned,
@@ -198,8 +198,8 @@ pub mod readout {
     pub fn usage(c: &Counts, bytes: u64) -> String {
         let size = readout_size(bytes);
         trf!(
-            zh: ("使用历史：最近区 {} 项，学习记录 {} 条；约 {size}", c.recents, c.learned),
-            en: ("Usage history: {} recent, {}; about {size}", c.recents, count(c.learned, "learning record", "learning records"))
+            zh: ("最近区 {} 项，学习记录 {} 条；约 {size}", c.recents, c.learned),
+            en: ("{} recent, {}; about {size}", c.recents, count(c.learned, "learning record", "learning records"))
         )
     }
 
@@ -209,23 +209,28 @@ pub mod readout {
             Some((k, image, disk)) => {
                 trf!("{}；图片 {}，磁盘占用 {}", "{}; images {}, on disk {}", super::clip_counts(k), readout_size(image), readout_size(disk))
             }
-            None => tr!("剪贴板历史：不可用", "Clipboard history: unavailable").to_string(),
+            None => tr!("不可用", "Unavailable").to_string(),
         }
     }
 
     /// 笔记 (11's REQ-1138): how many, and the space all their files take, those of 最近删除 included. `bytes` is `None` until it
     /// was counted.
     pub fn notes(n: Option<NoteCounts>, bytes: Option<u64>) -> String {
-        let Some(n) = n else { return tr!("笔记：正在读取", "Notes: loading").to_string() };
+        let Some(n) = n else { return tr!("正在读取", "Loading").to_string() };
         let trashed = if n.trashed > 0 { trf!("，最近删除 {} 条", ", {} recently deleted", n.trashed) } else { String::new() };
         let size = bytes.map_or(tr!("正在计算占用空间", "calculating space used").to_string(), |b| trf!("磁盘占用 {}", "{} on disk", readout_size(b)));
-        trf!("笔记：{} 条{trashed}；{size}", "Notes: {}{trashed}; {size}", n.kept)
+        trf!(zh: ("{} 条{trashed}；{size}", n.kept), en: ("{}{trashed}; {size}", count(n.kept, "note", "notes")))
+    }
+
+    /// The index of the file search: how many files and folders are in it, and its size on the drive.
+    pub fn files(names: u64, bytes: u64) -> String {
+        trf!(zh: ("{names} 个文件和文件夹；磁盘占用 {}", readout_size(bytes)), en: ("{}; {} on disk", count(names, "file or folder", "files and folders"), readout_size(bytes)))
     }
 
     /// 日志: the files there are and their size together (REQ-431); in normal operation at most two of about 1 MB
     /// each (REQ-437).
     pub fn log(files: usize, bytes: u64) -> String {
-        trf!(zh: ("日志：{files} 个文件，共 {}（正常情况下最多保留两个，各约 1 MB）", readout_size(bytes)), en: ("Log: {}, {} in total (normally at most two are kept, about 1 MB each)", count(files, "file", "files"), readout_size(bytes)))
+        trf!(zh: ("{files} 个文件，共 {}（正常情况下最多保留两个，各约 1 MB）", readout_size(bytes)), en: ("{}, {} in total (normally at most two are kept, about 1 MB each)", count(files, "file", "files"), readout_size(bytes)))
     }
 }
 
@@ -235,17 +240,17 @@ mod tests {
 
     #[test]
     fn the_log_readout_names_the_files_there_are() {
-        assert_eq!(readout::log(0, 0), "日志：0 个文件，共 0 B（正常情况下最多保留两个，各约 1 MB）");
-        assert_eq!(readout::log(2, 1536), "日志：2 个文件，共 1.5 KB（正常情况下最多保留两个，各约 1 MB）");
+        assert_eq!(readout::log(0, 0), "0 个文件，共 0 B（正常情况下最多保留两个，各约 1 MB）");
+        assert_eq!(readout::log(2, 1536), "2 个文件，共 1.5 KB（正常情况下最多保留两个，各约 1 MB）");
     }
 
     #[test]
     fn the_notes_readout_counts_the_deleted_ones_apart() {
         let n = |kept, trashed| Some(NoteCounts { kept, trashed });
-        assert_eq!(readout::notes(None, None), "笔记：正在读取");
-        assert_eq!(readout::notes(n(0, 0), None), "笔记：0 条；正在计算占用空间");
-        assert_eq!(readout::notes(n(12, 0), Some(1536)), "笔记：12 条；磁盘占用 1.5 KB");
-        assert_eq!(readout::notes(n(12, 3), Some(0)), "笔记：12 条，最近删除 3 条；磁盘占用 0 B");
+        assert_eq!(readout::notes(None, None), "正在读取");
+        assert_eq!(readout::notes(n(0, 0), None), "0 条；正在计算占用空间");
+        assert_eq!(readout::notes(n(12, 0), Some(1536)), "12 条；磁盘占用 1.5 KB");
+        assert_eq!(readout::notes(n(12, 3), Some(0)), "12 条，最近删除 3 条；磁盘占用 0 B");
     }
 
     use ft_actions_core::search::Engine;
@@ -299,15 +304,16 @@ mod tests {
         let c = Counts::of(&user, &prefs, &actions, None, None);
         let s = readout::settings(&c, 3 * 1024 + 512);
         assert!(s.contains("自添条目 1 项") && s.contains("别名 2 个") && s.ends_with("约 3.5 KB"), "{s}");
-        assert_eq!(readout::usage(&c, 100), "使用历史：最近区 1 项，学习记录 1 条；约 100 B");
+        assert_eq!(readout::usage(&c, 100), "最近区 1 项，学习记录 1 条；约 100 B");
         use ft_common::lang::{with, Lang};
-        assert_eq!(with(Lang::En, || readout::usage(&c, 100)), "Usage history: 1 recent, 1 learning record; about 100 B");
+        assert_eq!(with(Lang::En, || readout::usage(&c, 100)), "1 recent, 1 learning record; about 100 B");
         let one = Counts { aliases: 1, command_hotkeys: 1, ..c };
         let en = with(Lang::En, || readout::settings(&one, 1));
-        assert!(en.contains(" 1 alias, ") && en.contains(" 1 shortcut;"), "{en}");
-        assert_eq!(readout::clipboard(None), "剪贴板历史：不可用");
+        assert!(en.contains(", 1 alias, ") && en.contains(" 1 shortcut;"), "{en}");
+        assert_eq!(readout::clipboard(None), "不可用");
+        assert_eq!(readout::files(12_345, 3 * 1024 * 1024), "12345 个文件和文件夹；磁盘占用 3.0 MB");
         let k = ClipCounts { total: 3, text: 2, image: 1, files: 0, pinned: 1 };
-        assert_eq!(readout::clipboard(Some((k, 1024 * 1024, 0))), "剪贴板历史：共 3 条（文本 2、图片 1、文件 0），置顶 1 条；图片 1.0 MB，磁盘占用 0 B");
+        assert_eq!(readout::clipboard(Some((k, 1024 * 1024, 0))), "共 3 条（文本 2、图片 1、文件 0），置顶 1 条；图片 1.0 MB，磁盘占用 0 B");
         assert!(!s.contains(SECRET) && !readout::usage(&c, 1).contains(SECRET));
         assert!(usage_bytes(&user) > 0);
         assert_eq!(usage_bytes(&UserData::default()), usage_bytes(&{

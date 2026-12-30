@@ -1,7 +1,7 @@
 //! Compaction (plan 1.3): a new log with one addition per live item, carrying its current state and paths, so
-//! that dead and superseded records stop taking space. Pinned items are each followed by their pin, in pin
-//! order; the normal zone follows from its back to its front, so replaying the new log gives the same zones
-//! (REQ-227). The new log also keeps the newest name of every source, the remembered window position and the
+//! that dead and superseded records stop taking space. An image's facts follow its addition. Pinned items are
+//! each followed by their pin, in pin order; the normal zone follows from its back to its front, so replaying
+//! the new log gives the same zones (REQ-227). The new log also keeps the newest name of every source, the remembered window position and the
 //! next item id. It is built only when no kill is waiting: deleted content is then already zero, and every
 //! record the new log leaves out belongs to an item that is gone or to a change already absorbed.
 
@@ -57,11 +57,17 @@ pub fn compact(log: &[u8], listing: &[Listed], sync: Sync) -> Result<Vec<u8>, Co
     }
     for e in view.pinned() {
         put(&addition(log, &loaded, e)?)?;
+        if let Some(facts) = facts(e) {
+            put(&facts)?;
+        }
         put(&Record::Pin { id: e.id(), removed: Vec::new() })?;
     }
     let normal: Vec<&Entry> = view.normal().collect();
     for e in normal.into_iter().rev() {
         put(&addition(log, &loaded, e)?)?;
+        if let Some(facts) = facts(e) {
+            put(&facts)?;
+        }
     }
     Ok(out)
 }
@@ -80,6 +86,10 @@ fn addition(log: &[u8], loaded: &Loaded, e: &Entry) -> Result<Record, CompactErr
         _ => body,
     };
     Ok(Record::Add { id: e.id(), at: e.last_used(), source: e.source(), hash: e.hash(), measure: e.measure(), body, removed: Vec::new() })
+}
+
+fn facts(e: &Entry) -> Option<Record> {
+    e.facts().map(|facts| Record::Facts { id: e.id(), facts: facts.clone() })
 }
 
 /// Settings under which nothing is ever removed, for reading the zones of a log as they are.

@@ -141,6 +141,19 @@ pub fn clipboard_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("clipboard")
 }
 
+/// Where an image item's pixels and thumbnail are kept, in the layouts of [`ft_clip_core::store::blob`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct ImageFiles {
+    pub pixels: PathBuf,
+    pub thumb: PathBuf,
+}
+
+/// The files of image item `id` of the store in `dir`, there or not: they go with the item.
+pub fn image_files(dir: &Path, id: ItemId) -> ImageFiles {
+    let file = |kind| dir.join(disk::BLOBS).join(BlobName::new(id, kind).file_name());
+    ImageFiles { pixels: file(BlobKind::Pixels), thumb: file(BlobKind::Thumb) }
+}
+
 impl FileStore {
     /// Opens the store in `dir` with the program's options.
     pub fn open(dir: &Path, settings: ClipSettings) -> Opened {

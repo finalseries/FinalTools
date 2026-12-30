@@ -5,10 +5,11 @@
 //! history ([`History::replay`]), which is how a restart restores it (REQ-207).
 
 use std::collections::{hash_map, BTreeMap, HashMap};
+use std::sync::Arc;
 
 use crate::capture::{screen, Clipboard, Decision};
 use crate::content::Content;
-use crate::model::{ContentHash, Entry, ItemId, Kind, Measure, Order, SourceId, Time, Zone};
+use crate::model::{ContentHash, Entry, ImageFacts, ItemId, Kind, Measure, Order, Shot, SourceId, Time, Zone};
 use crate::settings::{ClipSettings, Setting, PIN_LIMIT};
 use crate::store::record::Cause;
 
@@ -54,6 +55,8 @@ pub enum Op {
     Pin { id: ItemId },
     /// To the front of the normal zone, used at `at` (REQ-289).
     Unpin { id: ItemId, at: Time },
+    /// What an image item keeps for 15-shots, in place of what it kept. It moves nothing and removes nothing.
+    Facts { id: ItemId, facts: Arc<ImageFacts> },
     /// Removals only.
     Remove,
 }
@@ -201,6 +204,7 @@ impl History {
         let same = self
             .zone_order()
             .find(|e| e.measure.kind() == measure.kind() && e.hash == hash && !expired.contains(&e.id) && store.holds(e.id, &content));
+        let mut first = None;
         let (change, decision) = match same {
             Some(e) => {
                 let id = e.id;
@@ -213,6 +217,9 @@ impl History {
                 let image_bytes = measure.image_bytes();
                 if image_bytes > 0 && self.pinned_image_bytes() + image_bytes > self.settings.image_total {
                     return Decision::ImageQuota;
+                }
+                if measure.kind() == Kind::Image {
+                    first = clip.first_copy(now);
                 }
                 let id = ItemId(self.next_id);
                 let removed = self.removals(now, &self.settings, Some(Front { id, image_bytes, new: true }), &[]);
@@ -228,7 +235,32 @@ impl History {
             return Decision::StoreFailed;
         }
         self.apply(&change);
+        // A copy that refreshes an item leaves these as they are: they say where the picture came from first, and a
+        // picture of a web page copied again, from the history or by a screenshot program, is still that (REQ-202).
+        if let (Decision::Added(id), Some(first)) = (decision, first) {
+            // The image is kept already; without them it is like one collected before they were kept.
+            let _ = self.keep_facts(id, ImageFacts { first: Some(first), shot: None }, store);
+        }
         decision
+    }
+
+    /// 15-shots' REQ-1505: FinalTools' screenshot extension made the copy that became this image item. The last word
+    /// on an item stands.
+    pub fn note_shot(&mut self, id: ItemId, shot: Shot, now: Time, store: &mut impl Store) -> Result<(), Refusal> {
+        let e = self.live(id, now)?;
+        if e.measure.kind() != Kind::Image {
+            return Err(Refusal::Gone);
+        }
+        let mut facts = e.facts.as_deref().cloned().unwrap_or_default();
+        if facts.shot.as_ref() == Some(&shot) {
+            return Ok(());
+        }
+        facts.shot = Some(shot);
+        self.keep_facts(id, facts, store)
+    }
+
+    fn keep_facts(&mut self, id: ItemId, facts: ImageFacts, store: &mut impl Store) -> Result<(), Refusal> {
+        self.commit(Change { op: Op::Facts { id, facts: Arc::new(facts) }, removed: Vec::new() }, store)
     }
 
     /// REQ-288, REQ-236. Pinning a pinned item changes nothing.
@@ -370,7 +402,7 @@ impl History {
                     let stamp = Order(self.next_order);
                     self.next_order += 1;
                     self.normal.insert(stamp, id);
-                    slot.insert(Entry { id, zone: Zone::Normal, stamp, last_used: at, source, hash, measure });
+                    slot.insert(Entry { id, zone: Zone::Normal, stamp, last_used: at, source, hash, measure, facts: None });
                     self.next_id = self.next_id.max(id.0 + 1);
                 }
             }
@@ -393,6 +425,11 @@ impl History {
                 if let Some(e) = self.entries.get_mut(&id).filter(|e| e.zone == Zone::Pinned) {
                     e.last_used = at;
                     self.place(id, Zone::Normal);
+                }
+            }
+            Op::Facts { id, ref facts } => {
+                if let Some(e) = self.entries.get_mut(&id).filter(|e| e.measure.kind() == Kind::Image) {
+                    e.facts = Some(facts.clone());
                 }
             }
             Op::Remove => {}

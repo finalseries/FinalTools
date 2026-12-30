@@ -279,7 +279,7 @@ pub(super) fn install() {
         super::shot::update_recognition(&a.screenshot.values);
         super::shot::sound::install(a.store.dir());
     });
-    centre::screenshot::install(current, apply);
+    centre::screenshot::install(current, defaults, apply);
     centre::screenshot::install_default(follow_system, choose_default);
     centre::screenshot::install_languages(ask_languages);
     register();
@@ -420,6 +420,10 @@ fn current() -> Option<View> {
             }),
         }
     })
+}
+
+fn defaults() -> Option<Settings> {
+    with(|a| Settings::defaults(&context(&a.screenshot.folders)))
 }
 
 fn apply(edit: Edit) -> Result<(), String> {
