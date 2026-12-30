@@ -59,17 +59,20 @@ impl Arc {
         on((self.inner + self.outer) / 2.0 * radius, (self.from + self.to) / 2.0 * TAU)
     }
 
+    /// Its inner and its outer radius as it is drawn, `more` larger on every side, or nothing where it is too small to be seen.
+    fn drawn(self, radius: f32, more: f32) -> Option<(f32, f32)> {
+        let (inner, outer) = (self.inner * radius + GAP / 2.0 - more, self.outer * radius - GAP / 2.0 + more);
+        (outer - inner >= 0.1 && (self.to - self.from) * TAU * outer >= 0.05).then_some((inner, outer))
+    }
+
     /// Its edge around `middle`, `more` larger on every side, or nothing where it is too small to be seen.
     pub fn path(self, middle: Point<Pixels>, radius: f32, more: f32, mut path: PathBuilder) -> Option<Path> {
         let at = |r: f32, angle: f32| {
             let p = on(r, angle);
             point(middle.x + px(p.x), middle.y + px(p.y))
         };
-        let (inner, outer) = (self.inner * radius + GAP / 2.0 - more, self.outer * radius - GAP / 2.0 + more);
+        let (inner, outer) = self.drawn(radius, more)?;
         let (from, to) = (self.from * TAU, self.to * TAU);
-        if outer - inner < 0.1 || (to - from) * outer < 0.05 {
-            return None;
-        }
         let sweep = |path: &mut PathBuilder, r: f32, from: f32, to: f32| {
             let steps = ((to - from).abs() / (PI / 10.0)).ceil().max(1.0);
             let step = (to - from) / steps;
@@ -116,7 +119,7 @@ fn on(r: f32, angle: f32) -> Point<f32> {
 
 /// How far round this place is from the top, as a part of the whole way.
 fn turn_of(off: Point<f32>) -> f64 {
-    (f64::from(off.x).atan2(-f64::from(off.y)) / f64::from(TAU)).rem_euclid(1.0)
+    (f64::from(off.x).atan2(-f64::from(off.y)) / std::f64::consts::TAU).rem_euclid(1.0)
 }
 
 /// A slice where it is to be.
@@ -340,7 +343,13 @@ impl Moving {
     /// is pushed away at its sides, and back again.
     pub fn go_to(&mut self, plan: Plan, inks: &[Rgba], now: Instant, still: bool) {
         let middle = self.middle(now);
-        self.middle = (!still && !self.plan.edges.is_empty() && middle != plan.edges[0]).then_some((middle, now));
+        self.middle = match self.plan.edges.first() {
+            None => None,
+            _ if still => None,
+            // On its way there already.
+            Some(to) if *to == plan.edges[0] => self.middle,
+            Some(_) => Some((middle, now)),
+        };
         self.gone.retain(|p| p.moves(now));
         let shapes = plan.slices.iter().zip(inks).map(|(s, ink)| Shape { arc: s.arc, ink: *ink });
         if still {
@@ -353,7 +362,6 @@ impl Moving {
         let before: HashMap<&str, usize> = self.plan.slices.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
         // One that comes back before it was gone.
         let going: HashMap<String, usize> = self.gone.iter().enumerate().map(|(i, p)| (p.id.clone(), i)).collect();
-        let mut again = Vec::new();
         let mut pieces: Vec<Piece> = Vec::with_capacity(plan.slices.len());
         for (slice, to) in plan.slices.iter().zip(shapes) {
             if let Some(i) = before.get(slice.id.as_str()) {
@@ -361,7 +369,6 @@ impl Moving {
                 continue;
             }
             if let Some(i) = going.get(&slice.id) {
-                again.push(*i);
                 pieces.push(self.gone[*i].sent(to, now));
                 continue;
             }
@@ -375,12 +382,8 @@ impl Moving {
             };
             pieces.push(Piece { id: slice.id.clone(), from: Shape { arc, ..to }.clear(), to, since: now, lit: 1.0 });
         }
-        let mut k = 0;
-        self.gone.retain(|_| {
-            k += 1;
-            !again.contains(&(k - 1))
-        });
         let after: HashMap<&str, usize> = plan.slices.iter().enumerate().map(|(i, s)| (s.id.as_str(), i)).collect();
+        self.gone.retain(|p| !after.contains_key(p.id.as_str()));
         // Where each of the tree before is going, those that hold others first.
         let mut ends: Vec<Arc> = Vec::with_capacity(self.plan.slices.len());
         for (slice, piece) in self.plan.slices.iter().zip(&self.pieces) {
@@ -408,22 +411,24 @@ impl Moving {
         self.middle.map_or(to, |(from, since)| from + (to - from) * eased(now.saturating_duration_since(since)))
     }
 
-    /// What is there ([`Plan::at`]): on the way only what is drawn there now and stays there.
+    /// What is there ([`Plan::at`]): only what is large enough to be drawn, and on the way what is there now and stays there.
     pub fn at(&self, off: Point<f32>, radius: f32, now: Instant) -> Option<At> {
         let at = self.plan.at(off, radius)?;
-        if !self.moves(now) {
-            return Some(at);
-        }
         let far = off.x.hypot(off.y) / radius;
         let there = match &at {
             At::Middle => far < self.middle(now),
-            At::Slice(id) => self.pieces[self.plan.find(id)?].at(now).arc.holds(far, turn_of(off) as f32),
+            At::Slice(id) => {
+                let i = self.plan.find(id)?;
+                let arc = self.pieces[i].at(now).arc;
+                // One that is where it is to be is the plan's to say, to the last bit.
+                arc.drawn(radius, 0.0).is_some() && (arc == self.plan.slices[i].arc || arc.holds(far, turn_of(off) as f32))
+            }
         };
         there.then_some(at)
     }
 
     pub fn moves(&self, now: Instant) -> bool {
-        self.pieces.iter().chain(&self.gone).any(|p| p.moves(now))
+        self.middle.is_some_and(|(_, since)| now.saturating_duration_since(since) < WAY) || self.pieces.iter().chain(&self.gone).any(|p| p.moves(now))
     }
 
     /// Brings how much each has of its colour nearer to what it is to be, `gone` after the last time: all of them have it
@@ -576,6 +581,64 @@ mod tests {
         assert_ne!(outer().at(to, 200.0), on(&inside), "something else was there");
         assert_eq!((moving.at(to, 200.0, t + WAY), moving.at(to, 200.0, t + WAY * 2)), (None, on(&inside)));
         assert_eq!(moving.at(point(0.0, 0.0), 200.0, t + WAY), Some(At::Middle));
+    }
+
+    #[test]
+    fn a_slice_too_thin_to_be_drawn_is_under_no_place() {
+        let (t, mut moving) = (Instant::now(), Moving::default());
+        let thin = || plan(vec![slice("a", None, 1), slice("b", None, WHOLE - 1)]);
+        moving.go_to(thin(), &inks(&thin()), t, true);
+        let a = thin().slices[0].arc;
+        assert!(a.path(Point::default(), 200.0, 0.0, PathBuilder::fill()).is_none());
+        let at = point(0.0, a.centre(200.0).y);
+        assert_eq!((moving.plan.at(at, 200.0), moving.at(at, 200.0, t)), (Some(At::Slice("a".into())), None));
+        moving.go_to(thin(), &[gpui::rgb(0xcc6633); 2], t, false);
+        assert_eq!((moving.moves(t), moving.at(at, 200.0, t)), (true, None));
+        assert_eq!(moving.at(point(at.y, 0.0), 200.0, t), Some(At::Slice("b".into())));
+    }
+
+    #[test]
+    fn the_line_between_two_is_the_second_one_s_on_the_way_too() {
+        let (t, mut moving) = (Instant::now(), Moving::default());
+        for shares in [vec![500_000, 500_000], vec![250_000; 4], vec![125_000; 8]] {
+            let of = plan(shares.iter().enumerate().map(|(i, s)| slice(&i.to_string(), None, *s)).collect());
+            moving.go_to(of.clone(), &inks(&of), t, true);
+            // Another colour alone moves nothing.
+            moving.go_to(of.clone(), &vec![gpui::rgb(0xcc6633); shares.len()], t, false);
+            let far = of.slices[0].arc.centre(200.0);
+            let far = far.x.hypot(far.y);
+            let down = At::Slice((shares.len() / 2).to_string());
+            for now in [t, t + WAY / 2, t + WAY] {
+                assert_eq!(moving.at(point(0.0, far), 200.0, now), Some(down.clone()), "{shares:?}");
+                assert_eq!(moving.at(point(0.0, -far), 200.0, now), Some(At::Slice("0".into())), "{shares:?}");
+            }
+        }
+        // Nor does it leave a place where nothing is, whatever the line.
+        let of = plan((0..7).map(|i| slice(&i.to_string(), None, WHOLE / 7)).collect());
+        moving.go_to(of.clone(), &inks(&of), t, true);
+        moving.go_to(of.clone(), &[gpui::rgb(0xcc6633); 7], t, false);
+        for k in 0..20_000 {
+            let place = on(170.0, k as f32 / 20_000.0 * TAU);
+            assert_eq!(moving.at(place, 200.0, t), moving.plan.at(place, 200.0), "{k}");
+        }
+    }
+
+    #[test]
+    fn the_middle_comes_to_rest_with_the_slices() {
+        let (t, mut moving) = (Instant::now(), Moving::default());
+        let deep = plan((0..6).map(|i: u32| slice(&i.to_string(), i.checked_sub(1), WHOLE)).collect());
+        moving.go_to(deep.clone(), &inks(&deep), t, true);
+        let flat = plan(vec![slice("0", None, WHOLE)]);
+        moving.go_to(flat.clone(), &inks(&flat), t, false);
+        let half = moving.middle(t + WAY / 2);
+        moving.go_to(flat.clone(), &inks(&flat), t + WAY / 2, false);
+        assert_eq!(moving.middle(t + WAY / 2), half, "from where it was");
+        assert!(moving.moves(t + WAY - Duration::from_millis(1)));
+        assert_eq!((moving.moves(t + WAY), moving.middle(t + WAY)), (false, flat.edges[0]));
+        // The middle alone is on its way too.
+        moving.go_to(plan(vec![]), &[], t + WAY, true);
+        moving.go_to(Plan { edges: vec![0.3, 1.0], slices: vec![] }, &[], t + WAY, false);
+        assert_eq!((moving.moves(t + WAY), moving.moves(t + WAY * 2)), (true, false));
     }
 
     #[test]

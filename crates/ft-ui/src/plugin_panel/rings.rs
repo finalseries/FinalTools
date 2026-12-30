@@ -283,16 +283,18 @@ impl Panel {
     /// Whether there are rings of the same things as this list's rows, and which row they have on: that of
     /// the slice, or of the nearest that it is in and that has one.
     pub(crate) fn row_of_rings(&self, tree: &Tree, list: &str) -> Option<Option<String>> {
-        let (id, rings) = all_of(tree).into_iter().find(|(_, r)| r.list == list)?;
-        let on = self.rings.get(id).and_then(|s| s.on.as_ref());
+        let mut of = all_of(tree).into_iter().filter(|(_, r)| r.list == list).peekable();
+        of.peek()?;
         let rows = super::rows_of(tree, list);
-        Some(on.and_then(|on| if let At::Slice(slice) = on { row_with(slice, rings, &rows) } else { None }))
+        Some(of.find_map(|(id, rings)| match self.rings.get(id)?.on.as_ref()? {
+            At::Slice(slice) => row_with(slice, rings, &rows),
+            At::Middle => None,
+        }))
     }
 
     /// The row of this list that is marked, for its slice is the one the rings beside it have `chosen`.
     pub(crate) fn chosen_row(tree: &Tree, list: &str) -> Option<String> {
-        let (_, rings) = all_of(tree).into_iter().find(|(_, r)| r.list == list)?;
-        row_with(&rings.chosen, rings, &super::rows_of(tree, list))
+        all_of(tree).into_iter().filter(|(_, r)| r.list == list && !r.chosen.is_empty()).find_map(|(_, rings)| row_with(&rings.chosen, rings, &super::rows_of(tree, list)))
     }
 
     /// The pointer is there on a list that has rings, or has left it. Whether it is on another row.

@@ -3431,6 +3431,61 @@ mod tests {
         assert_eq!(to(cx, first + point(px(1.0), px(0.0))).0, is("a"));
     }
 
+    /// Two circles may be of one list's things: the row is that of whichever of them the pointer is on, or that has something chosen.
+    #[gpui::test]
+    fn each_of_two_circles_shows_its_thing_in_their_list(cx: &mut TestAppContext) {
+        let circle = |id: &str, slice_id: &str, chosen: &str| {
+            let rings = pui::Rings { list: "l".into(), chosen: chosen.into(), slices: vec![slice(slice_id, None, 500_000)], ..some_rings(false) };
+            node(id, Kind::Rings(Box::new(rings)))
+        };
+        let rows = vec![row("a", "一", &[]), row("b", "二", &[])];
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children: vec![node("l", Kind::List { rows }), circle("r", "a", ""), circle("s", "b", "b")] }) });
+        host.room.set(Some(552.0));
+        let (_, view, window) = window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(980.0), px(1400.0)));
+        cx.simulate_keystrokes(window, "a backspace");
+        cx.executor().advance_clock(std::time::Duration::from_millis(500));
+        redraw(cx, &view, window);
+        let tree = host.tree.borrow().clone().unwrap();
+        assert_eq!(crate::plugin_panel::Panel::chosen_row(&tree, "l").as_deref(), Some("b"));
+        for (circle, id) in [("r", "a"), ("s", "b")] {
+            let at = view.read_with(cx, |v, _| v.panel.ring_point(circle, Some(id)));
+            gpui::VisualTestContext::from_window(window, cx).simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, |v, _| v.panel.row_of_rings(&tree, "l")), Some(Some(id.into())), "{circle}");
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.panel.row_of_rings(&tree, "none")), None);
+    }
+
+    /// The row the keyboard is on stays in sight when the rings have another one chosen, which is shown once the list is left.
+    #[gpui::test]
+    fn a_marked_row_does_not_scroll_the_one_the_keyboard_is_on_away(cx: &mut TestAppContext) {
+        let tree = |chosen: &str| {
+            let rows = (0..40).map(|i| row(&format!("r{i}"), &format!("第 {i} 行"), &[])).collect();
+            let slices = (0..40).map(|i| slice(&format!("r{i}"), None, 20_000)).collect();
+            let rings = rings_node(pui::Rings { list: "l".into(), chosen: chosen.into(), slices, ..some_rings(false) });
+            Tree { root: node("root", Kind::Row { children: vec![node("l", Kind::List { rows }), node("c", Kind::Column { children: vec![rings] })] }) }
+        };
+        let host = PanelHost::open(tree(""));
+        host.room.set(Some(552.0));
+        let (_, view, window) = window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(980.0), px(640.0)));
+        redraw(cx, &view, window);
+        let seen = |cx: &mut TestAppContext, i: usize| {
+            redraw(cx, &view, window);
+            view.read_with(cx, |v, _| v.panel.row_seen("l", i))
+        };
+        cx.simulate_keystrokes(window, "down");
+        assert_eq!((focused_control(cx, &view, window).as_deref(), seen(cx, 0), seen(cx, 39)), (Some("l"), true, false));
+        *host.tree.borrow_mut() = Some(Rc::new(tree("r39")));
+        assert_eq!((seen(cx, 0), seen(cx, 39)), (true, false), "the keyboard's stays");
+        cx.simulate_keystrokes(window, "tab");
+        assert_ne!(focused_control(cx, &view, window).as_deref(), Some("l"));
+        assert!(seen(cx, 39), "and then the marked one comes");
+        *host.tree.borrow_mut() = Some(Rc::new(tree("r1")));
+        assert!(seen(cx, 1), "and at once while the list is not used");
+    }
+
     /// As many slices as there may be are drawn, move to the next tree and are found where they are; then no more pictures are asked for.
     #[gpui::test]
     fn six_hundred_slices_move_and_come_to_rest(cx: &mut TestAppContext) {

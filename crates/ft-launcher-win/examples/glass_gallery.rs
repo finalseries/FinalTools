@@ -676,7 +676,8 @@ fn drive(opened: bool, busy: bool, many: bool, chosen: bool) -> PanelScene {
     }
     let row = |s: &Slice| ListRow { id: s.id.clone(), icon: None, title: s.label.clone(), subtitle: format!("{:.0}%", f64::from(s.share) / f64::from(WHOLE) * 100.0), right: s.value.clone(), buttons: Vec::new() };
     let rows = all.iter().filter(|s| s.within.is_none()).map(row).collect();
-    let rings = Rings { title: folder.0.into(), value: gigabytes(folder.size()), note: if opened { "118,204 个文件" } else { "共 1.86 TB" }.into(), slices: all, back: opened, busy, list: "folders".into(), chosen: if chosen { format!("{path}-1") } else { String::new() } };
+    let second = all.iter().filter(|s| s.within.is_none() && !s.rest).nth(1).map_or(String::new(), |s| s.id.clone());
+    let rings = Rings { title: folder.0.into(), value: gigabytes(folder.size()), note: if opened { "118,204 个文件" } else { "共 1.86 TB" }.into(), slices: all, back: opened, busy, list: "folders".into(), chosen: if chosen { second } else { String::new() } };
     let node = |id: &str, kind| Node { id: id.into(), kind };
     let mut beside = vec![node("rings", Kind::Rings(Box::new(rings)))];
     if opened {

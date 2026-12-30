@@ -1825,7 +1825,9 @@ impl Panel {
                 state.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
             }
         }
-        if std::mem::replace(&mut state.marked, marked) != marked {
+        // The row that the keyboard is on stays in sight: the marked one is brought there once the list is left.
+        if state.marked != marked && !(focused && selected.is_some()) {
+            state.marked = marked;
             if let Some(i) = marked {
                 state.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
             }
