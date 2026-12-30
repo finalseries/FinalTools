@@ -63,6 +63,8 @@ pub(super) fn follow() {
             // The numbers are those of the choice before.
             s.health = if wanted.is_some() { Health::Starting } else { Health::Off };
         }
+        // Both were about the choice before.
+        (s.chosen, s.failed) = (None, None);
         s.files.choose(wanted.clone());
         s.told = Some(now);
         true
