@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize};
 #[serde(try_from = "String")]
 pub struct FileName(String);
 
+impl FileName {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 impl TryFrom<String> for FileName {
     type Error = &'static str;
     fn try_from(name: String) -> Result<Self, Self::Error> {

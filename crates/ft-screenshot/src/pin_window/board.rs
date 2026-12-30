@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     capture::Shot,
+    made::{Number, Taken},
     ocr::Place,
     platform::{now, report},
     save,
@@ -51,6 +52,8 @@ pub trait MenuProvider {
 
 struct PinEntry {
     window: PinWindow,
+    /// None if the picture is not of the screen.
+    taken: Option<Taken>,
     save: Option<save::Job>,
     copy: Option<Pending<DibV5>>,
     copy_retry_at: Option<u64>,
@@ -116,6 +119,7 @@ pub struct PinBoard {
     confirm: Option<Confirm>,
     manager: Option<Manager>,
     clipboard: Option<Clipboard>,
+    number: Number,
     menu: Option<Box<dyn MenuProvider>>,
     #[cfg(test)]
     reports: Option<std::sync::mpsc::Sender<FromHelper>>,
@@ -132,6 +136,7 @@ impl Default for PinBoard {
             confirm: None,
             manager: None,
             clipboard: None,
+            number: Box::new(|| None),
             menu: None,
             #[cfg(test)]
             reports: None,
@@ -141,12 +146,16 @@ impl Default for PinBoard {
 
 impl PinBoard {
     fn notify(&self, notice: Notice) {
+        self.tell(FromHelper::Notice(notice));
+    }
+
+    fn tell(&self, message: FromHelper) {
         #[cfg(test)]
         if let Some(tx) = &self.reports {
-            tx.send(FromHelper::Notice(notice)).unwrap();
+            tx.send(message).unwrap();
             return;
         }
-        report(FromHelper::Notice(notice));
+        report(message);
     }
 
     pub fn merge_state(&self, mut state: State) -> State {
@@ -169,8 +178,9 @@ impl PinBoard {
     /// Call before the first pin. Only the event loop attaches the system
     /// clipboard, so no unit test can reach it by accident.
     #[cfg(not(feature = "shot-test-actions"))]
-    pub fn set_clipboard(&mut self, clipboard: Clipboard) {
+    pub fn set_clipboard(&mut self, clipboard: Clipboard, number: Number) {
         self.clipboard = Some(clipboard);
+        self.number = number;
     }
 
     pub fn set_menu_provider(&mut self, provider: Box<dyn MenuProvider>) {
@@ -191,16 +201,23 @@ impl PinBoard {
         });
     }
 
-    pub fn create_from_shot(&mut self, shot: Shot, topmost: bool) -> Result<PinId, Notice> {
-        self.create(|| pin_from_shot(shot), topmost)
+    pub fn create_from_shot(
+        &mut self,
+        shot: Shot,
+        taken: Taken,
+        topmost: bool,
+    ) -> Result<PinId, Notice> {
+        self.create(|| pin_from_shot(shot), Some(taken), topmost)
     }
 
+    /// From the clipboard or a file. Nobody knows where that picture is from.
     pub fn create_centered(&mut self, image: PinImage, topmost: bool) -> Result<PinId, Notice> {
         self.create(
             || {
                 monitor_work_at_cursor()
                     .map(|work_area| (image, PinPlacement::CenteredOnMonitor { work_area }))
             },
+            None,
             topmost,
         )
     }
@@ -209,14 +226,16 @@ impl PinBoard {
         &mut self,
         image: PinImage,
         placement: PinPlacement,
+        taken: Taken,
         topmost: bool,
     ) -> Result<PinId, Notice> {
-        self.create(|| Ok((image, placement)), topmost)
+        self.create(|| Ok((image, placement)), Some(taken), topmost)
     }
 
     fn create(
         &mut self,
         source: impl FnOnce() -> Result<(PinImage, PinPlacement), Notice>,
+        taken: Option<Taken>,
         topmost: bool,
     ) -> Result<PinId, Notice> {
         if self.dialog_open() {
@@ -225,7 +244,7 @@ impl PinBoard {
             return Err(Notice::OutOfMemory);
         }
         source()
-            .and_then(|(image, placement)| self.insert(image, placement, topmost))
+            .and_then(|(image, placement)| self.insert(image, placement, taken, topmost))
             .inspect_err(|n| self.notify(n.clone()))
     }
 
@@ -233,6 +252,7 @@ impl PinBoard {
         &mut self,
         image: PinImage,
         placement: PinPlacement,
+        taken: Option<Taken>,
         topmost: bool,
     ) -> Result<PinId, Notice> {
         self.entries
@@ -265,6 +285,7 @@ impl PinBoard {
             id,
             PinEntry {
                 window,
+                taken,
                 save: None,
                 copy: None,
                 copy_retry_at: None,
@@ -598,6 +619,7 @@ impl PinBoard {
             Command::Save | Command::SaveAs if pin.save.is_none() => {
                 let request = save::Request {
                     source: save::Source::Pin,
+                    taken: pin.taken.clone(),
                     action: if command == Command::SaveAs {
                         dialog::Action::SaveAs
                     } else {
@@ -677,13 +699,19 @@ impl PinBoard {
     /// often than the regular tick.
     pub fn poll_copies(&mut self, time: u64) -> bool {
         if let Some(commit) = &mut self.clipboard {
-            let notices: Vec<_> = self
-                .entries
-                .values_mut()
-                .filter_map(|pin| pin.poll_copy(time, commit))
-                .collect();
-            for n in notices {
-                self.notify(n);
+            let mut said = Vec::new();
+            for pin in self.entries.values_mut() {
+                let Some(notice) = pin.poll_copy(time, commit) else {
+                    continue;
+                };
+                // Before the next pin copies.
+                let copied = pin.taken.as_ref().filter(|_| notice == Notice::Copied);
+                let made = copied.and_then(|taken| Some(taken.copied((self.number)()?)));
+                said.push(FromHelper::Notice(notice));
+                said.extend(made);
+            }
+            for message in said {
+                self.tell(message);
             }
         }
         self.entries.values().any(|pin| pin.copy.is_some())

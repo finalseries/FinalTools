@@ -5,7 +5,7 @@ use ft_shot_core::{
     pin::{DisplayMonitor, WheelMode},
     region::Point,
     settings::{Format, SaveMode},
-    wire::SaveOptions,
+    wire::{Kind, Made, Out, ProgramName, SaveOptions},
 };
 use std::{
     cell::Cell,
@@ -28,6 +28,13 @@ struct Sandbox(PathBuf);
 impl Drop for Sandbox {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn of(kind: Kind, program: &str) -> Taken {
+    Taken {
+        kind,
+        program: Some(ProgramName(program.into())),
     }
 }
 
@@ -217,19 +224,23 @@ fn failed_capture_pin_preserves_hidden_sources_and_retry_is_pixel_exact() {
         rect,
         bgra: pixels.clone(),
     };
-    let first = board.create_from_shot(shot(), true).unwrap();
+    let first = board
+        .create_from_shot(shot(), of(Kind::Shot, ""), true)
+        .unwrap();
     let old = board.entries[&first].window.hwnd();
     let hidden = board.hide_visible_for_capture();
     assert_eq!(hidden, [first]);
     FAIL_UPLOAD.set(true);
     assert_eq!(
-        board.create_from_shot(shot(), false),
+        board.create_from_shot(shot(), of(Kind::Shot, ""), false),
         Err(Notice::OutOfMemory)
     );
     assert_eq!(receive(&rx), FromHelper::Notice(Notice::OutOfMemory));
     assert_eq!(board.entries.len(), 1);
     assert!(!unsafe { IsWindowVisible(old) }.as_bool());
-    let id = board.create_from_shot(shot(), false).unwrap();
+    let id = board
+        .create_from_shot(shot(), of(Kind::Shot, ""), false)
+        .unwrap();
     board.restore_after_capture(&hidden);
     let view = board.pins.get(id).unwrap();
     assert_eq!(
@@ -426,6 +437,7 @@ fn toggle_capture_and_modeless_confirmation() {
                 rect: r,
                 bgra: vec![255; 40 * 30 * 4],
             },
+            of(Kind::Shot, ""),
             true,
         )
         .unwrap();
@@ -553,9 +565,13 @@ fn unplug_updates_both_origins_without_showing_hidden_windows() {
     });
     b.on_display_change(DisplayLayout::new(displays).unwrap());
     let place = PinPlacement::AtDesktop { left, top: 5 };
-    let a = b.create_pin(image(40, 30), place, false).unwrap();
+    let a = b
+        .create_pin(image(40, 30), place, of(Kind::LongShot, ""), false)
+        .unwrap();
     b.handle_run(Action::TogglePins, 0, false);
-    let c = b.create_pin(image(40, 30), place, true).unwrap();
+    let c = b
+        .create_pin(image(40, 30), place, of(Kind::LongShot, ""), true)
+        .unwrap();
     zoom_and_fade(&mut b, c);
     let start = Instant::now();
     b.on_display_change(actual);
@@ -822,5 +838,115 @@ fn a_new_pin_has_a_light_until_it_is_touched_or_time_is_up() {
     assert!(windows
         .iter()
         .all(|&h| !unsafe { IsWindow(Some(h)) }.as_bool()));
+    assert!(rx.try_recv().is_err());
+}
+
+/// 15's REQ-1505: a pin keeps where its picture is from, and one from the
+/// clipboard or a file is not told.
+#[test]
+fn only_a_pin_of_the_screen_is_told_and_with_its_own_program() {
+    let (_guard, mut b, rx) = setup();
+    let free = Rc::new(Cell::new(true));
+    let committed = free.clone();
+    b.clipboard = Some(Box::new(move |_| match committed.get() {
+        true => Attempt::Committed,
+        false => Attempt::Failed,
+    }));
+    let number = Rc::new(Cell::new(Some(7)));
+    let next = number.clone();
+    b.number = Box::new(move || {
+        let now = next.get();
+        next.set(now.map(|n| n + 1));
+        now
+    });
+    let area = monitor_work_at_cursor().unwrap();
+    let (left, top) = (area.left + 10, area.top + 10);
+    let shot = Shot {
+        rect: DesktopRect {
+            left,
+            top,
+            right: left + 40,
+            bottom: top + 30,
+        },
+        bgra: vec![255; 40 * 30 * 4],
+    };
+    let place = PinPlacement::AtDesktop { left, top };
+    let ours = [
+        b.create_from_shot(shot, of(Kind::Shot, "Browser"), true),
+        b.create_pin(image(40, 90), place, of(Kind::LongShot, "Editor"), true),
+    ]
+    .map(Result::unwrap);
+    let foreign = b.create_centered(image(20, 20), true).unwrap();
+    let expected = [(Kind::Shot, "Browser"), (Kind::LongShot, "Editor")];
+    let check = |message, (kind, program): (Kind, &str)| -> Out {
+        let FromHelper::Made(Made {
+            kind: is,
+            program: from,
+            length_ms: None,
+            out,
+            ..
+        }) = message
+        else {
+            panic!("{message:?}")
+        };
+        assert_eq!((is, from.unwrap().0.as_str()), (kind, program));
+        out
+    };
+
+    // The newest first, so that no pin takes the program of another.
+    for i in [1, 0] {
+        command(&mut b, ours[i], Command::Copy);
+        b.tick(1);
+        assert_eq!(receive(&rx), FromHelper::Notice(Notice::Copied));
+        let out = check(receive(&rx), expected[i]);
+        assert_eq!(out, Out::Copied(8 - i as u32));
+    }
+    command(&mut b, foreign, Command::Copy);
+    b.tick(1);
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::Copied));
+    assert!(rx.try_recv().is_err());
+    // Another program was there since, or nothing was copied.
+    number.set(None);
+    command(&mut b, ours[0], Command::Copy);
+    b.tick(1);
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::Copied));
+    number.set(Some(1));
+    free.set(false);
+    command(&mut b, ours[0], Command::Copy);
+    b.tick(1);
+    assert_eq!(receive(&rx), FromHelper::Notice(Notice::CopyFailed));
+    assert!(rx.try_recv().is_err());
+
+    let path = std::env::temp_dir().join(format!("ft-told-{}-{}", std::process::id(), now()));
+    fs::create_dir(&path).unwrap();
+    let dir = Sandbox(path);
+    let expected = expected.map(Some).into_iter().chain([None]);
+    for (id, expected) in ours.into_iter().chain([foreign]).zip(expected) {
+        command(&mut b, id, Command::Save);
+        save::receive(
+            context_id(&rx),
+            None,
+            Some(SaveOptions {
+                save_mode: SaveMode::Automatic,
+                folder: dir.0.to_str().unwrap().to_owned(),
+                format: Format::Png,
+                quality: 85,
+            }),
+        );
+        let FromHelper::Saved { file_name, .. } = receive(&rx) else {
+            panic!("not saved")
+        };
+        if let Some(expected) = expected {
+            let file = dir.0.join(file_name.as_str());
+            let path = file.to_str().unwrap().encode_utf16().collect();
+            assert!(file.is_file());
+            assert_eq!(check(receive(&rx), expected), Out::Saved(path));
+        }
+        let start = Instant::now();
+        while b.entries[&id].save.is_some() {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            b.tick(now());
+        }
+    }
     assert!(rx.try_recv().is_err());
 }

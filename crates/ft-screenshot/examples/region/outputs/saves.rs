@@ -46,6 +46,7 @@ fn start(
         trigger_window: (pattern.1).0 as u64,
         settings: Box::new(settings),
         ends: Vec::new(),
+        program: None,
     });
     let h = host.overlay();
     mouse(h, WM_LBUTTONDOWN, 300, 100);
@@ -95,6 +96,7 @@ fn saved(
     else {
         panic!("missing Saved")
     };
+    assert!(matches!(host.next(), FromHelper::Made(_)));
     assert!(Path::new(actual.path()) == folder);
     state(host, 0, 0, 0);
     assert!(!unsafe { IsWindow(Some(h)) }.as_bool());

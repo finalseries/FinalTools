@@ -55,6 +55,7 @@ pub struct Destination {
 }
 
 /// Only a completed, non-replacing write may advance the session directory.
+#[derive(Clone)]
 pub struct Saved {
     pub folder: SaveFolder,
     pub file_name: FileName,

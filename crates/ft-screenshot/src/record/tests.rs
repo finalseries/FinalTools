@@ -9,7 +9,7 @@ use super::{
     mouse::{note, Heard, On},
     one_of, Ears, Open, Recording, Strip, NOTE,
 };
-use crate::{overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
+use crate::{made::Taken, overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
 use ft_shot_core::{
     annotate::{AnnotateSession, Color, Mark as Shape, Tool},
     notice::Notice,
@@ -19,6 +19,7 @@ use ft_shot_core::{
     },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
+    wire::{FromHelper, Kind, Made, Out, ProgramName},
 };
 use std::{
     fs,
@@ -138,6 +139,17 @@ fn start(folder: &Folder, film: Film, hardware: bool, screen: &Grey) -> Job {
 }
 
 fn start_with(folder: &Folder, film: Film, hardware: bool, screen: &Grey, ears: &[Ear]) -> Job {
+    start_telling(folder, film, hardware, screen, ears, |_| ())
+}
+
+fn start_telling(
+    folder: &Folder,
+    film: Film,
+    hardware: bool,
+    screen: &Grey,
+    ears: &[Ear],
+    tell: impl Fn(FromHelper) + Send + 'static,
+) -> Job {
     let plan = Plan {
         folder: folder.0.clone(),
         film: Film {
@@ -146,6 +158,11 @@ fn start_with(folder: &Folder, film: Film, hardware: bool, screen: &Grey, ears: 
         },
         hardware,
         ears: ears.to_vec(),
+        taken: Taken {
+            kind: Kind::Film,
+            program: Some(ProgramName("Player".into())),
+        },
+        tell: Box::new(tell),
     };
     let screen = screen.clone();
     Job::start(plan, move || screen).unwrap()
@@ -293,6 +310,48 @@ fn a_film_is_whole_when_the_program_closes() {
     assert_eq!(ended, Ended::Finished);
     assert_eq!(folder.names(), [files::leaf(&file)]);
     assert!(length(&file) >= SECOND);
+}
+
+/// 15's REQ-1505. Told before the job is over, for then the program can end.
+#[test]
+fn a_film_is_told_with_its_length_also_when_the_program_closes() {
+    let Some(hardware) = ready(SMALL) else { return };
+    for closes in [false, true] {
+        let folder = Folder::new("told");
+        let screen = Grey::new((SMALL.width, SMALL.height));
+        let (tx, told) = std::sync::mpsc::channel();
+        let tell = move |message| tx.send(message).unwrap();
+        let job = start_telling(&folder, SMALL, hardware, &screen, &[], tell);
+        film(&job, 10);
+        if closes {
+            job.leave();
+        } else {
+            job.order(Order::Finish(Ended::Finished));
+        }
+        let (file, _) = saved(&job);
+        let Ok(FromHelper::Made(Made {
+            kind: Kind::Film,
+            program: Some(program),
+            length_ms: Some(told_ms),
+            out: Out::Saved(path),
+            ..
+        })) = told.try_recv()
+        else {
+            panic!("not told")
+        };
+        assert_eq!(program.0, "Player");
+        assert_eq!(String::from_utf16(&path).unwrap(), file.to_str().unwrap());
+        let long = length(&file) / (SECOND / 1000);
+        assert!(long.abs_diff(told_ms.into()) < 100, "{long} {told_ms}");
+        assert!(told.try_recv().is_err());
+    }
+    let folder = Folder::new("untold");
+    let screen = Grey::new((SMALL.width, SMALL.height));
+    let tell = |_| panic!("there is no film");
+    let job = start_telling(&folder, SMALL, hardware, &screen, &[], tell);
+    film(&job, 2);
+    job.order(Order::Discard);
+    assert_eq!(wait(&job, |view| view.stage.over()).stage, Stage::Nothing);
 }
 
 /// For 0.2 of every 0.7 seconds of the clock.

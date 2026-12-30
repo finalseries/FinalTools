@@ -23,7 +23,6 @@ pub(super) enum Out {
     Copied { seq: u32 },
 }
 
-#[allow(dead_code)]
 pub(super) fn made(_: Made) {}
 
 pub(super) fn find(_id: u64, _text: String, _all: bool) {}

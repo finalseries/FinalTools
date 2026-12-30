@@ -194,6 +194,7 @@ impl Helper {
                 installed: &|_| false,
             })),
             ends: Vec::new(),
+            program: None,
         });
     }
 
