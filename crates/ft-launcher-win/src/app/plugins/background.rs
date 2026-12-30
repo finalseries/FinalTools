@@ -398,10 +398,11 @@ impl Plugins {
     /// The store is about to change plug-in `id`: it is told to end, and has [`CLOSE_GRACE`] to, before it is stopped as any
     /// other. It is started again with the list read next, if it is still to run.
     pub(super) fn withdraw_background(&mut self, id: &str) {
+        // What it asked was for this installation: the next is not to have it. What it still sent is passed over, as its process is
+        // none of these any more ([`Background::asked`]).
+        self.background.asks.retain(|a| a.plugin.id != id);
         let Some(at) = self.background.list.iter().position(|r| r.plugin.id == id) else { return };
         let r = self.background.list.remove(at);
-        // What it asked was for this installation, which may be another's from now on.
-        self.background.asks.retain(|a| a.run != r.run);
         self.own.take_if(|o| o.id == id);
         if let Some(stop) = self.let_end(id, r.state) {
             stop.is_gone(CLOSE_GRACE);
