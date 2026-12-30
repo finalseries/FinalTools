@@ -172,6 +172,9 @@ pub(crate) struct Around {
     pub(crate) tallest: f32,
     /// What the character's height is part of.
     pub(crate) by: f32,
+    /// How wide the input row and the results are, where something stands beside them: the row's picture and the character
+    /// keep to them.
+    pub(crate) wide: Option<f32>,
 }
 
 /// A window's ground with what `of` the theme's lies on it, to be the window's first child. Where the theme has no
@@ -186,15 +189,16 @@ pub(crate) fn ground(t: &Theme, of: impl Fn(&Decor) -> Option<&Scenery>, around:
             let _ = window.paint_image(clip, at, Corners::default(), p.0.clone(), 0, false);
         };
         let (wide, high) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+        let own = around.wide.map_or(bounds.size.width, |w| px(w.min(wide)));
         if let Some(p) = &scenery.background {
             drawn(window, bounds, covering(bounds, high.max(wide * around.tallest), p.size()), p);
         }
         if let Some(p) = &scenery.row {
-            let row = Bounds::new(bounds.origin, size(bounds.size.width, px(around.row)));
+            let row = Bounds::new(bounds.origin, size(own, px(around.row)));
             drawn(window, row, covering(row, around.row, p.size()), p);
         }
         if let Some(f) = &scenery.figure {
-            let results = Bounds::new(bounds.origin + point(px(0.0), px(around.row)), size(bounds.size.width, px((high - around.row - around.foot).max(0.0))));
+            let results = Bounds::new(bounds.origin + point(px(0.0), px(around.row)), size(own, px((high - around.row - around.foot).max(0.0))));
             if let Some(at) = standing(results, f, around.by) {
                 drawn(window, results, at, &f.picture);
             }
