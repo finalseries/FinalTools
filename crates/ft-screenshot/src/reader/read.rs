@@ -154,28 +154,26 @@ pub fn text(grey: Grey, engine: &impl Engine, stops: &Stops, enough: Duration) -
     let start = Instant::now();
     let large = grey.light.len() > LARGE;
     let area = if large { AREA / 2 } else { AREA };
-    let first = lines(&grey, 2, area, engine, stops, &|| true)?;
+    let mut text = joined(&lines(&grey, 2, area, engine, stops, &|| true)?)?;
     let go_on = || !large && start.elapsed() < enough;
-    let second = lines(&grey, 3, area, engine, stops, &go_on)?;
-    let mut text = joined(&first)?;
-    // Only what was read in another way, so that nothing is there twice.
-    let plain = |text: &str| -> String { text.split_whitespace().collect() };
-    let known = plain(&text);
-    let mut other = Vec::new();
-    for line in second {
-        let line = [line];
-        let new = plain(&joined(&line)?);
-        if !known.contains(&new) {
-            other.extend(line);
+    if go_on() {
+        // What the first one found is there, whatever becomes of the second.
+        let second = lines(&grey, 3, area, engine, stops, &go_on);
+        let second = second.and_then(|lines| joined(&lines)).unwrap_or_default();
+        // Only what was read in another way, so that nothing is there twice. By
+        // paragraphs: a phrase may begin in a line that was read as before.
+        let plain = |text: &str| -> String { text.split_whitespace().collect() };
+        let known = plain(&text);
+        for paragraph in second.split("\r\n") {
+            if !known.contains(&plain(paragraph)) {
+                if !text.is_empty() {
+                    text += "\r\n";
+                }
+                text += paragraph;
+            }
         }
     }
-    if !other.is_empty() {
-        if !text.is_empty() {
-            text += "\r\n";
-        }
-        text += &joined(&other)?;
-    }
-    Some(text)
+    (!stops.requested()).then_some(text)
 }
 
 /// Parts that begin when `go_on` says no have no lines.
@@ -451,6 +449,71 @@ mod tests {
         let small = grey_of(100, 300, |_, _| 255);
         let found = text(small, &Two, &Stops::default(), Duration::ZERO);
         assert_eq!(found.unwrap(), "发票\r\n金硕");
+    }
+
+    /// Two lines of one paragraph. At three times the size it reads the second
+    /// one better, or fails, or is told to stop.
+    struct Lines<'a> {
+        second: Option<&'a str>,
+        stop: bool,
+    }
+
+    impl Engine for Lines<'_> {
+        fn side(&self) -> u32 {
+            10_000
+        }
+
+        fn hands(&self) -> usize {
+            1
+        }
+
+        fn lines(&self, _: &Grey, _: Part, scale: u32, stops: &Stops) -> Option<Vec<Line>> {
+            if self.stop && scale == 3 {
+                stops.request();
+            }
+            let last = if scale == 2 {
+                "发票金硕"
+            } else {
+                self.second?
+            };
+            let lines = ["请核对", last].into_iter().enumerate().map(|(n, text)| {
+                let word = |(at, c): (usize, char)| {
+                    let (left, top) = (at as f32 * 14., n as f32 * 20.);
+                    let at = Area {
+                        left: left * scale as f32,
+                        top: top * scale as f32,
+                        right: (left + 14.) * scale as f32,
+                        bottom: (top + 14.) * scale as f32,
+                    };
+                    let text = c.to_string().encode_utf16().collect();
+                    Word { text, at }
+                };
+                text.chars().enumerate().map(word).collect()
+            });
+            Some(lines.collect())
+        }
+    }
+
+    #[test]
+    fn a_phrase_across_lines_that_the_second_reading_corrects_is_whole() {
+        let engine = Lines {
+            second: Some("发票金额"),
+            stop: false,
+        };
+        let small = grey_of(100, 300, |_, _| 255);
+        let found = text(small, &engine, &Stops::default(), ENOUGH);
+        assert_eq!(found.unwrap(), "请核对发票金硕\r\n请核对发票金额");
+    }
+
+    #[test]
+    fn a_second_reading_that_fails_does_not_cost_the_first() {
+        let read = |stop| {
+            let engine = Lines { second: None, stop };
+            let small = grey_of(100, 300, |_, _| 255);
+            text(small, &engine, &Stops::default(), ENOUGH)
+        };
+        assert_eq!(read(false).unwrap(), "请核对发票金硕");
+        assert_eq!(read(true), None);
     }
 
     #[test]

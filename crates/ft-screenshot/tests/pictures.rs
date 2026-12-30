@@ -127,10 +127,10 @@ impl Reader {
     }
 
     /// The most memory it had so far, in MB: in use, and promised.
-    fn peak(&self) -> (u32, u32) {
+    fn peak(&self) -> (u64, u64) {
         let ask = format!(
             "$p = Get-Process -Id {}; '{{0}} {{1}}' -f \
-             [int]($p.PeakWorkingSet64 / 1MB), [int]($p.PeakPagedMemorySize64 / 1MB)",
+             $p.PeakWorkingSet64, $p.PeakPagedMemorySize64",
             self.child.id()
         );
         let said = Command::new("powershell")
@@ -138,9 +138,20 @@ impl Reader {
             .output()
             .unwrap();
         let said = String::from_utf8(said.stdout).unwrap();
-        let mut numbers = said.split_whitespace().map(|n| n.parse().unwrap());
+        let mut numbers = said.split_whitespace().map(|n| mb(n.parse().unwrap()));
         (numbers.next().unwrap(), numbers.next().unwrap())
     }
+}
+
+/// Rounded up: a little over the limit is over the limit.
+fn mb(bytes: u64) -> u64 {
+    bytes.div_ceil(1 << 20)
+}
+
+#[test]
+fn a_little_over_the_memory_limit_is_over_it() {
+    assert_eq!(mb(300 << 20), 300);
+    assert_eq!(mb((300 << 20) + 1), 301);
 }
 
 fn source(path: &Path) -> Source {

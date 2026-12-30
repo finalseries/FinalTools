@@ -261,7 +261,13 @@ impl<E: Eyes> Desk<E> {
         let mut until = start + self.limit / PATIENCE;
         loop {
             let left = until.saturating_duration_since(Instant::now());
-            match self.events.recv_timeout(left) {
+            // Whatever is there already comes first with `recv_timeout`, even
+            // if no time is left.
+            let event = match left.is_zero() {
+                true => Err(RecvTimeoutError::Timeout),
+                false => self.events.recv_timeout(left),
+            };
+            match event {
                 Ok(Event::Asked(message)) => self.waiting.push_back(message),
                 Ok(Event::End) => return None,
                 Ok(Event::Done(done, answer)) if done == job => {
