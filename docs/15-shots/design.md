@@ -33,11 +33,16 @@
 - **A watched folder can be moved.** Windows refuses to rename a folder while one in it is open, as a watched one is. Each watched
   folder has an opportunistic lock on it: Windows says when somebody needs the folder, it is closed, and the other program goes on. It is looked
   for again a second later. Drives without such locks (FAT, most network folders) are not watched but read once a minute,
-  and when the input window opens.
+  and when the input window opens. So are drives that may be taken out (removable ones, and disks on USB, FireWire or an SD slot): an
+  open folder would keep Windows from letting them go.
 - **A folder is read once.** After that only the names Windows tells of are looked at. A folder that is not there is waited for by watching the
   nearest one over it.
 - **Lost files.** A record knows its file by its number on the drive. Its SHA-256 is worked out later, in parts of 4 MB and never during a
   recording. When a file is gone from its drive, files of the same size are compared with it.
 - **Texts of a drive that is not there are kept.** All others that no picture has are deleted 5 seconds after a change.
+- **Desktop tests have places of their own.** In a build with the feature `desktop-tests` the environment variable `FT_SHOTS_PLACES` names a
+  folder, and `Screenshots`, `Screen Recordings` and `Captures` in it stand in for those of Windows. 保存文件夹, 录屏文件夹 and added folders count
+  only when they are in it too; the settings show them all the same. When it names nothing usable there are no places at all. Files FinalTools
+  saves during the run are found wherever they are. A release build does not know the variable.
 - **Two readers.** A text can take half a minute; the thumbnails have a process of their own. Each ends 20 seconds after its last work. After six
   failures in a row it is tried again every ten minutes.
