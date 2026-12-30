@@ -919,6 +919,11 @@ impl Worker {
             self.wants_thumb(place, width, height);
             return;
         }
+        if now != key {
+            // It went. Whatever comes to its place has a thumbnail of its own.
+            (self.world.tell)(News::Unmade { place, width, height });
+            return;
+        }
         (self.world.tell)(News::Thumb { place, width, height, picture });
     }
 
@@ -1755,6 +1760,14 @@ mod tests {
             b.go(Duration::ZERO);
             assert!(b.news.try_iter().any(|n| matches!(n, News::Thumb { width, picture: Some(_), .. } if width == wanted)));
         }
+        // One that goes meanwhile has none.
+        b.take(ask(1, 64));
+        let Ok(ToReader::Thumb { id, .. }) = q.sent.try_recv() else { panic!() };
+        b.files(vec![Change::Gone(path(1))]);
+        assert!(q.hear.as_ref().unwrap().say(Answer::Thumb { id, width: 2, height: 1, pixels: vec![0; 8] }));
+        b.go(Duration::ZERO);
+        let news: Vec<News> = b.news.try_iter().collect();
+        assert!(news.iter().any(|n| matches!(n, News::Unmade { .. })) && !news.iter().any(|n| matches!(n, News::Thumb { .. })));
         // Of too many, the first ones asked for are given up.
         for n in 0..THUMBS as u64 + 3 {
             b.w.take(ask(100 + n, 64), b.t);
