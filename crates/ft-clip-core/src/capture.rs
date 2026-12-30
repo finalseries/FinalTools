@@ -3,7 +3,7 @@
 //! excludes is never read, sized or attributed to a source (REQ-210).
 
 use crate::content::{Content, TextShape};
-use crate::model::{metered, ItemId, Kind, SourceId};
+use crate::model::{metered, FirstCopy, ItemId, Kind, SourceId, Time};
 use crate::settings::ClipSettings;
 
 /// REQ-210 (公开文档 P4).
@@ -26,6 +26,55 @@ pub trait Clipboard {
     fn read(&self, kind: Kind) -> Option<Content>;
     /// The application in the foreground at the copy (REQ-202).
     fn source(&self) -> SourceId;
+    /// Who put the picture there and whether web content came with it (REQ-202), for a copy made at `at`. Asked only
+    /// for an image that becomes a new item.
+    fn first_copy(&self, _at: Time) -> Option<FirstCopy> {
+        None
+    }
+}
+
+/// The registered name of HTML on the clipboard.
+pub const HTML_FORMAT: &str = "HTML Format";
+/// How much of it [`web_picture`] looks at: the tag of the one picture is near the start.
+const HTML_LOOKED_AT: usize = 64 * 1024;
+
+/// Whether the HTML that came with a picture says it is from a web page. Browsers put HTML that names the picture's
+/// address. But programs that are no browsers put HTML too, with the picture as a file of this computer: that says
+/// nothing of a page. HTML that names no picture counts as a page, since a doubtful image is no screenshot
+/// (15-shots' SAFE-1508).
+pub fn web_picture(html: &[u8]) -> bool {
+    let html = &html[..html.len().min(HTML_LOOKED_AT)];
+    let mut local = false;
+    for (at, _) in html.windows(4).enumerate().filter(|(_, w)| w.eq_ignore_ascii_case(b"<img")) {
+        let tag = &html[at + 4..];
+        let tag = &tag[..tag.iter().position(|&b| b == b'>').unwrap_or(tag.len())];
+        if !source_of(tag).is_some_and(local_file) {
+            return true;
+        }
+        local = true;
+    }
+    !local
+}
+
+/// The value of the `src` attribute, from its first character on.
+fn source_of(tag: &[u8]) -> Option<&[u8]> {
+    let mut before = b' ';
+    for (at, w) in tag.windows(3).enumerate() {
+        if w.eq_ignore_ascii_case(b"src") && (before.is_ascii_whitespace() || matches!(before, b'"' | b'\'')) {
+            if let Some(value) = tag[at + 3..].trim_ascii_start().strip_prefix(b"=") {
+                let value = value.trim_ascii_start();
+                return Some(value.strip_prefix(b"\"").or_else(|| value.strip_prefix(b"'")).unwrap_or(value).trim_ascii_start());
+            }
+        }
+        before = tag[at];
+    }
+    None
+}
+
+fn local_file(src: &[u8]) -> bool {
+    src.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"file:"))
+        || src.starts_with(b"\\\\")
+        || matches!(src, [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
 }
 
 /// The standard content present on the clipboard.

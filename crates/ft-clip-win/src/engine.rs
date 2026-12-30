@@ -14,13 +14,16 @@
 //! - **Expiry** (REQ-233, REQ-234): one timer for the earliest expiry, re-armed after every message and on
 //!   [`Engine::clock_changed`]; no periodic wake-up.
 //! - **Removal** (REQ-290, REQ-294): while the store owes cleanup, the same wait also covers its next retry.
+//! - **Images for 15-shots**: who put an image on the clipboard is looked up here with its source (REQ-202). What the
+//!   screenshot extension says of its copy ([`Engine::note_shot`]) finds the item by the clipboard's sequence number,
+//!   whichever of the two comes first (`shots`). [`Engine::images`] lists them.
 //! - **A taken image and its removal** (REQ-291): before the pixel file of the image that is on the clipboard as
 //!   a delayed format is removed, the clipboard thread renders it, so removing the item does not change the
 //!   clipboard.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -28,8 +31,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_clip_core::capture::{Clipboard, Decision, Shape};
 use ft_clip_core::content::{Content, FilePath, FilesBody, ImageBody, TextShape};
-use ft_clip_core::history::{file_take, Change, Clear, History, Readouts, Refusal, Store, StoreFailed, Written};
-use ft_clip_core::model::{Entry, ItemId, Kind, SourceId, Time};
+use ft_clip_core::history::{file_take, Change, Clear, History, Op, Readouts, Refusal, Store, StoreFailed, Written};
+use ft_clip_core::model::{Entry, FirstCopy, ImageFacts, ItemId, Kind, Measure, Shot, SourceId, Time};
 use ft_clip_core::content::PathKind;
 use ft_clip_core::search::names::{char_count, files_row, search_names, shown, text_row, RowText};
 use ft_clip_core::settings::{ClipSettings, TakeMode};
@@ -41,8 +44,9 @@ use crate::io::{Captured, FromIo, IoHooks, Origin, Purpose, RenderSource, WriteC
 pub use crate::io::{attempt_at, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, WRITE_DEADLINE_MS};
 use crate::io::Io;
 use crate::paths::{self, KIND_DEADLINE};
+use crate::shots::Shots;
 use crate::source::{self, Names, FINALTOOLS};
-use crate::store::{clipboard_dir, FileStore, OpenReport, Options};
+use crate::store::{clipboard_dir, image_files, FileStore, ImageFiles, OpenReport, Options};
 use crate::tap::Tap;
 
 /// The wall clock the history's times come from.
@@ -143,6 +147,40 @@ pub struct Snapshot {
     pub readouts: Readouts,
 }
 
+/// Every image item, for 15-shots.
+pub struct Images {
+    /// Moves when an image item is added, used, changed or removed. It says nothing across two starts of the engine.
+    pub revision: u64,
+    /// The pinned zone, then the normal zone, each in its order.
+    pub items: Vec<ImageItem>,
+}
+
+/// One image item. It implements no `Debug`, since it holds names of programs (15-shots' SAFE-1505).
+#[derive(Clone)]
+pub struct ImageItem {
+    pub id: ItemId,
+    /// The time of the last copy, take or unpin (REQ-202, REQ-229).
+    pub last_used: Time,
+    pub width: u32,
+    pub height: u32,
+    /// The source application of the last copy; `None` for 未知来源.
+    pub source: Option<Arc<str>>,
+    facts: Option<Arc<ImageFacts>>,
+}
+
+impl ImageItem {
+    /// The first copy of the picture, the one that added the item: its time, its writer and whether web content came
+    /// with it. `None` for an item collected before this was kept.
+    pub fn first(&self) -> Option<&FirstCopy> {
+        self.facts.as_ref()?.first.as_ref()
+    }
+
+    /// The own record of the screenshot extension (15-shots' REQ-1505).
+    pub fn shot(&self) -> Option<&Shot> {
+        self.facts.as_ref()?.shot.as_ref()
+    }
+}
+
 type Call = Box<dyn FnOnce(&mut Core) + Send>;
 
 enum Msg {
@@ -156,6 +194,8 @@ pub struct Engine {
     tx: Sender<Msg>,
     thread: Option<JoinHandle<()>>,
     report: OpenReport,
+    /// The store's folder.
+    dir: PathBuf,
 }
 
 impl Engine {
@@ -164,7 +204,8 @@ impl Engine {
     pub fn start(data_dir: &Path, options: EngineOptions) -> Result<Engine, String> {
         let EngineOptions { settings, store, clock, io: hooks, tap } = options;
         settings.check().map_err(|s| format!("setting out of range: {s:?}"))?;
-        let opened = FileStore::open_with(&clipboard_dir(data_dir), settings, store);
+        let dir = clipboard_dir(data_dir);
+        let opened = FileStore::open_with(&dir, settings, store);
         let report = opened.report.clone();
         log(&format!(
             "clip-engine: store opened; {} torn and {} malformed records, {} items dropped, set aside: {}, recovery incomplete: {}",
@@ -190,12 +231,14 @@ impl Engine {
             changed: false,
             windows: Vec::new(),
             summaries: HashMap::new(),
+            images: 1,
+            shots: Shots::default(),
         };
         let thread = std::thread::Builder::new()
             .name("clip-engine".into())
             .spawn(move || core.run(rx))
             .map_err(|e| format!("clip-engine thread: {e}"))?;
-        Ok(Engine { tx, thread: Some(thread), report })
+        Ok(Engine { tx, thread: Some(thread), report, dir })
     }
 
     /// What the store found and did when it opened.
@@ -362,6 +405,26 @@ impl Engine {
         .flatten()
     }
 
+    /// The image items now, without reading any file. `None` when none of them changed since revision `known`, which
+    /// makes asking after every [`Event::Changed`] cheap, and when the engine has stopped. Items expired by now are
+    /// removed first, as by [`Engine::snapshot`].
+    pub fn images(&self, known: Option<u64>) -> Option<Images> {
+        self.call(move |core| core.images(known)).flatten()
+    }
+
+    /// Where the pixels and the thumbnail of an image item are kept. It asks nobody: the files are gone once the item
+    /// is. A thumbnail that is missing or damaged is made again by [`Engine::summaries`].
+    pub fn image_files(&self, id: ItemId) -> ImageFiles {
+        image_files(&self.dir, id)
+    }
+
+    /// 15-shots' REQ-1505: `ft-screenshot.exe` copied a picture, and `seq` was the clipboard's sequence number right
+    /// after. The item that copy became keeps `shot`. It may be said before the engine has handled that copy; when no
+    /// item comes of it within five seconds, it is dropped. It does not wait for the engine.
+    pub fn note_shot(&self, seq: u32, shot: Shot) {
+        let _ = self.tx.send(Msg::Call(Box::new(move |core| core.note_shot(seq, shot))));
+    }
+
     /// The preview of an item, a picture scaled to fit `pane` pixels (REQ-263).
     pub fn preview(&self, id: ItemId, pane: (u32, u32)) -> Preview {
         self.call(move |core| core.preview(id, pane)).unwrap_or(Preview::Unavailable)
@@ -437,6 +500,9 @@ struct Core {
     /// later still shows its summary until a preview or a take finds it (REQ-243, CI-09). An entry leaves with
     /// its item.
     summaries: HashMap<ItemId, RowText>,
+    /// [`Images::revision`].
+    images: u64,
+    shots: Shots,
 }
 
 /// The store as the history sees it from the engine: the file store, plus the rendering of a taken image
@@ -446,6 +512,20 @@ struct Kept<'a> {
     io: &'a Io,
     changed: &'a mut bool,
     summaries: &'a mut HashMap<ItemId, RowText>,
+    images: &'a mut u64,
+}
+
+impl Kept<'_> {
+    /// Whether the change shows in [`Engine::images`]. Asked before the store forgets what it removes.
+    fn touches_images(&self, change: &Change) -> bool {
+        let image = |id: ItemId| self.store.kind(id) == Some(Kind::Image);
+        let op = match change.op {
+            Op::Add { measure, .. } => measure.kind() == Kind::Image,
+            Op::Refresh { id, .. } | Op::Pin { id } | Op::Unpin { id, .. } | Op::Facts { id, .. } => image(id),
+            Op::Remove => false,
+        };
+        op || change.removed.iter().any(|id| image(*id))
+    }
 }
 
 impl Store for Kept<'_> {
@@ -460,6 +540,7 @@ impl Store for Kept<'_> {
             }
         }
         *self.changed = true;
+        *self.images += u64::from(self.touches_images(change));
         for id in &change.removed {
             self.summaries.remove(id);
         }
@@ -477,6 +558,8 @@ impl Store for Kept<'_> {
 struct Admitted {
     content: RefCell<Option<Content>>,
     source: SourceId,
+    /// Of an image, its writer and whether web content came with it.
+    wrote: Option<(Option<String>, bool)>,
 }
 
 impl Clipboard for Admitted {
@@ -500,6 +583,9 @@ impl Clipboard for Admitted {
     }
     fn source(&self) -> SourceId {
         self.source
+    }
+    fn first_copy(&self, at: Time) -> Option<FirstCopy> {
+        self.wrote.clone().map(|(writer, web)| FirstCopy { at, writer, web })
     }
 }
 
@@ -543,6 +629,9 @@ impl Core {
             if let Some(retry) = cleanup.wait(&mut self.store) {
                 wait = Some(wait.map_or(retry, |expiry| expiry.min(retry)));
             }
+            if let Some(over) = self.shots.wait(Instant::now()) {
+                wait = Some(wait.map_or(over, |w| w.min(over)));
+            }
             let msg = match wait {
                 Some(d) => rx.recv_timeout(d),
                 None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
@@ -551,7 +640,8 @@ impl Core {
                 Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                 Ok(Msg::Io(m)) => self.on_io(m),
                 Ok(Msg::Call(f)) => f(&mut self),
-                Err(RecvTimeoutError::Timeout) => {}
+                // Only once no message waits: the copy it belongs to may be among them.
+                Err(RecvTimeoutError::Timeout) => self.shots.drop_overdue(Instant::now()),
             }
         }
         self.io.stop();
@@ -652,8 +742,8 @@ impl Core {
         // record or a take whose refresh could not be recorded can move the deadline.
         self.expiry = Expiry::Unchecked;
         let now = self.clock.now();
-        let Core { history, store, io, changed, summaries, .. } = self;
-        let mut kept = Kept { store, io, changed, summaries };
+        let Core { history, store, io, changed, summaries, images, .. } = self;
+        let mut kept = Kept { store, io, changed, summaries, images };
         f(history, &mut kept, now)
     }
 
@@ -685,9 +775,55 @@ impl Core {
                 if decision == Decision::StoreFailed {
                     log(&format!("clip-engine: update {seq} not kept: the store could not write"));
                 }
+                if let Decision::Added(id) | Decision::Refreshed(id) = decision {
+                    if self.store.kind(id) == Some(Kind::Image) {
+                        if let Some(shot) = self.shots.copied(seq, id) {
+                            self.keep_shot(id, shot);
+                        }
+                    }
+                }
                 self.broadcast(Event::Update { seq, outcome: UpdateOutcome::Decided(decision) });
             }
         }
+    }
+
+    fn note_shot(&mut self, seq: u32, shot: Shot) {
+        if let Some((id, shot)) = self.shots.said(seq, shot, Instant::now()) {
+            self.keep_shot(id, shot);
+        }
+    }
+
+    fn keep_shot(&mut self, id: ItemId, shot: Shot) {
+        // An item that is gone already keeps nothing (REQ-1505).
+        if self.with_store(|h, s, now| h.note_shot(id, shot, now, s)) == Err(Refusal::StoreFailed) {
+            log(&format!("clip-engine: the record of item {} not kept: the store could not write", id.0));
+        }
+    }
+
+    fn images(&mut self, known: Option<u64>) -> Option<Images> {
+        self.with_store(|h, s, now| {
+            h.at(now, s);
+        });
+        if known == Some(self.images) {
+            return None;
+        }
+        let names: HashMap<u32, Arc<str>> = self.store.sources().iter().map(|(id, name)| (*id, name.as_str().into())).collect();
+        let items = self.with_store(|h, s, now| {
+            let view = h.at(now, s);
+            let item = |e: &Entry| {
+                let Measure::Image { width, height } = e.measure() else { return None };
+                Some(ImageItem {
+                    id: e.id(),
+                    last_used: e.last_used(),
+                    width,
+                    height,
+                    source: names.get(&e.source().0).cloned(),
+                    facts: e.facts().cloned(),
+                })
+            };
+            view.pinned().chain(view.normal()).filter_map(item).collect()
+        });
+        Some(Images { revision: self.images, items })
     }
 
     /// The id of a source name, kept in the store the first time it is seen.
@@ -707,7 +843,7 @@ impl Core {
 
     /// REQ-214 ⑤ and ⑥ for a copy the clipboard thread admitted.
     fn collect(&mut self, captured: Captured) -> Decision {
-        let Captured { mut content, origin } = captured;
+        let Captured { mut content, origin, wrote } = captured;
         if let Content::Files(f) = &content {
             let list: Vec<String> = f.paths().iter().map(|p| p.path.clone()).collect();
             let kinds = paths::kinds(&list, KIND_DEADLINE);
@@ -721,7 +857,8 @@ impl Core {
             Origin::Foreground(None) => SourceId::UNKNOWN,
             Origin::FinalTools => self.intern(FINALTOOLS),
         };
-        let admitted = Admitted { content: RefCell::new(Some(content)), source };
+        let wrote = (content.kind() == Kind::Image).then(|| (wrote.process.and_then(source::file_name), wrote.web));
+        let admitted = Admitted { content: RefCell::new(Some(content)), source, wrote };
         self.with_store(|h, s, now| h.collect(&admitted, now, s))
     }
 
@@ -819,7 +956,7 @@ mod tests {
     fn admitted_moves_the_original_pixels_only_on_a_matching_read() {
         let image = ImageBody::new(2, 1, vec![255; 8], Alpha::Declared).unwrap();
         let pixels = image.pixels().as_ptr();
-        let clip = Admitted { content: RefCell::new(Some(Content::Image(image))), source: SourceId(7) };
+        let clip = Admitted { content: RefCell::new(Some(Content::Image(image))), source: SourceId(7), wrote: None };
         assert_eq!(clip.shape().bitmap, Some((2, 1)));
         assert!(clip.read(Kind::Text).is_none());
         let Some(Content::Image(image)) = clip.read(Kind::Image) else { panic!("expected image") };
@@ -841,7 +978,7 @@ mod tests {
         }
 
         let image = ImageBody::new(2, 1, vec![255; 8], Alpha::Declared).unwrap();
-        let clip = Admitted { content: RefCell::new(Some(Content::Image(image))), source: SourceId::UNKNOWN };
+        let clip = Admitted { content: RefCell::new(Some(Content::Image(image))), source: SourceId::UNKNOWN, wrote: None };
         let mut history = History::new(ClipSettings { image_limit: 4, ..Default::default() });
         assert_eq!(history.collect(&clip, Time(1), &mut NoWrites), Decision::Skipped(Skip::TooLarge));
         assert!(clip.read(Kind::Image).is_some());
