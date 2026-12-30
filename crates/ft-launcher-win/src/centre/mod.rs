@@ -3113,7 +3113,7 @@ pub fn test_lines() -> String {
                 headings += 1;
             }
             Item::Switch { id, on, .. } => out.push_str(&format!("settings_switch_{id}\t{}\n", u8::from(*on))),
-            Item::Choice { id, selected, .. } | Item::Offers { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
+            Item::Choice { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
             Item::Field { id, value, .. } => out.push_str(&format!("settings_field_{id}\t{}\n", esc(value))),
             Item::Hotkey { id, text, .. } => out.push_str(&format!("settings_hotkey_{id}\t{}\n", esc(text))),
             Item::List { id, rows, selected, .. } => out.push_str(&format!("settings_list_{id}\t{}\t{}\n", selected.map_or(-1, |s| s as i64), rows.len())),

@@ -708,7 +708,7 @@ pub fn items(now: &FilesNow, out: &mut Vec<Item>) {
             let folders = Box::new(kit::list(ids.list, all.into_iter().map(Row::plain).collect(), row, shown, text::EMPTY.s()));
             let mut rows = vec![kit::row(ids.list, name, Set::List { list: folders, buttons }).detail(note).warns(said(Place::List(list))).enabled(on)];
             if list == List::Secondary {
-                let field = Set::Field { field: Box::new(s.name.wide(ids.name, "", text::CUE.s())), masked: false, clears: false, buttons: vec![kit::button_if(ids.enter, text::ENTER.s(), on)] };
+                let field = Set::Field { field: Box::new(s.name.wide(ids.name, "", text::CUE.s())), masked: false, clears: false, short: false, buttons: vec![kit::button_if(ids.enter, text::ENTER.s(), on)] };
                 rows.push(kit::row(ids.name, text::NAME.s(), field).detail(text::NAME_NOTE.s()).warns(said(Place::Name)).enabled(on));
             }
             out.push(Item::Group(kit::group(if list == List::Added { text::MORE.s() } else { "" }, rows)));

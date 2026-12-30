@@ -180,7 +180,7 @@ pub fn items(now: &Settings, out: &mut Vec<Item>) {
     out.push(Item::Group(kit::group(tr!("呼出", "Opening"), opens)));
     STATE.with(|s| {
         let s = s.borrow();
-        let number = |f: LimitField, id: Id, label: Text, text: &FieldText| kit::row(id, label.s(), kit::field(text.item(id, ""))).detail(&range_text(f)).warns(&s.reasons[side(f)]);
+        let number = |f: LimitField, id: Id, label: Text, text: &FieldText| kit::row(id, label.s(), kit::number(text.item(id, ""))).detail(&range_text(f)).warns(&s.reasons[side(f)]);
         let recents = number(LimitField::Recents, ID_RECENTS_LIMIT, LABELS[4], &s.recents);
         let recents = if now.show_recents { recents } else { recents.enabled(false).detail(tr!("打开「显示最近区」后可以修改。", "Turn on “Show Recent” to change this.")) };
         let shows = [

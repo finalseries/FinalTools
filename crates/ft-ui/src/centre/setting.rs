@@ -110,7 +110,7 @@ pub enum Set {
     /// Each option drawn as it will be: [`Event::Choose`].
     Styles(Vec<(String, Option<Stage>)>, Option<usize>),
     /// An [`Item::Field`], with buttons after it. A `masked` one shows no letter of what it holds; `clears`: a cross takes
-    /// away what is there ([`Event::Press`]). A `short` one is as wide as a number needs, a wide one has the line under the name.
+    /// away what is there ([`Event::Press`]). A `short` one is as wide as a number needs, a wide one has the line under the name, its buttons behind it.
     Field { field: Box<Item>, masked: bool, clears: bool, short: bool, buttons: Vec<Button> },
     /// [`Event::Click`] has the host record keys, and the cross, where they may be taken away, is [`Event::Press`]. `says`
     /// stands there while there are none.
@@ -423,9 +423,15 @@ impl Centre {
             }
             Set::Field { field, clears, short, buttons, .. } => {
                 let Item::Field { id: field, wide, .. } = **field else { return };
-                let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) }.map(|d| d.when(*short, |d| d.w(px(SHORT_FIELD))).when(wide, |d| d.w_full()));
+                let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) }.map(|d| d.when(*short, |d| d.w(px(SHORT_FIELD))));
                 let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
                 let cross = (*clears && !row.off).then(|| self.cross(id, look));
+                if wide {
+                    let under = div().w_full().pb(px(4.0)).flex().flex_row().items_center().gap(px(8.0)).children(boxed.map(|d| d.flex_1().min_w_0())).children(cross).children(buttons);
+                    let named = div().w_full().flex().flex_row().items_center().gap(px(12.0)).child(text(plain, None)).children(undo);
+                    out.push(still(div()).flex_col().gap(px(6.0)).child(named).child(under).into_any_element());
+                    return;
+                }
                 out.push(still(div()).flex_wrap().child(text(plain, None)).children(undo).children(buttons).children(boxed).children(cross).into_any_element());
             }
             Set::Hotkey { keys, says, recording, clears } => {

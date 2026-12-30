@@ -75,10 +75,6 @@ impl FieldText {
     pub fn hinting(&self, id: Id, placeholder: &str, units: u32) -> Item {
         Item::Field { id, label: String::new(), value: self.shown.clone(), epoch: self.epoch, placeholder: placeholder.to_string(), hint: String::new(), wide: false, limit: Some(units) }
     }
-
-    pub fn hinted(&self, id: Id, label: &str, hint: &str) -> Item {
-        Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: String::new(), hint: hint.to_string(), wide: false, limit: None }
-    }
 }
 
 pub fn heading(text: &str) -> Item {
@@ -107,10 +103,8 @@ pub fn switch_if(id: Id, label: &str, on: bool, enabled: bool) -> Item {
     Item::Switch { id, label: label.to_string(), on, enabled }
 }
 
-pub fn choice(id: Id, label: &str, options: &[&str], selected: Option<usize>) -> Item {
-    choice_if(id, label, options, selected, true)
-}
-
+/// What [`plain`] makes of a row with a few options.
+#[cfg(test)]
 pub fn choice_if(id: Id, label: &str, options: &[&str], selected: Option<usize>, enabled: bool) -> Item {
     Item::Choice { id, label: label.to_string(), options: options.iter().map(|o| Opt::plain(*o)).collect(), selected, enabled }
 }

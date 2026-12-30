@@ -286,7 +286,7 @@ pub fn items(now: &QuietNow, out: &mut Vec<Item>) {
         let names: Vec<Row> = now.list.iter().map(|n| Row::plain(n.as_str())).collect();
         let shown = names.len().clamp(1, 6) as u8;
         let list = Box::new(kit::list(ID_LIST, names, row, shown, text::EMPTY.s()));
-        let name = Set::Field { field: Box::new(s.name.wide(ID_NAME, "", text::NAME_CUE.s())), masked: false, clears: false, buttons: vec![kit::button(ID_ADD, text::ADD.s())] };
+        let name = Set::Field { field: Box::new(s.name.wide(ID_NAME, "", text::NAME_CUE.s())), masked: false, clears: false, short: false, buttons: vec![kit::button(ID_ADD, text::ADD.s())] };
         let rows = [
             kit::row(ID_LIST, "", Set::List { list, buttons: vec![kit::button(ID_PICK, text::PICK.s()), kit::button_if(ID_REMOVE, text::REMOVE.s(), row.is_some())] }),
             kit::row(ID_NAME, text::NAME_LABEL.s(), name).detail(on(false, true)).warns(on(false, false)),
