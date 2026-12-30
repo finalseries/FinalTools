@@ -20,7 +20,7 @@ const BUTTON: f32 = 28.0;
 pub struct Question {
     pub title: String,
     pub note: String,
-    /// The last answer could not be taken: why, in the note's place.
+    /// The last answer could not be taken: why, in the title's place. The note stays, for another try.
     pub failed: Option<String>,
     /// From left to right, the one that is proposed last. A press on one is [`InputEvent::Answered`] with its place.
     pub answers: Vec<String>,
@@ -50,7 +50,7 @@ pub(super) fn draw(q: &Question, t: &Theme, answered: impl Fn(InputEvent) + Clon
             .on_click(move |_, _, _| answered(InputEvent::Answered(k)))
             .child(SharedString::from(label.clone()))
     });
-    let (note, colour) = q.failed.as_ref().map_or((&q.note, t.secondary), |f| (f, t.warning));
+    let (title, colour) = q.failed.as_ref().map_or((&q.title, t.text), |f| (f, t.warning));
     div()
         .debug_selector(|| "ft-question".into())
         .relative()
@@ -67,8 +67,8 @@ pub(super) fn draw(q: &Question, t: &Theme, answered: impl Fn(InputEvent) + Clon
             div()
                 .flex_1()
                 .min_w_0()
-                .child(div().w_full().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(TITLE.0)).line_height(px(TITLE.1)).font_weight(FontWeight::SEMIBOLD).child(SharedString::from(q.title.clone())))
-                .child(div().debug_selector(|| "ft-question-note".into()).w_full().line_clamp(NOTE_LINES).text_size(px(NOTE.0)).line_height(px(NOTE.1)).text_color(colour).child(SharedString::from(note.clone()))),
+                .child(div().w_full().overflow_hidden().text_ellipsis().whitespace_nowrap().text_size(px(TITLE.0)).line_height(px(TITLE.1)).font_weight(FontWeight::SEMIBOLD).text_color(colour).child(SharedString::from(title.clone())))
+                .child(div().debug_selector(|| "ft-question-note".into()).w_full().line_clamp(NOTE_LINES).text_size(px(NOTE.0)).line_height(px(NOTE.1)).text_color(t.secondary).child(SharedString::from(q.note.clone()))),
         )
         .child(div().flex_none().flex().items_center().gap(px(6.0)).children(answers))
 }

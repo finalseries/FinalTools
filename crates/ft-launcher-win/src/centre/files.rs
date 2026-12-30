@@ -336,18 +336,34 @@ pub mod text {
     pub const TURNED_ON: Text = Text::new("已开启，正在扫描硬盘", "On. The drives are being scanned");
     pub const TURNED_OFF: Text = Text::new("不搜索文件，可以在设置里开启", "Off. You can turn it on in Settings");
 
+    /// What is recommended and why (REQ-1407), what it takes, and where the names are, in the room of three lines.
     pub fn asks_note(c: &Computer) -> String {
         let best = c.recommended();
-        let (range, tier) = (range(FileRange::All), tier(best));
-        let first = match c.names {
-            Some(n) => {
-                let most = mb(best.most(n));
-                trf!("推荐「{range}」和「{tier}」，最多约用 {most} 内存。", "Recommended: “{range}” and “{tier}”, up to about {most} of memory. ")
+        let (range, tier, less) = (range(FileRange::All), tier(best), tier(Tier::Drive));
+        let first = match c.names.map(|n| best.most(n)) {
+            None => trf!("推荐「{range}」和「{tier}」：不知道有多少个文件，这一档最均衡；文件越多，占用的内存越多。", "Recommended: “{range}”, “{tier}”: best balanced when the file count, and so the memory, is unknown. "),
+            Some(most) if too_slow(c) => {
+                let most = mb(most);
+                trf!("推荐「{range}」和「{tier}」：最多约用 {most} 内存。这台电脑有机械硬盘，「{less}」会很慢。", "Recommended: “{range}”, “{tier}”: up to about {most} of memory. “{less}” is slow on hard disks. ")
             }
-            None => trf!("推荐「{range}」和「{tier}」，文件越多，占用的内存越多。", "Recommended: “{range}” and “{tier}”. More files take more memory. "),
+            Some(most) => {
+                let (most, share, gb) = (mb(most), part(most, c.memory), gb(c));
+                trf!("推荐「{range}」和「{tier}」：最多约用 {most} 内存，占这台电脑 {gb} GB 的 {share}。", "Recommended: “{range}”, “{tier}”. Takes up to about {most}, {share} of {gb} GB memory. ")
+            }
         };
-        let then = tr!("开启后才扫描硬盘，文件名保存在这台电脑的索引里。以后可以在设置里更改。", "File names are kept in an index on this PC. You can change this in Settings.");
+        let then = tr!("开启后才扫描硬盘，文件名保存在这台电脑的索引里。以后可以在设置里更改。", "File names are kept in an index on this PC. Change it in Settings.");
         format!("{first}{then}")
+    }
+
+    /// The memory installed, in GB.
+    fn gb(c: &Computer) -> u64 {
+        (c.memory + (1 << 29)) >> 30
+    }
+
+    /// 省内存 would be the one for this computer, if it had no hard disk drive.
+    fn too_slow(c: &Computer) -> bool {
+        let best = c.recommended();
+        c.hard_disk && best == Tier::Packed && c.names.is_some_and(|n| u128::from(best.most(n)) * 50 > u128::from(c.memory))
     }
 
     /// Why the tier is recommended, with the numbers of this computer (REQ-1431).
@@ -357,7 +373,7 @@ pub mod text {
         let Some(names) = c.names else {
             return trf!("推荐「{name}」：不知道这台电脑大约有多少个文件，这一档的速度和内存最均衡。", "“{name}” is recommended: how many files this PC has isn’t known, and this one balances speed and memory best.");
         };
-        let gb = (c.memory + (1 << 29)) >> 30;
+        let gb = gb(c);
         let files = about(names);
         let of = |t: Tier| (mb(t.most(names)), part(t.most(names), c.memory));
         let (most, share) = of(best);
@@ -367,7 +383,7 @@ pub mod text {
             let (name, (most, share)) = (tier(t), of(t));
             trf!("「{name}」要用到 {most}，占 {share}。", " “{name}” would take up to {most}, {share} of it.")
         });
-        let slow = (c.hard_disk && best == Tier::Packed && u128::from(best.most(names)) * 50 > u128::from(c.memory)).then(|| tr!("「省内存」在机械硬盘上会明显变慢，所以不推荐。", " “Least memory” is clearly slower on a hard disk drive, so it isn’t recommended."));
+        let slow = too_slow(c).then(|| tr!("「省内存」在机械硬盘上会明显变慢，所以不推荐。", " “Least memory” is clearly slower on a hard disk drive, so it isn’t recommended."));
         [Some(first), faster, slow.map(str::to_string)].into_iter().flatten().collect()
     }
 }
@@ -764,7 +780,12 @@ mod tests {
                 let (range, best) = (marked(ranges(&n)), marked(tiers(&n)));
                 let most = text::mb(c.recommended().most(c.names.unwrap()));
                 assert!(best.cost.contains(&most) && note.contains(&most) && note.contains(&best.label) && note.contains(&range.label), "{note}");
-                assert!(!text::asks_note(&unknown()).contains("MB"));
+                // Why, where it is not the share of the memory.
+                assert!(note.contains("32 GB") && note.contains('%'), "{note}");
+                let slow = text::asks_note(&Computer { hard_disk: true, ..computer(8) });
+                assert!(slow.contains(text::tier(Tier::Packed)) && slow.contains(text::tier(Tier::Drive)) && slow.contains(" MB") && !slow.contains('%'), "{slow}");
+                let unknown = text::asks_note(&unknown());
+                assert!(unknown.contains(text::tier(Tier::Packed)) && unknown.contains(["不知道", "unknown"][usize::from(lang == Lang::En)]) && !unknown.contains(" MB"), "{unknown}");
             });
         }
     }
