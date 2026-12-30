@@ -78,7 +78,7 @@ pub struct Setup {
 }
 
 enum Order {
-    Settings(Settings),
+    Settings(u32, Settings),
     Rebuild,
     Look(u64, Vec<u16>),
     /// Kept names are damaged.
@@ -256,6 +256,7 @@ impl Engine {
             shared: shared.clone(),
             folder: setup.folder,
             settings: setup.settings,
+            number: 0,
             places: setup.places,
             times: setup.times,
             follow: setup.follow,
@@ -282,10 +283,10 @@ impl Engine {
         Ok(engine)
     }
 
-    /// In force for every search after this.
-    pub fn settings(&self, settings: Settings) {
+    /// In force for every search after this. `number` is told with every status from then on.
+    pub fn settings(&self, number: u32, settings: Settings) {
         take!(self.shared.asked.lock()).choices += 1;
-        self.shared.order(Order::Settings(settings));
+        self.shared.order(Order::Settings(number, settings));
     }
 
     pub fn rebuild(&self) {
@@ -594,6 +595,8 @@ struct Keeper {
     shared: Arc<Shared>,
     folder: PathBuf,
     settings: Settings,
+    /// The number they came with.
+    number: u32,
     places: Box<dyn Fn() -> Places + Send>,
     times: Times,
     follow: bool,
@@ -674,10 +677,10 @@ impl Keeper {
             self.tell();
             self.tell_changed();
             match orders.recv_timeout(look.saturating_duration_since(Instant::now())) {
-                Ok(Order::Settings(s)) => {
+                Ok(Order::Settings(number, s)) => {
                     self.shared.write().set_tier(s.tier);
                     let same = Settings { tier: self.settings.tier, ..s.clone() } == self.settings;
-                    self.settings = s;
+                    (self.settings, self.number) = (s, number);
                     self.shared.work().pack = true;
                     self.shared.wake.notify_all();
                     if !same {
@@ -1199,6 +1202,7 @@ impl Keeper {
         not_followed.sort();
         let table = std::fs::metadata(self.folder.join(wire::INDEX)).map_or(0, |m| m.len());
         let status = Status {
+            choice: self.number,
             state,
             names: ix.names(),
             memory: win::memory(),

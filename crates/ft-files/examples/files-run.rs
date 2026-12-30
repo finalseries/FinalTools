@@ -173,7 +173,7 @@ fn main() {
     for tier in Tier::ALL {
         settings.tier = tier;
         let t = Instant::now();
-        p.say(&ToFiles::Settings { settings: settings.clone() });
+        p.say(&ToFiles::Settings { choice: 0, settings: settings.clone() });
         std::thread::sleep(Duration::from_secs(4));
         let mut last = None;
         while let Some(s) = p.until(State::Current, Duration::from_millis(300)) {
