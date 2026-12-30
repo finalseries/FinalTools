@@ -41,7 +41,7 @@ pub(super) fn get(id: &str, version: Version) {
     if farewell::is_kept_by_running(id, false) {
         with_live(|l| {
             let name = l.name_of(id);
-            l.say_of(id, false, text::close_to_update(&name));
+            l.say_of(id, false, farewell::close_to_update(l, id, &name));
         });
         return;
     }

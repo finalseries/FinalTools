@@ -54,6 +54,7 @@ impl MockRuntime {
             entry: "mock.exe".into(),
             panel: true,
             background: false,
+            may_stay: false,
             large: false,
             lines: false,
             gauges: false,

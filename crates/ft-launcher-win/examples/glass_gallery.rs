@@ -1099,6 +1099,7 @@ mod store {
             custom_keywords: false,
             enabled: Some(true),
             background: made.id == "roon",
+            may_stay: false,
             stays: made.id == "roon",
             in_row: None,
             running: made.id == "roon",
