@@ -25,3 +25,6 @@
 - **Texts are in drawers.** Each holds many texts and is encrypted (DPAPI) as a whole: one call for each picture would be too slow at
   5,000. They are in memory from the first search until the input window hides. Deleting one writes its drawer anew.
 - **Settings** are `ShotSearch` in `settings.json`; records and texts are in `<data>\shots`, which no backup reads.
+  The folders added are 100 at most, each a full path on a drive or a share. A file changed by hand that breaks this, or
+  names no language tag, resets the group as any other value that cannot be (04's REQ-408).
+- **The data page** counts the files in `<data>\shots` when it is opened and after each clear, as it does with the log.
