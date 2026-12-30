@@ -9101,6 +9101,11 @@ fn wanted_done(wanted: &Wanted) {
     let mut why: Vec<(&str, Vec<String>)> = Vec::new();
     for (id, reason) in wanted.setup.iter().filter_map(|id| wanted.failed.iter().find(|(of, _)| of == id)) {
         failed.push(id.clone());
+        // 文件预览 is tried again at the next start without a word (14's REQ-1443).
+        if id == super::setup::PREVIEW {
+            log(&format!("plugins: of the installer's, not installed: {id}: {reason}"));
+            continue;
+        }
         match why.iter_mut().find(|(r, _)| r == reason) {
             Some((_, ids)) => ids.push(id.clone()),
             None => why.push((reason, vec![id.clone()])),
@@ -9111,12 +9116,12 @@ fn wanted_done(wanted: &Wanted) {
     }
     let Some(dir) = with_live(|l| l.record_file.parent().map(Path::to_path_buf)).flatten() else { return };
     let left = super::setup::settled(&dir, &failed);
-    let names = |ids: &[String]| ids.iter().map(|id| trf!("「{}」", "“{}”", settings::guide::plugin_name(id))).collect::<Vec<_>>().join(tr!("", ", "));
+    let names = |ids: &[String]| ids.iter().map(|id| trf!("「{}」", "“{}”", super::setup::plugin_name(id))).collect::<Vec<_>>().join(tr!("", ", "));
     let mut said = Vec::new();
     if !done.is_empty() {
         said.push(trf!("已装好你选择的扩展{}。", "Installed extensions: {}.", names(&done)));
     }
-    if !failed.is_empty() {
+    if !why.is_empty() {
         use super::setup::Left;
         log(&format!("plugins: of the installer's, not installed: {why:?} {left:?}"));
         let each = |how: &str| sentences(why.iter().map(|(why, ids)| trf!("扩展{}{how}：{why}", "{how}: {}. {why}", names(ids))));
@@ -9190,6 +9195,10 @@ fn install_package(package: &Package, name: &str) {
             }
             with_live(|l| l.say_of(&package.plugin.id, true, if had { text::updated(name, &v) } else { text::installed(name, &v) }));
             save_record();
+            if package.plugin.id == super::setup::PREVIEW {
+                // Removed later, it is not fetched again because the installer's choice still waited.
+                with_live(|l| l.record_file.parent().map(Path::to_path_buf)).flatten().iter().for_each(|dir| super::setup::forget_preview(dir));
+            }
         }
         Err(e) => {
             log(&format!("plugins: {} not installed: {e}", package.plugin.id));
@@ -10448,6 +10457,25 @@ mod tests {
         let not_listed = format!("扩展「ghost」「wraith」还没有装上：{}", text::NOT_LISTED);
         assert!(said.len() == 1 && said[0].starts_with("扩展「echo」还没有装上：") && said[0].contains(&not_listed), "{said:?}");
         assert_eq!(said[0].matches(text::NOT_LISTED.s()).count(), 1);
+
+        // 文件预览 is tried at the next start without a word, beside another one that is said.
+        begin("plugin\tpreview\n");
+        take_setup(&dir);
+        wait_and_drain();
+        assert!(SAID.with(|s| s.borrow().is_empty()) && with_live(|l| !l.wanted.busy()).unwrap());
+        assert_eq!(super::super::setup::plugins(&dir), ["preview"]);
+        begin("plugin\tghost\nplugin\tpreview\n");
+        take_setup(&dir);
+        wait_and_drain();
+        let said = SAID.with(|s| s.borrow().clone());
+        assert!(said.len() == 1 && said[0].contains("「ghost」") && !said[0].contains("预览"), "{said:?}");
+        assert_eq!(super::super::setup::plugins(&dir), ["ghost", "preview"]);
+        // It came another way: the choice is done with.
+        let mut own = manifest();
+        own.id = "preview".into();
+        install_package(&package::read(&package(&own)).unwrap(), "文件预览");
+        assert!(install::plugin_dir(&install::folder(&dir), "preview").exists());
+        assert_eq!(super::super::setup::plugins(&dir), ["ghost"]);
 
         // From the page.
         begin("");

@@ -13,6 +13,9 @@ use crate::centre::files::text;
 pub const ABOUT: Text = Text::new("在输入窗直接打字，就能找到这台电脑上的文件和文件夹。只搜索名称，不读取内容；名称保存在这台电脑的索引里，不会上传。", "Type in the launcher to find the files and folders on this PC. Only names are searched, not what is in the files. The names are kept in an index on this PC and are not uploaded.");
 pub const LATER: Text = Text::new("以后可以在「设置 › 搜索文件」里更改。", "You can change this later in Settings › File Search.");
 
+pub const PREVIEW: Text = Text::new("文件预览", "File Preview");
+pub const PREVIEW_TEXT: Text = Text::new("在结果旁边显示选中文件的内容，只读取这一个文件，不会上传。这是一个扩展，FinalTools 启动后下载，以后可以移除。", "This extension shows the selected file beside the results. It reads only that file and uploads nothing. It’s downloaded after FinalTools opens, and you can remove it later.");
+
 fn recommended(name: &str, is: bool) -> String {
     if is { trf!("{name}（{}）", "{name} ({})", text::RECOMMENDED.s().to_lowercase()) } else { name.to_string() }
 }
@@ -71,7 +74,7 @@ mod tests {
     #[test]
     fn the_installers_pages_say_the_same() {
         let iss = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../installer/FinalTools.iss")).expect("the installer script");
-        for (name, says) in [("FilesCaption", text::TITLE), ("FilesText", ABOUT), ("FilesRange", text::RANGE), ("FilesTier", text::TIER)] {
+        for (name, says) in [("FilesCaption", text::TITLE), ("FilesText", ABOUT), ("FilesRange", text::RANGE), ("FilesTier", text::TIER), ("FilesPreview", PREVIEW), ("FilesPreviewText", PREVIEW_TEXT)] {
             for (language, says) in ["zh_cn", "en"].into_iter().zip(says.both()) {
                 assert!(iss.lines().any(|l| l.trim_end() == format!("{language}.{name}={says}")), "{language}.{name}");
             }
