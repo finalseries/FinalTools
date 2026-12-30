@@ -1199,10 +1199,11 @@ mod tests {
     fn a_picture_is_copied_at_once_and_what_is_pinned_keeps_its_record() {
         let mut b = Bench::new();
         let texts = b.with_languages();
-        let own = Own { class: Class::Shot, at: 1, program: Some("Edge".into()), length_ms: None, file: None };
+        let own = Own { class: Class::Shot, at: 2, program: Some("Edge".into()), length_ms: None, file: None };
         let mut made = shot(2, 2);
         if let Change::Put(facts) = &mut made {
             facts.own = Some(own.clone());
+            facts.program.clone_from(&own.program);
         }
         b.whole(vec![shot(1, 1), made]);
         b.reads(&texts, 2);

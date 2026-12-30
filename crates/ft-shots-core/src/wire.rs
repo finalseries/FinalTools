@@ -124,7 +124,7 @@ pub fn receive_picture(from: &mut impl Read, width: u32, height: u32) -> io::Res
 fn picture_bytes(width: u32, height: u32) -> io::Result<usize> {
     let count = u64::from(width) * u64::from(height);
     let sane = (1..=PICTURE_MOST / 4).contains(&count);
-    sane.then_some(count as usize * 4).ok_or_else(invalid)
+    sane.then(|| count as usize * 4).ok_or_else(invalid)
 }
 
 /// The pixels after a [`FromReader::Thumb`].
