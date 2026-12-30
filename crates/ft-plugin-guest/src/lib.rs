@@ -244,6 +244,14 @@ impl Remote {
         true
     }
 
+    /// Whether FinalTools draws [`ft_plugin_core::ui::Kind::Rings`]. One that does not would show a line in their place.
+    pub fn takes_rings(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_rings());
+        #[cfg(not(windows))]
+        true
+    }
+
     /// The settings as they are now, whole, from a thread that did what took long or saw something change. Passed over while
     /// the person does not look at them.
     pub fn settings(&self, mut page: Page) {

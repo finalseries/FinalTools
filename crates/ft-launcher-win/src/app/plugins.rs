@@ -1045,7 +1045,7 @@ fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
 /// changed is not handed on when it no longer fits.
 pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
     match event {
-        pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })),
+        pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) || tree.leads_back(id),
         pui::Event::Changed { id, value } | pui::Event::Submitted { id, value } => tree.takes_value(id, value),
         pui::Event::Switched { id, .. } => tree.switches(id),
         pui::Event::Acted { id, action } => tree.acts(id, action),
@@ -1054,6 +1054,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::Chosen { id, option } => tree.offers(id, option),
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),
         pui::Event::SpotClicked { id, spot } => tree.has_spot(id, spot),
+        pui::Event::SliceClicked { id, slice } => tree.has_slice(id, slice),
         pui::Event::RowClicked { list, row } => tree.small_dial(list, row) || list_row(tree, list, row).is_some(),
         pui::Event::RowButton { list, row, button } => tree.dial_has(list, row, button) || list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
