@@ -74,6 +74,7 @@ impl H {
                 Pick::Note(n) => (n.name.clone(), Section::Notes),
                 Pick::File(f) => (f.name.clone(), Section::Files),
                 Pick::MoreFiles => ("显示更多文件".into(), Section::Files),
+                Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => unreachable!("nothing of 15 is looked for here"),
             })
             .collect()
     }

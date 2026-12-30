@@ -10,7 +10,11 @@ use std::time::{Duration, Instant};
 
 use ft_actions_core::action::{Failure, Outcome, Power};
 use ft_actions_win::{Kind, Seen, Start, System};
-use ft_clip_core::content::{Content, TextBody};
+use ft_clip_core::content::{Content, ImageBody, TextBody};
+use ft_clip_core::dib;
+use ft_clip_core::history::Refusal;
+use ft_clip_core::model::ItemId;
+use ft_clip_core::settings::TakeMode;
 use ft_clip_win::engine::{Engine, WriteOutcome};
 
 /// How long a file action may take from its run to its start or hand-over.
@@ -234,20 +238,64 @@ pub struct ThisRun<'a> {
 impl ThisRun<'_> {
     /// The engine's own write, on a helper that holds an engine handle and checks the showing and the deadline
     /// itself right before the hand-over; the answer is awaited until the deadline.
-    fn by_engine(&self, engine: Arc<Engine>, text: &str) -> Outcome {
+    fn by_engine<R: Send + 'static>(&self, engine: Arc<Engine>, write: impl FnOnce(&Engine) -> R + Send + 'static) -> Result<R, Failure> {
         if !self.go_ahead() {
-            return Outcome::Failed(Failure::TooLate);
+            return Err(Failure::TooLate);
         }
-        let units: Vec<u16> = text.encode_utf16().collect();
         let (deadline, started) = (self.deadline, self.started);
-        let write = move |e: &Engine| e.copy_for_user(Content::Text(TextBody::new(units)));
         match hand_over(self.engine, engine, move || in_time(deadline, started), deadline, write, spawn_named) {
-            HandOver::Answered(WriteOutcome::Written { .. }) => Outcome::Done,
-            HandOver::Answered(WriteOutcome::Busy) | HandOver::NoHelper => Outcome::Failed(Failure::ClipboardBusy),
-            HandOver::Answered(WriteOutcome::Emptied { .. }) => Outcome::Failed(Failure::ClipboardEmptied),
-            HandOver::TooLate => Outcome::Failed(Failure::TooLate),
-            HandOver::Late => Outcome::Failed(Failure::ClipboardLate),
+            HandOver::Answered(answer) => Ok(answer),
+            HandOver::NoHelper => Err(Failure::ClipboardBusy),
+            HandOver::TooLate => Err(Failure::TooLate),
+            HandOver::Late => Err(Failure::ClipboardLate),
         }
+    }
+
+    fn copied(&self, engine: Arc<Engine>, content: Content) -> Outcome {
+        match self.by_engine(engine, move |e| e.copy_for_user(content)) {
+            Ok(WriteOutcome::Written { .. }) => Outcome::Done,
+            Ok(WriteOutcome::Busy) => Outcome::Failed(Failure::ClipboardBusy),
+            Ok(WriteOutcome::Emptied { .. }) => Outcome::Failed(Failure::ClipboardEmptied),
+            Err(f) => Outcome::Failed(f),
+        }
+    }
+
+    /// A picture that is no item of the history, as copy path writes a text (15's REQ-1523).
+    pub fn copy_picture(&self, picture: ImageBody) -> Outcome {
+        match self.engine.settled(self.deadline) {
+            Found::Ready(engine) => self.copied(engine, Content::Image(picture)),
+            Found::StillStarting => Outcome::Failed(Failure::TooLate),
+            Found::Failed => match dib::write(&picture, dib::Form::Info) {
+                Some(bitmap) => ft_actions_win::write_bitmap(&bitmap, &|| self.go_ahead()).0,
+                None => Outcome::Failed(Failure::Refused),
+            },
+            Found::Closed => Outcome::Failed(Failure::ClipboardBusy),
+        }
+    }
+
+    /// An item of the history onto the clipboard, as the history window copies it (15's REQ-1523).
+    pub fn take(&self, id: ItemId) -> Outcome {
+        let engine = match self.engine.settled(self.deadline) {
+            Found::Ready(engine) => engine,
+            Found::StillStarting => return Outcome::Failed(Failure::TooLate),
+            // Without the engine there is no history.
+            Found::Failed => return Outcome::Failed(Failure::Missing),
+            Found::Closed => return Outcome::Failed(Failure::ClipboardBusy),
+        };
+        match self.by_engine(engine, move |e| e.take(id, TakeMode::CopyOnly).result) {
+            Ok(Ok(_)) => Outcome::Done,
+            Ok(Err(refused)) => Outcome::Failed(not_taken(refused)),
+            Err(f) => Outcome::Failed(f),
+        }
+    }
+}
+
+fn not_taken(refused: Refusal) -> Failure {
+    match refused {
+        Refusal::Gone => Failure::Missing,
+        Refusal::ClipboardBusy => Failure::ClipboardBusy,
+        Refusal::ClipboardEmptied => Failure::ClipboardEmptied,
+        Refusal::PinnedFull | Refusal::ImageUnavailable | Refusal::TextDamaged | Refusal::AllPathsGone | Refusal::OutOfRange(_) | Refusal::StoreFailed => Failure::Refused,
     }
 }
 
@@ -281,7 +329,7 @@ impl System for ThisRun<'_> {
     }
     fn copy_text(&self, text: &str) -> Outcome {
         match self.engine.settled(self.deadline) {
-            Found::Ready(engine) => self.by_engine(engine, text),
+            Found::Ready(engine) => self.copied(engine, Content::Text(TextBody::new(text.encode_utf16().collect()))),
             Found::StillStarting => Outcome::Failed(Failure::TooLate),
             Found::Failed => ft_actions_win::write_text(text, &|| self.go_ahead(), self.seen),
             Found::Closed => Outcome::Failed(Failure::ClipboardBusy),

@@ -475,6 +475,29 @@ pub(super) fn history_row_of(id: u64) -> Option<usize> {
     with(|a| crate::history::row_of(a.history.session.view(), ft_clip_core::model::ItemId(id))).flatten()
 }
 
+/// Opens the history window on this item, in the way of its hotkey (15's REQ-1522). One that is not there any more is
+/// told, and the input window stays.
+pub(super) fn open_clip(clip: u64) {
+    let id = ft_clip_core::model::ItemId(clip);
+    let there = with(|a| a.history.engine.clone()).flatten().is_some_and(|e| {
+        let all = e.snapshot();
+        all.pinned.iter().chain(&all.normal).any(|i| i.id() == id)
+    });
+    if there {
+        summon_by(HotkeySlot::History);
+        if !history_shown() {
+            // The summon gate or a dialog refused.
+            return;
+        }
+        if let Some(row) = history_row_of(clip) {
+            return history_dispatch(clip::Event::RowClicked(row));
+        }
+    }
+    // It may also have gone while the window opened.
+    show_notice(&notice_text(&Notice::ShotGone));
+    shots::gone(ft_shots_core::Place::Clip(clip));
+}
+
 /// The window menu, as Ctrl+M opens it.
 pub(super) fn history_window_menu() {
     let composing = hgui::composing();

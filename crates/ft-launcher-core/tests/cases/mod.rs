@@ -17,6 +17,7 @@ mod reading_data;
 mod replace_command_data;
 mod session_rules;
 mod settings_action;
+mod shots;
 mod start_rule;
 mod tools;
 mod units;
