@@ -5354,8 +5354,8 @@ mod panel_tests {
 
     /// A program that reads its input and says nothing: a plug-in that never gets ready, at work until it is stopped.
     pub(super) fn silent_program() -> Vec<u8> {
-        // Not one of Windows' own: `sort` ends at a byte 0x1A, which the length of what it is told may have.
-        [&std::fs::read(echo_program()).unwrap()[..], b"silent"].concat()
+        static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        std::fs::read(EXE.get_or_init(|| built("silent-plugin"))).unwrap()
     }
 
     include!("../../../../examples/plugins/echo/built.rs");
@@ -5363,7 +5363,7 @@ mod panel_tests {
     /// The example plug-in's program, built once per test run.
     pub(super) fn echo_program() -> &'static Path {
         static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        EXE.get_or_init(built_echo)
+        EXE.get_or_init(|| built("echo-plugin"))
     }
 
     /// The example plug-in installed as `echo` in a data folder of the test's own.

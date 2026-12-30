@@ -12,5 +12,9 @@ description = "The example plug-in: a drop zone and a list; each dropped file's 
 name = "echo-plugin"
 path = "src/main.rs"
 
+[[bin]]
+name = "silent-plugin"
+path = "src/silent.rs"
+
 [dependencies]
 ft-plugin-guest = { path = "../../../crates/ft-plugin-guest", version = "0.0.0" }

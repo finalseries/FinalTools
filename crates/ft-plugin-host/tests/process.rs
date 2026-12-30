@@ -20,7 +20,7 @@ include!("../../../examples/plugins/echo/built.rs");
 /// The echo program, built once per test run.
 fn echo() -> &'static Path {
     static EXE: OnceLock<PathBuf> = OnceLock::new();
-    EXE.get_or_init(built_echo)
+    EXE.get_or_init(|| built("echo-plugin"))
 }
 
 /// A plug-in's folder, removed with it.

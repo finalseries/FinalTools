@@ -1,8 +1,8 @@
-/// The example plug-in as a program, built by the test that runs it (`include!`d by the tests of two crates).
-fn built_echo() -> std::path::PathBuf {
+/// A program of the example plug-in's package, built by the test that runs it (`include!`d by the tests of two crates).
+fn built(program: &str) -> std::path::PathBuf {
     let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap();
     let built = std::process::Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
-        .args(["build", "-p", "ft-plugin-echo", "--bin", "echo-plugin", "--target-dir", "target/plugins", "--message-format", "json-render-diagnostics"])
+        .args(["build", "-p", "ft-plugin-echo", "--bin", program, "--target-dir", "target/plugins", "--message-format", "json-render-diagnostics"])
         .current_dir(workspace)
         .stderr(std::process::Stdio::inherit())
         .output()
