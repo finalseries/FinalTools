@@ -647,7 +647,7 @@ fn on_told(told: Told) {
 
 /// The page the person went to in the column; 我的扩展 shows the first plug-in the box's text found, if it found any.
 fn go_to(id: PageId) {
-    let first = SEARCHED.with(|s| plugins::found(&s.borrow())).into_iter().next().filter(|_| id == PageId::PluginsInstalled);
+    let first = SEARCHED.with(|s| plugins::first_found(&s.borrow())).filter(|_| id == PageId::PluginsInstalled);
     match first {
         Some(plugin) => leads_to(plugins::Way::Manage(plugin)),
         None => switch_to(id),
@@ -1041,7 +1041,7 @@ fn found() -> Vec<(PageId, &'static str)> {
         let mut m = m.borrow_mut();
         let m = m.get_or_insert_with(Matcher::new);
         // 我的扩展 is found by what is listed under it, too.
-        let plugins = !plugins::found(&text).is_empty();
+        let plugins = plugins::first_found(&text).is_some();
         pages.filter_map(|p| p.found(&q, m).or((plugins && p == PageId::PluginsInstalled).then_some("")).map(|note| (p, note))).collect()
     })
 }
