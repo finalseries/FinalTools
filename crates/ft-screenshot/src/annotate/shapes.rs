@@ -123,8 +123,6 @@ impl Canvas<'_> {
         }
     }
 
-    // A capsule gives adjacent freehand segments round joins. For arrows,
-    // intersect the shaft with the base plane and union it with the head.
     fn segment(
         &mut self,
         start: LocalPoint,
@@ -133,76 +131,96 @@ impl Canvas<'_> {
         stroke: u32,
         arrow: bool,
     ) {
-        let (x0, y0) = (f64::from(start.x), f64::from(start.y));
-        let (dx, dy) = (f64::from(end.x) - x0, f64::from(end.y) - y0);
-        // Center even diameters on the grid line between the two middle pixels.
-        let offset = if !arrow && stroke.is_multiple_of(2) {
-            0.5
-        } else {
-            0.
-        };
-        let (x0, y0) = (x0 - offset, y0 - offset);
-        let length = dx.hypot(dy);
-        let (ux, uy) = if length == 0. {
-            (1., 0.)
-        } else {
-            (dx / length, dy / length)
-        };
-        let s = f64::from(stroke);
-        let radius = s / 2.;
-        let head = (3.5 * s).max(16.);
-        let scale = (length / head).min(1.);
-        let half = (2. * s).max(9.) * scale;
-        let base = length - head.min(length);
-        let slope = (2. * s).max(9.) / head;
-        let normal = (1. + slope * slope).sqrt();
-        let pad = if arrow { half.max(radius) } else { radius } + 1.;
-        let top = (y0.min(y0 + dy) - pad).floor() as i64;
-        let bottom = (y0.max(y0 + dy) + pad).ceil() as i64;
-        for y in top.max(0)..bottom.min(self.height.into()) {
-            // Only visit the slice of the segment within one padded radius
-            // of this row, even for a diagonal across the entire desktop.
-            let ry = y as f64 - y0;
-            let (a, b) = if dy == 0. {
-                (x0, x0 + dx)
-            } else {
-                let at = |v: f64| x0 + dx * (v / dy).clamp(0., 1.);
-                (at(ry - pad), at(ry + pad))
-            };
-            let left = ((a.min(b) - pad).floor() as i64).max(0);
-            let right = (a.max(b) + pad).ceil() as i64;
-            for (x, pixel) in (left..).zip(self.span(y, left, right)) {
-                let rx = x as f64 - x0;
-                let along = rx * ux + ry * uy;
-                let across = (ry * ux - rx * uy).abs();
-                let distance = if arrow {
-                    if x == i64::from(end.x) && y == i64::from(end.y) {
-                        *pixel = opaque(color);
-                        continue;
-                    }
-                    if along > length {
-                        continue;
-                    }
-                    let wing = (across - (length - along) * slope) / normal;
-                    if base == 0. {
-                        wing.max(-along)
-                    } else {
-                        let shaft = (across - radius).max(-along);
-                        // No seam where the shaft meets the wider triangle.
-                        if along < base {
-                            shaft.min(base - along).max(across - half)
-                        } else {
-                            wing
-                        }
-                    }
+        let width = self.width as usize;
+        segment_pixels((self.width, self.height), start, end, stroke, arrow).for_each(
+            |(x, y, a)| {
+                let pixel = &mut self.pixels[y * width + x];
+                if a == 255 {
+                    *pixel = opaque(color);
                 } else {
-                    let extra = along - along.clamp(0., length);
-                    (across * across + extra * extra).sqrt() - radius
-                };
-                if distance < 0.5 {
-                    blend(pixel, color, coverage(distance));
+                    blend(pixel, color, a);
                 }
-            }
-        }
+            },
+        );
     }
+}
+
+/// Clipped pixels in row order, each visited at most once. A capsule gives
+/// adjacent freehand segments round joins. For arrows, intersect the shaft
+/// with the base plane and union it with the head.
+pub(super) fn segment_pixels(
+    (width, height): (u32, u32),
+    start: LocalPoint,
+    end: LocalPoint,
+    stroke: u32,
+    arrow: bool,
+) -> impl Iterator<Item = (usize, usize, u8)> {
+    let (x0, y0) = (f64::from(start.x), f64::from(start.y));
+    let (dx, dy) = (f64::from(end.x) - x0, f64::from(end.y) - y0);
+    // Center even diameters on the grid line between the two middle pixels.
+    let offset = if !arrow && stroke.is_multiple_of(2) {
+        0.5
+    } else {
+        0.
+    };
+    let (x0, y0) = (x0 - offset, y0 - offset);
+    let length = dx.hypot(dy);
+    let (ux, uy) = if length == 0. {
+        (1., 0.)
+    } else {
+        (dx / length, dy / length)
+    };
+    let s = f64::from(stroke);
+    let radius = s / 2.;
+    let head = (3.5 * s).max(16.);
+    let scale = (length / head).min(1.);
+    let half = (2. * s).max(9.) * scale;
+    let base = length - head.min(length);
+    let slope = (2. * s).max(9.) / head;
+    let normal = (1. + slope * slope).sqrt();
+    let pad = if arrow { half.max(radius) } else { radius } + 1.;
+    let top = (y0.min(y0 + dy) - pad).floor() as i64;
+    let bottom = (y0.max(y0 + dy) + pad).ceil() as i64;
+    (top.max(0)..bottom.min(height.into())).flat_map(move |y| {
+        // Only visit the slice of the segment within one padded radius
+        // of this row, even for a diagonal across the entire desktop.
+        let ry = y as f64 - y0;
+        let (a, b) = if dy == 0. {
+            (x0, x0 + dx)
+        } else {
+            let at = |v: f64| x0 + dx * (v / dy).clamp(0., 1.);
+            (at(ry - pad), at(ry + pad))
+        };
+        let left = ((a.min(b) - pad).floor() as i64).max(0);
+        let right = (a.max(b) + pad).ceil() as i64;
+        (left..right.min(width.into())).filter_map(move |x| {
+            let rx = x as f64 - x0;
+            let along = rx * ux + ry * uy;
+            let across = (ry * ux - rx * uy).abs();
+            let distance = if arrow {
+                if x == i64::from(end.x) && y == i64::from(end.y) {
+                    return Some((x as usize, y as usize, 255));
+                }
+                if along > length {
+                    return None;
+                }
+                let wing = (across - (length - along) * slope) / normal;
+                if base == 0. {
+                    wing.max(-along)
+                } else {
+                    let shaft = (across - radius).max(-along);
+                    // No seam where the shaft meets the wider triangle.
+                    if along < base {
+                        shaft.min(base - along).max(across - half)
+                    } else {
+                        wing
+                    }
+                }
+            } else {
+                let extra = along - along.clamp(0., length);
+                (across * across + extra * extra).sqrt() - radius
+            };
+            (distance < 0.5).then(|| (x as usize, y as usize, coverage(distance)))
+        })
+    })
 }

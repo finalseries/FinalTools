@@ -5,7 +5,7 @@
 //!   under a temporary name and renamed (an image's thumbnail too), then the record appended. A step that fails
 //!   undoes the change: a partial append is cut back to the length the log had and the blob files the change
 //!   made are deleted, so the history and the files are as before and the outcome is `StoreFailed` (REQ-246).
-//!   After the append, kills run first in, first out. A fresh inline clear can share its two flushes.
+//!   After the append, kills run first in, first out. Consecutive inline Adds in a fresh clear share two flushes.
 //! - **At start** ([`FileStore::open`]), before the store is handed out: one read of the log and one listing
 //!   of `blobs\`; the log cut back to its clean end; the kills still owed; the sweep; thumbnails rebuilt where
 //!   missing; a compaction when due. A new log gets a random sync mark. A log whose head cannot be read is set
@@ -352,26 +352,38 @@ impl FileStore {
     /// After a change: the kills it called for, then a compaction when due.
     fn settle(&mut self, sync: Sync, record: &Record, kills: Vec<Kill>) {
         // An Add can itself carry the only intent for an earlier eviction. Never zero it ahead of that debt.
-        // With an empty queue, the durable Clear names every target and the ledger gives distinct whole Adds.
         if self.queue.is_empty()
-            && matches!(record, Record::Remove { cause: Cause::Clear, ids } if ids.len() == kills.len())
-            && kills.len() > 1
-            && kills.iter().all(|k| {
-                k.blobs.is_empty()
-                    && matches!(k.records.as_slice(), [s] if s.header.kind == RecordKind::Add && *s == Span::whole(s.at, s.header))
-            })
+            && matches!(record, Record::Remove { cause: Cause::Clear, ids } if ids.iter().copied().eq(kills.iter().map(|k| k.id)))
         {
-            let adds = kills.iter().map(|k| k.records[0]);
-            if self.disk.clear_inline(sync, adds).is_err() {
-                // Either phase may have reached any subset of the file. Retry all of it in FIFO order later.
-                self.queue.extend(kills);
-            }
+            self.queue = kills.into();
+            self.drain_clear(sync);
         } else {
             self.queue.extend(kills);
             self.drain();
         }
         if self.queue.is_empty() && compaction_due(self.disk.log_len(), self.ledger.live_bytes(), false) {
             let _ = self.compact();
+        }
+    }
+
+    /// The durable Clear names this entire queue. Only share flushes within a consecutive run at its front.
+    fn drain_clear(&mut self, sync: Sync) {
+        while !self.queue.is_empty() {
+            let run = self.queue.iter().take_while(|k| {
+                k.blobs.is_empty()
+                    && matches!(k.records.as_slice(), [s] if s.header.kind == RecordKind::Add
+                        && s.header.id == k.id.0 && *s == Span::whole(s.at, s.header))
+            }).count();
+            if run > 1 {
+                let adds = self.queue.iter().take(run).map(|k| k.records[0]);
+                if self.disk.clear_inline(sync, adds).is_err() {
+                    // Either phase may have reached any subset. Keep the run and everything behind it for ordinary retries.
+                    break;
+                }
+                self.queue.drain(..run);
+            } else if !self.drain_one() {
+                break;
+            }
         }
     }
 

@@ -73,6 +73,12 @@ pub struct Library {
     /// Some folder is more than one: see [`Folder::also`]. Most people never have such a folder.
     joined: bool,
     heads: Vec<Head>,
+    // Positions in heads, kept only while the notes window is open.
+    all_order: OnceLock<Vec<usize>>,
+}
+
+fn list_key(h: &Head) -> impl Ord {
+    (!h.pinned, Reverse(h.modified), Reverse(h.created), h.id)
 }
 
 // For a few ids a short scan costs less than building a table for one operation.
@@ -93,6 +99,7 @@ impl Library {
             folders,
             folder_ids: OnceLock::new(),
             heads,
+            all_order: OnceLock::new(),
         }
     }
 
@@ -150,15 +157,26 @@ impl Library {
         }
     }
 
+    // A change can shift positions, reorder notes or change which ones are in All.
+    fn heads_mut(&mut self) -> &mut Vec<Head> {
+        self.forget_order();
+        &mut self.heads
+    }
+
+    pub(crate) fn forget_order(&mut self) {
+        self.all_order.take();
+    }
+
     /// Adds a note, in place of the one with its id if there is one: that is one file.
     pub fn add(&mut self, head: Head) {
-        self.heads.retain(|h| h.id != head.id);
-        self.heads.push(head);
+        let heads = self.heads_mut();
+        heads.retain(|h| h.id != head.id);
+        heads.push(head);
     }
 
     /// Takes out a note that was never written (REQ-1106).
     pub fn remove(&mut self, id: NoteId) {
-        self.heads.retain(|h| h.id != id);
+        self.heads_mut().retain(|h| h.id != id);
     }
 
     pub fn into_heads(self) -> Vec<Head> {
@@ -188,15 +206,30 @@ impl Library {
             .contains(&id)
     }
 
+    /// The open window needs the same order for navigation and drawing.
+    pub(crate) fn window_all(&self) -> impl Iterator<Item = &Head> {
+        let order = self.all_order.get_or_init(|| {
+            let mut order: Vec<_> = (0..self.heads.len())
+                .filter(|&i| self.holds(Place::All, &self.heads[i]))
+                .collect();
+            order.sort_by_key(|&i| list_key(&self.heads[i]));
+            order
+        });
+        order.iter().map(|&i| &self.heads[i])
+    }
+
     /// REQ-1128: pinned notes first, then the one changed last.
     pub fn list(&self, place: Place) -> Vec<&Head> {
+        if place == Place::All && self.all_order.get().is_some() {
+            return self.window_all().collect();
+        }
         if let Place::Folder(id) = place {
             if !self.has_folder(id) {
                 return Vec::new();
             }
         }
         let mut heads: Vec<&Head> = self.heads.iter().filter(|h| self.holds(place, h)).collect();
-        heads.sort_by_key(|h| (!h.pinned, Reverse(h.modified), Reverse(h.created), h.id));
+        heads.sort_by_key(|h| list_key(h));
         heads
     }
 
@@ -287,7 +320,7 @@ impl Library {
     pub fn forget(&mut self, ids: &[NoteId]) -> Vec<NoteId> {
         let selected = selection(ids);
         let mut gone = Vec::new();
-        self.heads.retain(|h| {
+        self.heads_mut().retain(|h| {
             if h.trashed.is_some() && selected(&h.id) {
                 gone.push(h.id);
                 return false;
@@ -308,7 +341,7 @@ impl Library {
 
     fn change(&mut self, ids: &[NoteId], mut edit: impl FnMut(&mut Head) -> bool) -> Vec<NoteId> {
         let selected = selection(ids);
-        let heads = self.heads.iter_mut().filter(|h| selected(&h.id));
+        let heads = self.heads_mut().iter_mut().filter(|h| selected(&h.id));
         heads.filter_map(|h| edit(h).then_some(h.id)).collect()
     }
 
@@ -389,6 +422,74 @@ pub fn days_left(head: &Head, now: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_order_matches_a_fresh_list_after_head_changes() {
+        let id = |n| NoteId([n; 16]);
+        let head = |n| Head {
+            id: id(n),
+            folder: None,
+            pinned: false,
+            created: 1,
+            modified: 1,
+            trashed: None,
+            with_folder: false,
+        };
+        let mut library = Library::new(vec![], vec![head(3), head(1), head(2)]);
+        let check = |library: &Library| {
+            let fresh = Library::new(vec![], library.heads.clone());
+            let expected = fresh.list(Place::All);
+            assert_eq!(library.window_all().collect::<Vec<_>>(), expected);
+            assert_eq!(library.list(Place::All), expected);
+        };
+        check(&library);
+        library.touch(id(2), 5);
+        check(&library);
+        library.pin(&[id(3)], true);
+        check(&library);
+        library.trash(&[id(3), id(1)], 6);
+        check(&library);
+        library.restore(&[id(1)]);
+        check(&library);
+        // Removing a trashed head shifts the positions of live ones.
+        library.forget(&[id(3)]);
+        check(&library);
+        library.add(head(1));
+        check(&library);
+        library.remove(id(2));
+        check(&library);
+    }
+
+    #[test]
+    fn only_the_open_window_keeps_the_order() {
+        use crate::desk::Desk;
+        use crate::notes::Now;
+        use std::cell::Cell;
+
+        let next = Cell::new(0_u128);
+        let mut desk = Desk::new(
+            move || {
+                next.set(next.get() + 1);
+                next.get().to_le_bytes()
+            },
+            None,
+        );
+        let now = Now { date: 1, tick: 0 };
+        let a = desk.add_text("a", now).unwrap();
+        let b = desk.add_text("b", now).unwrap();
+        assert_eq!(desk.list(), [a, b]);
+        assert!(desk.library().all_order.get().is_none());
+        desk.open();
+        desk.step(1, false);
+        assert_eq!(desk.shown(), Some(b));
+        assert!(desk.library().all_order.get().is_some());
+        desk.close();
+        assert_eq!(desk.library().list(Place::All).len(), 2);
+        assert!(desk.library().all_order.get().is_none());
+        desk.pin(&[b], true, now);
+        assert!(desk.open_on(a));
+        assert_eq!(desk.list(), [b, a]);
+    }
 
     #[test]
     fn sparse_lookup_indexes_only_needed_ids_and_keeps_the_first_match() {
