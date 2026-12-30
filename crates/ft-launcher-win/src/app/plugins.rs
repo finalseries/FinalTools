@@ -131,6 +131,7 @@ mod native;
 mod own;
 mod together;
 
+pub(super) use background::Asked;
 use kept::Keeper;
 use native::Native;
 pub use native::{Fault, Stop};
@@ -254,6 +255,10 @@ pub trait Runtime: Send {
     fn opener(&self, id: &str) -> Option<Opener>;
     /// Where the plug-in with this id has its record kept, for one panel of its own; none when nothing is kept for it.
     fn keeper(&self, _id: &str) -> Option<Keeper> {
+        None
+    }
+    /// The mark of the installation that the plug-in with this id is ([`install::read_mark`]).
+    fn mark(&self, _id: &str) -> Option<String> {
         None
     }
 }
@@ -443,6 +448,10 @@ impl Runtime for Installed {
         read_bounded(&self.folder(id).join(p.icon.as_ref()?), MAX_ICON).ok()
     }
 
+    fn mark(&self, id: &str) -> Option<String> {
+        self.of(id)?.1.mark.clone()
+    }
+
     fn opener(&self, id: &str) -> Option<Opener> {
         let (plugin, was) = self.of(id)?;
         let (exe, was, data_dir, limits) = (self.folder(id).join(&plugin.entry), was.clone(), self.data_dir.clone(), self.limits);
@@ -529,6 +538,9 @@ impl Runtime for Chain {
     }
     fn keeper(&self, id: &str) -> Option<Keeper> {
         self.part(id)?.keeper(id)
+    }
+    fn mark(&self, id: &str) -> Option<String> {
+        self.part(id)?.mark(id)
     }
 }
 
@@ -5731,14 +5743,17 @@ mod panel_tests {
         let listed = || app_scan(&data)().plugins().iter().map(|p| p.background).collect::<Vec<_>>();
         assert_eq!((shown(), listed()), (vec![(true, false), (false, false)], vec![false, false]));
         let plugins = app_scan(&data)().plugins().to_vec();
+        let mark = app_scan(&data)().mark("may");
         let asks = |plugin: &Plugin, on: bool| {
             let before = told();
-            stay(plugin, on);
+            stay(&Asked { plugin: plugin.clone(), mark: mark.clone(), on });
             assert!(told() > before, "{} {on}", plugin.id);
         };
         asks(&plugins[0], false);
         asks(&plugins[1], true);
         asks(&Plugin { name: "another".into(), ..plugins[0].clone() }, true);
+        // The same version put there anew.
+        stay(&Asked { plugin: plugins[0].clone(), mark: Some("0123456789abcdef".into()), on: true });
         assert_eq!((shown(), listed()), (vec![(true, false), (false, false)], vec![false, false]));
         asks(&plugins[0], true);
         assert_eq!((shown(), listed()), (vec![(true, true), (false, false)], vec![true, false]));
@@ -8853,10 +8868,11 @@ fn set_background(id: &str, on: bool) -> bool {
     true
 }
 
-/// The same, as `plugin` asks for it: the person set it there. The list is read again in any case, which is how the plug-in hears
+/// The same, as a plug-in asks for it: the person set it there. Not for another installation than the one it is of. The list is read again in any case, which is how the plug-in hears
 /// what came of it ([`Plugins::take_asks`]).
-pub(super) fn stay(plugin: &Plugin, on: bool) {
-    let is = with_live(|l| l.found.iter().find_map(|f| f.plugin.as_ref().ok().filter(|p| p.may_stay && same_installation(plugin, p)).map(|p| l.record.in_background(p, f.mark.as_deref())))).flatten();
+pub(super) fn stay(Asked { plugin, mark, on }: &Asked) {
+    let (mark, on) = (mark.as_deref(), *on);
+    let is = with_live(|l| l.found.iter().filter(|f| f.mark.as_deref() == mark).find_map(|f| f.plugin.as_ref().ok().filter(|p| p.may_stay && same_installation(plugin, p)).map(|p| l.record.in_background(p, f.mark.as_deref())))).flatten();
     if is != Some(!on) || !set_background(&plugin.id, on) {
         installed_changed();
     }

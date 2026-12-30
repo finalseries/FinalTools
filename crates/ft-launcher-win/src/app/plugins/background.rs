@@ -41,14 +41,22 @@ impl Default for Background {
 /// Whether the plug-in in process `run`, which may be gone by now, is to be kept running: the last it asked, its `asked`th.
 struct Ask {
     run: u64,
-    plugin: Plugin,
-    on: bool,
     asked: u64,
+    what: Asked,
+}
+
+/// Which plug-in that is, by its manifest and its installation's mark.
+pub(in crate::app) struct Asked {
+    pub(super) plugin: Plugin,
+    pub(super) mark: Option<String>,
+    pub(super) on: bool,
 }
 
 struct Resident {
     /// As it was when it was started.
     plugin: Plugin,
+    /// Of its installation then.
+    mark: Option<String>,
     /// Which of its processes this is.
     run: u64,
     /// It is kept in the background; otherwise it has windows of its own, or was kept until the person turned that off.
@@ -137,7 +145,7 @@ impl Background {
         self.asks.retain(|a| a.run != run);
         if let Some(r) = self.list.iter_mut().find(|r| r.run == run) {
             r.owed = Some((asked, u64::MAX));
-            self.asks.push(Ask { run, plugin: r.plugin.clone(), on, asked });
+            self.asks.push(Ask { run, asked, what: Asked { plugin: r.plugin.clone(), mark: r.mark.clone(), on } });
         }
     }
 
@@ -331,7 +339,8 @@ impl Plugins {
         let what = if for_own { " for its settings" } else if plugin.background { " in the background" } else { "" };
         log(&format!("plugin {}: started{what}", plugin.id));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
-        self.background.list.push(Resident { kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
+        let mark = self.runtime.mark(&plugin.id);
+        self.background.list.push(Resident { mark, kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
         Some((run, calls, stop))
     }
 
@@ -400,7 +409,7 @@ impl Plugins {
     pub(super) fn withdraw_background(&mut self, id: &str) {
         // What it asked was for this installation: the next is not to have it. What it still sent is passed over, as its process is
         // none of these any more ([`Background::asked`]).
-        self.background.asks.retain(|a| a.plugin.id != id);
+        self.background.asks.retain(|a| a.what.plugin.id != id);
         let Some(at) = self.background.list.iter().position(|r| r.plugin.id == id) else { return };
         let r = self.background.list.remove(at);
         self.own.take_if(|o| o.id == id);
@@ -421,14 +430,14 @@ impl Plugins {
 
     /// What the person set in the plug-ins' own windows since. After it is written down, or could not be, the list is to be read
     /// again ([`Plugins::rescan`]): each is told then how it is.
-    pub fn take_asks(&mut self) -> Vec<(Plugin, bool)> {
+    pub(in crate::app) fn take_asks(&mut self) -> Vec<Asked> {
         let asks = std::mem::take(&mut self.background.asks);
         for a in &asks {
             if let Some(r) = self.background.list.iter_mut().find(|r| r.run == a.run) {
                 r.owed = Some((a.asked, self.scans + 1));
             }
         }
-        asks.into_iter().map(|a| (a.plugin, a.on)).collect()
+        asks.into_iter().map(|a| a.what).collect()
     }
 
     /// What is to be said in the notice window, once.
@@ -550,7 +559,7 @@ impl Plugins {
                 if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
                     self.background.runs += 1;
                     self.background.list.retain(|r| r.plugin.id != id);
-                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, state: State::Down });
+                    self.background.list.push(Resident { mark: None, plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, state: State::Down });
                 }
                 self.close();
             }
@@ -1150,7 +1159,7 @@ mod tests {
         // What the window does with what is asked for in the plug-in.
         let asked = |p: &mut Plugins, on: bool| {
             until(p, |p| !p.background.asks.is_empty());
-            assert_eq!(p.take_asks().iter().map(|(p, on)| (p.id.as_str(), *on)).collect::<Vec<_>>(), [("echo", on)]);
+            assert_eq!(p.take_asks().iter().map(|a| (a.plugin.id.as_str(), a.on)).collect::<Vec<_>>(), [("echo", on)]);
         };
         let set = |p: &mut Plugins, on: bool| {
             let file = data.join(record::FILE);
@@ -1229,7 +1238,7 @@ mod tests {
             until(p, |p| !p.background.asks.is_empty());
             std::thread::sleep(Duration::from_millis(300));
             assert_eq!((p.poll().is_some_and(|o| o.closed), p.running().len(), p.busy()), (false, 1, true), "it waits for the answer");
-            assert_eq!(p.take_asks().iter().map(|(_, on)| *on).collect::<Vec<_>>(), [on]);
+            assert_eq!(p.take_asks().iter().map(|a| a.on).collect::<Vec<_>>(), [on]);
         };
         let said = |p: &mut Plugins, line: &str| {
             until(p, |p| !p.background.said.is_empty());
@@ -1278,7 +1287,7 @@ mod tests {
         until(&mut p, |p| p.running().is_empty());
         // The list from before does not let it be forgotten.
         p.tend();
-        assert_eq!(p.take_asks().iter().map(|(p, on)| (p.id.as_str(), *on)).collect::<Vec<_>>(), [("echo", true)]);
+        assert_eq!(p.take_asks().iter().map(|a| (a.plugin.id.as_str(), a.on)).collect::<Vec<_>>(), [("echo", true)]);
         p.tend();
         write(true);
         read(&mut p);

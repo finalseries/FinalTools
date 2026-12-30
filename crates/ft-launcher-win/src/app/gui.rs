@@ -633,8 +633,8 @@ fn plugin_results() {
     if let Some(out) = with(|a| a.plugins.poll()).flatten() {
         plugin_outcome(out);
     }
-    for (plugin, on) in with(|a| a.plugins.take_asks()).unwrap_or_default() {
-        plugins::stay(&plugin, on);
+    for asked in with(|a| a.plugins.take_asks()).unwrap_or_default() {
+        plugins::stay(&asked);
     }
     for text in with(|a| a.plugins.take_said()).unwrap_or_default() {
         super::show_notice(&text);
