@@ -76,6 +76,10 @@ fn apply(edit: settings::FilesEdit) -> Result<(), &'static str> {
     let not_saved = settings::files::text::NOT_SAVED.s();
     drain_mailboxes();
     let mut next = with(|a| a.session.settings().clone()).ok_or(not_saved)?;
+    // It may have been switched off in the settings file meanwhile.
+    if !edit.fits(&next.files) {
+        return Err(not_saved);
+    }
     let computer = SEARCH.with(|s| s.borrow().as_ref()?.computer.clone()).unwrap_or_else(settings::files::unknown);
     let Some(files) = settings::files::edited(&next.files, &edit, computer.recommended()) else { return Ok(()) };
     next.files = files;

@@ -475,7 +475,8 @@ fn row(f: wire::File) -> FileRow {
 
 /// 次要位置 as it is until the person changes it.
 pub fn secondary() -> Vec<String> {
-    ft_files_core::rules::secondary(&std::env::var("SystemRoot").unwrap_or_default())
+    // As the index program has it.
+    ft_files_core::rules::secondary(&std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()))
 }
 
 /// `ft-files.exe` in the folder of this program.

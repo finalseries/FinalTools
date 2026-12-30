@@ -91,6 +91,11 @@ impl FilesEdit {
             _ => None,
         }
     }
+
+    /// Whether it can be made after `now`: while nothing is searched only the range can be changed (REQ-1429).
+    pub fn fits(&self, now: &FileSearch) -> bool {
+        now.wanted().is_some() || matches!(self, FilesEdit::Range(_) | FilesEdit::Recommended)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -104,10 +109,9 @@ pub struct FilesHooks {
     pub look: fn(),
 }
 
-/// The choice after `edit`. `None` when it changes nothing: also when the search was switched off meanwhile, for then only
-/// the range can be changed (REQ-1429).
+/// The choice after `edit`. `None` when it changes nothing or does not fit.
 pub fn edited(now: &FileSearch, edit: &FilesEdit, recommended: Tier) -> Option<FileSearch> {
-    if now.wanted().is_none() && !matches!(edit, FilesEdit::Range(_) | FilesEdit::Recommended) {
+    if !edit.fits(now) {
         return None;
     }
     let mut next = now.clone();
@@ -249,7 +253,7 @@ pub mod text {
     pub fn range_note(r: FileRange) -> &'static str {
         match r {
             FileRange::All => tr!("整个硬盘，什么都不跳过。系统和临时文件排在结果的最后，不会挤掉常用的文件。适合想找到任何文件的人。", "The whole drive, with nothing skipped. System and temporary files come last in the results, so they don’t push out the files you use. For finding any file at all."),
-            FileRange::Usual => tr!("整个硬盘，但跳过系统文件、临时文件，以及开发工具自动生成的文件夹。适合不想看到这些文件的人。", "The whole drive, except system files, temporary files and the folders that development tools make by themselves. For those who don’t want to see these files."),
+            FileRange::Usual => tr!("整个硬盘，但跳过系统文件、临时文件，以及开发工具自动生成的文件夹；跳过哪些，可以在进阶设置的「次要位置」里修改。适合不想看到这些文件的人。", "The whole drive, except system files, temporary files and the folders that development tools make by themselves; you can change which under Advanced, in “Secondary Places”. For those who don’t want to see these files."),
             FileRange::Personal => tr!("桌面、文档、下载、图片、音乐、视频和 OneDrive。适合只找自己存的文件；放在其他位置的文件搜不到，可以在进阶设置里添加。", "Desktop, Documents, Downloads, Pictures, Music, Videos and OneDrive. For finding only the files you saved yourself. Files in other places aren’t found; you can add folders under Advanced."),
             FileRange::Off | FileRange::Unasked => tr!("输入窗只找应用、动作和笔记。不扫描硬盘，不占用内存。", "The launcher finds only apps, actions and notes. No drive is scanned, and no memory is used."),
         }
