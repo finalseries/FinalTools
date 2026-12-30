@@ -12,14 +12,17 @@
 //!                            and [`TIERS`]. Taken only while nothing was chosen in FinalTools itself
 //! pins                       a first install: the first plug-ins of 快速设置 are pinned; an earlier one is offered
 //!                            them once at its next start, without this line
-//! plugin   <id>              a plug-in to install from the store
+//! plugin   <id>              a plug-in to install from the store; [`PREVIEW`] is chosen with the file search (14's
+//!                            REQ-1443)
+//! no_preview                 文件预览 was offered and left out: 预览文件 is turned off, under the same condition as `files`
 //! starts   <n>               written by this module: the starts at which the plug-ins could not be had
 //! ```
 //!
 //! The language and the hotkeys are saved as an edit on their pages would be, before the first text and the first
 //! registration, so a start with a choice says nothing about the combination it replaced; one that could not be saved stays in the file, and one that something
 //! else of FinalTools has is dropped. The plug-ins go through the store's own checked path
-//! ([`super::plugins`]); one that could not be had stays in the file for the next start, at most [`STARTS`] times.
+//! ([`super::plugins`]); one that could not be had stays in the file for the next start, at most [`STARTS`] times. 文件预览 is
+//! tried at every start and nothing is said of a failure, until it was here once or 预览文件 is off.
 
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
@@ -48,6 +51,8 @@ use crate::util::log;
 /// The installer's name for it.
 pub(super) const FILE: &str = "setup-choices.txt";
 const STARTS: u32 = 5;
+/// The plug-in 文件预览, by its id in the store.
+pub(super) const PREVIEW: &str = "preview";
 /// How long a start waits for the hotkeys to be on disk; only one that brings any does.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
 /// Far above what the installer writes.
@@ -84,10 +89,20 @@ pub(super) struct Choices {
     pub(super) files: Option<(FileRange, Tier)>,
     pub(super) pins: bool,
     pub(super) plugins: Vec<String>,
+    pub(super) no_preview: bool,
     pub(super) starts: u32,
 }
 
 impl Choices {
+    pub(super) fn has_preview(&self) -> bool {
+        self.plugins.iter().any(|id| id == PREVIEW)
+    }
+
+    /// Those to fetch at this start.
+    fn to_fetch(&self) -> Vec<String> {
+        self.plugins.iter().filter(|id| self.starts < STARTS || *id == PREVIEW).cloned().collect()
+    }
+
     /// A line that is not understood is left out: the file is a wish, and the settings say what holds.
     fn parse(text: &str) -> Choices {
         let mut c = Choices::default();
@@ -107,6 +122,7 @@ impl Choices {
                 ("plugin", id) if ft_plugin_core::manifest::is_id(id) && c.plugins.len() < MAX_PLUGINS && !c.plugins.iter().any(|p| p == id) => {
                     c.plugins.push(id.to_string());
                 }
+                ("no_preview", _) => c.no_preview = true,
                 ("starts", n) => c.starts = n.parse().unwrap_or(STARTS),
                 _ => {}
             }
@@ -132,6 +148,9 @@ impl Choices {
         }
         for id in &self.plugins {
             text.push_str(&format!("plugin\t{id}\n"));
+        }
+        if self.no_preview {
+            text.push_str("no_preview\n");
         }
         if self.starts > 0 {
             text.push_str(&format!("starts\t{}\n", self.starts));
@@ -176,14 +195,21 @@ fn write(dir: &Path, c: &Choices) -> bool {
 /// the first text is made, the hotkeys are registered and screenshot.json is read. What could not be saved is tried
 /// again at the next start.
 pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut Prefs) {
-    let Some(chosen) = read(store.dir()) else { return };
-    if chosen.language.is_none() && chosen.summon.is_none() && chosen.capture.is_none() && !chosen.take_back && chosen.files.is_none() {
+    let Some(mut chosen) = read(store.dir()) else { return };
+    // Whoever has turned 预览文件 off since does not want what shows it either.
+    if (chosen.no_preview || !settings.preview_files) && chosen.has_preview() {
+        chosen.plugins.retain(|id| id != PREVIEW);
+        write(store.dir(), &chosen);
+    }
+    if chosen.language.is_none() && chosen.summon.is_none() && chosen.capture.is_none() && !chosen.take_back && chosen.files.is_none() && !chosen.no_preview {
         return;
     }
     // What was chosen in FinalTools itself since holds.
-    let files = chosen.files.filter(|_| settings.files.range == FileRange::Unasked);
-    if let Some((range, tier)) = files {
-        let next = Settings { files: FileSearch { range, tier, ..settings.files.clone() }, ..settings.clone() };
+    let unasked = settings.files.range == FileRange::Unasked;
+    let (files, no_preview) = (chosen.files.filter(|_| unasked), chosen.no_preview && unasked);
+    if files.is_some() || no_preview {
+        let (range, tier) = files.unwrap_or((settings.files.range, settings.files.tier));
+        let next = Settings { files: FileSearch { range, tier, ..settings.files.clone() }, preview_files: settings.preview_files && !no_preview, ..settings.clone() };
         // Refused is only what could not be read back. A write that fails is no error here: this start uses the choice,
         // and it waits in the file (see the flush below).
         if store.save(Value::Launcher(next.clone())).is_ok() {
@@ -193,7 +219,7 @@ pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut 
     let others = others(store.dir());
     let summon = chosen.summon.filter(|hk| !others.contains(hk) && chosen.capture != Some(*hk));
     let capture = chosen.capture.filter(|hk| !others.contains(hk) && *hk != summon.unwrap_or(settings.hotkey));
-    let mut left = Choices { summon, capture, files, ..chosen.clone() };
+    let mut left = Choices { summon, capture, files, no_preview, ..chosen.clone() };
     // The summon may get the combination that the capture gives up. Then the capture's goes first, and while that one
     // waits, so does the summon's: only one of the two would get it.
     let given_up = summon.is_some_and(|hk| [false, true].iter().any(|by_default| shot_settings::capture_of(store.dir(), *by_default) == Some(hk)));
@@ -220,6 +246,7 @@ pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut 
         left.take_back = left.take_back && !prefs.take_back_summon;
         left.language = left.language.filter(|l| *l != prefs.language);
         left.files = left.files.filter(|f| *f != (settings.files.range, settings.files.tier));
+        left.no_preview = left.no_preview && settings.preview_files;
     }
     // Each gets the other's, and only the capture's is on disk: both would have one combination there. The capture's goes
     // back, and both wait.
@@ -236,7 +263,7 @@ pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut 
     if left.summon.is_none_or(|hk| hk == settings.hotkey) && left.capture.is_some_and(|hk| shot_settings::choose_capture(store, hk)) {
         left.capture = None;
     }
-    let waits = left.language.is_some() || left.summon.is_some() || left.capture.is_some() || left.take_back || left.files.is_some();
+    let waits = left.language.is_some() || left.summon.is_some() || left.capture.is_some() || left.take_back || left.files.is_some() || left.no_preview;
     log(if waits { "setup: settings chosen in the installer could not all be saved; they wait for the next start" } else { "setup: the settings chosen in the installer are taken over" });
     write(store.dir(), &left);
 }
@@ -383,15 +410,27 @@ fn user_data_reads(dir: &Path) -> bool {
 
 /// The plug-ins the person chose and does not have yet; none that was tried as often as it is.
 pub(super) fn plugins(dir: &Path) -> Vec<String> {
-    read(dir).filter(|c| c.starts < STARTS).map(|c| c.plugins).unwrap_or_default()
+    read(dir).map(|c| c.to_fetch()).unwrap_or_default()
 }
 
 /// The same, for this start to fetch, which is counted first. Where it cannot be, none: without a count that is kept
 /// they would be tried for ever. [`settled`] says what came of them.
 pub(super) fn begin(dir: &Path) -> Vec<String> {
-    let Some(was) = read(dir).filter(|c| c.starts < STARTS && !c.plugins.is_empty()) else { return Vec::new() };
-    let ids = was.plugins.clone();
-    if write(dir, &Choices { starts: was.starts + 1, ..was }) { ids } else { Vec::new() }
+    let Some(was) = read(dir) else { return Vec::new() };
+    let ids = was.to_fetch();
+    if !ids.is_empty() && write(dir, &Choices { starts: (was.starts + 1).min(STARTS), ..was }) { ids } else { Vec::new() }
+}
+
+/// 文件预览 is here, or the person does not want it: it is not fetched for the installer's sake again.
+pub(super) fn forget_preview(dir: &Path) {
+    if let Some(mut c) = read(dir).filter(Choices::has_preview) {
+        c.plugins.retain(|id| id != PREVIEW);
+        write(dir, &c);
+    }
+}
+
+pub(super) fn plugin_name(id: &str) -> &str {
+    if id == PREVIEW { super::setup_texts::PREVIEW.s() } else { guide::plugin_name(id) }
 }
 
 /// What came of a plug-in that could not be had.
@@ -403,12 +442,13 @@ pub(super) enum Left {
 }
 
 /// The plug-ins of the installer were gone through, after [`begin`]; `failed` could not be had. Hotkeys still waiting
-/// stay. A file that cannot be read now is left as it is: the count in it ends the tries.
+/// stay. A file that cannot be read now is left as it is: the count in it ends the tries. What is said is of the others
+/// than 文件预览, which waits as long as it is in the file.
 pub(super) fn settled(dir: &Path, failed: &[String]) -> Left {
     let Some(was) = read(dir) else { return Left::Waits { told: false } };
     let starts = was.starts;
-    let left = if starts < STARTS { failed.to_vec() } else { Vec::new() };
-    let gone = left.is_empty();
+    let left: Vec<String> = failed.iter().filter(|id| if *id == PREVIEW { was.has_preview() } else { starts < STARTS }).cloned().collect();
+    let gone = left.iter().all(|id| id == PREVIEW);
     write(dir, &Choices { plugins: left, starts: if gone { 0 } else { starts }, ..was });
     if gone { Left::GivenUp } else { Left::Waits { told: starts > 1 } }
 }
@@ -613,6 +653,101 @@ mod tests {
         assert!(!dir.join(FILE).exists());
         assert!(matches!(group(&dir, Group::Launcher), Value::Launcher(s) if (s.files.range, s.files.tier) == (FileRange::Personal, Tier::Drive)));
         drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One start on `dir`: what the settings hold on disk after it.
+    fn settings_after_a_start(dir: &Path) -> Settings {
+        let store = Store::open(dir).unwrap();
+        let Value::Launcher(mut settings) = group(dir, Group::Launcher) else { unreachable!() };
+        take_settings(&store, &mut settings, &mut Prefs::default());
+        assert!(store.flush(WRITTEN_WITHIN));
+        assert_eq!(group(dir, Group::Launcher), Value::Launcher(settings.clone()));
+        settings
+    }
+
+    #[test]
+    fn a_preview_left_out_in_the_installer_is_turned_off_once() {
+        let dir = folder("no-preview");
+        let file = dir.join(FILE);
+        for (range, is) in [("all", FileRange::All), ("off", FileRange::Off)] {
+            let _ = std::fs::remove_file(dir.join(Group::Launcher.file()));
+            std::fs::write(&file, format!("files\t{range}\tplain\nplugin\tvolume\nno_preview\n")).unwrap();
+            let s = settings_after_a_start(&dir);
+            assert_eq!((s.files.range, s.preview_files), (is, false));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "plugin\tvolume\n");
+        }
+        // Turned on since, and an old line: what was chosen in FinalTools holds.
+        std::fs::write(dir.join(Group::Launcher.file()), Value::Launcher(Settings { files: FileSearch { range: FileRange::All, ..FileSearch::default() }, ..Settings::default() }).encode()).unwrap();
+        std::fs::write(&file, "no_preview\n").unwrap();
+        assert!(settings_after_a_start(&dir).preview_files && !file.exists());
+
+        // It waits where it cannot be saved, as the range does.
+        std::fs::remove_file(dir.join(Group::Launcher.file())).unwrap();
+        let blocked = dir.join(Group::Launcher.file());
+        block(&blocked);
+        std::fs::write(&file, "files\toff\tplain\nno_preview\n").unwrap();
+        let store = Store::open(&dir).unwrap();
+        let mut settings = Settings::default();
+        take_settings(&store, &mut settings, &mut Prefs::default());
+        assert!(!settings.preview_files, "this start has it");
+        assert!(read(&dir).unwrap().no_preview && read(&dir).unwrap().files.is_some());
+        unblock(&blocked);
+        drop(store);
+        assert!(!settings_after_a_start(&dir).preview_files && !file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An update, a silent installation, a window closed at that step, and an installer that did not ask yet: none of
+    /// them says anything of the preview.
+    #[test]
+    fn without_a_choice_the_preview_is_neither_fetched_nor_turned_off() {
+        let dir = folder("preview-unasked");
+        let file = dir.join(FILE);
+        for text in ["", "files\toff\tpacked\n", "files\tall\tplain\nplugin\tvolume\n", "pins\nplugin\tvolume\npreview\nno_previews\nplugin\tpreview x\n"] {
+            let _ = std::fs::remove_file(dir.join(Group::Launcher.file()));
+            std::fs::write(&file, text).unwrap();
+            assert!(settings_after_a_start(&dir).preview_files, "{text:?}");
+            assert!(!begin(&dir).iter().any(|id| id == PREVIEW), "{text:?}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_chosen_preview_is_tried_at_every_start_until_it_is_here_or_not_wanted() {
+        let dir = folder("preview");
+        let file = dir.join(FILE);
+        std::fs::write(&file, "files\tall\tplain\nplugin\ttinyimg\nplugin\tpreview\n").unwrap();
+        assert!(settings_after_a_start(&dir).preview_files);
+        let both = ["tinyimg", PREVIEW].map(String::from);
+        for start in 1..=STARTS {
+            assert_eq!(begin(&dir), both);
+            assert_eq!(settled(&dir, &both), if start < STARTS { Left::Waits { told: start > 1 } } else { Left::GivenUp });
+        }
+        // The other one was given up; this one goes on, and nothing is ever said to wait.
+        for _ in 0..2 * STARTS {
+            assert!(settings_after_a_start(&dir).preview_files);
+            assert_eq!(begin(&dir), [PREVIEW]);
+            assert_eq!(settled(&dir, &both[1..]), Left::GivenUp);
+        }
+        // Not wanted any more while it was on its way.
+        assert_eq!(begin(&dir), [PREVIEW]);
+        forget_preview(&dir);
+        assert_eq!(settled(&dir, &both[1..]), Left::GivenUp);
+        assert!(!file.exists());
+
+        // Here once: removed later, there is nothing to bring it back.
+        std::fs::write(&file, "plugin\tpreview\n").unwrap();
+        assert_eq!(begin(&dir), [PREVIEW]);
+        assert_eq!(settled(&dir, &[]), Left::GivenUp);
+        assert!(!file.exists() && begin(&dir).is_empty());
+
+        // 预览文件 turned off before it could be had: turned on again it is not fetched either.
+        std::fs::write(&file, "plugin\ttinyimg\nplugin\tpreview\n").unwrap();
+        let off = Settings { files: FileSearch { range: FileRange::All, ..FileSearch::default() }, preview_files: false, ..Settings::default() };
+        std::fs::write(dir.join(Group::Launcher.file()), Value::Launcher(off).encode()).unwrap();
+        assert!(!settings_after_a_start(&dir).preview_files);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "plugin\ttinyimg\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

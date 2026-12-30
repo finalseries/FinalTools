@@ -258,6 +258,13 @@ what is recommended and the memory come from the same functions as the settings 
 shorter (`app/setup_texts.rs`). What was chosen is taken over at the next start, before the file search is started, so
 the question of section 11 does not show. A silent install chooses nothing, and FinalTools asks.
 
+文件预览 stands under it, on beforehand (REQ-1443); with 不搜索文件 it is off and cannot be turned on, and another range brings back
+what the person had. On, it is written as `plugin\tpreview` and comes from the store as the other plug-ins chosen there do, but it is tried
+at every start and a failure is only logged. That line goes once the plug-in was here, however it came, or 预览文件 is off, so nothing
+brings back what the person removed or declined. Off, it is `no_preview`, which turns 预览文件 off together with the range that
+is taken over. An update, a silent install and a window closed at that step write neither: FinalTools asks beside the
+first file (REQ-1442).
+
 ## 13. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in

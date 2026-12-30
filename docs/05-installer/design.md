@@ -23,7 +23,7 @@ and Windows' screenshot program that shows how each stands and forces nothing.
 |---|---|
 | 欢迎 | 简体中文 or English, by the heading. 音量, 显示器亮度, LocalSend 互传 and TinyImg, on at the first install, and AI 生图, off. A plug-in that is there already is shown and not offered; at a later install nothing is on that the person left out or removed since |
 | 安装 | How far it is; nothing ends the window meanwhile. A failure says why, with 重试 |
-| 搜索文件 | At a first install only (14's REQ-1408): what of the files is searched and in which memory tier, with what suits this computer chosen, what each means, the memory it takes and that it can be changed later. 下一步 without a change takes the recommended ones; the window closed here has chosen nothing, and FinalTools asks at its next start |
+| 搜索文件 | At a first install only (14's REQ-1408): what of the files is searched and in which memory tier, with what suits this computer chosen, what each means, the memory it takes and that it can be changed later. 文件预览 is under it, on unless nothing is searched (`docs/14-files/design.md`, section 12). 下一步 without a change takes the recommended ones; the window closed here has chosen nothing, and FinalTools asks at its next start |
 | 快捷键与截图 | The summon and the capture's combination, each with a few others to change to; whether each is free (taken for a moment with `RegisterHotKey` and given back) and whether FinalTools is Windows' screenshot program, looked at again every second. 抢回 is offered while another program holds the summon. Alt+Shift+S, which the system holds while another program is its screenshot program, says that choosing FinalTools below frees it (`snip::frees`; the settings pages say it too). A combination something else of FinalTools has, the clipboard history's among them, is not offered, since FinalTools is closed and it would look free; one chosen for both is said to be the same and not written |
 | 完成 | The combination FinalTools will have, 打开 FinalTools. It comes once the choices are written; if they cannot be, the step before says why, with 重试 and 跳过 |
 
@@ -58,7 +58,7 @@ shown instead, always dark, when the window cannot be drawn, while a screen read
 to one here) and with `/CLASSIC=1`. What their page 搜索文件 shows comes from the installed program (`--setup-files <file> <language>`), so
 the names, the recommendation and the numbers are the same everywhere (REQ-1433). A silent first install chooses the four that are on, one after an earlier install only what of its choice still waits, a
 silent update leaves the choices alone, and
-`/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either: it replaces the plug-ins of the file and leaves its hotkeys.
+`/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either: it replaces the plug-ins of the file, but for 文件预览, which goes with the file search, and leaves its hotkeys.
 A silent run whose choices cannot be written ends with exit code 10 and says `failed` before `app` in `/TOLD=`: the files
 are in place, the choices are not. The glass window goes on from there, since it writes them itself.
 In an install a person sees, `/PLUGINS=` says which are checked at first, and `/NOSTART=1` leaves 打开 FinalTools out.
