@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant, SystemTime};
@@ -276,7 +277,6 @@ fn has_not_looked_before_the_folder_could_be_read() {
 
 /// Has a folder for this test alone, as another program may.
 fn alone(room: &Room, folder: &str) -> fs::File {
-    use std::os::windows::fs::OpenOptionsExt;
     const LIST: u32 = 1;
     const PAUSE: Duration = Duration::from_millis(20);
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -415,14 +415,26 @@ fn another_choice_is_in_force_at_once() {
         }
         fs::metadata(&index).unwrap().modified().unwrap()
     };
-    saved(&mut run);
-    // Some drives do not tell two times apart that are this close.
-    let before = SystemTime::now() - Duration::from_secs(3600);
-    fs::File::options().write(true).open(&index).unwrap().set_modified(before).unwrap();
-    run.engine.as_ref().unwrap().rebuild();
-    while !matches!(run.from.recv_timeout(SOON).expect("an answer"), FromFiles::Rebuilding {}) {}
-    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
-    assert!(saved(&mut run) > before + Duration::from_secs(1800), "the one before is not used any more");
+    // Also while another program has the index open.
+    for open in [false, true] {
+        saved(&mut run);
+        // Some drives do not tell two times apart that are this close.
+        let before = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(&index).unwrap().set_modified(before).unwrap();
+        let held = open.then(|| fs::File::options().read(true).share_mode(1).open(&index).unwrap());
+        run.engine.as_ref().unwrap().rebuild();
+        if held.is_some() {
+            // Longer than until it is saved the next time.
+            let end = Instant::now() + Duration::from_secs(1);
+            while let Ok(m) = run.from.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                assert!(!matches!(m, FromFiles::Rebuilding {}), "the one before is still there");
+            }
+        }
+        drop(held);
+        while !matches!(run.from.recv_timeout(SOON).expect("an answer"), FromFiles::Rebuilding {}) {}
+        run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
+        assert!(saved(&mut run) > before + Duration::from_secs(1800), "the one before is not used any more");
+    }
 }
 
 /// More than fits into the buffer the names are read into, and into one block.

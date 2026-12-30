@@ -266,6 +266,7 @@ impl Engine {
             changed: fresh,
             saved_at: Instant::now(),
             save_now: fresh,
+            old_stays: false,
             behind: false,
             drives: Vec::new(),
             not_followed: HashMap::new(),
@@ -605,6 +606,8 @@ struct Keeper {
     changed: bool,
     saved_at: Instant,
     save_now: bool,
+    /// The index from before 重新建立索引 could not be removed. It is not used any more when the next one is saved.
+    old_stays: bool,
     /// Not all changes there are have been looked at.
     behind: bool,
     /// The drives the roots are on.
@@ -686,7 +689,8 @@ impl Keeper {
                 Ok(Order::Rebuild) => {
                     // It begins from nothing the next time if this is not finished.
                     let old = std::fs::remove_file(self.folder.join(wire::INDEX));
-                    if old.is_ok() || old.is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                    self.old_stays = old.is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
+                    if !self.old_stays {
                         self.shared.tell(FromFiles::Rebuilding {});
                     }
                     (self.changed, self.save_now) = (true, true);
@@ -1072,7 +1076,7 @@ impl Keeper {
         }
     }
 
-    fn save(&self) -> io::Result<()> {
+    fn save(&mut self) -> io::Result<()> {
         let (new, old) = (self.folder.join(wire::NEW_INDEX), self.folder.join(wire::INDEX));
         // The journal is not asked about these changes a second time.
         let unread = self.shared.work().trouble.keys().chain(self.later.keys()).copied().collect();
@@ -1087,6 +1091,9 @@ impl Keeper {
         };
         write(&new).and_then(|()| win::put_in_place(&new, &old)).inspect_err(|_| drop(std::fs::remove_file(&new)))?;
         self.shared.write().saved();
+        if std::mem::take(&mut self.old_stays) {
+            self.shared.tell(FromFiles::Rebuilding {});
+        }
         Ok(())
     }
 
