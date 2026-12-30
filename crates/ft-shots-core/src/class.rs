@@ -131,9 +131,15 @@ fn is_digits(s: &str) -> bool {
 /// `YYYYMMDD-HHMMSS`
 fn is_time(s: &str) -> bool {
     let within = |at: std::ops::Range<usize>, from: u8, to: u8| s[at].parse().is_ok_and(|n: u8| (from..=to).contains(&n));
+    let last = || match (s[..4].parse::<u32>(), &s[4..6]) {
+        (Ok(y), "02") if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        (_, "02") => 28,
+        (_, "04" | "06" | "09" | "11") => 30,
+        _ => 31,
+    };
     s.split_once('-').is_some_and(|(day, clock)| day.len() == 8 && is_digits(day) && is_digits(clock))
         && within(4..6, 1, 12)
-        && within(6..8, 1, 31)
+        && within(6..8, 1, last())
         && within(9..11, 0, 23)
         && within(11..13, 0, 59)
         && within(13..15, 0, 59)
@@ -156,6 +162,13 @@ mod tests {
 
     const SHOT: &str = "截圖 20261219-153045.png";
     const FILM: &str = "錄屏 20261219-153045.mp4";
+
+    #[test]
+    fn a_day_that_never_was_is_no_own_name() {
+        for (day, is) in [("20260229", false), ("20280229", true), ("21000229", false), ("20000229", true), ("20260431", false), ("20260430", true)] {
+            assert_eq!(is_own_name(&format!("截圖 {day}-153045.png"), false), is, "{day}");
+        }
+    }
 
     #[test]
     fn own_names() {

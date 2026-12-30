@@ -89,7 +89,7 @@ fn enough(text: &str) -> bool {
 }
 
 pub(crate) fn is_han(c: char) -> bool {
-    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3134F)
+    matches!(c as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x323AF)
 }
 
 /// Lower case and half width, character by character.
@@ -275,6 +275,7 @@ mod tests {
             ("ab", true),
             ("a b", true),
             ("票", true),
+            ("\u{31350}", true),
             ("\u{3000}票 ", true),
             ("é", false),
             ("😀", false),

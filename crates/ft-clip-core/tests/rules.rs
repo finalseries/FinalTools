@@ -330,6 +330,8 @@ fn html_with_a_picture_is_from_a_page_unless_the_picture_is_a_local_file() {
         r#"<img src="blob:https://example.com/1">"#,
         r#"<img data-src="file:///C:/a.png" src="https://example.com/a.png">"#,
         r#"<img src="file:///C:/a.png"><img src="https://example.com/b.png">"#,
+        r#"<img alt="src=file:///C:/a.png" src="https://example.com/b.png">"#,
+        r#"<img alt='a > b src=file:///C:/a.png' src="https://example.com/b.png">"#,
         "<img alt=none>",
         "<p>no picture</p>",
         "",
@@ -345,6 +347,8 @@ fn html_with_a_picture_is_from_a_page_unless_the_picture_is_a_local_file() {
         r"<img width=3 src='FILE://C:\a.png'>",
         r"<img src=C:\a.png>",
         r#"<img src="\\server\share\a.png">"#,
+        r#"<img alt="a > b" src="file:///C:/a.png">"#,
+        r#"<img alt=a"src="file:///C:/a.png" / src=file:///C:/a.png>"#,
         r#"<img src="file:///C:/a.png"><a href="https://example.com">https://example.com</a>"#,
     ] {
         assert!(!web_picture(html(local).as_bytes()), "{local}");

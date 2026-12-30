@@ -40,6 +40,8 @@ pub struct Texts {
     read: Vec<Read>,
     /// Tags, which [`Read`] has the numbers of. There are as many as languages were ever chosen.
     languages: Vec<Box<str>>,
+    /// Drawers that still hold a second text of a picture that counts in another one: written anew by the next `keep`.
+    again: Vec<u32>,
     loaded: Option<Loaded>,
 }
 
@@ -93,10 +95,10 @@ impl<'a> Text<'a> {
 
 impl Loaded {
     /// `false` when the drawer is damaged.
-    fn add(&mut self, plain: Vec<u8>) -> bool {
+    fn add(&mut self, plain: Vec<u8>, is_here: impl Fn(&TextKey) -> bool) -> bool {
         let Some(list) = decode(&plain) else { return false };
         let mut folded = String::with_capacity(plain.len());
-        for kept in list {
+        for kept in list.into_iter().filter(|k| is_here(&k.key)) {
             let Some(text) = kept.text else { continue };
             let from = folded.len();
             push_folded(&mut folded, text);
@@ -147,7 +149,7 @@ impl From<Key> for TextKey {
 impl Texts {
     /// Reads every drawer once, to know what is in them.
     pub fn open(drawers: Box<dyn Drawers>) -> Texts {
-        let mut texts = Texts { drawers, used: Vec::new(), read: Vec::new(), languages: Vec::new(), loaded: None };
+        let mut texts = Texts { drawers, used: Vec::new(), read: Vec::new(), languages: Vec::new(), again: Vec::new(), loaded: None };
         let mut numbers = texts.drawers.list();
         numbers.sort_unstable();
         numbers.dedup();
@@ -161,11 +163,12 @@ impl Texts {
             };
             // Nothing here puts a picture into two drawers. If it is in two all the same, deleting it has to find both.
             let once: Vec<Kept> = list.iter().filter(|k| seen.insert(k.key)).copied().collect();
-            let saved = once.len() == list.len() || texts.save(number, &once).is_ok();
-            if once.is_empty() || !saved {
+            if once.is_empty() {
                 let _ = texts.drawers.remove(number);
-                once.iter().for_each(|k| _ = seen.remove(&k.key));
                 continue;
+            }
+            if once.len() != list.len() && texts.save(number, &once).is_err() {
+                texts.again.push(number);
             }
             for kept in &once {
                 let language = texts.language(kept.language);
@@ -199,9 +202,10 @@ impl Texts {
         }
         // In the same place in one step: at no moment are there two texts of one picture, or none.
         let mut list = list.unwrap_or_default();
-        list.retain(|k| k.key != key);
+        list.retain(|k| k.key != key && self.is_in(&k.key, number));
         list.push(Kept { key, language, text, at: 0 });
         self.save(number, &list)?;
+        self.again.retain(|n| *n != number);
         self.note(number, &list);
         let read = Read { key: key.into(), drawer: number, language: self.language(language) };
         match self.place(&key) {
@@ -213,7 +217,7 @@ impl Texts {
         }
         if let Some(loaded) = &mut self.loaded {
             loaded.at.remove(&key);
-            loaded.add(encode(&[Kept { key, language, text, at: 0 }]));
+            loaded.add(encode(&[Kept { key, language, text, at: 0 }]), |_| true);
         }
         Ok(())
     }
@@ -222,6 +226,7 @@ impl Texts {
     /// and what is left when it is called again.
     pub fn keep(&mut self, alive: &dyn Fn(&TextKey) -> bool) -> io::Result<()> {
         let mut dead: Vec<u32> = self.read.iter().filter(|r| !alive(&r.key.into())).map(|r| r.drawer).collect();
+        dead.extend(&self.again);
         dead.sort_unstable();
         dead.dedup();
         let mut result = self.drop_unknown();
@@ -235,17 +240,19 @@ impl Texts {
         let some = self.read.iter().any(|r| r.drawer == number && alive(&r.key.into()));
         let plain = if some { self.drawers.read(number) } else { None };
         let list = plain.as_deref().and_then(decode).map(|mut list| {
-            list.retain(|k| alive(&k.key));
+            list.retain(|k| alive(&k.key) && self.is_in(&k.key, number));
             list
         });
         match list.filter(|l| !l.is_empty()) {
             Some(list) => {
                 self.save(number, &list)?;
+                self.again.retain(|n| *n != number);
                 self.note(number, &list);
-                self.read.retain(|r| r.drawer != number || alive(&r.key.into()));
+                let dead = |r: &Read| r.drawer == number && !alive(&r.key.into());
                 if let Some(loaded) = &mut self.loaded {
-                    loaded.at.retain(|k, _| alive(k));
+                    self.read.iter().filter(|r| dead(r)).for_each(|r| _ = loaded.at.remove(&r.key.into()));
                 }
+                self.read.retain(|r| !dead(r));
             }
             None => {
                 self.drawers.remove(number)?;
@@ -279,7 +286,7 @@ impl Texts {
         let mut loaded = Loaded::default();
         loaded.at.reserve(self.read.len());
         for number in self.used.iter().map(|u| u.number).collect::<Vec<_>>() {
-            if !self.drawers.read(number).is_some_and(|plain| loaded.add(plain)) {
+            if !self.drawers.read(number).is_some_and(|plain| loaded.add(plain, |k| self.is_in(k, number))) {
                 let _ = self.drawers.remove(number);
                 self.forget(number);
             }
@@ -295,6 +302,11 @@ impl Texts {
     fn place(&self, key: &TextKey) -> Result<usize, usize> {
         let key = Key::from(*key);
         self.read.binary_search_by_key(&key, |r| r.key)
+    }
+
+    /// Whether this drawer is the one its text counts in.
+    fn is_in(&self, key: &TextKey, number: u32) -> bool {
+        self.place(key).is_ok_and(|i| self.read[i].drawer == number)
     }
 
     fn language(&mut self, tag: &str) -> u16 {
@@ -326,6 +338,7 @@ impl Texts {
 
     /// What was in this drawer is unread again.
     fn forget(&mut self, number: u32) {
+        self.again.retain(|n| *n != number);
         self.used.retain(|u| u.number != number);
         if let Some(loaded) = &mut self.loaded {
             self.read.iter().filter(|r| r.drawer == number).for_each(|r| _ = loaded.at.remove(&r.key.into()));
@@ -454,6 +467,7 @@ pub(crate) mod tests {
         pub reads: usize,
         pub written: Vec<usize>,
         pub refuse_writes: bool,
+        pub refuse_write_of: Option<u32>,
         pub refuse_removes: bool,
     }
 
@@ -472,7 +486,7 @@ pub(crate) mod tests {
         }
         fn write(&self, drawer: u32, plain: &[u8]) -> io::Result<()> {
             let mut inside = self.0.lock().unwrap();
-            refused(inside.refuse_writes)?;
+            refused(inside.refuse_writes || inside.refuse_write_of == Some(drawer))?;
             inside.written.push(plain.len());
             inside.files.insert(drawer, plain.to_vec());
             Ok(())
@@ -641,6 +655,43 @@ pub(crate) mod tests {
         t.keep(&|k| *k != key(1)).unwrap();
         assert!(!shelf.has("<text 1>") && shelf.has("<text 0>"));
         assert_eq!(get(&mut t, 0), Some(text(0)));
+    }
+
+    /// The drawer that could not be written anew has the only text of another picture.
+    #[test]
+    fn a_second_text_that_stays_costs_no_other_one() {
+        let shelf = Shelf::default();
+        let mut t = shelf.open();
+        (0..3).for_each(|n| put(&mut t, n));
+        let kept = |n| encode(&[Kept { key: key(n), language: HANS, text: Some(&text(n)), at: 0 }]);
+        let both = [kept(1), kept(8)[HEAD.len()..].to_vec()].concat();
+        let mut inside = shelf.0.lock().unwrap();
+        inside.files.insert(5, both);
+        inside.refuse_writes = true;
+        drop(inside);
+        let mut t = shelf.open();
+        assert_eq!((get(&mut t, 1), get(&mut t, 8)), (Some(text(1)), Some(text(8))));
+        assert!(t.keep(&|_| true).is_err());
+        assert_eq!(get(&mut t, 8), Some(text(8)));
+        shelf.0.lock().unwrap().refuse_writes = false;
+        t.keep(&|k| *k != key(1)).unwrap();
+        assert!(!shelf.has("<text 1>") && shelf.has("<text 8>"));
+        assert_eq!((get(&mut t, 0), get(&mut t, 8)), (Some(text(0)), Some(text(8))));
+    }
+
+    #[test]
+    fn a_text_that_could_not_be_deleted_is_still_found() {
+        let shelf = Shelf::default();
+        let mut t = shelf.open();
+        (0..400).for_each(|n| put(&mut t, n));
+        assert!(shelf.count() > 1);
+        t.load();
+        let first = shelf.0.lock().unwrap().files[&0].clone();
+        let there: Vec<u64> = (0..400).filter(|n| decode(&first).unwrap().iter().any(|k| k.key == key(*n))).collect();
+        shelf.0.lock().unwrap().refuse_write_of = Some(0);
+        assert!(t.keep(&|k| *k == key(there[0]) || *k == key(399)).is_err());
+        assert!(t.is_read(&key(there[1]), HANS) && get(&mut t, there[1]) == Some(text(there[1])));
+        assert_eq!((get(&mut t, 398), get(&mut t, 399)), (None, Some(text(399))));
     }
 
     #[test]
