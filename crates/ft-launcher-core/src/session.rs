@@ -890,6 +890,8 @@ pub enum Event {
     FilesFound { id: u64, total: u64, files: Vec<FileRow> },
     /// Other files than before may be found: they are asked for again. Those found before stay until then.
     FilesChanged,
+    /// The answer to [`Effect::FileGone`], and [`Event::FilesChanged`] in one.
+    FileGoneKnown(FilePath),
     /// A frame drew the files of `generation` ([`Session::files_unshown`]) at `at`, on the message clock.
     FilesShown { generation: u64, at: u32 },
     /// A choice from the menu of this file.
@@ -1005,7 +1007,7 @@ pub enum Effect {
     /// earlier text is of no use any more.
     FindFiles { id: u64, text: String, limit: usize },
     /// This file turned out to be gone, which whoever finds the files may not know yet: they look at its folder, and say
-    /// [`Event::FilesChanged`] when they have.
+    /// [`Event::FileGoneKnown`] when they have.
     FileGone { path: FilePath },
     /// Show the menu of this file, at the selected row.
     ShowFileMenu { path: FilePath, items: Vec<FileItem> },
@@ -1189,7 +1191,7 @@ struct Files {
     dropped: Option<Frame>,
 }
 
-/// Left out until the answer to a question from `until` on, which is asked after the files changed.
+/// Left out until the answer to a question from `until` on, which is asked after [`Event::FileGoneKnown`].
 struct Gone {
     path: FilePath,
     until: Option<u64>,
@@ -1965,10 +1967,11 @@ impl Session {
                     self.show_files(&mut out);
                 }
             }
-            Event::FilesChanged => {
+            Event::FilesChanged => self.files.asked = None,
+            Event::FileGoneKnown(path) => {
                 self.files.asked = None;
                 let next = self.files.last + 1;
-                for g in &mut self.files.gone {
+                for g in self.files.gone.iter_mut().filter(|g| g.path == path) {
                     g.until.get_or_insert(next);
                 }
             }
@@ -3456,6 +3459,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::FilesOn(_)
         | Event::FilesFound { .. }
         | Event::FilesChanged
+        | Event::FileGoneKnown(_)
         | Event::FilesShown { .. }
         | Event::LastCopy(_) => ToConfirm::Keeps,
         // 04-preferences' C3: the app drops a command hotkey's press while a step shows; one that came here anyway is

@@ -548,8 +548,11 @@ fn answer(s: &Shared, threads: usize) {
         let hits = found.hits.iter().filter_map(|h| file(&ix, &h.name, h.folder, h.is_folder, &text)).collect();
         drop(ix);
         let at = Instant::now();
-        *take!(s.answered.lock()) = Some(Answered { changes, at, took: at - began });
+        // Held for both, so that nothing is told of an answer before the answer.
+        let mut answered = take!(s.answered.lock());
         s.tell(FromFiles::Found { id, total: found.total, hits });
+        *answered = Some(Answered { changes, at, took: at - began });
+        drop(answered);
         *take!(s.last_search.lock()) = Some(Instant::now());
         s.used.fetch_add(1, Relaxed);
     }
@@ -1124,7 +1127,8 @@ impl Keeper {
             } else if l.at.is_empty() || self.folder_at(&l.at).is_some_and(|f| f.1) {
                 // This tells of the last answer too, unless that is a newer one.
                 let changes = self.shared.changes.load(Relaxed);
-                take!(self.shared.answered.lock()).take_if(|a| a.changes != changes);
+                let mut answered = take!(self.shared.answered.lock());
+                answered.take_if(|a| a.changes != changes);
                 self.shared.tell(FromFiles::Looked { id: l.id });
             } else {
                 // It went too before it was read: the one above it tells.
@@ -1145,7 +1149,6 @@ impl Keeper {
             .is_some_and(|a| a.changes != changes && a.at.elapsed() >= self.times.look.max(a.took * 10));
         if late || (looked && answered.is_some()) {
             *answered = None;
-            drop(answered);
             self.shared.tell(FromFiles::Changed {});
         }
     }

@@ -380,17 +380,24 @@ fn a_file_that_is_gone_goes() {
     assert!(fx.contains(&Effect::Notify(Notice::FileFailed { name: "报告 1.docx".into() })));
     assert!(fx.contains(&Effect::FileGone { path: path("报告 1.docx") }));
     assert_eq!((h.picks(), h.s.view().files_total), (vec!["报告 2.docx".into(), SEARCH.into(), SAVE.into()], 1));
-    // Not in the next showing either, until others are found.
+    // Not in the next showing either, until its folder was looked at. Another change says nothing of it.
     h.ev(Event::Deactivated);
     h.ev(Event::Hotkey { focused: false, at: AT });
     h.found("报告", false, 2, &["报告 1.docx", "报告 2.docx"]);
     assert_eq!(h.picks(), ["报告 2.docx", SEARCH, SAVE]);
-    // The answer to a question from before the change is no news of it.
+    for other in [Event::FilesChanged, Event::FileGoneKnown(path("报告 2.docx"))] {
+        h.ev(other);
+        h.found("报告", false, 2, &["报告 1.docx", "报告 2.docx"]);
+        assert_eq!(h.picks(), ["报告 2.docx", SEARCH, SAVE]);
+    }
+    // The answer to a question from before that is no news of it.
     h.ev(Event::FilesChanged);
-    h.ev(Event::FilesChanged);
+    h.ev(Event::FileGoneKnown(path("报告 1.docx")));
     let ids: Vec<u64> = h.questions.iter().rev().take(2).map(|q| q.0).collect();
-    h.answer(ids[1], 2, &["报告 1.docx", "报告 2.docx"]);
-    assert_eq!(h.picks().len(), 4, "it was put back");
+    for (id, picks) in [(ids[1], 3), (ids[0], 4)] {
+        h.answer(id, 2, &["报告 1.docx", "报告 2.docx"]);
+        assert_eq!(h.picks().len(), picks, "it was put back");
+    }
 }
 
 /// An answer never replaces a later one, and is shown even when it is asked again in the meantime.

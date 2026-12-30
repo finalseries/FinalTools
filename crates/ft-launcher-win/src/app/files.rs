@@ -73,6 +73,7 @@ pub(super) fn on_news() {
         match n {
             News::Found { id, total, files } => dispatch(Event::FilesFound { id, total, files }),
             News::Changed => dispatch(Event::FilesChanged),
+            News::Known(path) => dispatch(Event::FileGoneKnown(path)),
             // For the settings, which do not show it yet.
             News::Health(_) => {}
         }

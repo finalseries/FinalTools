@@ -41,6 +41,8 @@ pub enum News {
     Found { id: u64, total: u64, files: Vec<FileRow> },
     /// Other files than those found last may be there now.
     Changed,
+    /// The folder of this gone file has been looked at: it is found again only if it is there again.
+    Known(FilePath),
 }
 
 enum Order {
@@ -91,6 +93,7 @@ impl Files {
     /// `folder` is the index's own.
     pub fn new(folder: PathBuf, launch: Launch, tell: impl Fn(News) + Send + 'static) -> io::Result<Files> {
         let (orders, rx) = channel();
+        let suspect = folder.join(GIVEN_UP).exists();
         let mut keeper = Keeper {
             folder,
             launch,
@@ -101,7 +104,7 @@ impl Files {
             runs: 0,
             failures: 0,
             ends: 0,
-            suspect: false,
+            suspect,
             again: None,
             clear: None,
             asked: None,
@@ -128,7 +131,7 @@ impl Files {
         self.order(Order::Find { id, text, limit: u32::try_from(limit).unwrap_or(u32::MAX) });
     }
 
-    /// This file turned out to be gone: [`News::Changed`] comes when its folder has been looked at.
+    /// This file turned out to be gone: [`News::Known`] comes when its folder has been looked at.
     pub fn gone(&self, path: FilePath) {
         self.order(Order::Gone(path.0));
     }
@@ -171,7 +174,8 @@ struct Keeper {
     failures: u32,
     /// How many of these ended by themselves in a row.
     ends: u32,
-    /// Nothing is started with the index there is: it was given up, or may be what makes the program end.
+    /// Nothing is started with the index there is: it was given up, or may be what makes the program end. The file
+    /// [`GIVEN_UP`] says so to the next FinalTools, as long as some of the index is left.
     suspect: bool,
     /// When it is started again.
     again: Option<Instant>,
@@ -182,7 +186,7 @@ struct Keeper {
     /// What could not be sent yet, in this order.
     waiting: Vec<ToFiles>,
     /// Files that are gone, by the number of their [`ToFiles::Look`], until that is answered: the next program is told
-    /// of them too, and no answer to a search has them meanwhile.
+    /// of them too.
     gone: Vec<(u64, Vec<u16>)>,
     /// How many of these messages there were.
     looks: u64,
@@ -197,6 +201,8 @@ const STEADY: Duration = Duration::from_secs(60);
 const LONGEST: Duration = Duration::from_secs(300);
 /// When a file that another program has open is tried again.
 const LOCKED: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+const GIVEN_UP: &str = "given-up";
 
 /// How long to wait after so many failures in a row.
 fn pause(failures: u32) -> Duration {
@@ -266,8 +272,6 @@ impl Keeper {
                     self.gone.retain(|g| g.1 != path);
                     self.gone.push((self.looks, path.clone()));
                     self.wait(ToFiles::Look { id: self.looks, path });
-                    // One more is needed in its place.
-                    self.ask();
                 }
             }
             Order::Rebuild if self.wanted.is_some() && self.running.is_none() => {
@@ -292,18 +296,13 @@ impl Keeper {
             Some(FromFiles::Status(s)) if s.state == State::NoFolder => self.failed(Why::NoFolder),
             Some(FromFiles::Status(s)) => self.is(Health::Running(s)),
             Some(FromFiles::Found { id, total, hits }) => {
-                let limit = self.asked.take_if(|a| a.0 == id).map_or(usize::MAX, |a| a.2 as usize);
-                let mut files: Vec<FileRow> = hits.into_iter().map(row).collect();
-                let all = files.len();
-                files.retain(|f| self.gone.iter().all(|g| g.1 != f.path.0));
-                let total = total - (all - files.len()) as u64;
-                files.truncate(limit);
-                (self.tell)(News::Found { id, total, files });
+                self.asked.take_if(|a| a.0 == id);
+                (self.tell)(News::Found { id, total, files: hits.into_iter().map(row).collect() });
             }
             Some(FromFiles::Changed {}) => (self.tell)(News::Changed),
             Some(FromFiles::Looked { id }) => {
-                self.gone.retain(|g| g.0 != id);
-                (self.tell)(News::Changed);
+                let known = self.gone.iter().position(|g| g.0 == id).map(|at| self.gone.remove(at).1);
+                (self.tell)(known.map_or(News::Changed, |path| News::Known(FilePath(path))));
             }
             None => self.failed(Why::Ended),
         }
@@ -390,8 +389,6 @@ impl Keeper {
     fn ask(&mut self) {
         if let Some((id, text, limit)) = self.asked.clone() {
             self.waiting.retain(|m| !matches!(m, ToFiles::Search { .. }));
-            // The gone ones are taken out of the answer.
-            let limit = limit.saturating_add(self.gone.len() as u32);
             self.wait(ToFiles::Search { id, text, limit });
         }
     }
@@ -432,10 +429,14 @@ impl Keeper {
     fn clear(&mut self) {
         let stays = |f: &&&str| std::fs::remove_file(self.folder.join(f)).is_err_and(|e| e.kind() != io::ErrorKind::NotFound);
         let left = [wire::INDEX, wire::NEW_INDEX, wire::NAMES].iter().filter(stays).count();
-        let _ = std::fs::remove_dir(&self.folder);
+        let mark = self.folder.join(GIVEN_UP);
         if left > 0 {
             log("files: the index could not be removed yet");
+            let _ = std::fs::write(mark, "");
+        } else {
+            let _ = std::fs::remove_file(mark);
         }
+        let _ = std::fs::remove_dir(&self.folder);
         // A virus scanner may have it open.
         self.clear = (left > 0).then(|| Instant::now() + LOCKED);
         self.suspect &= left > 0;
@@ -560,6 +561,13 @@ mod tests {
             for f in [wire::INDEX, wire::NAMES] {
                 std::fs::write(folder.join(f), "x").unwrap();
             }
+            Bench::on(folder)
+        }
+        /// Another one with the same folder.
+        fn again(&self) -> Bench {
+            Bench::on(self.folder.clone())
+        }
+        fn on(folder: PathBuf) -> Bench {
             let (told, news) = channel();
             let (starts, started) = channel();
             let (full, deaf, missing) = <(Arc<AtomicBool>, Arc<AtomicBool>, Arc<AtomicBool>)>::default();
@@ -721,32 +729,22 @@ mod tests {
         p.ends();
         b.health(&Health::Stopped(Why::Ended));
         b.files.gone(FilePath(vec![0x44]));
-        b.files.find(2, "b".into(), 1);
         let mut q = b.started();
         q.is_started_with(&settings(Range::All));
         let ToFiles::Look { id, path } = q.gets() else { panic!() };
         assert_eq!(path, [0x44]);
-        assert!(matches!(q.gets(), ToFiles::Search { id: 2, limit: 2, .. }), "one more in its place");
         b.health(&Health::Starting);
-        let file = |c| wire::File { name: String::new(), folder: String::new(), is_folder: false, marks: vec![], exact: Some(vec![c]) };
-        let found = || FromFiles::Found { id: 2, total: 9, hits: vec![file(0x44), file(0x43)] };
-        q.says(found());
-        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Found { total: 8, files, .. }) if files.len() == 1 && files[0].path.0 == [0x43]));
         q.says(FromFiles::Ready { version: wire::VERSION });
         assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
         // Something else changed: the file is still open.
         q.says(FromFiles::Changed {});
         assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
-        q.says(found());
-        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Found { total: 8, files, .. }) if files.len() == 1));
         q.ends();
         let r = b.started();
         r.is_started_with(&settings(Range::All));
         assert!(matches!(r.gets(), ToFiles::Look { id: again, .. } if again == id));
         r.says(FromFiles::Looked { id });
-        r.says(found());
-        while !matches!(b.news.recv_timeout(SOON).unwrap(), News::Changed) {}
-        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Found { total: 9, files, .. }) if files.len() == 2));
+        while !matches!(b.news.recv_timeout(SOON).unwrap(), News::Known(p) if p.0 == [0x44]) {}
     }
 
     #[test]
@@ -776,9 +774,15 @@ mod tests {
         b.files.choose(None);
         b.files.choose(Some(settings(Range::All)));
         assert!(b.started.recv_timeout(LOCKED / 2).is_err());
+        // Nor by another FinalTools that is started now.
+        let next = b.again();
+        next.files.choose(Some(settings(Range::All)));
+        assert!(next.started.recv_timeout(LOCKED / 2).is_err());
         drop(held);
+        next.started();
         b.started();
         assert!(!b.folder.exists());
+        drop(next);
         // 重新建立索引 while nothing runs.
         b.missing.store(true, Relaxed);
         b.files.choose(None);

@@ -168,7 +168,7 @@ second after it at the earliest, and later when the search took long. So a drive
 costs nothing while nobody asks. Of a file that turned out to be gone it reads the folder again and answers in any case,
 because a drive that cannot be followed tells nothing by itself. It reads the nearest folder above the file that is still
 the one the index has at that path: a link or a new folder may have taken the place. The answer comes when the folder is
-read, however often it has to be tried. Until then FinalTools leaves the file out of all results.
+read, however often it has to be tried.
 
 ## 8. In the input window
 
@@ -193,7 +193,8 @@ another line stands now. The window reports that frame with `Event::FilesShown`,
 
 **Opening.** The path is passed on in UTF-16 as Windows gave it. The window has hidden by then and forgets the files,
 so one that is gone does not stay. The window may show again before that is known: the file is then taken out, stays
-out until an answer to a question asked after a change, and `Effect::FileGone` tells the search about it (REQ-1424).
+out until an answer to a question asked after the search has looked at its folder. `Effect::FileGone` asks for that and
+`Event::FileGoneKnown` says it is done; another change on the drives says nothing of this file (REQ-1424).
 The notice is not written to the log (SAFE-1404).
 
 **Not an entry.** A file has no key, so it cannot be pinned, be recent or be learned (REQ-1423).
@@ -211,8 +212,8 @@ between it and the session. Nothing on the window's thread waits for it.
   again. After three ends in a row within a minute each, the index is removed first, because it may be the reason:
   nothing is started with it even if it cannot be removed yet. A program that is missing or of another version does not
   count.
-- **不搜索文件** ends it without saving. The three files of the index are removed, at the next start too if they are still
-  there then. Nothing else in the folder is touched.
+- **不搜索文件** ends it without saving. The three files of the index are removed. When one cannot be, the file `given-up`
+  keeps the rest from being used again, by the next FinalTools too. Nothing else in the folder is touched.
 - **At the end** of FinalTools its input is closed. It has 5 seconds to save and is ended after that. It is in a job, so it
   does not stay either when FinalTools is ended from outside (SAFE-1406).
 - **The log** has the state, the number of names and the sizes.
