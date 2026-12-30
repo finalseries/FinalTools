@@ -43,6 +43,7 @@ section 4 reuses.
 | `gauges` | | `false` by default. `true`: shows something in the input row while it runs, unless the person turns that off (2026-12-25) |
 | `strip` | | `false` by default. `true`: shows a strip over the input window while it runs, on the same terms (2026-12-26) |
 | `hosted` | | `false` by default. `true` with `panel` `false`: its window stands in FinalTools' panel, and it is opened and closed as one (2026-12-26) |
+| `settings` | | `false` by default. `true`: its own settings are shown in 我的扩展 (section 3, 2026-12-30). A host from before it passes it over |
 
 | `account` | | Absent by default. `send`: the plug-in sends files with the person's FinalTools account (section 3, 2026-12-29). A host that does not know the value lends nothing |
 
@@ -80,7 +81,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 
 | Host to plug-in, new | |
 | --- | --- |
-| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, host }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `host`: the number of the host's process, the only one the SDK lets come to the front with a `front` |
+| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, host }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `host`: the number of the host's process, the only one the SDK lets come to the front with a `front` |
 | `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
 | `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
 | `theme { dark }` | The person changed the theme |
@@ -140,9 +141,60 @@ the site makes for this one use and which ends after an hour at most.
 - **What it does not do.** As with an app's tools (`apps.md`, section 1), this keeps an honest plug-in to what it said. A plug-in runs as
   the person (section 5), so it is no fence against another kind.
 
+**The settings** (2026-12-30). A plug-in with `"settings": true` in its manifest has its own settings in 管理中心, 我的扩展, on the page
+of the plug-in. It says which rows there are; FinalTools draws them, moves between the pages, opens the menus, records the keys and asks
+to have a removal confirmed. The model is `ft-plugin-core`'s `settings`, and `examples/plugins/echo/src/settings.rs` has one row of each kind.
+
+| Message | |
+| --- | --- |
+| `settings_open { session, record }` | The person looks at them. `record` and the payload are as with `open`: the process may have been started for this alone. The answer is `settings` |
+| `set { session, id, value }` | The person set row `id`. `value` is `{"on": true}`, `{"chosen": "id"}`, `{"text": "…"}` or `"pressed"`, whole and final. The answer is `settings`, with `trouble { row, text }` when it did not come about |
+| `settings_close { session }` | They look at it no more |
+| `settings { session, page }`, from the plug-in | Every page, whole, each time. The payload is the pictures of the previews. Also unasked, when something else changed them. One of an earlier `session` is passed over |
+
+- **Beside the panel, not in it.** The settings have an opening of their own, so they never end a panel's work or take its saves: a
+  plug-in that starts something at each `open` starts nothing for its settings. There is one process for both. A plug-in that keeps to its panel
+  otherwise is started for its settings and ends when both are closed.
+- **What comes back is what holds.** A switch turns the moment it is pressed. The page that follows says whether it stayed so.
+- **`save`** is answered while the panel or the settings are open, on the same terms.
+- **A secret** is told to the plug-in once, when it was typed. The page says from then on only that there is one (`filled`).
+- **What a FinalTools does not know** is left out and the page stays whole: a row of a later one says that FinalTools has to be updated for
+  it, a preview is not there. A page that breaks a limit ends the plug-in, as a tree does, and the log names the row.
+
+In the SDK that is `Plugin::settings`, which makes the page, and `Plugin::changed`, which does what was set and says in a sentence why it could not be.
+`settings_open` comes before the first page, with the record. What takes long goes to a thread; the row says `busy` until that sends
+`Remote::settings`. Where `Remote::takes_settings()` is false the plug-in keeps its settings in its panel, and where it is true they are not in both.
+
+```rust
+fn settings(&mut self, _host: &mut Host) -> Page {
+    Page::new()
+        .group(
+            Group::new()
+                .preview(Preview::gauge(self.gauge(), None))
+                .toggle("rings", "在输入栏显示圆环", self.rings)
+                .segments("days", "提前几天提醒", &[(1, "1"), (2, "2"), (3, "3")], self.days)
+                .enabled(self.rings)
+                .note("越接近重置时间，提醒越明显。"),
+        )
+        .group(Group::new().link("account", "账号", "account", &self.name))
+        .page("account", "账号", vec![Group::new().secret("key", "密钥", self.has_key(), "sk-…")])
+}
+
+fn changed(&mut self, id: &str, value: Value, host: &mut Host) -> Result<(), String> {
+    match (id, value) {
+        ("rings", Value::On(on)) => self.rings = on,
+        ("days", Value::Chosen(days)) => self.days = days.parse().map_err(|_| "没有这个选项")?,
+        ("key", Value::Text(key)) => self.use_key(key)?,
+        _ => {}
+    }
+    self.keep(host);
+    Ok(())
+}
+```
+
 **With no panel open**, a plug-in's notices, gauges and strip still pass. A tree or a picture is dropped, and a request is answered at once
 with `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A `pass` is the exception: asked for with no panel open, it is seen to. A background plug-in can
-`save` only with its panel open; what it gathers without one it writes in its own folder. A `reveal` that is not for the
+`save` only with its panel or its settings open; what it gathers without one it writes in its own folder. A `reveal` that is not for the
 event being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before
 `open` was handed over is not for that panel either.
 

@@ -29,17 +29,20 @@
 //! after; `!gauges <percent>` shows a ring of that much with a card, and three that stand over it, in the input row, and from then on each showing of the window
 //! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
 //! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away);
+//! `!settings <n>` makes `n` pages of settings, as a thread would;
 //! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
 //! also where nothing is typed, and the one in `on-start.txt` when the process starts. Before its removal it does as
 //! `on-removing.txt` says: `stay` answers that it is not to go, `later` that it is, a moment after and from a thread, `exit` ends
 //! without an answer and `silent` gives none; otherwise it may go.
 
 mod blocks;
+mod settings;
 #[cfg(windows)]
 pub mod window;
 
 use ft_plugin_guest::core::manifest::{is_tool, plugin_url};
-use ft_plugin_guest::core::protocol::{object, AccountState, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, GaugeOther, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::protocol::{object, AccountState, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, GaugeOther, Glow, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::strip::{self, Act, Amount, Choice, Icon, Item, ItemButton, Progress, Strip, STEPS};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin};
@@ -85,6 +88,7 @@ pub struct Echo {
     /// How loud the strip's first item is.
     loud: u16,
     player: Option<blocks::Player>,
+    settings: Option<settings::Settings>,
     /// `!window`: its handle.
     window: Option<u64>,
 }
@@ -127,6 +131,20 @@ impl Plugin for Echo {
             }
         };
         self.show_strip(host);
+    }
+
+    fn settings(&mut self, host: &mut Host) -> Page {
+        self.own_settings(host).page()
+    }
+
+    fn changed(&mut self, id: &str, value: Value, host: &mut Host) -> Result<(), String> {
+        self.own_settings(host).set(id, &value)?;
+        // What it governs follows at once.
+        if matches!(id, "rings" | "glow") {
+            self.gauge = self.own_settings(host).rings.then_some(64);
+            self.show_gauge(host);
+        }
+        Ok(())
     }
 
     fn removing(&mut self, host: &mut Host) {
@@ -251,6 +269,8 @@ impl Plugin for Echo {
             ToPlugin::Account { account } => self.account = Some(account),
             // What a pass is, is shown to nobody.
             ToPlugin::Pass { request, outcome } => self.typed = format!("pass #{}: {outcome:?}, FNV {:016x}", request.0, fnv1a(payload)),
+            // The SDK has hooks for these.
+            ToPlugin::SettingsOpen { .. } | ToPlugin::Set { .. } | ToPlugin::SettingsClose { .. } => return,
             ToPlugin::Close => {
                 host.close();
                 return;
@@ -267,12 +287,16 @@ fn file_and_count(arg: &str) -> (FileId, u32) {
 }
 
 impl Echo {
+    fn own_settings(&mut self, host: &Host) -> &mut settings::Settings {
+        self.settings.get_or_insert_with(|| settings::Settings::read(host.data_dir()))
+    }
+
     fn show_gauge(&self, host: &Host) {
         let line = |left: &str, value: u8, note: &str| GaugeLine { left: left.into(), right: format!("剩 {value}%"), ring: Some(Ring { value, ..Ring::default() }), note: note.into() };
         let card = |value: u8| GaugeCard { title: "Echo".into(), subtitle: "示例额度".into(), lines: vec![line("5 小时", value, "3 小时后重置"), line("7 天", value / 2, "周日 08:00 重置")], foot: "每次显示少 1%".into() };
         let other = |badge: &str, value: u8, note: &str, halo| GaugeOther { title: format!("echo {badge} · {value}%"), note: note.into(), rings: vec![Ring { value, ..Ring::default() }], badge: badge.into(), halo, ..GaugeOther::default() };
         let others = || vec![other("Ab", 64, "9小时后重置，还剩很多", Some(Level::Info)), other("Cd", 12, "快用完", Some(Level::Error)), other("Ef", 91, "5天后重置", None)];
-        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), others: others(), ..Gauge::default() })).collect();
+        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), others: others(), glow: self.settings.as_ref().filter(|s| s.rings).map(|s| Glow { step: 2, left: 20, of: 72, look: s.glow }), ..Gauge::default() })).collect();
         host.gauges(&gauges);
     }
 
@@ -443,6 +467,12 @@ impl Echo {
                 let arg = if verb == "blocks" && !arg.is_empty() { "月光码头" } else { arg };
                 self.strip = (!arg.is_empty()).then(|| (arg.to_string(), String::new()));
                 self.show_strip(host);
+            }
+            "settings" => {
+                for _ in 0..arg.parse().unwrap_or(1) {
+                    let page = self.own_settings(host).page();
+                    host.remote().settings(page);
+                }
             }
             "pictures" => {
                 let (n, kib) = arg.split_once(' ').unwrap_or((arg, "1"));

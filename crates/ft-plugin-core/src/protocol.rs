@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::settings::{self, Page, Value};
 use crate::strip::Strip;
 use crate::ui::{Event, Tree};
 
@@ -81,6 +82,19 @@ pub enum ToPlugin {
     Account { account: AccountState },
     /// The answer to a `Pass`: with `Granted`, the frame's payload is the pass.
     Pass { request: RequestId, outcome: PassOutcome },
+    /// The person looks at the plug-in's settings in 我的扩展, with a panel open or not. The plug-in answers with its page
+    /// ([`FromPlugin::Settings`]) under the same `session`. `record` is as in `Open`, and the payload with it: a plug-in that
+    /// was started for this knows nothing yet. Only for one whose manifest says `settings`.
+    SettingsOpen {
+        session: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        record: Option<RecordOutcome>,
+    },
+    /// The person set row `id` of that page. The plug-in answers with the page as it is now, with `trouble` where it did not
+    /// come about.
+    Set { session: u32, id: String, value: Value },
+    /// They look at it no more. A process that ran for this alone is told to end after it.
+    SettingsClose { session: u32 },
     /// The last message: the panel is closing. The plug-in's program is told to end after it.
     Close,
 }
@@ -274,7 +288,7 @@ pub enum FromPlugin {
     /// Keep the frame's payload as this plug-in's record, replacing the one before; an empty payload forgets it.
     /// Answered by `Saved`, and handed back with the next `Open`. The host encrypts it for the person's Windows
     /// account and removes it with the plug-in. For settings, a key the person typed and a short list of what was
-    /// done, not for files. Only when `Open` carried `record`.
+    /// done, not for files. Only when `Open` or `SettingsOpen` carried `record`.
     Save { request: RequestId },
     /// The frame's payload is an encoded image (PNG, JPEG, GIF, BMP or WebP; the host decodes) to show as
     /// [`crate::ui::Picture::Sent`] with this id.
@@ -318,6 +332,10 @@ pub enum FromPlugin {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         strip: Option<Box<Strip>>,
     },
+    /// The plug-in's settings, whole, in place of the page before, with its pictures one after the other in the payload. The
+    /// answer to `SettingsOpen` and to each `Set`, and sent unasked when something else changed them. One of a `session` that is
+    /// over is passed over. Only to a host whose `Hello` said that it takes them.
+    Settings { session: u32, page: Box<Page> },
     /// The person pressed the plug-in's own window in the panel ([`crate::ui::Kind::Window`]) while another program was in front:
     /// the input window comes to the front, and has the keyboard again. The plug-in lets it first (the SDK does), for it is
     /// the one that was pressed. Passed over while the panel is no such window.
@@ -377,6 +395,19 @@ pub struct GaugeOther {
 /// What a gauge and one that stands over it have in common, within its limits.
 fn rings_fit(rings: &[Ring], badge: &str, glow: Option<Glow>) -> bool {
     rings.len() <= MAX_RINGS && rings.iter().all(Ring::fits) && badge.chars().count() <= MAX_BADGE && !badge.chars().any(char::is_control) && glow.is_none_or(|g| g.fits())
+}
+
+impl Gauge {
+    /// Within the limits, whatever its icon is.
+    pub(crate) fn looks_right(&self) -> bool {
+        rings_fit(&self.rings, &self.badge, self.glow)
+            && self.text.chars().count() <= MAX_GAUGE_TEXT
+            && !self.text.chars().any(char::is_control)
+            && self.card.as_ref().is_none_or(GaugeCard::fits)
+            && self.others.len() <= MAX_GAUGE_OTHERS
+            && self.others.iter().all(GaugeOther::fits)
+            && (self.others.is_empty() || self.card.is_some())
+    }
 }
 
 impl GaugeOther {
@@ -542,6 +573,8 @@ pub enum Fault {
     Gauges,
     /// Not a strip the host takes ([`Strip::fits`]).
     Strip,
+    /// Not a page of settings the host takes ([`Page::check`]).
+    Settings(settings::Fault),
     /// Not a tool's name ([`crate::manifest::is_tool`]).
     Tool,
     /// A payload where none belongs, or none where one belongs (a `Write`, a `Picture`, a `Tool`).
@@ -592,7 +625,7 @@ impl FromPlugin {
     /// The shape check the host runs before it acts on a message: the tree's limits, the names, the addresses, and
     /// whether the frame carried a payload where one belongs.
     pub fn check(&self, payload_len: usize) -> Result<(), Fault> {
-        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. });
+        let payload_expected = matches!(self, FromPlugin::Write { .. } | FromPlugin::Picture { .. } | FromPlugin::Http { .. } | FromPlugin::Save { .. } | FromPlugin::Tool { .. } | FromPlugin::Gauges { .. } | FromPlugin::Strip { .. } | FromPlugin::Settings { .. });
         if !payload_expected && payload_len > 0 {
             return Err(Fault::Payload);
         }
@@ -628,20 +661,12 @@ impl FromPlugin {
                 ok.then_some(()).ok_or(Fault::Notice)
             }
             FromPlugin::Gauges { gauges } => {
-                let ok = |g: &Gauge| {
-                    (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize))
-                        && rings_fit(&g.rings, &g.badge, g.glow)
-                        && g.text.chars().count() <= MAX_GAUGE_TEXT
-                        && g.card.as_ref().is_none_or(GaugeCard::fits)
-                        && !g.text.chars().any(char::is_control)
-                        && g.others.len() <= MAX_GAUGE_OTHERS
-                        && g.others.iter().all(GaugeOther::fits)
-                        && (g.others.is_empty() || g.card.is_some())
-                };
+                let ok = |g: &Gauge| (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize)) && g.looks_right();
                 let icons = || gauges.iter().map(|g| g.icon as usize).sum::<usize>();
                 (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && icons() == payload_len).then_some(()).ok_or(Fault::Gauges)
             }
             FromPlugin::Strip { strip } => strip.as_ref().map_or(payload_len == 0, |s| s.fits(payload_len)).then_some(()).ok_or(Fault::Strip),
+            FromPlugin::Settings { page, .. } => page.check(payload_len).map_err(Fault::Settings),
         }
     }
 }

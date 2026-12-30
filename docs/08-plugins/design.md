@@ -56,6 +56,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `background` | boolean, optional | `false` when absent. `true`: kept running with FinalTools (`native.md`, section 4) |
 | `gauges` | boolean, optional | `false` when absent. `true`: shows something at the end of the input row (`gauges`, section 3), and 我的扩展 has the switch 在输入栏显示 for it. Only one with `background` does, since nothing else runs with no panel open. A host from before the field ignores it |
 | `strip` | boolean, optional | `false` when absent. `true`: shows a strip over the input window (`strip`, section 3), on the terms of `gauges` and with the same switch |
+| `settings` | boolean, optional | `false` when absent. `true`: its own settings are shown in 我的扩展 (`native.md`, section 3) |
 | `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 448 (`panel.md`, section 2). A host from before the field ignores it |
 | `lines` | boolean, optional | `false` when absent. `true`: what is typed in the input box while its panel is open may have line breaks (`panel.md`, section 5). A host from before the field ignores it, and the box has one line |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
