@@ -476,7 +476,7 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
 ### 7.3 Taking the summon hotkey back (2026-12-23)
 
 The owner's request: another program that registered Alt+Space first should not keep it. `RegisterHotKey` fails for a
-combination another program registered, so the switch 被其他程序占用时抢回呼出快捷键 on 快捷键 (`take_back_summon`, off by
+combination another program registered, so the switch 被其他程序占用时抢回 on 快捷键 (`take_back_summon`, off by
 default) uses a low-level keyboard hook (`takeback.rs`).
 
 **Against a hook of the other program (2026-12-26).** The owner reported a program that keeps Alt+Space with the switch on.
@@ -1344,8 +1344,8 @@ reparented; what the person sees is one surface changing its size:
 ## 15. 快速设置 (2026-12-23)
 
 The owner's request: what the installer's hotkey step has, for someone who installed long ago. The page is the second under
-系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐扩展, each with how it stands and the button
-that leads to where it is set; its first line says how many are open. Nothing on it has to be set. While it shows, the
+系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐扩展, each a row with how it stands at its end
+that leads to where it is set; the first row says how many are open. Nothing on it has to be set. While it shows, the
 registrations that failed are tried again and Windows' choice is read every two seconds, so a combination another program
 let go of appears without a click. The plug-ins and their words are the installer's (`guide::PLUGINS`; a test compares
 them with the script).
@@ -1445,3 +1445,20 @@ behaves*? Then it is a setting.
   had such a name before is kept and shown as it is.
 - **The screenshot program** is a process of its own. It gets the language as it starts and again with each change.
 - **Not translated:** the names of apps and files, what the person wrote, Windows' own dialogs and errors, and what a plug-in says.
+
+## 18. The pages are made of rows (2026-12-31)
+
+The owner's request: the settings pages were hard to read and to use, and the page of an extension (`docs/08-plugins/native.md`),
+made two days before, was the look to follow. Every settings page is now cards of rows, `Item::Group` in
+`crates/ft-ui/src/centre/setting.rs`, made with the helpers of `crates/ft-launcher-win/src/centre/kit.rs`.
+
+- **One setting, one row.** The name and one short line on the left, the control at the end. Rows that are about one thing
+  share a card, and the card has a name when there is more than one. What is wrong stands on the row it is about, not under the card.
+- **The control says what kind of answer there is.** A switch for on and off; up to four short words side by side; a menu for
+  more; a small picture for each look (主题模式, 固定区样式); a card per answer where each needs a sentence of its own
+  (动画帧率, the range and the tier of 搜索文件). A hotkey is drawn as its keys and recorded by a click on them.
+- **恢复默认 is there only when there is something to undo**, a small button on the row. It was on every row.
+- **Nothing is swapped for grey text.** A setting that cannot be used now keeps its row and its control, off, and the card says
+  once what turns it on.
+- **What cannot be taken back stands last and in red**, with what it would remove on the same row, and still asks.
+- **A setting found by the search is brought into sight** and lit for a moment (`Scene::seek`), as its page can be longer than the window.
