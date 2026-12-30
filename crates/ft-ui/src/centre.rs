@@ -1746,12 +1746,12 @@ impl Centre {
         div().w_full().flex().flex_col().gap(px(4.0)).px(px(CARD_PAD)).py(px(CARD_ROW_PAD)).children(first).children(notes).into_any_element()
     }
 
-    /// A list with its own scrolling: a card of its own, or a part of one.
-    fn list(&mut self, item: &Item, on_card: bool, scene: &Rc<Scene>, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// A list with its own scrolling: a card of its own, or a part of one. One that is `off` still scrolls.
+    fn list(&mut self, item: &Item, (on_card, off): (bool, bool), scene: &Rc<Scene>, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Item::List { id, rows, selected, visible, two_lines, empty, sortable } = item else { return None };
         let t = look.t;
         let host = self.host.clone();
-        let (id, selected, two_lines, sortable) = (*id, *selected, *two_lines, *sortable);
+        let (id, selected, two_lines, sortable) = (*id, *selected, *two_lines, *sortable && !off);
         let row_height = if two_lines { ROW_TWO } else { ROW };
         let shown = if rows.is_empty() { (*visible).min(EMPTY_ROWS) } else { *visible };
         let height = row_height * f32::from(shown.max(1)) + 2.0;
@@ -1821,12 +1821,11 @@ impl Centre {
                             .items_center()
                             .gap(px(8.0))
                             .px(px(14.0))
-                            .cursor_pointer()
                             .rounded(px(glass::ROW_RADIUS))
                             .when(chosen, |d| d.child(glass::row_mark(&look.t)))
-                            .when(!chosen && !taken, |d| d.hover(|s| glass::lit(s, &look.t, look.hover)))
+                            .when(!chosen && !taken && !off, |d| d.hover(|s| glass::lit(s, &look.t, look.hover)))
                             .when(taken, |d| glass::lit(d, &look.t, look.hover))
-                            .on_click(move |_, _, _| host.event(Event::Select(id, r)))
+                            .when(!off, |d| d.cursor_pointer().on_click(move |_, _, _| host.event(Event::Select(id, r))))
                             .when(sortable, |d| {
                                 // The picture that follows the pointer is made the moment GPUI makes the
                                 // drag (the move past its threshold, in the bubble phase): the window puts
@@ -1863,7 +1862,7 @@ impl Centre {
         .size_full();
         let scrolled = handle.0.borrow().base_handle.clone();
         Some(
-        frame(pressable(("ft-list", id as usize), &look, |_| {}))
+        frame(if off { div().id(("ft-list", id as usize)).opacity(0.5) } else { pressable(("ft-list", id as usize), &look, |_| {}) })
                 .cursor_default()
                 .when(sortable, |d| {
                     // The list takes the drop of its own row, where the pointer is then; outside the list no
@@ -1875,6 +1874,7 @@ impl Centre {
                 })
                 .on_key_down(move |event: &KeyDownEvent, _, cx| {
                     let to = match (event.keystroke.key.as_str(), selected) {
+                        _ if off => return,
                         ("down", None) | ("home", _) => 0,
                         ("down", Some(s)) => (s + 1).min(count - 1),
                         ("up", Some(s)) => s.saturating_sub(1),
@@ -1896,7 +1896,7 @@ impl Centre {
     fn own(&mut self, at: usize, scene: &Rc<Scene>, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = look.t;
         let made = match &scene.items[at] {
-            Item::List { .. } => return self.list(&scene.items[at], false, scene, look, cx),
+            Item::List { .. } => return self.list(&scene.items[at], (false, false), scene, look, cx),
             Item::Box { text, rows } => div()
                 .id(("ft-box", at))
                 .w_full()

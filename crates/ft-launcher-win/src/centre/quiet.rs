@@ -165,8 +165,8 @@ struct State {
     line: String,
     /// It was done; else the line says why not.
     done: bool,
-    /// The last edit asked for was the switch's: the line is on its row, not on the box's.
-    on_switch: bool,
+    /// The row the last edit was asked for on: the line is there.
+    asked: Id,
 }
 
 thread_local! {
@@ -180,7 +180,7 @@ pub fn enter() {
         s.name.show("");
         s.selected = None;
         s.line.clear();
-        s.on_switch = false;
+        s.asked = ID_NAME;
     });
 }
 
@@ -189,7 +189,11 @@ pub fn said(event: &Event, now: &QuietNow) -> QuietSaid {
     if let Event::Click(id) | Event::Enter(id) = event {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
-            s.on_switch = *id == ID_FULLSCREEN;
+            s.asked = match *id {
+                ID_REMOVE | ID_PICK => ID_LIST,
+                ID_FULLSCREEN => ID_FULLSCREEN,
+                _ => ID_NAME,
+            };
             // What was said of the edit before.
             s.line.clear();
         });
@@ -278,8 +282,8 @@ pub fn line_text() -> String {
 pub fn items(now: &QuietNow, out: &mut Vec<Item>) {
     STATE.with(|s| {
         let s = s.borrow();
-        let on = |switch: bool, done: bool| if (s.on_switch, s.done) == (switch, done) { s.line.as_str() } else { "" };
-        let full = kit::row(ID_FULLSCREEN, text::FULLSCREEN.s(), Set::Switch(now.fullscreen_dnd)).detail(text::FULLSCREEN_NOTE.s()).warns(on(true, false));
+        let on = |row: Id, done: bool| if (s.asked, s.done) == (row, done) { s.line.as_str() } else { "" };
+        let full = kit::row(ID_FULLSCREEN, text::FULLSCREEN.s(), Set::Switch(now.fullscreen_dnd)).detail(text::FULLSCREEN_NOTE.s()).warns(on(ID_FULLSCREEN, false));
         out.push(Item::Group(kit::noted(kit::group("", [full]), text::FULLSCREEN_LATE.s())));
 
         let row = s.selected.as_ref().and_then(|k| now.list.iter().position(|n| n == k));
@@ -288,8 +292,8 @@ pub fn items(now: &QuietNow, out: &mut Vec<Item>) {
         let list = Box::new(kit::list(ID_LIST, names, row, shown, text::EMPTY.s()));
         let name = Set::Field { field: Box::new(s.name.wide(ID_NAME, "", text::NAME_CUE.s())), masked: false, clears: false, short: false, buttons: vec![kit::button(ID_ADD, text::ADD.s())] };
         let rows = [
-            kit::row(ID_LIST, "", Set::List { list, buttons: vec![kit::button(ID_PICK, text::PICK.s()), kit::button_if(ID_REMOVE, text::REMOVE.s(), row.is_some())] }),
-            kit::row(ID_NAME, text::NAME_LABEL.s(), name).detail(on(false, true)).warns(on(false, false)),
+            kit::row(ID_LIST, "", Set::List { list, buttons: vec![kit::button(ID_PICK, text::PICK.s()), kit::button_if(ID_REMOVE, text::REMOVE.s(), row.is_some())] }).detail(on(ID_LIST, true)).warns(on(ID_LIST, false)),
+            kit::row(ID_NAME, text::NAME_LABEL.s(), name).detail(on(ID_NAME, true)).warns(on(ID_NAME, false)),
         ];
         out.push(Item::Group(kit::noted(kit::group(text::LIST.s(), rows), text::LIST_NOTE.s())));
     });
@@ -347,7 +351,12 @@ mod tests {
         say("not saved");
         assert_eq!((row(ID_FULLSCREEN), row(ID_NAME)), ((switch.0.clone(), "not saved".into()), name.clone()));
         said(&Event::Click(ID_PICK), &now);
-        assert_eq!((row(ID_FULLSCREEN), row(ID_NAME)), (switch, name), "not on another row while the menu is up");
+        assert_eq!((row(ID_FULLSCREEN), row(ID_NAME)), (switch.clone(), name.clone()), "not on another row while the menu is up");
+        did("added");
+        assert_eq!((row(ID_LIST), row(ID_NAME)), (("added".into(), String::new()), name.clone()), "by the list, not by a name typed in the box");
+        said(&Event::Click(ID_REMOVE), &now);
+        say("not removed");
+        assert_eq!((row(ID_LIST), row(ID_NAME)), ((String::new(), "not removed".into()), name));
         enter();
     }
 

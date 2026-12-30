@@ -884,7 +884,12 @@ fn command(id: Id, did: Did) -> bool {
                     _ => {
                         say(ids::ENGINES, "");
                         say(ids::ENGINE_REASON, "");
-                        if typed && matches!(done, Done::Refused { .. }) { ids::ENGINE_REASON } else { ids::ENGINES }
+                        say(ids::DEFAULTS, "");
+                        match &edit {
+                            ActionsEdit::DefaultEngines => ids::DEFAULTS,
+                            _ if typed && matches!(done, Done::Refused { .. }) => ids::ENGINE_REASON,
+                            _ => ids::ENGINES,
+                        }
                     }
                 };
                 let after = done.now().clone();
@@ -1072,7 +1077,7 @@ impl Live {
             kit::row(ids::ENGINE_REASON, "", Set::Buttons(vec![kit::button(ids::ADD, text::ADD.s()), kit::button_if(ids::SAVE, text::SAVE.s(), at.is_some())])),
         ];
         let edits = Group { warns: self.line(ids::ENGINE_REASON).to_string(), ..kit::noted(kit::group(text::EDITS.s(), edits), text::EDITS_NOTE.s()) };
-        let defaults = kit::row(ids::DEFAULTS, text::DEFAULTS.s(), kit::danger(text::RESTORE_DO.s())).detail(text::DEFAULTS_NOTE.s());
+        let defaults = kit::row(ids::DEFAULTS, text::DEFAULTS.s(), kit::danger(text::RESTORE_DO.s())).detail(text::DEFAULTS_NOTE.s()).warns(self.line(ids::DEFAULTS));
         vec![kit::noted(kit::group("", [list]), text::ENGINES_NOTE.s()), edits, kit::group("", [defaults])]
     }
 
@@ -1390,6 +1395,10 @@ mod tests {
         assert!(said().0.is_empty() && said().1.contains("http://"), "{:?}", said());
         assert!(event(&Event::Click(ids::TOGGLE)));
         assert_eq!(said(), (String::new(), String::new()));
+        install(MoreHooks { actions_apply: |_, now| Done::Refused { reason: "no".into(), now: now.clone() }, ..hooks() });
+        assert!(create(PageId::Engines) && event(&Event::Click(ids::DEFAULTS)));
+        assert_eq!((row_of(ids::DEFAULTS).warns.as_str(), said().0.as_str()), ("no", ""), "at the button that was pressed");
+        install(hooks());
 
         assert!(create(PageId::ActionSettings));
         assert_eq!(groups_shown()[0].rows.len(), 2);

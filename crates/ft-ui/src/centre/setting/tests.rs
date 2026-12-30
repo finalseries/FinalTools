@@ -171,6 +171,44 @@ fn what_is_off_is_drawn_and_not_pressed(cx: &mut TestAppContext) {
     assert_eq!(host.told(), []);
 }
 
+/// The rows of a list that is off are there to be read; no press, key or drag does anything to them.
+#[gpui::test]
+fn a_list_that_is_off_is_only_read(cx: &mut TestAppContext) {
+    let list = |off: bool| {
+        let rows = ["one", "two", "three"].map(crate::centre::Row::plain).to_vec();
+        let list = Item::List { id: 61, rows, selected: Some(0), visible: 3, two_lines: false, empty: String::new(), sortable: true };
+        vec![group(vec![Setting { off, ..row(61, Set::List { list: Box::new(list), buttons: Vec::new() }) }])]
+    };
+    let (host, view, mut cx) = shown(cx, list(false));
+    let act = |cx: &mut VisualTestContext| {
+        let place = at(cx, "ft-item-61");
+        let of = |part: f32| gpui::point(place.center().x, place.top() + place.size.height * part);
+        cx.simulate_click(of(0.5), Modifiers::default());
+        cx.simulate_keystrokes("end");
+        cx.simulate_mouse_down(of(0.2), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(of(0.4), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(of(0.9), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(of(0.9), gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    };
+    act(&mut cx);
+    let told = host.told();
+    assert!(told.contains(&Event::Select(61, 1)) && told.contains(&Event::Select(61, 2)) && told.iter().any(|e| matches!(e, Event::Dragged { id: 61, .. })), "{told:?}");
+    *host.items.borrow_mut() = list(true);
+    again(&view, &mut cx);
+    act(&mut cx);
+    assert_eq!(host.told(), []);
+}
+
+/// What is wrong with a row without a title is said under its buttons.
+#[gpui::test]
+fn buttons_without_a_title_say_what_is_wrong(cx: &mut TestAppContext) {
+    let buttons = Set::Buttons(vec![crate::centre::Button::new(71, "Add")]);
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![Setting { title: String::new(), warns: "No.".into(), ..row(70, buttons) }])]);
+    let (button, says) = (at(&mut cx, "ft-item-71"), at(&mut cx, "ft-warns-70"));
+    assert!(says.top() >= button.bottom() && says.size.height > px(0.0));
+}
+
 /// A number's field is short; a long text's has the line under the name.
 #[gpui::test]
 fn a_field_is_as_wide_as_what_goes_in_it(cx: &mut TestAppContext) {

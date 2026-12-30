@@ -464,16 +464,19 @@ impl Centre {
             Set::Buttons(buttons) => {
                 let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
                 let buttons = div().flex_none().max_w_full().flex().flex_row().flex_wrap().justify_end().gap(px(6.0)).children(buttons);
-                out.push(still(div()).flex_wrap().when(row.title.is_empty(), |d| d.justify_start()).when(!row.title.is_empty(), |d| d.child(text(plain, None))).children(undo).child(buttons).into_any_element());
+                // Without a title to stand under, what is wrong stands under the buttons.
+                let said = (row.title.is_empty() && !row.warns.is_empty()).then(|| text(plain, None).flex_none().w_full());
+                out.push(still(div()).flex_wrap().when(row.title.is_empty(), |d| d.justify_start()).when(!row.title.is_empty(), |d| d.child(text(plain, None))).children(undo).child(buttons).children(said).into_any_element());
             }
             Set::List { list, buttons } => {
                 if !row.title.is_empty() {
                     out.push(still(div()).child(text(plain, None)).into_any_element());
                 }
-                out.extend(self.list(list, true, scene, look, cx));
-                if !buttons.is_empty() || row.title.is_empty() && !row.warns.is_empty() {
+                out.extend(self.list(list, (true, row.off), scene, look, cx));
+                let says = row.title.is_empty() && !(row.warns.is_empty() && row.detail.is_empty());
+                if !buttons.is_empty() || says {
                     let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
-                    let said = (row.title.is_empty() && !row.warns.is_empty()).then(|| text(plain, None).flex_none().w_full());
+                    let said = says.then(|| text(plain, None).flex_none().w_full());
                     out.push(still(div()).flex_wrap().gap(px(6.0)).children(buttons).children(said).into_any_element());
                 }
             }

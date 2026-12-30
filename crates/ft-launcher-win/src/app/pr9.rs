@@ -598,10 +598,11 @@ fn counts(clip: Option<ClipCounts>) -> Option<Counts> {
 /// What the index of the file search holds; none in a program that has none.
 fn files_reading() -> Option<String> {
     use crate::files::Health;
+    use ft_files_core::wire::State;
     Some(match super::files::current()?.health {
-        Health::Running(s) => readout::files(s.names, s.disk),
+        Health::Running(s) if s.state != State::NoFolder => readout::files(s.names, s.disk),
         Health::Starting => ft_common::tr!("正在启动", "Starting").to_string(),
-        Health::Stopped(_) => ft_common::tr!("已停止", "Stopped").to_string(),
+        Health::Running(_) | Health::Stopped(_) => ft_common::tr!("已停止", "Stopped").to_string(),
         Health::Off => ft_common::tr!("没有开启", "Off").to_string(),
     })
 }

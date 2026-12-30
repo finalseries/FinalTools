@@ -566,7 +566,12 @@ fn editing(id: Id) {
 /// What `event` means on values `now`.
 pub fn said(event: &Event, now: &AppearanceNow) -> AppearanceSaid {
     match event {
-        Event::Click(id @ (ID_BACKGROUND | ID_CHARACTER | ID_NO_CHARACTER)) | Event::Choose(id @ (ID_LOOK | ID_CORNER), _) => STATE.with(|s| s.borrow_mut().asked = *id),
+        Event::Click(id @ (ID_BACKGROUND | ID_CHARACTER | ID_NO_CHARACTER)) | Event::Choose(id @ (ID_LOOK | ID_CORNER), _) => STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            s.asked = *id;
+            // What was said is of what was asked before.
+            s.picture.clear();
+        }),
         Event::Click(ID_PICK) => editing(ID_CUSTOM),
         _ => {}
     }
@@ -1142,7 +1147,10 @@ mod tests {
         assert!(matches!(row(&copying, ID_BACKGROUND).set, Set::Button { busy: false, .. }) && row(&copying, ID_BACKGROUND).off);
         say_picture("too large");
         assert_eq!((row(&own, ID_CHARACTER).warns.as_str(), row(&own, ID_BACKGROUND).warns.as_str(), groups(&own)[1].warns.as_str()), ("too large", "", ""));
+        let _ = said(&Event::Click(ID_BACKGROUND), &own);
+        assert_eq!((row(&own, ID_CHARACTER).warns, row(&own, ID_BACKGROUND).warns), (String::new(), String::new()), "it was of the other picture");
         let _ = said(&Event::Choose(ID_LOOK, 1), &plain);
+        say_picture("too large");
         assert_eq!(groups(&plain)[1].warns, "too large");
         let first = AppearanceNow { own: OwnNow { copying: true, ..OwnNow::default() }, ..plain };
         assert!(matches!(&row(&first, ID_LOOK).set, Set::Offers(all, Some(0)) if all[1].cost == text::COPYING.s()));
