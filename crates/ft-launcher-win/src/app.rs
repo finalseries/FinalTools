@@ -189,8 +189,8 @@ const WM_ENGINE_STARTED: u32 = WM_APP + 9;
 const WM_HISTORY_OPS: u32 = WM_APP + 10;
 /// An action thread finished (03).
 const WM_ACTED: u32 = WM_APP + 12;
-/// A plug-in's text is on the clipboard for the window before, or how that went ([`crate::give`]). 0x40 is `files`'.
-const WM_GIVE: u32 = WM_APP + 0x41;
+/// A plug-in's text is on the clipboard for the window before, or how that went ([`crate::give`]). 0x40 is `files`' and 0x41 `shots`'.
+const WM_GIVE: u32 = WM_APP + 0x42;
 /// A paste key's reader finished (03's REQ-328).
 const WM_PASTED: u32 = WM_APP + 14;
 /// The read of File Explorer's folder ended; its answer waits in the app's slot (03's REQ-303).
