@@ -393,6 +393,10 @@ fn decimal(value: &BigRational) -> Option<(String, bool)> {
     if &left_over * 2 >= *below {
         digits += 1;
     }
+    // Rounded to a whole number, it can reach what it was below.
+    if places == 0 && digits >= reach {
+        return None;
+    }
     let mut plain = format!("{digits:0>width$}", width = places + 1);
     plain.insert(plain.len() - places, '.');
     let plain = plain.trim_end_matches('0').trim_end_matches('.');
