@@ -2,10 +2,11 @@
 //! very rectangle the input window has, grows to its size, and on the way back shrinks to where the input window comes up. This
 //! is the arithmetic of it and the system's say in whether to move at all; the window is moved by the module above.
 
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use windows::core::BOOL;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
 
 /// How long the window takes to grow, and to shrink: leaving is the shorter, since the person is done with it.
@@ -90,6 +91,32 @@ impl Way {
     }
 }
 
+thread_local! {
+    static STEPS: Cell<Option<HWND>> = const { Cell::new(None) };
+}
+
+/// A window of ours is put on the next picture of its way and drawn there at once, as long as this is held. That drawing tells
+/// of the frame before it, which is no refresh of the screen: a step for each of those made the next at once, and more pictures than
+/// the screen shows. The frame that is drawn is told of with the screen's next refresh.
+pub struct Step(Option<HWND>);
+
+impl Step {
+    pub fn of(hwnd: HWND) -> Step {
+        Step(STEPS.with(|s| s.replace(Some(hwnd))))
+    }
+
+    /// Whether a frame that window tells of is not to be followed by a step.
+    pub fn is_of(hwnd: HWND) -> bool {
+        STEPS.with(|s| s.get()) == Some(hwnd)
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        STEPS.with(|s| s.set(self.0));
+    }
+}
+
 /// Whether the system animates what is inside windows: the person's own switch, 动画效果 in Windows' settings.
 pub fn wanted() -> bool {
     let mut on = BOOL::from(true);
@@ -101,6 +128,17 @@ pub fn wanted() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_is_of_its_own_window_and_ends_with_it() {
+        let (one, other) = (HWND(16 as *mut _), HWND(32 as *mut _));
+        let outer = Step::of(one);
+        assert!(Step::is_of(one) && !Step::is_of(other));
+        drop(Step::of(other));
+        assert!(Step::is_of(one) && !Step::is_of(other));
+        drop(outer);
+        assert!(!Step::is_of(one));
+    }
 
     const SMALL: RECT = RECT { left: 140, top: 100, right: 780, bottom: 156 };
     const LARGE: RECT = RECT { left: 0, top: 100, right: 920, bottom: 760 };

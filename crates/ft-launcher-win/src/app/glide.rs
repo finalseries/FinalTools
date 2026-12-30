@@ -214,6 +214,7 @@ pub(super) fn step() {
     let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
     let (is, next) = (size(at), size(soon));
     AHEAD.with(|a| a.set(Some((is.0.max(next.0), is.1.max(next.1)))));
+    let _step = crate::centre::Step::of(handles().input);
     gui::put(at);
     AHEAD.with(|a| a.set(None));
     // Also where it stands as it did, as on the first: the next frame is only told of one that is drawn.

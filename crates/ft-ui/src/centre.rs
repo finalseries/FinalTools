@@ -432,6 +432,8 @@ pub trait CentreHost {
     fn travel(&self) -> Option<Travel> {
         None
     }
+    /// The window draws a picture; for a host that counts them. The same limits as [`CentreHost::event`]'s.
+    fn drawn(&self) {}
 }
 
 struct FieldSlot {
@@ -693,7 +695,7 @@ pub fn open(cx: &mut App, host: Rc<dyn CentreHost>, title: &str, ready: impl FnO
         is_resizable: true,
         is_minimizable: true,
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
-        ..Default::default()
+        ..crate::pace::options()
     };
     let opening = cx.open_window(options, move |window, cx| {
         window.on_window_should_close(cx, |_, _| false);
@@ -1953,6 +1955,7 @@ impl Render for Centre {
         let look = Look::of(Theme::of(cx));
         let t = look.t;
         self.backdrop.follow(&t, window);
+        self.host.drawn();
         let scene = self.host.scene();
         // A drag that ended with nothing dropped (let go outside the list, or GPUI ended it) is over; so is one whose
         // rows are no longer those it began on (the host refreshed the list: a drop would move another row).
@@ -1984,7 +1987,7 @@ impl Render for Centre {
         if travel.is_some() {
             // The next frame starts after this one was put on the screen.
             let host = self.host.clone();
-            window.on_next_frame(move |_, _| host.event(Event::Frame));
+            crate::pace::next(window, move || host.event(Event::Frame));
         }
         let top = self.top(&scene, &look, travel.map_or(1.0, |t| t.seen), scale, cx);
         let nav = self.nav(&scene, &look, scale).into_any_element();

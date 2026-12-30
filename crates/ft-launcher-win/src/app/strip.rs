@@ -130,6 +130,9 @@ impl StripHost for Host {
     }
 
     fn event(&self, event: StripEvent) {
+        if matches!(event, StripEvent::Frame) && crate::centre::Step::is_of(native(Which::Strip).hwnd) {
+            return;
+        }
         EVENTS.with(|q| q.borrow_mut().push_back(event));
         let _ = post_to(handles().hwnd.0 as isize, gui::WM_UI);
     }
@@ -519,6 +522,7 @@ fn fold_on() {
         return write_test_state();
     }
     FOLD.with(|f| f.set(Some(fold)));
+    let _step = crate::centre::Step::of(native(Which::Strip).hwnd);
     put(Which::Strip, Some(fold.at(now)));
     // As in `glide::step`: the next frame is only told of one that is drawn.
     refresh();

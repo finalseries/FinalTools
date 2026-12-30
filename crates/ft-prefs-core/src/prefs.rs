@@ -59,12 +59,34 @@ pub struct Prefs {
     pub take_back_summon: bool,
     /// 固定区样式 (the owner's request).
     pub pin_look: PinLook,
+    /// 动画帧率 (the owner's request).
+    pub frame_rate: FrameRate,
     /// 单按 Win 键呼出 (REQ-440).
     pub win_tap_summon: bool,
     /// 全屏时单按 Win 键 (REQ-441).
     pub fullscreen_win_tap: FullscreenWinTap,
     /// 界面语言 (REQ-442).
     pub language: UiLanguage,
+}
+
+/// 动画帧率: how often the windows are drawn while something on them moves. A name, once shipped, never changes: files
+/// hold it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FrameRate {
+    /// 极致: as many pictures as the screen shows.
+    #[default]
+    #[serde(rename = "screen")]
+    Screen,
+    /// 平衡, about 60 pictures a second: as near to that as the screen shows evenly.
+    #[serde(rename = "60")]
+    Sixty,
+    /// 省电, about 30.
+    #[serde(rename = "30")]
+    Thirty,
+}
+
+impl FrameRate {
+    pub const ALL: [FrameRate; 3] = [FrameRate::Thirty, FrameRate::Sixty, FrameRate::Screen];
 }
 
 /// The language of the interface (REQ-442). A name, once shipped, never changes: files hold it.
@@ -129,6 +151,7 @@ impl Default for Prefs {
             verbose_log: false,
             take_back_summon: false,
             pin_look: PinLook::default(),
+            frame_rate: FrameRate::default(),
             win_tap_summon: false,
             fullscreen_win_tap: FullscreenWinTap::default(),
             language: UiLanguage::default(),
@@ -473,6 +496,7 @@ struct Raw {
     verbose_log: bool,
     take_back_summon: bool,
     pin_look: PinLook,
+    frame_rate: FrameRate,
     win_tap_summon: bool,
     fullscreen_win_tap: FullscreenWinTap,
     language: UiLanguage,
@@ -522,6 +546,7 @@ impl From<&Prefs> for Raw {
             verbose_log: p.verbose_log,
             take_back_summon: p.take_back_summon,
             pin_look: p.pin_look,
+            frame_rate: p.frame_rate,
             win_tap_summon: p.win_tap_summon,
             fullscreen_win_tap: p.fullscreen_win_tap,
             language: p.language,
@@ -618,6 +643,7 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         verbose_log: raw.verbose_log,
         take_back_summon: raw.take_back_summon,
         pin_look: raw.pin_look,
+        frame_rate: raw.frame_rate,
         win_tap_summon: raw.win_tap_summon,
         fullscreen_win_tap: raw.fullscreen_win_tap,
         language: raw.language,
@@ -651,6 +677,7 @@ pub(crate) mod tests {
             verbose_log: true,
             take_back_summon: true,
             pin_look: PinLook::Focus,
+            frame_rate: FrameRate::Thirty,
             win_tap_summon: true,
             fullscreen_win_tap: FullscreenWinTap::Nothing,
             language: UiLanguage::English,
@@ -727,6 +754,9 @@ pub(crate) mod tests {
         assert_eq!(decode("{ broken"), Err(Refused::Unreadable));
         assert_eq!(decode(&with_data(r#"{ "theme": "sepia" }"#)), Err(Refused::Unreadable), "an unknown mode");
         assert_eq!(decode(&with_data(r#"{ "pin_look": "plain" }"#)).map(|p| p.pin_look), Ok(PinLook::Plain));
+        for (name, rate) in [("screen", FrameRate::Screen), ("60", FrameRate::Sixty), ("30", FrameRate::Thirty)] {
+            assert_eq!(decode(&with_data(&format!(r#"{{ "frame_rate": "{name}" }}"#))).map(|p| p.frame_rate), Ok(rate));
+        }
         for (name, language, shown) in [("system", UiLanguage::System, Lang::En), ("zh-CN", UiLanguage::Chinese, Lang::Zh), ("en", UiLanguage::English, Lang::En)] {
             assert_eq!(decode(&with_data(&format!(r#"{{ "language": "{name}" }}"#))).map(|p| p.language), Ok(language));
             assert_eq!(language.lang(Lang::En), shown, "on an English Windows");

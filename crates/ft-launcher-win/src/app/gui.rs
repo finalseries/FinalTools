@@ -120,6 +120,9 @@ impl InputHost for Host {
     }
 
     fn event(&self, event: InputEvent) {
+        if matches!(event, InputEvent::Frame) && crate::centre::Step::is_of(handles().input) {
+            return;
+        }
         // A frame's report is stamped now: no input made before this moment saw the frame. Anything else carries
         // the time of the input message being handled, which is when the key or button was made.
         // SAFETY: plain queries.

@@ -19,10 +19,11 @@ use ft_plugin_core::strip::{Act, Strip};
 #[cfg(test)]
 use ft_plugin_core::strip::{Button, Icon};
 use gpui::{
-    div, ease_out_quint, hsla, linear_color_stop, linear_gradient, point, prelude::*, px, size, Animation, AnimationExt, AnyElement, App,
+    div, hsla, linear_color_stop, linear_gradient, point, prelude::*, px, size, AnyElement, App,
     AsyncApp, Bounds, Context, Hsla, Render, SharedString, Task, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
+use crate::pace::{Move, Moves};
 use crate::glass::{self, Backdrop};
 use crate::picture::Picture;
 use crate::theme::{Theme, UI_FONT};
@@ -241,7 +242,7 @@ fn make<V: Render>(
         is_movable: false,
         is_resizable: false,
         is_minimizable: false,
-        ..Default::default()
+        ..crate::pace::options()
     };
     let rounded = Rc::new(Cell::new(false));
     let of_view = rounded.clone();
@@ -398,12 +399,12 @@ impl StripWindow {
         if still || *n <= 1 {
             return all.child(line(now, glide).top_0()).into_any_element();
         }
-        let change = || Animation::new(CHANGE).with_easing(ease_out_quint());
+        let change = || Move::once(CHANGE).eased();
         let goes = was
             .as_ref()
-            .map(|was| line(was, went).with_animation(("ft-strip-goes", *n), change(), |d, k| d.top(px(-COMES_FROM * k)).opacity(1.0 - k)));
+            .map(|was| line(was, went).moves(("ft-strip-goes", *n), change(), |d, k| d.top(px(-COMES_FROM * k)).opacity(1.0 - k)));
         all.children(goes)
-            .child(line(now, glide).with_animation(("ft-strip-comes", *n), change(), |d, k| d.top(px(COMES_FROM * (1.0 - k))).opacity(k)))
+            .child(line(now, glide).moves(("ft-strip-comes", *n), change(), |d, k| d.top(px(COMES_FROM * (1.0 - k))).opacity(k)))
             .into_any_element()
     }
 }
@@ -459,7 +460,7 @@ impl Render for StripWindow {
             let over = self.local.over(&self.slides, self.host.list_open());
             let (k, goes_on) = self.cue.turn(over, still, now);
             if goes_on {
-                window.request_animation_frame();
+                crate::pace::frame(window);
             }
             let due = strip.lines.partition_point(|l| l.at <= at);
             // Its letters are counted where it is known when each is sung.
@@ -588,7 +589,7 @@ impl Render for StripWindow {
         let folds = self.host.folds();
         if folds.is_some() {
             let host = self.host.clone();
-            window.on_next_frame(move |_, _| host.event(StripEvent::Frame));
+            crate::pace::next(window, move || host.event(StripEvent::Frame));
         }
         let body = div()
             .id("layout")

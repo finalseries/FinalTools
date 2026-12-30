@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 
 use ft_common::trf;
 use ft_plugin_core::protocol::GaugeOther;
-use gpui::{div, prelude::*, px, Animation, AnimationExt, AnyElement, Context, Div, FontWeight, Hsla, Render, SharedString, Task, Window};
+use gpui::{div, prelude::*, px, AnyElement, Context, Div, FontWeight, Hsla, Render, SharedString, Window};
 
 use super::{most_wide, one_line, Says, StripHost, CARD_WIDTH};
 use crate::gauge::{self, Gauge};
 use crate::glass::{self, Backdrop};
 use crate::glow;
+use crate::pace::{Again, Move, Moves};
 use crate::theme::{Theme, UI_FONT};
 
 /// From the window's right edge to the rings, over and under them, and between two.
@@ -57,26 +58,13 @@ pub struct StackWindow {
     backdrop: Backdrop,
     /// The showing that is drawn; the number tells one from the next.
     showing: (usize, Option<Instant>),
-    /// The next picture of what glows is on its way.
-    next: Option<Task<()>>,
+    /// The next picture of what glows.
+    again: Again,
 }
 
 impl StackWindow {
     pub(super) fn new(host: Rc<dyn StripHost>, rounded: Rc<Cell<bool>>) -> StackWindow {
-        StackWindow { host, rounded, backdrop: Backdrop::default(), showing: (0, None), next: None }
-    }
-
-    /// Draws again after `pace`, once.
-    fn glow_on(&mut self, pace: Duration, cx: &mut Context<Self>) {
-        if self.next.is_none() {
-            self.next = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(pace).await;
-                let _ = this.update(cx, |this, cx| {
-                    this.next = None;
-                    cx.notify();
-                });
-            }));
-        }
+        StackWindow { host, rounded, backdrop: Backdrop::default(), showing: (0, None), again: Again::default() }
     }
 }
 
@@ -108,7 +96,7 @@ impl Render for StackWindow {
         let (still, scale) = (self.host.still(), window.scale_factor());
         let (all, others) = (gauge.others.len(), &gauge.others[..seen.min(gauge.others.len())]);
         if let Some(pace) = others.iter().filter_map(|o| glow::pace(o.glow, still).or(glow::halo_pace(o.halo, still))).min() {
-            self.glow_on(pace, cx);
+            self.again.after(pace, window, cx);
         }
         let each = others.iter().enumerate().rev().map(|(k, o)| -> AnyElement {
             let one = one(&gauge, o, &t, scale, still).debug_selector(move || format!("ft-gauge-other-{k}"));
@@ -120,7 +108,7 @@ impl Render for StackWindow {
                 let there = 1.0 - (1.0 - ((gone * lasts - later) / COMES).clamp(0.0, 1.0)).powi(3);
                 d.top(px(COMES_FROM * (1.0 - there))).opacity(there)
             };
-            one.with_animation(SharedString::from(format!("ft-gauge-other-{}-{k}", self.showing.0)), Animation::new(Duration::from_secs_f32(lasts)), comes).into_any_element()
+            one.moves(SharedString::from(format!("ft-gauge-other-{}-{k}", self.showing.0)), Move::once(Duration::from_secs_f32(lasts)), comes).into_any_element()
         });
         let left = all - others.len();
         let more = (left > 0).then(|| div().h(px(MORE)).flex_none().text_size(px(NOTE_FONT)).line_height(px(15.0)).text_color(t.secondary).flex().justify_end().child(one_line(trf!("还有 {left} 个，点开面板看", "{left} more in the panel"))));

@@ -6,10 +6,11 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    canvas, div, ease_out_quint, prelude::*, px, Animation, AnimationExt, Bounds, Div, FontWeight, Hsla, Pixels, SharedString, TextRun, Window,
+    canvas, div, prelude::*, px, Bounds, Div, FontWeight, Hsla, Pixels, SharedString, TextRun, Window,
 };
 
 use super::{glides, unsung, Glide, CHANGE, COMES_FROM};
+use crate::pace::{Move, Moves};
 use crate::blocks::one_line;
 use crate::theme::Theme;
 
@@ -132,16 +133,16 @@ impl Words {
                 .when(!self.now.is_empty(), |d| d.child(line(&self.now, self.glide).debug_selector(|| "ft-strip-cue".into())))
                 .when(seen > 0. && !self.next.is_empty(), |d| d.child(next(&self.next).opacity(seen).debug_selector(|| "ft-strip-cue-next".into())));
         }
-        let change = || Animation::new(CHANGE).with_easing(ease_out_quint());
+        let change = || Move::once(CHANGE).eased();
         let goes = self.was.as_ref().filter(|w| !w.is_empty());
-        all.children(goes.map(|w| line(w, self.went).with_animation(("cue-goes", self.n), change(), |d, k| d.mt(px(-COMES_FROM * k)).opacity(1. - k))))
+        all.children(goes.map(|w| line(w, self.went).moves(("cue-goes", self.n), change(), |d, k| d.mt(px(-COMES_FROM * k)).opacity(1. - k))))
             .when(!self.now.is_empty(), |d| {
                 let now = line(&self.now, self.glide).debug_selector(|| "ft-strip-cue".into());
-                d.child(now.with_animation(("cue-comes", self.n), change(), |d, k| d.mt(px(COMES_FROM * (1. - k))).opacity(k)))
+                d.child(now.moves(("cue-comes", self.n), change(), |d, k| d.mt(px(COMES_FROM * (1. - k))).opacity(k)))
             })
             .when(seen > 0. && !self.next.is_empty(), |d| {
                 let next = next(&self.next).debug_selector(|| "ft-strip-cue-next".into());
-                d.child(next.with_animation(("cue-next", self.n), change(), move |d, k| d.mt(px(COMES_FROM * (1. - k))).opacity(k * seen)))
+                d.child(next.moves(("cue-next", self.n), change(), move |d, k| d.mt(px(COMES_FROM * (1. - k))).opacity(k * seen)))
             })
     }
 }

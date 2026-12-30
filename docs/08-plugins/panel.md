@@ -104,7 +104,7 @@ gives the focus to the input box, since what is typed next is for what the row b
 
 What moves: when another is chosen its colours come over the window the way the person went, in 0.76 seconds: from left to right for one farther right, and from right to left for one farther left, with sparks along the way, and its sign turns into the middle; a row that is
 of another only fades to its colours. A question that is taken opens a ring of light from the middle. While an answer comes light runs around the window's edge, and new words come up from pale.
-While only the lights drift there are 15 pictures a second, while an answer comes 30, and as many as the screen has while something is on its way.
+While only the lights drift there are 30 pictures a second, while an answer comes 60, and as many as the screen has while something is on its way.
 After 45 seconds without a key or the pointer the lights come to rest and nothing is drawn until there is something new. With 动画效果 off in Windows nothing moves and the colours only change; in high contrast there are no colours.
 
 **A ticket.** A large panel whose tree has a `ticket` (`design.md`, section 3) is drawn as one (`plugin_panel/ticket.rs`).
@@ -387,7 +387,7 @@ after keystrokes.
   nothing of a gauge's rings: all of it stands outside them. Yellow at step 1, orange at 2, red at 3. `stripes`: a band of warning
   stripes and a sign, at a gauge's lower right and a button's upper right. `crumble`: it falls to crumbs, as far as time is gone.
   `dust`: grains go round it, and fall in at step 3. `count`: a mark for each day left, or each hour at step 3, and at a gauge the
-  number, `2D` or `19H`. `fuse`: a fuse burns around it, as far as time is gone. It is drawn again fifteen times a second at step 1, else thirty,
+  number, `2D` or `19H`. `fuse`: a fuse burns around it, as far as time is gone. It is drawn again thirty times a second at step 1, else sixty,
   and not at the screen's pace; not at all while hidden. With the system's animation off each look stands still. In high contrast every look is the
   sign alone, in the system's colours.
 - **The notice** a plug-in sends is shown in the strip under the tree, not in the hotkey notice window.

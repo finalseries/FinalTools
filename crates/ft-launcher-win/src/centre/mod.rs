@@ -16,7 +16,9 @@ pub mod appearance;
 pub mod apps;
 pub mod command_hotkeys;
 pub mod commands;
+mod cost;
 pub mod general;
+mod graphics;
 mod grow;
 pub mod guide;
 pub mod hotkeys;
@@ -55,7 +57,7 @@ use crate::theme::{Palette, Rgb};
 use crate::tool::{after_hide, check, Lost, Started};
 use crate::util::{guarded, log};
 
-pub(crate) use grow::{wanted as animates, AHEAD as FRAME_AHEAD};
+pub(crate) use grow::{wanted as animates, Step, AHEAD as FRAME_AHEAD};
 
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
 pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
@@ -84,6 +86,8 @@ const GUIDE_TIMER: usize = 0x4654_4755;
 /// The timer that has the 我的扩展 page of the plug-ins look again at what runs, on while it shows.
 const RUNNING_TIMER: usize = 0x4654_5055;
 const RUNNING_EVERY_MS: u32 = 2000;
+/// The timer of what is measured on 外观 ([`cost`]), on until it is done.
+const COST_TIMER: usize = 0x4654_434F;
 
 /// The account's threads found something.
 const WM_CENTRE_ACCOUNT: u32 = WM_APP + 32;
@@ -269,7 +273,14 @@ impl CentreHost for Host {
         scene
     }
 
+    fn drawn(&self) {
+        cost::drawn();
+    }
+
     fn event(&self, event: Event) {
+        if matches!(event, Event::Frame) && hwnd().is_some_and(Step::is_of) {
+            return;
+        }
         tell(Told::Ui(event));
     }
 
@@ -466,6 +477,13 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_TIMER if wp.0 == RUNNING_TIMER => {
             if shows(PageId::PluginsInstalled) && plugins::look() {
+                dirty();
+            }
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == COST_TIMER => {
+            if cost::look() {
+                watch(COST_TIMER, cost::EVERY_MS, false);
                 dirty();
             }
             Some(LRESULT(0))
@@ -699,6 +717,7 @@ fn page_event(page: PageId, event: &Event) {
                 appearance::AppearanceSaid::Pick => appearance_pick(),
                 appearance::AppearanceSaid::PickPicture(of) => appearance_pick_picture(of),
                 appearance::AppearanceSaid::Picture(ask) => appearance_picture(ask),
+                appearance::AppearanceSaid::Measure => measure(now.frames),
             }
         }
         PageId::Account => account::event(event),
@@ -1175,6 +1194,7 @@ fn step() {
         // by then, or that frame would show nothing along the edges. What reaches past them is not seen.
         let soon = way.at(now + grow::AHEAD);
         AHEAD.with(|a| a.set((!way.back).then_some((soon.right - soon.left, soon.bottom - soon.top))));
+        let _step = Step::of(hwnd);
         put(hwnd, way.at(now));
         AHEAD.with(|a| a.set(None));
         draw_now(hwnd);
@@ -1505,6 +1525,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         hotkeys_retry();
     }
     watch(RUNNING_TIMER, RUNNING_EVERY_MS, id == PageId::PluginsInstalled);
+    measure_no_more();
     guide_watch(id == PageId::Guide);
     if id == PageId::Guide {
         guide_look();
@@ -1527,6 +1548,18 @@ fn watch(timer: usize, every_ms: u32, on: bool) {
             let _ = KillTimer(Some(hwnd), timer);
         }
     }
+}
+
+/// Finds out what 动画帧率 costs as it is now ([`cost`]).
+fn measure(rate: ft_prefs_core::prefs::FrameRate) {
+    cost::begin(rate);
+    watch(COST_TIMER, cost::EVERY_MS, true);
+    dirty();
+}
+
+fn measure_no_more() {
+    cost::stop();
+    watch(COST_TIMER, cost::EVERY_MS, false);
 }
 
 fn guide_look() {
@@ -1592,6 +1625,7 @@ fn hide_now() {
     plugins::leave();
     apps::leave();
     guide_watch(false);
+    measure_no_more();
     watch(RUNNING_TIMER, RUNNING_EVERY_MS, false);
     // Sketch 3.2: the window's going ends a recording, on every path.
     if end_hotkeys_page() {
@@ -2323,6 +2357,9 @@ fn appearance_apply(edit: AppearanceEdit, base: appearance::Stored) -> Option<ap
             None if matches!(edit, AppearanceEdit::Accent(_)) => appearance::say(""),
             None if matches!(edit, AppearanceEdit::Look(_)) => appearance::say_picture(""),
             None => {}
+        }
+        if let (Some(_), AppearanceEdit::Frames(rate)) = (applied, edit) {
+            measure(rate);
         }
     }
     applied
