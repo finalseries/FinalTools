@@ -511,6 +511,8 @@ struct Drag {
 struct ListState {
     row: Option<String>,
     target: Option<String>,
+    /// What the first press of a double one was on.
+    first: Option<String>,
     scroll: UniformListScrollHandle,
     /// The row index last brought into view, so a selection that stayed leaves the list where it was scrolled.
     shown: Option<usize>,
@@ -822,7 +824,7 @@ impl Panel {
         // Lists: the selected row stays while it is there; otherwise the first row.
         self.lists.retain(|id, _| lists.contains_key(id));
         for (id, rows) in lists {
-            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None, marked: None, slots: None });
+            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, first: None, scroll: UniformListScrollHandle::new(), shown: None, marked: None, slots: None });
             if let Some(row) = state.row.as_ref().and_then(|id| rows.iter().find(|row| &row.id == id)) {
                 if state.target.as_ref().is_some_and(|id| !row.buttons.iter().any(|b| &b.id == id)) {
                     state.target = None;
@@ -1922,16 +1924,23 @@ impl Panel {
                             // The slice of the same thing is on.
                             .when(!chosen && ringed.as_ref() == Some(&row.id), |d| glass::lit(d, &t, look.hover))
                             .when(!chosen, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
-                            .on_click(move |_, window, cx| {
+                            .on_click(move |e, window, cx| {
                                 let (list, row) = (list_id.clone(), row_id.clone());
-                                view.update(cx, |this, cx| {
+                                let meant = view.update(cx, |this, cx| {
+                                    if !this.panel.meant(&list, &row, e.click_count() > 1) {
+                                        return false;
+                                    }
                                     this.panel.choose_row(&list, &row, None, window, cx);
                                     if aside {
                                         // It changed what is beside it, and what is typed next is for that.
                                         window.focus(&this.panel.box_focus, cx);
                                     }
                                     cx.notify();
+                                    true
                                 });
+                                if !meant {
+                                    return;
+                                }
                                 host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowClicked { list, row })));
                             })
                             .children(icon)
@@ -1987,6 +1996,16 @@ impl Panel {
                 }));
         }
         frame.child(body).child(listing::bar_of_scroll(scrolled, &t)).into_any_element()
+    }
+
+    /// Whether a press on this row is for it. The second of a double press (`again`) is on what the first brought there, unless
+    /// that is the row it was on.
+    fn meant(&mut self, list: &str, row: &str, again: bool) -> bool {
+        let Some(state) = self.lists.get_mut(list) else { return true };
+        if !again {
+            state.first = Some(row.to_string());
+        }
+        state.first.as_deref() == Some(row)
     }
 
     /// A row or a row button was clicked: the list takes the focus, the row the selection, `target` the choice.

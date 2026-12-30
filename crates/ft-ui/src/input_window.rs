@@ -3350,6 +3350,30 @@ mod tests {
         assert_eq!(press(cx, b, 1), slice("b"));
     }
 
+    /// So does one on a row of a list: the row that comes in its place by the second press is not pressed.
+    #[gpui::test]
+    fn a_double_press_on_a_row_goes_one_step(cx: &mut TestAppContext) {
+        let list = |ids: &[&str]| Tree { root: node("l", Kind::List { rows: ids.iter().map(|id| row(id, id, &[])).collect() }) };
+        let host = PanelHost::open(list(&["a", "b"]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        redraw(cx, &view, window);
+        let at = centre_of(cx, &view, "l/a");
+        let press = |cx: &mut TestAppContext, click_count| {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            cx.simulate_event(MouseDownEvent { position: at, modifiers: Modifiers::none(), button: MouseButton::Left, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { position: at, modifiers: Modifiers::none(), button: MouseButton::Left, click_count });
+            host.told()
+        };
+        let clicked = |id: &str| [PanelEvent::Component(pui::Event::RowClicked { list: "l".into(), row: id.into() })];
+        host.told();
+        assert_eq!((press(cx, 1), press(cx, 2)), (clicked("a").to_vec(), clicked("a").to_vec()), "no other tree came");
+        press(cx, 1);
+        *host.tree.borrow_mut() = Some(Rc::new(list(&["in a", "b"])));
+        redraw(cx, &view, window);
+        assert_eq!((press(cx, 2), press(cx, 3)), (vec![], vec![]), "the first was on something else");
+        assert_eq!(press(cx, 1), clicked("in a"));
+    }
+
     /// The rings are one stop. The arrows go round and from ring to ring, Enter and Space press, and Backspace is the middle, where
     /// that leads back; the box has its own.
     #[gpui::test]
