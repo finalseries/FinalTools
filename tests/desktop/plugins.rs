@@ -48,6 +48,7 @@ fn shell_manifest() -> Manifest {
         permissions: Default::default(),
         panel: true,
         background: false,
+        may_stay: false,
         large: false,
         gauges: false,
         strip: false,

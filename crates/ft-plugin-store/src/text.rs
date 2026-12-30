@@ -300,6 +300,11 @@ pub fn close_to_uninstall(name: &str) -> String {
     trf!("扩展「{name}」正在运行。请先完全退出它，再点「重试」。", "The extension “{name}” is running. Quit it completely, then click Retry.")
 }
 
+/// `line`, one of those three, for one that may run in the background: there it has nothing but its icon in the taskbar.
+pub fn or_in_the_taskbar(line: &str) -> String {
+    trf!("{line}如果看不到它的窗口，它可能正在后台运行：请用任务栏右下角它的图标退出，图标可能收在隐藏的图标里。", "{line} If you don’t see its window, it may be running in the background: quit it from its icon at the right end of the taskbar, which may be among the hidden icons.")
+}
+
 /// The store lists an older version than the one installed.
 pub fn version_installed_newer(installed: &Version, listed: &Version) -> String {
     trf!("已安装 {installed}，商店列出的是 {listed}", "Installed: {installed}. Listed in the store: {listed}")

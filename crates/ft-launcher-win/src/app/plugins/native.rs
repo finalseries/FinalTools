@@ -151,9 +151,9 @@ pub struct Native {
 impl Native {
     /// Starts the plug-in's program, working in `data_dir`, which is made if it is not there. The panel is opened with
     /// [`Running::open`].
-    pub fn start(exe: &Path, data_dir: &Path, dark: bool, limits: Limits, stop: Stop, wake: Wake) -> Result<Native, Fault> {
+    pub fn start(exe: &Path, data_dir: &Path, dark: bool, stays: Option<bool>, limits: Limits, stop: Stop, wake: Wake) -> Result<Native, Fault> {
         std::fs::create_dir_all(data_dir).map_err(|e| Fault::Launch(format!("its folder could not be made: {e}")))?;
-        let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark, settings: true };
+        let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark, settings: true, stays };
         let host = stop.start(|| Host::start(&launch, limits, move || wake()))?;
         Ok(Native { host, stop, answered: false, ended: None, quitting: false, over: false, unfinished: false })
     }
@@ -249,6 +249,10 @@ impl Running for Native {
     }
     fn theme(&mut self, dark: bool) -> Result<Vec<Action>, Fault> {
         self.host.theme(dark);
+        self.more()
+    }
+    fn stays(&mut self, on: bool) -> Result<Vec<Action>, Fault> {
+        self.host.stays(on);
         self.more()
     }
     fn shown(&mut self) -> Result<Vec<Action>, Fault> {

@@ -51,6 +51,10 @@ pub trait Plugin: Default {
         host.removal(true);
     }
 
+    /// Whether the plug-in, whose manifest has `may_stay`, is kept running from now on ([`Remote::stays`]): the person said so in
+    /// 我的扩展, or this is what came of [`Remote::stay`]. One that is not kept, and has no window up, is told to end as well.
+    fn stays(&mut self, _on: bool, _host: &mut Host) {}
+
     /// The plug-in's settings as they are now, for 我的扩展. Asked for when the person opens them and after each
     /// [`Plugin::changed`]. For a plug-in whose manifest says `settings`.
     fn settings(&mut self, _host: &mut Host) -> Page {
@@ -329,6 +333,33 @@ impl Remote {
     /// deleted is and the person has seen what could not be: the host ends the process.
     pub fn removal(&self, go: bool) {
         self.send(&FromPlugin::Removal { go }, &[]);
+    }
+
+    /// Whether the plug-in, whose manifest has `may_stay`, is kept running when its last window is gone and started with FinalTools:
+    /// the person's choice, off until they make it. None where that cannot be had: with another manifest, and in a FinalTools
+    /// from before there was such a choice.
+    pub fn stays(&self) -> Option<bool> {
+        #[cfg(windows)]
+        return self.link().map_or(Some(false), |l| l.stays());
+        #[cfg(not(windows))]
+        Some(false)
+    }
+
+    /// Asks for the plug-in to be kept running, or not to be any more: what the person set in a window of its own.
+    /// [`Plugin::stays`] says what came of it, once for several asked in a row. Does nothing where [`Remote::stays`] is none.
+    pub fn stay(&self, on: bool) {
+        if self.stays().is_some() {
+            self.send(&FromPlugin::Stay { on }, &[]);
+        }
+    }
+
+    /// Tells the host of a window that comes up without an `Open`, as from the plug-in's icon in the taskbar, so that FinalTools does
+    /// not end the plug-in for an update meanwhile. [`Remote::close`] when it is gone. Does nothing where [`Remote::stays`] is
+    /// none.
+    pub fn opened(&self) {
+        if self.stays().is_some() {
+            self.send(&FromPlugin::Opened, &[]);
+        }
     }
 
     pub fn close(&self) {

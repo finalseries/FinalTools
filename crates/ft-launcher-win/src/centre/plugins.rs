@@ -126,7 +126,9 @@ pub struct InstalledNow {
     pub enabled: Option<bool>,
     /// It is made to run all the time.
     pub background: bool,
-    /// And does, as far as the person is concerned.
+    /// It may, once the person says so.
+    pub may_stay: bool,
+    /// It does, as far as the person is concerned.
     pub stays: bool,
     /// Whether it shows in the input row; `None` for one that is not made to.
     pub in_row: Option<bool>,
@@ -150,6 +152,16 @@ pub struct InstalledNow {
 }
 
 impl InstalledNow {
+    /// Whether the person may have it run all the time.
+    fn can_stay(&self) -> bool {
+        self.background || self.may_stay
+    }
+
+    /// Whether they have.
+    fn stays(&self) -> bool {
+        self.can_stay() && self.stays
+    }
+
     /// Whether its keyword brings it up, in a panel or in a window of its own.
     pub(crate) fn opens(&self) -> bool {
         self.may_run && self.enabled == Some(true)
@@ -726,7 +738,7 @@ fn waits(b: &BrokenNow) -> bool {
 /// Whether the plug-in would run all the time after an update to `entry`, and does not now: one made for an earlier host
 /// never did.
 fn starts_to_stay(now: &PluginsNow, entry: &Entry) -> bool {
-    let mut runs_now = now.installed.iter().filter(|p| p.id == entry.id).map(|p| p.background).chain(broken_of(now, &entry.id).filter(|b| b.outdated).map(|_| false));
+    let mut runs_now = now.installed.iter().filter(|p| p.id == entry.id).map(|p| p.background || p.stays()).chain(broken_of(now, &entry.id).filter(|b| b.outdated).map(|_| false));
     runs_now.any(|b| catalog::moves_to_background(b, entry))
 }
 
@@ -1088,7 +1100,7 @@ fn installed_event(event: &Event) -> bool {
             }
         }
         Event::Click(ids::STAYS) => {
-            if let Some((id, on)) = with_live(|l| loaded(l).filter(|p| p.background).map(|p| (p.id.clone(), p.stays))).flatten() {
+            if let Some((id, on)) = with_live(|l| loaded(l).filter(|p| p.can_stay()).map(|p| (p.id.clone(), p.stays))).flatten() {
                 act(PluginsAct::Background(id, !on));
             }
         }
@@ -1592,7 +1604,7 @@ fn installed_items(l: &Live, p: &InstalledNow, own: Vec<Item>, items: &mut Vec<I
     let version = p.update.as_ref().map_or_else(|| p.version.to_string(), |e| text::from_to(&p.version, &e.version));
     // The store's line is about the version it lists, and not about a plug-in made here under the same id.
     let about = l.entries.iter().find(|e| e.id == p.id && e.version == p.version && !p.hand_made).map_or(p.description.as_str(), summary);
-    let head = head(l, &p.id, &p.name, format!("{version} · {}", p.author), if p.background { vec![text::BACKGROUND_TAG.into()] } else { Vec::new() });
+    let head = head(l, &p.id, &p.name, format!("{version} · {}", p.author), if p.background || p.stays() { vec![text::BACKGROUND_TAG.into()] } else { Vec::new() });
     let opens = p.opens().then(|| kit::strong_if(ids::OPEN, text::OPEN.s(), true)).map(|b| Button { strong: p.update.is_none(), ..b });
     items.push(Item::Hero(Hero { line: about.into(), switch: p.enabled.map(|on| (ids::ENABLE, text::ENABLE.to_string(), on, free)), buttons: opens.into_iter().collect(), ..head }));
     if p.hand_made {
@@ -1608,18 +1620,18 @@ fn installed_items(l: &Live, p: &InstalledNow, own: Vec<Item>, items: &mut Vec<I
     }
     let row = |id: Id, title: Text, set: Set| Setting { id, title: title.to_string(), set, ..Setting::default() };
     let mut rows = Vec::new();
-    if p.background {
+    if p.can_stay() {
         rows.push(row(ids::STAYS, text::STAYS, Set::Switch(p.stays)));
     }
     if let Some(on) = p.in_row {
         // With 在后台运行 off there is nothing to show.
-        rows.push(Setting { off: !(p.background && p.stays), ..row(ids::IN_ROW, text::IN_INPUT_ROW, Set::Switch(on)) });
+        rows.push(Setting { off: !p.stays(), ..row(ids::IN_ROW, text::IN_INPUT_ROW, Set::Switch(on)) });
     }
     if p.running {
         rows.push(Setting { title: text::running(p.memory), ..row(ids::END, text::END, Set::Button { label: text::END.to_string(), danger: false, busy: false }) });
     }
     // One that runs only for the settings the page shows is not one that has ended.
-    let ended = !p.running && p.background && p.stays && p.may_run && p.enabled == Some(true);
+    let ended = !p.running && p.stays() && p.may_run && p.enabled == Some(true);
     let mut buttons = Vec::new();
     if l.keywords.is_changed() {
         buttons.push(kit::strong_if(ids::SAVE_KEYWORDS, text::SAVE_KEYWORDS.s(), free));
@@ -1764,6 +1776,7 @@ pub(crate) mod tests {
             custom_keywords: false,
             enabled: Some(true),
             background: false,
+            may_stay: false,
             stays: true,
             in_row: None,
             settings: false,
@@ -2914,6 +2927,21 @@ pub(crate) mod tests {
             click(ids::STAYS);
             click(ids::END);
             assert_eq!((asked(), switch(ids::STAYS)), (vec![], None));
+        });
+    }
+
+    /// One that may run in the background shows as that only once the person had it do so.
+    #[test]
+    fn one_that_may_stay_has_the_switch_and_is_marked_only_when_it_is_on() {
+        let mut n = now();
+        n.installed = vec![InstalledNow { may_stay: true, stays: false, ..installed_now("echo", "0.1.0") }];
+        with_fake(n, || {
+            enter(PageId::PluginsInstalled);
+            let marked = || drawn().items.iter().any(|i| matches!(i, Item::Hero(h) if h.tags.iter().any(|t| t == text::BACKGROUND_TAG.s())));
+            assert_eq!((switch(ids::STAYS), says(text::NOT_RUNNING.s()), marked()), (Some(false), 0, false));
+            click(ids::STAYS);
+            assert_eq!((asked(), switch(ids::STAYS)), (vec![PluginsAct::Background("echo".into(), true)], Some(true)));
+            assert!(marked() && says(text::NOT_RUNNING.s()) == 1);
         });
     }
 
