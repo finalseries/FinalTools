@@ -2,7 +2,7 @@
 mod disk;
 mod picker;
 
-use crate::{made::Taken, platform::report};
+use crate::{made, platform::report};
 use ft_screenshot::output::{
     capture::SaveJob,
     dialog::{Action, Destination, Saved},
@@ -11,7 +11,7 @@ use ft_screenshot::output::{
 use ft_shot_core::{
     notice::SaveError,
     output::LocalTime,
-    wire::{FromHelper, SaveFolder, SaveOptions},
+    wire::{FromHelper, SaveFolder, SaveOptions, Taken},
 };
 use std::{
     collections::HashMap,
@@ -161,7 +161,7 @@ fn said(saved: &Saved, taken: Option<&Taken>) -> impl Iterator<Item = FromHelper
     let Saved { folder, file_name } = saved.clone();
     let made = taken.map(|taken| {
         let file = Path::new(folder.path()).join(file_name.as_str());
-        taken.saved(&file, None)
+        made::saved(taken, &file, None)
     });
     std::iter::once(FromHelper::Saved { folder, file_name }).chain(made)
 }

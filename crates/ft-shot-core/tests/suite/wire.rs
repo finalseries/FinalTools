@@ -329,3 +329,23 @@ fn what_was_made_comes_through_whole_and_is_never_printed() {
 fn a_helper_of_the_version_before_is_a_mismatch() {
     assert_eq!(handshake(VERSION - 1), FromHelper::Mismatch {});
 }
+
+/// 15's REQ-1523.
+#[test]
+fn a_given_picture_comes_through_with_its_path_and_is_never_printed() {
+    use ft_shots_core::wire::Source;
+    let path: Vec<u16> = r"C:\私人\Secret".encode_utf16().chain([0xd800]).collect();
+    let taken = Taken { kind: Kind::Shot, program: Some(ProgramName("Secret".into())) };
+    for (source, taken) in [
+        (Source::File { path: path.clone() }, None),
+        (Source::Pixels { path }, Some(taken)),
+        (Source::File { path: vec![0xffff; 32_767] }, None),
+    ] {
+        let pin = ToHelper::PinPicture { picture: Picture(source), trigger_window: 3, topmost: true, taken };
+        assert_eq!(ToHelper::decode(&pin.encode().unwrap()).as_ref(), Ok(&pin));
+        let printed = format!("{pin:?}");
+        assert!(!printed.contains("Secret") && !printed.contains("65535"), "{printed}");
+    }
+    let other = br#"{"type":"pin_picture","picture":{"type":"web","path":[1]},"trigger_window":0,"topmost":true,"taken":null}"#;
+    assert_eq!(ToHelper::decode(&frame(other)), Err(Error::InvalidMessage));
+}

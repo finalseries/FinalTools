@@ -170,7 +170,7 @@ impl Input {
     }
 }
 
-/// Every press asks for a pin of its own (SC-EDGE-913). A repeat of any other
+/// Every press asks for a pin of its own (SC-EDGE-913), as does every picture. A repeat of any other
 /// action before the helper has answered is dropped.
 fn counts_each(run: &ToHelper) -> bool {
     matches!(
@@ -178,7 +178,7 @@ fn counts_each(run: &ToHelper) -> bool {
         ToHelper::Run {
             action: Action::PinClipboard,
             ..
-        }
+        } | ToHelper::PinPicture { .. }
     )
 }
 
@@ -737,6 +737,32 @@ pub(super) fn invoke(
         ends: super::with(launcher::ends).unwrap_or_default(),
         program: None,
     }));
+}
+
+/// Pins a picture that is already known (15's REQ-1523). `own` is the record of it, if it is a screenshot of ours, and `window`
+/// the one in front at the summon. False if nothing comes of it; the extension tells itself of a picture it cannot use.
+#[allow(dead_code)]
+pub(crate) fn pin(source: ft_shots_core::wire::Source, own: Option<&ft_shots_core::record::Own>, window: u64) -> bool {
+    if !launcher::status().actions_and_hotkeys() {
+        return false;
+    }
+    let Some(topmost) = super::with(|a| a.screenshot.values.topmost) else { return false };
+    submit(Command::Run(ToHelper::PinPicture {
+        picture: wire::Picture(source),
+        trigger_window: window,
+        topmost,
+        taken: own.and_then(taken),
+    }))
+}
+
+fn taken(own: &ft_shots_core::record::Own) -> Option<wire::Taken> {
+    use ft_shots_core::Class;
+    let kind = match own.class {
+        Class::Shot => wire::Kind::Shot,
+        Class::LongShot => wire::Kind::LongShot,
+        Class::Film | Class::Picture => return None,
+    };
+    Some(wire::Taken { kind, program: own.program.clone().map(ProgramName) })
 }
 
 impl From<wire::Made> for super::shots::Made {
@@ -1470,6 +1496,34 @@ mod tests {
             assert_eq!(s.peer().recv(), clipboard(i));
         }
         assert!(replies.try_recv().is_err());
+    }
+
+    /// 15's REQ-1523.
+    #[test]
+    fn every_given_picture_reaches_the_helper_with_what_it_is() {
+        use ft_shots_core::{record::Own, wire::Source, Class};
+        let own = |class| Own { class, at: 5, program: Some("Browser".into()), length_ms: None, file: None };
+        let of = |kind| Some(wire::Taken { kind, program: Some(ProgramName("Browser".into())) });
+        assert_eq!(taken(&own(Class::Shot)), of(wire::Kind::Shot));
+        assert_eq!(taken(&own(Class::LongShot)), of(wire::Kind::LongShot));
+        assert_eq!((taken(&own(Class::Film)), taken(&own(Class::Picture))), (None, None));
+        let pin = |n: u16| ToHelper::PinPicture {
+            picture: wire::Picture(Source::File { path: vec![n, 0xd800] }),
+            trigger_window: 9,
+            topmost: false,
+            taken: of(wire::Kind::Shot),
+        };
+        let (mut s, _replies) = host();
+        for n in 1..=2 {
+            s.step(n.into(), Some(Command::Run(pin(n))));
+        }
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(3, None);
+        s.step(4, Some(Command::Run(pin(3))));
+        for n in 1..=3 {
+            assert_eq!(s.peer().recv(), pin(n));
+        }
     }
 
     #[test]

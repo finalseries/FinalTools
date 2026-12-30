@@ -21,7 +21,6 @@ use crate::{
     annotate_win::discard_confirm::{DiscardConfirm, Words},
     capture,
     escape::{self, Escape},
-    made::Taken,
     overlay::{
         snapshot,
         toolbar::{self, Texts},
@@ -49,7 +48,7 @@ use ft_shot_core::{
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
     watch::Choice,
-    wire::{Kind, ProgramName, State},
+    wire::{Kind, ProgramName, State, Taken},
 };
 use hear::{Ear, Found, Microphones, State as Hearing};
 use input::{Input, Wanted};

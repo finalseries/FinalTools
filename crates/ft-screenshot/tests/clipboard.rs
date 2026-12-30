@@ -7,7 +7,7 @@ use ft_screenshot::output::{copy, Image};
 use ft_shot_core::{
     notice::{Notice, PinError},
     source::format,
-    wire::{Action, FromHelper, State},
+    wire::{self, Action, FromHelper, State, ToHelper},
 };
 use kit::{on_private_stations, Helper, HELPER};
 use std::{
@@ -248,6 +248,7 @@ on_private_stations! {
     held_by_another_program
     a_source_that_does_not_answer
     timing
+    a_given_picture
     the_whole_helper
 }
 
@@ -449,6 +450,49 @@ mod on_station {
                 times[3], times[6]
             );
         }
+    }
+
+    /// 15's REQ-1523: neither a dialog nor the clipboard.
+    pub fn a_given_picture() {
+        use ft_clip_core::{
+            content::{Alpha, ImageBody},
+            model::ItemId,
+            store::blob::{pixel_file, BlobKind},
+        };
+        use ft_shots_core::wire::Source as From;
+        use std::os::windows::ffi::OsStrExt;
+        let _source = Source::new(vec![Block::Bytes(TEXT, vec![65, 0, 0, 0])]);
+        let before = snapshot();
+        let mut helper = Helper::new(&[]);
+        let path = std::env::temp_dir().join(format!("ft-shot-given-{}", std::process::id()));
+        let units = || path.as_os_str().encode_wide().collect();
+        let pin = |helper: &mut Helper, source| {
+            helper.send(ToHelper::PinPicture {
+                picture: wire::Picture(source),
+                trigger_window: 0,
+                topmost: true,
+                taken: None,
+            });
+            let loading = State {
+                loading: true,
+                ..State::default()
+            };
+            assert_eq!(helper.next(), FromHelper::State(loading));
+        };
+        pin(&mut helper, From::File { path: units() });
+        helper.fails(PinError::NotFound);
+        std::fs::write(&path, "just text, but long enough").unwrap();
+        pin(&mut helper, From::File { path: units() });
+        helper.fails(PinError::Unsupported);
+        pin(&mut helper, From::Pixels { path: units() });
+        helper.fails(PinError::Damaged);
+        let image = ImageBody::new(1, 1, vec![1, 2, 3, 4], Alpha::Declared).unwrap();
+        std::fs::write(&path, pixel_file(BlobKind::Pixels, ItemId(1), &image)).unwrap();
+        pin(&mut helper, From::Pixels { path: units() });
+        helper.waits(Duration::from_millis(600));
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(snapshot(), before);
+        helper.end();
     }
 
     pub fn the_whole_helper() {

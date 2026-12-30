@@ -14,6 +14,7 @@ use crate::{
     settings::{valid_folder, Format, SaveMode, Settings},
 };
 use ft_common::{lang::Lang, summon::Hotkey};
+use ft_shots_core::wire::Source;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const VERSION: u32 = 20;
@@ -71,6 +72,28 @@ pub enum Kind {
     Shot,
     LongShot,
     Film,
+}
+
+/// A picture of the screen, and the program that was in use for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Taken {
+    pub kind: Kind,
+    pub program: Option<ProgramName>,
+}
+
+/// Where a picture is. Never print it (SC-SAFE-15).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Picture(pub Source);
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            Source::File { .. } => "File(..)",
+            Source::Pixels { .. } => "Pixels(..)",
+        })
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -196,6 +219,16 @@ pub enum ToHelper {
         ends: Vec<Hotkey>,
         /// The program that was in use, if it is known.
         program: Option<ProgramName>,
+    },
+    /// Pins a picture that the host has found, without a dialog (15's REQ-1523).
+    PinPicture {
+        picture: Picture,
+        trigger_window: u64,
+        /// "新贴图保持在最上层"
+        topmost: bool,
+        /// None if it is not known to be a screenshot of ours. Then nothing is
+        /// told of a copy of the pin.
+        taken: Option<Taken>,
     },
     AnnotatePrefs(AnnotatePrefs),
     /// The stored settings for recognitions. Sent after Ready and at every

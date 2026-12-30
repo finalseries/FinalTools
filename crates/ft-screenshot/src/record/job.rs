@@ -7,14 +7,14 @@ use super::{
     grab::{Look, Screen},
     hear::{known, Ear},
 };
-use crate::made::Taken;
+use crate::made;
 use ft_shot_core::{
     notice::{Notice, SaveError},
     record::{
         nv12, pcm, sample_time, Clock, Ended, FilmName, Frame, Pace, Piece, Track, HEARD, LATE,
         LEAST_FREE, SECOND,
     },
-    wire::FromHelper,
+    wire::{FromHelper, Taken},
 };
 use std::{
     path::{Path, PathBuf},
@@ -173,7 +173,7 @@ impl Job {
                 if let Stage::Saved { file, .. } = &stage {
                     let length = lock(&mine.view).film / (SECOND / 1000);
                     let length = u32::try_from(length).unwrap_or(u32::MAX);
-                    (plan.tell)(plan.taken.saved(file, Some(length)));
+                    (plan.tell)(made::saved(&plan.taken, file, Some(length)));
                 }
                 mine.show(|view| view.stage = stage);
             })

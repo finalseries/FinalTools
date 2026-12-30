@@ -57,9 +57,13 @@ fn fresh_save_settings_and_original_png() {
         .flat_map(|i| [i as u8, (i / 400) as u8, 31, 255])
         .collect();
     let id = b
-        .create_centered(PinImage::from_vec(400, 300, bgra.clone()).unwrap(), true)
+        .create_centered(
+            PinImage::from_vec(400, 300, bgra.clone()).unwrap(),
+            None,
+            true,
+        )
         .unwrap();
-    let other = b.create_centered(image(20, 20), false).unwrap();
+    let other = b.create_centered(image(20, 20), None, false).unwrap();
     zoom_and_fade(&mut b, id);
     let before = *b.pins.get(id).unwrap();
     for (folder, fails) in [(&bad, true), (&dir.0, false)] {
@@ -128,7 +132,7 @@ fn extension_and_copy_use_original_alpha_and_retry_clock() {
         }
     }
     let (_guard, mut b, rx) = setup();
-    let id = b.create_centered(image(32, 32), false).unwrap();
+    let id = b.create_centered(image(32, 32), None, false).unwrap();
     assert!(!b.entries[&id].window.menu_options().copy_available);
     command(&mut b, id, Command::Copy);
     b.tick(1);
@@ -152,7 +156,11 @@ fn extension_and_copy_use_original_alpha_and_retry_clock() {
         }
     }));
     let id = b
-        .create_centered(PinImage::from_arc(32, 32, pixels.clone()).unwrap(), true)
+        .create_centered(
+            PinImage::from_arc(32, 32, pixels.clone()).unwrap(),
+            None,
+            true,
+        )
         .unwrap();
     zoom_and_fade(&mut b, id);
     let before = *b.pins.get(id).unwrap();
@@ -187,7 +195,7 @@ fn extension_and_copy_use_original_alpha_and_retry_clock() {
 fn confirm_cancels_context_wait_and_pending_copy() {
     let (_guard, mut b, rx) = setup();
     b.clipboard = Some(Box::new(Attempt::Busy));
-    let id = b.create_centered(image(40, 30), true).unwrap();
+    let id = b.create_centered(image(40, 30), None, true).unwrap();
     let pixels = Arc::downgrade(&b.pin_image(id).unwrap().0);
     command(&mut b, id, Command::Copy);
     command(&mut b, id, Command::Save);
@@ -270,7 +278,7 @@ fn fifty_full_hd_pins_and_failed_upload() {
     let (_guard, mut b, rx) = setup();
     let gdi = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
     // Warm class registration and native controls before measuring.
-    b.create_centered(image(16, 16), false).unwrap();
+    b.create_centered(image(16, 16), None, false).unwrap();
     b.handle_run(Action::ClosePins, 0, false);
     answer(&mut b, confirm::CLOSE_ALL);
     let baseline = gdi();
@@ -281,7 +289,7 @@ fn fifty_full_hd_pins_and_failed_upload() {
     let start = Instant::now();
     for original in originals {
         let t = Instant::now();
-        b.create_centered(original, false).unwrap();
+        b.create_centered(original, None, false).unwrap();
         slowest = slowest.max(t.elapsed());
     }
     let elapsed = start.elapsed();
@@ -289,7 +297,7 @@ fn fifty_full_hd_pins_and_failed_upload() {
     assert_eq!(before.len(), 50);
     FAIL_UPLOAD.set(true);
     assert_eq!(
-        b.create_centered(image(1920, 1080), true),
+        b.create_centered(image(1920, 1080), None, true),
         Err(Notice::OutOfMemory)
     );
     assert_eq!(receive(&rx), FromHelper::Notice(Notice::OutOfMemory));
@@ -375,7 +383,7 @@ fn receive(rx: &Receiver<FromHelper>) -> FromHelper {
 #[test]
 fn dialog_keyboard_and_title_bar_cancel() {
     let (_guard, mut b, _rx) = setup();
-    let id = b.create_centered(image(32, 24), true).unwrap();
+    let id = b.create_centered(image(32, 24), None, true).unwrap();
     let before = *b.pins.get(id).unwrap();
     for key in [Some(VK_ESCAPE), Some(VK_SPACE), None] {
         b.handle_run(Action::ClosePins, 0, false);
@@ -459,7 +467,7 @@ fn toggle_capture_and_modeless_confirmation() {
     assert!(!b.dialog_open());
     assert_eq!(b.pins.get(a), Some(&original));
     b.handle_run(Action::TogglePins, 0, false);
-    let c = b.create_centered(image(32, 24), false).unwrap();
+    let c = b.create_centered(image(32, 24), None, false).unwrap();
     let other = *b.pins.get(c).unwrap();
     let ids = b.hide_visible_for_capture();
     assert_eq!(ids, [c]);
@@ -487,7 +495,7 @@ fn toggle_capture_and_modeless_confirmation() {
     b.handle_run(Action::TogglePins, 0, false);
     assert_eq!(receive(&rx), FromHelper::Notice(Notice::DialogOpen));
     command(&mut b, c, Command::Close);
-    assert!(b.create_centered(image(1, 1), true).is_err());
+    assert!(b.create_centered(image(1, 1), None, true).is_err());
     assert!(rx.try_recv().is_err());
     assert_eq!(b.confirm_hwnd(), Some(h));
     let cancel = unsafe { GetDlgItem(Some(h), 2) }.unwrap();
@@ -530,7 +538,7 @@ fn centered_oversize_and_class_registration() {
     #[cfg(feature = "shot-test-actions")]
     crate::acceptance::init().unwrap();
     let work = monitor_work_at_cursor().unwrap();
-    let id = b.create_centered(image(5000, 3000), true).unwrap();
+    let id = b.create_centered(image(5000, 3000), None, true).unwrap();
     let v = b.pins.get(id).unwrap();
     assert_eq!(v.display_size(), (5000, 3000));
     if work.width() < 5000 || work.height() < 3000 {
@@ -610,7 +618,7 @@ fn a_waiting_copy_asks_for_wakeups_and_a_cleared_clipboard_keeps_the_pin() {
             }
         }
     }));
-    let id = b.create_centered(image(32, 32), true).unwrap();
+    let id = b.create_centered(image(32, 32), None, true).unwrap();
     assert!(b.entries[&id].window.menu_options().copy_available);
     let before = *b.pins.get(id).unwrap();
     assert!(!b.poll_copies(0));
@@ -655,7 +663,7 @@ fn a_transparent_clipboard_picture_keeps_its_alpha_on_every_way_out() {
     };
     let pixels = from_clipboard(&dib, Alpha::AsDeclared).unwrap();
     let pinned = PinImage::from_vec(width, height, pixels.into_bgra()).unwrap();
-    let id = b.create_centered(pinned, true).unwrap();
+    let id = b.create_centered(pinned, None, true).unwrap();
     assert!(b.pin_image(id).unwrap().0[..] == bgra);
 
     let copied = Rc::new(RefCell::new(Vec::new()));
@@ -725,8 +733,8 @@ fn the_manager_lists_every_pin_and_works_on_hidden_ones() {
     b.handle_run(Action::ManagePins, 0, false);
     assert_eq!(b.manager.as_ref().unwrap().hwnd(), h);
 
-    let first = b.create_centered(image(20, 20), true).unwrap();
-    let second = b.create_centered(image(24, 20), true).unwrap();
+    let first = b.create_centered(image(20, 20), None, true).unwrap();
+    let second = b.create_centered(image(24, 20), None, true).unwrap();
     b.drain_inputs();
     let key = |b: &mut PinBoard, vk: VIRTUAL_KEY| {
         unsafe { SendMessageW(h, WM_KEYDOWN, Some(WPARAM(vk.0 as usize)), None) };
@@ -772,7 +780,7 @@ fn the_manager_lists_every_pin_and_works_on_hidden_ones() {
     // Also from the menu of a pin.
     key(&mut b, VK_ESCAPE);
     assert!(b.manager.is_none() && !unsafe { IsWindow(Some(h)) }.as_bool());
-    let id = b.create_centered(image(20, 20), true).unwrap();
+    let id = b.create_centered(image(20, 20), None, true).unwrap();
     command(&mut b, id, Command::Manage);
     assert!(b.manager.is_some());
     assert!(rx.try_recv().is_err());
@@ -786,7 +794,7 @@ fn a_new_pin_has_a_light_until_it_is_touched_or_time_is_up() {
         Light::On(glow) => glow.windows(),
         _ => Vec::new(),
     };
-    let id = b.create_centered(image(200, 120), true).unwrap();
+    let id = b.create_centered(image(200, 120), None, true).unwrap();
     assert!(lit(&b, id).is_empty());
     b.glow(0);
     let windows = lit(&b, id);
@@ -876,7 +884,7 @@ fn only_a_pin_of_the_screen_is_told_and_with_its_own_program() {
         b.create_pin(image(40, 90), place, of(Kind::LongShot, "Editor"), true),
     ]
     .map(Result::unwrap);
-    let foreign = b.create_centered(image(20, 20), true).unwrap();
+    let foreign = b.create_centered(image(20, 20), None, true).unwrap();
     let expected = [(Kind::Shot, "Browser"), (Kind::LongShot, "Editor")];
     let check = |message, (kind, program): (Kind, &str)| -> Out {
         let FromHelper::Made(Made {

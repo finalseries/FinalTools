@@ -25,7 +25,7 @@ use crate::{
         text_edit::TextEdit,
     },
     capture::{self, Frozen},
-    made::{Number, Taken},
+    made::Number,
     pin_window::{enumerate_displays, PinBoard},
 };
 use frame::{Focus, Frame, Outline};
@@ -36,7 +36,7 @@ use ft_shot_core::{
         DesktopRect, Direction, Effect, Hit, Input, Layout, Marks, Monitor, Point, Purpose, Region,
     },
     settings::Selection,
-    wire::{Kind, ProgramName, State},
+    wire::{Kind, ProgramName, State, Taken},
 };
 use recognize::Recognition;
 use std::{

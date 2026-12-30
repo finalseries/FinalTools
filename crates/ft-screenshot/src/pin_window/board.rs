@@ -9,7 +9,7 @@ use super::{
 };
 use crate::{
     capture::Shot,
-    made::{Number, Taken},
+    made::{self, Number},
     ocr::Place,
     platform::{now, report},
     save,
@@ -29,7 +29,7 @@ use ft_shot_core::{
     },
     region::DesktopRect,
     watch::Choice,
-    wire::{Action, FromHelper, State},
+    wire::{Action, FromHelper, State, Taken},
 };
 use std::{
     cell::RefCell,
@@ -210,14 +210,19 @@ impl PinBoard {
         self.create(|| pin_from_shot(shot), Some(taken), topmost)
     }
 
-    /// From the clipboard or a file. Nobody knows where that picture is from.
-    pub fn create_centered(&mut self, image: PinImage, topmost: bool) -> Result<PinId, Notice> {
+    /// From the clipboard or a file. Only the host may know what it is.
+    pub fn create_centered(
+        &mut self,
+        image: PinImage,
+        taken: Option<Taken>,
+        topmost: bool,
+    ) -> Result<PinId, Notice> {
         self.create(
             || {
                 monitor_work_at_cursor()
                     .map(|work_area| (image, PinPlacement::CenteredOnMonitor { work_area }))
             },
-            None,
+            taken,
             topmost,
         )
     }
@@ -309,6 +314,11 @@ impl PinBoard {
     #[cfg(test)]
     pub fn menu_options(&self, id: PinId) -> MenuOptions<'static> {
         self.entries[&id].window.menu_options()
+    }
+
+    #[cfg(test)]
+    pub fn taken(&self) -> Vec<Option<Taken>> {
+        self.entries.values().map(|pin| pin.taken.clone()).collect()
     }
 
     #[cfg(test)]
@@ -706,7 +716,7 @@ impl PinBoard {
                 };
                 // Before the next pin copies.
                 let copied = pin.taken.as_ref().filter(|_| notice == Notice::Copied);
-                let made = copied.and_then(|taken| Some(taken.copied((self.number)()?)));
+                let made = copied.and_then(|taken| Some(made::copied(taken, (self.number)()?)));
                 said.push(FromHelper::Notice(notice));
                 said.extend(made);
             }

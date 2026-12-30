@@ -12,7 +12,6 @@ mod tests;
 use crate::{
     capture,
     escape::{self, Escape},
-    made::Taken,
     overlay::snapshot,
     pin_window::{upload, Class, PinBoard, Window},
 };
@@ -21,7 +20,7 @@ use ft_shot_core::{
     notice::Notice,
     pin::PinPlacement,
     region::{DesktopRect, Layout, Point},
-    wire::{Kind, ProgramName, State},
+    wire::{Kind, ProgramName, State, Taken},
 };
 use progress::{Progress, Status};
 use reader::{Frame, Reader};

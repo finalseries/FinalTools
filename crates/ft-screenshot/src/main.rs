@@ -100,6 +100,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
             }
             ToHelper::Languages {} => ocr::report_languages(),
             ToHelper::Run { .. }
+            | ToHelper::PinPicture { .. }
             | ToHelper::AnnotatePrefs(_)
             | ToHelper::Recognition(_)
             | ToHelper::Sounds(_)
@@ -213,6 +214,32 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     ToHelper::Interface { language } => {
                         ft_common::lang::set(language);
                         labels::renew();
+                        continue;
+                    }
+                    ToHelper::PinPicture {
+                        picture,
+                        taken,
+                        topmost,
+                        ..
+                    } => {
+                        // As a Run of 贴图 from a file.
+                        unanswered = true;
+                        #[cfg(feature = "shot-test-actions")]
+                        let testing = screen.state().overlay;
+                        #[cfg(not(feature = "shot-test-actions"))]
+                        let testing = false;
+                        let busy = capture.is_some() || scrolling.is_some() || recording.is_some();
+                        if busy || testing {
+                            continue;
+                        }
+                        let pinned = if board.dialog_open() {
+                            Err(Notice::DialogOpen)
+                        } else {
+                            desk.pin_picture(picture, taken, topmost, now())
+                        };
+                        if let Err(notice) = pinned {
+                            report(FromHelper::Notice(notice));
+                        }
                         continue;
                     }
                     ToHelper::Run {

@@ -9,7 +9,7 @@ use super::{
     mouse::{note, Heard, On},
     one_of, Ears, Open, Recording, Strip, NOTE,
 };
-use crate::{made::Taken, overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
+use crate::{overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
 use ft_shot_core::{
     annotate::{AnnotateSession, Color, Mark as Shape, Tool},
     notice::Notice,
@@ -19,7 +19,7 @@ use ft_shot_core::{
     },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
-    wire::{FromHelper, Kind, Made, Out, ProgramName},
+    wire::{FromHelper, Kind, Made, Out, ProgramName, Taken},
 };
 use std::{
     fs,

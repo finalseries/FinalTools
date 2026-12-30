@@ -112,7 +112,7 @@ impl<F: Background> Overlay<F> {
     /// A save tells of itself.
     pub(super) fn copied(&self, notice: Option<&Notice>) -> Option<FromHelper> {
         let number = (notice == Some(&Notice::Copied)).then(|| (self.number)());
-        Some(self.taken().copied(number??))
+        Some(crate::made::copied(&self.taken(), number??))
     }
 
     /// Run only after cancellation and display changes have been checked.

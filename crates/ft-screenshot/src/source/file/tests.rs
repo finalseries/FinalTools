@@ -73,7 +73,7 @@ fn others_may_write_and_delete_while_it_is_open() {
     let file = open(&path).unwrap();
     fs::File::options().append(true).open(&path).unwrap();
     fs::remove_file(&path).unwrap();
-    assert_eq!(read(|| Ok(file), &GO, &mut || ()), Ok(bmp()));
+    assert_eq!(read(|| Ok(file), no_picture, &GO, &mut || ()), Ok(bmp()));
 }
 
 #[test]
@@ -110,7 +110,7 @@ fn what_cannot_be_read_says_why_without_the_name() {
         (21, PinError::Unreadable),
     ] {
         let error = || io::Error::from_raw_os_error(code);
-        let read = read(|| Err::<File, _>(error()), &GO, &mut || ());
+        let read = read(|| Err::<File, _>(error()), no_picture, &GO, &mut || ());
         assert_eq!(read, Err(failed(reason)), "{code}");
     }
 }
@@ -147,13 +147,17 @@ fn every_part_counts_as_progress_and_a_lost_connection_as_unreadable() {
         Parts(parts, &asked)
     };
     let mut progress = 0;
-    let whole = read(|| Ok(parts(Ok(file[40..].to_vec()))), &GO, &mut || {
-        progress += 1
-    });
+    let whole = read(
+        || Ok(parts(Ok(file[40..].to_vec()))),
+        no_picture,
+        &GO,
+        &mut || progress += 1,
+    );
     assert_eq!(whole.as_deref(), Ok(file.as_slice()));
     assert!(progress >= 3);
     let lost = read(
         || Ok(parts(Err(io::Error::from_raw_os_error(64)))),
+        no_picture,
         &GO,
         &mut || (),
     );
@@ -161,7 +165,7 @@ fn every_part_counts_as_progress_and_a_lost_connection_as_unreadable() {
     // Only the beginning of something that is no picture.
     asked.set(0);
     let other = Parts([Ok(vec![b'x'; 5_000_000])].into(), &asked);
-    let other = read(|| Ok(other), &GO, &mut || ());
+    let other = read(|| Ok(other), no_picture, &GO, &mut || ());
     assert_eq!(other, Err(failed(PinError::Unsupported)));
     assert_eq!(asked.get(), HEAD);
 }
@@ -180,7 +184,7 @@ fn a_read_that_was_given_up_does_not_begin_again() {
     }
     let (stop, calls) = (AtomicBool::new(false), Cell::new(0));
     let given_up = Err(failed(PinError::Unreadable));
-    let read = read(|| Ok(Stopped(&stop, &calls)), &stop, &mut || ());
+    let read = read(|| Ok(Stopped(&stop, &calls)), no_picture, &stop, &mut || ());
     assert_eq!((read, calls.get()), (given_up, 1));
     // Nor is a whole file decoded.
     let folder = Folder::new();
@@ -190,4 +194,42 @@ fn a_read_that_was_given_up_does_not_begin_again() {
         stop.store(stage == Stage::Decoding, Ordering::Release);
     });
     assert_eq!(decoded, Err(failed(PinError::Unreadable)));
+}
+
+#[test]
+fn a_pixel_file_of_the_history_is_whole_or_damaged() {
+    use ft_clip_core::{
+        content::{Alpha, ImageBody},
+        model::ItemId,
+        store::blob::pixel_file,
+    };
+    let folder = Folder::new();
+    let of = |kind, bgra: &[u8]| {
+        let image = ImageBody::new(2, 1, bgra.to_vec(), Alpha::Declared).unwrap();
+        pixel_file(kind, ItemId(5), &image)
+    };
+    let load = |bytes: &[u8]| load_pixels(&folder.file("5", bytes), &GO, &mut |_| ());
+    let bgra = [1, 2, 3, 0, 4, 5, 6, 128];
+    let good = of(BlobKind::Pixels, &bgra);
+    let pixels = load(&good).unwrap();
+    assert_eq!((pixels.width(), pixels.height()), (2, 1));
+    assert_eq!((pixels.bgra(), pixels.reduced()), (&bgra[..], false));
+    // SC-EDGE-901.
+    let unseen = of(BlobKind::Pixels, &[1, 2, 3, 0, 4, 5, 6, 0]);
+    assert_eq!(load(&unseen).unwrap().bgra(), [1, 2, 3, 255, 4, 5, 6, 255]);
+
+    let mut long = good.clone();
+    long.push(0);
+    let damaged = Err(failed(PinError::Damaged));
+    for bytes in [&long, &of(BlobKind::Thumb, &bgra), &bmp()] {
+        assert_eq!(load(bytes), damaged);
+    }
+    for at in 0..good.len() {
+        assert_eq!(load(&good[..at]), damaged, "{at}");
+        let mut bytes = good.clone();
+        bytes[at] ^= 1;
+        assert_eq!(load(&bytes), damaged, "{at}");
+    }
+    let gone = load_pixels(&folder.0.join("6"), &GO, &mut |_| ());
+    assert_eq!(gone, Err(failed(PinError::NotFound)));
 }
