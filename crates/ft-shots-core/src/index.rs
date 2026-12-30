@@ -1,6 +1,7 @@
 //! All that can be found, and one search in it (REQ-1511 to REQ-1518).
 
 use crate::class::{classify, half, Facts, Half, SAME_MS};
+use crate::record::Own;
 use crate::query::{folded, is_han, Asked, Query, Word};
 use crate::texts::{Key, Text, Texts};
 use crate::{Class, Place, TextKey, Time};
@@ -100,6 +101,8 @@ struct Item {
     class: Class,
     half: Option<Half>,
     online_only: bool,
+    /// FinalTools made it, and said so.
+    is_own: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -313,6 +316,7 @@ impl Index {
             program: facts.program.filter(|p| !p.is_empty()).map(|p| shared(&mut self.programs, &*p)),
             text: facts.text.into(),
             size: facts.size,
+            is_own: facts.own.is_some(),
             length_ms: facts.own.and_then(|o| o.length_ms),
             class,
             half,
@@ -366,6 +370,21 @@ impl Index {
 
     fn view(&self) -> &View {
         self.view.get_or_init(|| View::new(&self.items))
+    }
+
+    fn item(&self, place: &Place) -> Option<&Item> {
+        Some(&self.items[self.by_place[self.find_place(place).ok()?] as usize])
+    }
+
+    /// Whose text the picture has that is there now.
+    pub fn text_key(&self, place: &Place) -> Option<TextKey> {
+        self.item(place).map(|i| i.text.into())
+    }
+
+    /// What FinalTools said of it when it made it.
+    pub fn own(&self, place: &Place) -> Option<Own> {
+        let i = self.item(place)?;
+        i.is_own.then(|| Own { class: i.class, at: i.at, program: i.program.as_deref().map(Into::into), length_ms: i.length_ms, file: None })
     }
 
     pub fn counts(&self) -> Counts {

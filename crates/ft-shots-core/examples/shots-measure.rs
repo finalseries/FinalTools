@@ -98,7 +98,7 @@ fn facts(n: u64, film: bool) -> Facts {
         _ => (Folder::Added, format!(r"D:\资料\图片\{}\IMG_{stamp}.jpg", n % 50)),
     };
     let id = FileId { volume: 0x1234_5678, file: u128::from(n) << 20 | u128::from(film) };
-    let file = OwnFile { id, path: path.encode_utf16().collect(), size: n, digest: None, gone: None };
+    let file = OwnFile { id, path: path.encode_utf16().collect(), size: n, modified: None, digest: None, gone: None };
     let class = if film { Class::Film } else { Class::Shot };
     let program = Some(PROGRAMS[n as usize % PROGRAMS.len()].to_owned());
     let own = Own { class, at, program: program.clone(), length_ms: film.then_some(9_000), file: Some(file) };

@@ -119,6 +119,7 @@ fn shown(p: Pick<'_>) -> String {
         Pick::Note(n) => n.name.clone(),
         Pick::File(f) => f.name.clone(),
         Pick::MoreFiles => MORE.into(),
+        Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => unreachable!("nothing of 15 is looked for here"),
         Pick::Action(a) => a.action.display().into_owned(),
     }
 }

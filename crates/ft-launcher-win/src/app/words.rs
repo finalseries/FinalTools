@@ -61,6 +61,8 @@ pub(super) fn notice_text(n: &Notice) -> String {
             hotkey_text(*hk)
         ),
         Notice::LaunchFailed { name } | Notice::FileFailed { name } => trf!("无法打开「{name}」：目标不存在、没有权限，或系统拒绝了启动。", "“{name}” couldn’t be opened. It may not exist, you may not have permission, or Windows may have blocked it."),
+        Notice::ShotGone => tr!("这一条已不在剪贴板历史里。", "This item is no longer in the clipboard history.").into(),
+        Notice::ShotFailed { item, failure } => shot_results::failed_text(*item, *failure),
         Notice::ActionFailed { action, failure } => action_failed_text(action, *failure),
         Notice::NoRoomToConfirm(n) => trf!(
             "没有执行「{}」：这里放不下它的确认步骤。请把输入窗移到更高的屏幕上，或缩小显示比例，再试一次。",
@@ -103,7 +105,7 @@ fn attached_failed_text(kind: ContentKind, engine: Option<&str>, failure: Failur
 }
 
 /// Why copy path or open in terminal failed (03's REQ-307): one text per failure, never the path or the command.
-fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
+pub(super) fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
     let name = kind.row().display;
     match failure {
         Failure::NoFolder => trf!("无法{name}：这个文件资源管理器窗口显示的位置没有文件夹路径。", "“{name}” couldn’t be completed because this File Explorer location has no folder path."),

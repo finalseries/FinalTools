@@ -141,8 +141,9 @@ fn launcher_footer(a: &App) -> Footer {
     let (enter, more) = match v.selected.and_then(|n| v.pick(n)) {
         _ if plugin_selected(a).is_some() => (tr!("打开", "Open"), true),
         None => return Footer::default(),
-        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_) | Pick::File(_)) => (tr!("打开", "Open"), true),
-        Some(Pick::MoreFiles) => (tr!("显示", "Show"), false),
+        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_) | Pick::File(_) | Pick::Shot(_)) => (tr!("打开", "Open"), true),
+        Some(Pick::MoreFiles | Pick::MoreShots(_)) => (tr!("显示", "Show"), false),
+        Some(Pick::ReadAnswer(on)) => (shot_results::answer_label(on), false),
         Some(Pick::Action(row)) => match &row.action {
             Action::Named(_) => (tr!("执行", "Run"), true),
             // It has no menu (03).
@@ -203,7 +204,10 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for (at, line) in v.lines.iter().enumerate().skip(v.top).take(n) {
-        let one_pick = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_) | Line::Note(_) | Line::File(_) | Line::MoreFiles);
+        let one_pick = matches!(
+            line,
+            Line::Row(_) | Line::Action(_) | Line::Extension(_) | Line::Note(_) | Line::File(_) | Line::MoreFiles | Line::Shot(_) | Line::MoreShots(_) | Line::ReadAnswer(_)
+        );
         let selected = one_pick && v.selected == Some(pick) && !plugin_selected;
         if one_pick {
             pick += 1;
@@ -233,7 +237,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                                 (name.text, Face::Glyph(glyph), false)
                             }
                             // It has no key to be pinned by.
-                            Pick::Note(_) | Pick::File(_) | Pick::MoreFiles => return None,
+                            Pick::Note(_) | Pick::File(_) | Pick::MoreFiles | Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => return None,
                         };
                         Some(Pin { key: key.as_str().into(), selected: v.selected == Some(k) && !plugin_selected, name, detail: v.pinned_detail(k).map(str::to_string), face, gone })
                     })
@@ -257,6 +261,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 let n = v.files_total;
                 SceneLine::Header(trf!("文件（共找到 {n} 个）", "Files ({n} found)"))
             }
+            Line::Header(section @ (Section::Shots | Section::Films | Section::OtherPictures)) => SceneLine::Header(shot_results::heading(*section, v)),
             Line::Header(
                 Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
             ) => SceneLine::Header(String::new()),
@@ -305,6 +310,16 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             Line::MoreFiles => {
                 let name = Marked::plain(tr!("显示更多文件", "Show More Files"));
                 SceneLine::Action { selected, name, second: None, glyph: '\u{E712}', pinned: false }
+            }
+            Line::Shot(j) => shot_results::row(&v.shots[*j], selected, dpi),
+            Line::MoreShots(_) => {
+                let name = Marked::plain(tr!("显示更多", "Show More"));
+                SceneLine::Action { selected, name, second: None, glyph: '\u{E712}', pinned: false }
+            }
+            Line::ReadPictures => SceneLine::Explains(shot_results::explains_reading().into()),
+            Line::ReadAnswer(on) => {
+                let glyph = if *on { '\u{E73E}' } else { '\u{E711}' };
+                SceneLine::Action { selected, name: Marked::plain(shot_results::answer_label(*on)), second: None, glyph, pinned: false }
             }
             Line::Row(r) => {
                 let row = &v.rows[*r];

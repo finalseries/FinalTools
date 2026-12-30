@@ -27,7 +27,7 @@ use ft_prefs_core::actionfields::{self, ActionsEdit};
 use ft_clip_win::engine::Engine;
 use ft_prefs_core::clipfields::ClipEdit;
 use ft_prefs_core::cliphold::{self, Arrival, Host, Limits, NotDone, Outcome, Record};
-use ft_prefs_core::diagnostics::{self, readout, ClipCounts, Counts, Facts, Monitor, Os};
+use ft_prefs_core::diagnostics::{self, readout, ClipCounts, Counts, Facts, Monitor, Os, ShotCounts};
 use ft_prefs_core::groups::{Group, Holder, Value};
 use ft_prefs_core::notice::Report;
 use windows::Win32::Foundation::HWND;
@@ -57,6 +57,8 @@ thread_local! {
 /// The log's file names, in the data folder ([`ft_win_common::util::open_log`]'s).
 const LOG: &str = "launcher.log";
 const LOG_KEPT: &str = "launcher.log.1";
+/// 15's folder in the data folder: the records and the recognized text.
+const SHOTS: &str = "shots";
 
 pub(super) mod text {
     use ft_common::lang::Text;
@@ -584,6 +586,25 @@ fn size_of(p: &Path) -> u64 {
     std::fs::metadata(p).map_or(0, |m| m.len())
 }
 
+/// What the files in this folder and under it take; nothing when there is no such folder.
+fn folder_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => folder_bytes(&e.path()),
+            Ok(m) if m.is_file() => m.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// `None` while they are not searched.
+fn shot_counts() -> Option<ShotCounts> {
+    let now = crate::centre::shots_now().filter(|n| n.choice.on)?;
+    Some(ShotCounts { shots: now.counts.shots, films: now.counts.films, pictures: now.counts.pictures, read: now.read })
+}
+
 fn clip_readouts() -> Option<(ClipCounts, u64, u64)> {
     let engine = super::with(|a| a.history.engine.clone()).flatten()?;
     let r = engine.readouts()?;
@@ -592,7 +613,8 @@ fn clip_readouts() -> Option<(ClipCounts, u64, u64)> {
 
 fn counts(clip: Option<ClipCounts>) -> Option<Counts> {
     let notes = super::notes::facts().map(|n| n.counts);
-    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip, notes))
+    let shots = shot_counts();
+    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip, notes, shots))
 }
 
 /// What the index of the file search holds; none in a program that has none.
@@ -628,6 +650,7 @@ fn data_current() -> DataNow {
         files: files_reading(),
         notes: readout::notes(c.notes, notes.and_then(|n| n.size)),
         exporting_notes: notes.map(|n| n.exporting),
+        shots: crate::centre::shots_now().map(|_| readout::shots(c.shots, folder_bytes(&dir.join(SHOTS)))),
         log: readout::log(logs.len(), log_bytes),
         verbose: super::with(|a| a.prefs.verbose_log).unwrap_or(false),
     }
@@ -929,6 +952,17 @@ mod tests {
         w.write_all(b"next\n").unwrap();
         drop(w);
         assert_eq!(std::fs::read_to_string(d.join(LOG)).unwrap(), "next\n", "the next line lands at the start");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_takes_what_is_in_it_and_under_it() {
+        let d = temp("folder");
+        assert_eq!((folder_bytes(&d), folder_bytes(&d.join(SHOTS))), (0, 0), "empty, and not there");
+        std::fs::create_dir_all(d.join("texts")).unwrap();
+        std::fs::write(d.join("records"), [0; 10]).unwrap();
+        std::fs::write(d.join("texts").join("1"), [0; 7]).unwrap();
+        assert_eq!(folder_bytes(&d), 17);
         let _ = std::fs::remove_dir_all(&d);
     }
 

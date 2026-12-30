@@ -44,6 +44,8 @@ pub use crate::bar::LOGO;
 pub const ICON: f32 = 24.0;
 /// Where a line's texts start.
 const TEXT_LEFT: f32 = 52.0;
+/// The room of a [`Line::Shot`]'s picture, around the middle of where other lines have their icon.
+pub const THUMB: (f32, f32) = (36.0, 28.0);
 /// The box of a pinned icon, in the middle of its cell, and how far it stands off the top of its line.
 const PIN_CELL: f32 = PIN_CELL_DIP as f32;
 const PIN_BOX: f32 = 36.0;
@@ -52,6 +54,7 @@ const PIN_TOP: f32 = 1.0;
 const MARK: f32 = 13.0;
 const DOWN: &str = "\u{E74B}";
 const PLUS: &str = "\u{E710}";
+const PLAY: &str = "\u{E768}";
 /// The tray the pinned icons lie on: what it leaves free under its last line.
 const PIN_TRAY_GAP: f32 = 2.0;
 /// From the row to the card that says what a gauge is.
@@ -103,6 +106,11 @@ pub enum Line {
     Row { selected: bool, name: Marked, second: Option<Marked>, flag: Option<String>, icon: Option<Picture>, pinned: bool },
     /// An action (03's REQ-304): a glyph of the system's icon font where an entry has its icon.
     Action { selected: bool, name: Marked, second: Option<Marked>, glyph: char, pinned: bool },
+    /// A screenshot, a recording (`film`) or a picture (15's REQ-1520): the picture as it is, not stretched, where another line
+    /// has its icon. Until there is one, `glyph` stands in the same room.
+    Shot { selected: bool, name: Marked, second: Marked, picture: Option<Picture>, glyph: char, film: bool },
+    /// What the lines under it are about, on up to two rows.
+    Explains(String),
     /// Pinned icons side by side (01's REQ-61, REQ-66), the first of them pinned pick `from`. The longest of these lines
     /// holds `across`; `first` and `last` say where the tray under all of them starts and ends.
     Pins { from: usize, across: usize, icons: Vec<Pin>, first: bool, last: bool },
@@ -1046,6 +1054,44 @@ fn action_glyph(glyph: char, side: f32, colour: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// The picture of a [`Line::Shot`], in room that is the same with and without it.
+fn thumb(picture: Option<&Picture>, glyph: char, film: bool, colour: Hsla, t: &Theme, scale: f32) -> AnyElement {
+    let room = || div().debug_selector(|| "ft-thumb-room".into()).ml(px((ICON - THUMB.0) / 2.0)).w(px(THUMB.0)).h(px(THUMB.1)).flex_none().flex().items_center().justify_center();
+    let Some(p) = picture else { return room().child(action_glyph(glyph, ICON, colour)).into_any_element() };
+    let (w, h) = p.size();
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    // One that is small already is not made larger.
+    let by = (THUMB.0 / w).min(THUMB.1 / h).min(1.0 / scale);
+    let (w, h) = ((w * by).max(1.0), (h * by).max(1.0));
+    let mark = div()
+        .debug_selector(|| "ft-film".into())
+        .absolute()
+        .right(px(-3.0))
+        .bottom(px(-3.0))
+        .size(px(MARK))
+        .rounded_full()
+        .bg(t.selected_background)
+        .border_1()
+        .border_color(t.selected_text)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(GLYPH_FONT)
+        .text_size(px(6.0))
+        .text_color(t.selected_text)
+        .child(PLAY);
+    let shown = div()
+        .debug_selector(|| "ft-thumb".into())
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .child(img(ImageSource::Render(p.drawn_at((w * scale).round() as u32).0)).size_full().rounded(px(3.0)))
+        // A white picture on a light window, or a dark one on a dark window, has an end.
+        .child(div().absolute().inset_0().rounded(px(3.0)).border_1().border_color(t.edge))
+        .children(film.then_some(mark));
+    room().child(shown).into_any_element()
+}
+
 fn tile(icon: &Picture, side: f32, scale: f32) -> gpui::Img {
     img(ImageSource::Render(icon.drawn_at((side * scale).round() as u32).0)).size(px(side)).flex_none().rounded(px(6.0))
 }
@@ -1241,6 +1287,21 @@ fn line(line: &Line, look: PinLook, marked: Option<&str>, t: &Theme, lights: boo
             .whitespace_nowrap()
             .child(SharedString::from(text.clone()))
             .into_any_element(),
+        Line::Explains(text) => base()
+            .flex()
+            .items_center()
+            .pl(px(MARGIN))
+            .pr(px(MARGIN))
+            .child(div().debug_selector(|| "ft-explains".into()).w_full().line_clamp(2).text_size(px(SMALL_FONT)).line_height(px(16.0)).text_color(t.secondary).child(SharedString::from(text.clone())))
+            .into_any_element(),
+        Line::Shot { selected, name, second, picture, glyph, film } => {
+            let (fg, mark, sec) = colours(*selected);
+            picked(*selected)
+                .child(thumb(picture.as_ref(), *glyph, *film, sec, t, scale))
+                .child(div().w(px(TEXT_LEFT - MARGIN - (ICON + THUMB.0) / 2.0)).flex_none())
+                .child(texts(name, None, Some(second), fg, sec, mark))
+                .into_any_element()
+        }
         Line::Row { selected, name, second, flag, icon, pinned } => {
             let (fg, mark, sec) = colours(*selected);
             picked(*selected)
@@ -5150,6 +5211,34 @@ mod tests {
             let wheel = ScrollEvent { position: point(px(x), px(120.0)), delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)), ..Default::default() };
             gpui::VisualTestContext::from_window(window, cx).simulate_event(wheel);
             assert_eq!(host.1.borrow().iter().any(|e| matches!(e, InputEvent::Scrolled(_))), moves, "{x}");
+        }
+    }
+
+    /// 15's REQ-1520: a picture keeps its shape, a recording has its mark, and neither the line nor its texts move when the
+    /// picture comes.
+    #[gpui::test]
+    fn a_picture_comes_into_room_that_was_there(cx: &mut TestAppContext) {
+        let shot = |picture: Option<Picture>, film| Line::Shot { selected: false, name: Marked::plain("a"), second: Marked::plain("b"), picture, glyph: '\u{E8B9}', film };
+        let after = Line::Explains("说明".repeat(80));
+        let host = Rc::new(Shows(RefCell::new(Scene { lines: vec![shot(None, true), after.clone()], ..Scene::default() }), RefCell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let place = |cx: &mut TestAppContext, id: &'static str| gpui::VisualTestContext::from_window(window, cx).debug_bounds(id);
+        let (room, under) = (place(cx, "ft-thumb-room").unwrap(), place(cx, "ft-explains").unwrap());
+        assert_eq!((room.size.width, room.size.height), (px(THUMB.0), px(THUMB.1)));
+        assert!(place(cx, "ft-thumb").is_none() && place(cx, "ft-film").is_none());
+        assert!(under.size.height <= px(LINE_HEIGHT), "{under:?}");
+        for (width, height, film) in [(400, 200, true), (100, 1000, false), (8, 8, false)] {
+            let picture = Picture::from_straight_bgra(width, height, &vec![255; (width * height * 4) as usize]).unwrap();
+            host.0.borrow_mut().lines = vec![shot(Some(picture), film), after.clone()];
+            cx.update(|cx| cx.refresh_windows());
+            cx.run_until_parked();
+            let at = place(cx, "ft-thumb").unwrap();
+            assert_eq!((place(cx, "ft-thumb-room"), place(cx, "ft-explains")), (Some(room), Some(under)));
+            assert_eq!(place(cx, "ft-film").is_some(), film);
+            let (w, h) = (f32::from(at.size.width), f32::from(at.size.height));
+            assert!(w <= THUMB.0 && h <= THUMB.1 && w <= width as f32, "{at:?}");
+            assert!((w / h - width as f32 / height as f32).abs() < 0.05, "{at:?} is not {width} x {height}");
+            assert!((at.center().x - room.center().x).abs() < px(1.0));
         }
     }
 

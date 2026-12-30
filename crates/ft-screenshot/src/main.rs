@@ -8,11 +8,13 @@ mod escape;
 #[cfg(not(feature = "shot-test-actions"))]
 mod image_clipboard;
 mod labels;
+mod made;
 mod ocr;
 mod overlay;
 pub mod pin_window;
 mod platform;
 mod protocol;
+mod reader;
 mod record;
 mod result_window;
 pub mod save;
@@ -53,6 +55,9 @@ thread_local! {
 }
 
 fn main() {
+    if reader::requested() {
+        reader::run();
+    }
     #[cfg(not(feature = "shot-test-actions"))]
     if source::reader::requested() {
         return source::reader::run();
@@ -99,6 +104,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
             }
             ToHelper::Languages {} => ocr::report_languages(),
             ToHelper::Run { .. }
+            | ToHelper::PinPicture { .. }
             | ToHelper::AnnotatePrefs(_)
             | ToHelper::Recognition(_)
             | ToHelper::Sounds(_)
@@ -124,7 +130,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut session = Session::default();
     let mut board = PinBoard::default();
     #[cfg(not(feature = "shot-test-actions"))]
-    board.set_clipboard(image_clipboard::adapter(control));
+    board.set_clipboard(
+        image_clipboard::adapter(control),
+        image_clipboard::number(control),
+    );
     #[cfg(not(feature = "shot-test-actions"))]
     let mut recognition = {
         let engine = std::sync::Arc::new(ocr::winrt::System);
@@ -192,7 +201,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let mut unanswered = false;
         if NESTED_RUN.replace(false) || run {
             while let Ok(command) = rx.try_recv() {
-                let (action, trigger_window, settings, ends) = match command {
+                let (action, trigger_window, settings, ends, program) = match command {
                     ToHelper::AnnotatePrefs(prefs) => {
                         annotate_prefs = prefs;
                         continue;
@@ -211,12 +220,39 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         labels::renew();
                         continue;
                     }
+                    ToHelper::PinPicture {
+                        picture,
+                        taken,
+                        topmost,
+                        ..
+                    } => {
+                        // As a Run of 贴图 from a file.
+                        unanswered = true;
+                        #[cfg(feature = "shot-test-actions")]
+                        let testing = screen.state().overlay;
+                        #[cfg(not(feature = "shot-test-actions"))]
+                        let testing = false;
+                        let busy = capture.is_some() || scrolling.is_some() || recording.is_some();
+                        if busy || testing {
+                            continue;
+                        }
+                        let pinned = if board.dialog_open() {
+                            Err(Notice::DialogOpen)
+                        } else {
+                            desk.pin_picture(picture, taken, topmost, now())
+                        };
+                        if let Err(notice) = pinned {
+                            report(FromHelper::Notice(notice));
+                        }
+                        continue;
+                    }
                     ToHelper::Run {
                         action,
                         trigger_window,
                         settings,
                         ends,
-                    } => (action, trigger_window, settings, ends),
+                        program,
+                    } => (action, trigger_window, settings, ends, program),
                     _ => continue,
                 };
                 // Also when nothing comes of it, or not yet.
@@ -288,6 +324,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         &settings,
                         annotate_prefs,
                         &shown,
+                        program,
                     );
                     #[cfg(feature = "shot-test-actions")]
                     let opened = screen.opened(opened);
@@ -343,13 +380,14 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 let long = active.scroll().filter(|_| result == Ok(true));
                 let film = active.record().filter(|_| result == Ok(true));
                 let film = film.map(|region| (region, active.take_marks()));
+                let program = active.program();
                 capture = None;
                 recognition.end_capture();
                 if let Some((region, topmost)) = long {
                     // A pin over the region would be in every frame.
                     hidden.get_or_insert_with(|| board.hide_visible_for_capture());
                     recognition.follow(&board);
-                    match scroll::Scrolling::open(region, topmost) {
+                    match scroll::Scrolling::open(region, topmost, program.clone()) {
                         Ok(opened) => scrolling = Some(opened),
                         Err(notice) => result = Err(notice),
                     }
@@ -359,7 +397,14 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     if let Some(ids) = hidden.take() {
                         board.restore_after_capture(&ids);
                     }
-                    match record::Recording::open(region, marks, &settings, sounds.clone(), ends) {
+                    match record::Recording::open(
+                        region,
+                        marks,
+                        &settings,
+                        sounds.clone(),
+                        ends,
+                        program,
+                    ) {
                         Ok(opened) => recording = Some(opened),
                         Err(notice) => result = Err(notice),
                     }

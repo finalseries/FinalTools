@@ -768,7 +768,11 @@ impl State {
 }
 
 /// The whole picture within these limits. A small one keeps its size.
-pub(super) fn shrink(image: &PinImage, width: i32, height: i32) -> Result<(Vec<u8>, usize), Notice> {
+pub(super) fn shrink(
+    image: &PinImage,
+    width: i32,
+    height: i32,
+) -> Result<(Vec<u8>, usize), Notice> {
     let of = image.as_output_image();
     let (w, h) = (f64::from(of.width), f64::from(of.height));
     let scale = (f64::from(width) / w).min(f64::from(height) / h).min(1.);

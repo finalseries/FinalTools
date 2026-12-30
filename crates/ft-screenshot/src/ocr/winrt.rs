@@ -90,20 +90,11 @@ fn preferred(languages: &Languages) -> Option<usize> {
 /// https://learn.microsoft.com/en-us/uwp/api/windows.graphics.imaging.softwarebitmap.createcopywithalphafrombuffer
 fn bitmap(picture: Picture) -> Result<SoftwareBitmap, Failure> {
     let pixels = picture.bgra();
-    let len = u32::try_from(pixels.len()).map_err(|_| Failure::Memory)?;
     let (width, height) = picture.size();
-    let side = |n: u32| i32::try_from(n).map_err(|_| Failure::Failed);
-    let buffer = Buffer::Create(len)?;
-    buffer.SetLength(len)?;
-    let access: IBufferByteAccess = buffer.cast()?;
-    // SAFETY: the buffer has room for `len` bytes and nobody else has it yet.
-    // https://learn.microsoft.com/en-us/windows/win32/api/robuffer/nf-robuffer-ibufferbyteaccess-buffer
-    let copy = unsafe {
-        let at = access.Buffer()?;
-        at.copy_from_nonoverlapping(pixels.as_ptr(), pixels.len());
-        std::slice::from_raw_parts_mut(at, pixels.len())
-    };
-    on_white(copy);
+    let buffer = buffer(pixels.len(), |copy| {
+        copy.copy_from_slice(pixels);
+        on_white(copy);
+    })?;
     Ok(SoftwareBitmap::CreateCopyWithAlphaFromBuffer(
         &buffer,
         BitmapPixelFormat::Bgra8,
@@ -111,6 +102,43 @@ fn bitmap(picture: Picture) -> Result<SoftwareBitmap, Failure> {
         side(height)?,
         BitmapAlphaMode::Ignore,
     )?)
+}
+
+fn side(n: u32) -> Result<i32, Failure> {
+    i32::try_from(n).map_err(|_| Failure::Failed)
+}
+
+fn buffer(len: usize, fill: impl FnOnce(&mut [u8])) -> Result<Buffer, Failure> {
+    let short = u32::try_from(len).map_err(|_| Failure::Memory)?;
+    let buffer = Buffer::Create(short)?;
+    buffer.SetLength(short)?;
+    let access: IBufferByteAccess = buffer.cast()?;
+    // SAFETY: the buffer has room for `len` bytes and nobody else has it yet.
+    // https://learn.microsoft.com/en-us/windows/win32/api/robuffer/nf-robuffer-ibufferbyteaccess-buffer
+    fill(unsafe {
+        let at = access.Buffer()?;
+        at.write_bytes(0, len);
+        std::slice::from_raw_parts_mut(at, len)
+    });
+    Ok(buffer)
+}
+
+/// `fill` gets one byte for each pixel. Call with the runtime entered.
+pub fn recognize_grey(
+    language: &str,
+    (width, height): (u32, u32),
+    fill: impl FnOnce(&mut [u8]),
+    stop: &Arc<Stop>,
+) -> Result<OcrResult, Failure> {
+    let len = width as usize * height as usize;
+    let bitmap = SoftwareBitmap::CreateCopyFromBuffer(
+        &buffer(len, fill)?,
+        BitmapPixelFormat::Gray8,
+        side(width)?,
+        side(height)?,
+    )?;
+    let language = Language::CreateLanguage(&HSTRING::from(language))?;
+    run(&OcrEngine::TryCreateFromLanguage(&language)?, &bitmap, stop)
 }
 
 /// The engine sees no transparency. Dark text usually lies on transparent
@@ -164,9 +192,24 @@ fn run(
     Ok(rx.recv().map_err(|_| Failure::Failed)??)
 }
 
-/// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrword.boundingrect
 fn page(result: &OcrResult) -> Result<Page, Failure> {
-    let mut page = Page::default();
+    let (mut page, mut last) = (Page::default(), 0);
+    words(result, |line, text, at| {
+        if line != last {
+            page.end_line();
+            last = line;
+        }
+        page.word(text, at).map_err(|_| Failure::Memory)
+    })?;
+    Ok(page)
+}
+
+/// Each word with the number of its line, in order.
+/// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrword.boundingrect
+pub fn words(
+    result: &OcrResult,
+    mut each: impl FnMut(u32, &[u16], Area) -> Result<(), Failure>,
+) -> Result<(), Failure> {
     let lines = result.Lines()?;
     for line in 0..lines.Size()? {
         let words = lines.GetAt(line)?.Words()?;
@@ -179,9 +222,8 @@ fn page(result: &OcrResult) -> Result<Page, Failure> {
                 right: r.X + r.Width,
                 bottom: r.Y + r.Height,
             };
-            (page.word(&word.Text()?, at)).map_err(|_| Failure::Memory)?;
+            each(line, &word.Text()?, at)?;
         }
-        page.end_line();
     }
-    Ok(page)
+    Ok(())
 }

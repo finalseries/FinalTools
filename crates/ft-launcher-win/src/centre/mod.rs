@@ -30,6 +30,7 @@ mod own;
 pub mod page;
 pub mod plugins;
 pub mod screenshot;
+pub mod shots;
 pub mod quiet;
 pub mod row_icons;
 
@@ -69,6 +70,8 @@ pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow, HotkeysSwitch};
 pub use page::{Current, PageId, Section, Side};
 pub use quiet::{QuietDone, QuietEdit, QuietHooks, QuietNow};
+pub use shots::{ShotsEdit, ShotsHooks};
+use crate::shots::ShotsNow;
 
 use kit::{Event, Item};
 use launcher::Reason;
@@ -267,6 +270,8 @@ thread_local! {
     static SHOWN_QUIET: RefCell<Option<QuietNow>> = const { RefCell::new(None) };
     static FILES: Cell<Option<FilesHooks>> = const { Cell::new(None) };
     static SHOWN_FILES: RefCell<Option<FilesNow>> = const { RefCell::new(None) };
+    static SHOTS: Cell<Option<ShotsHooks>> = const { Cell::new(None) };
+    static SHOWN_SHOTS: RefCell<Option<ShotsNow>> = const { RefCell::new(None) };
     /// Each add the 免打扰 page sent to the hub since start (8.3): session-wide, kept outside the page, so a test can
     /// read it across a page change and with the window closed.
     static QUIET_COMMITS: Cell<u64> = const { Cell::new(0) };
@@ -830,6 +835,7 @@ fn page_event(page: PageId, event: &Event) {
             let _ = more::event(event);
         }
         PageId::Files => files_event(event),
+        PageId::Shots => shots_event(event),
         PageId::Screenshot => screenshot::event(event),
         PageId::Guide => match guide::said(event) {
             guide::GuideSaid::Nothing => {}
@@ -1021,6 +1027,11 @@ fn build_scene() -> Scene {
                 files::items(&now, &mut items);
             }
         }
+        PageId::Shots => {
+            if let Some(now) = SHOWN_SHOTS.with(|s| s.borrow().clone()) {
+                shots::items(&now, &mut items);
+            }
+        }
         PageId::Commands => {
             let page = commands::drawn(recording, said.filter(|(slot, _)| matches!(slot, Slot::Command(_))).map(|(_, text)| text));
             (roster, items, drawn.sheet) = (Some(page.roster), page.items, page.sheet);
@@ -1122,6 +1133,7 @@ fn listed(id: PageId) -> bool {
         PageId::Commands => commands::installed(),
         PageId::Quiet => QUIET.with(|q| q.get().is_some()),
         PageId::Files => FILES.with(|f| f.get().is_some()),
+        PageId::Shots => SHOTS.with(|s| s.get().is_some()),
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
     }
 }
@@ -1542,12 +1554,14 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     let hotkeys = hotkeys_now();
     let quiet = quiet_now();
     let files = files_now();
+    let shots = shots_now();
     let ready = match id {
         PageId::General => general.is_some(),
         PageId::Appearance => appearance.is_some(),
         PageId::Hotkeys => hotkeys.is_some(),
         PageId::Quiet => quiet.is_some(),
         PageId::Files => files.is_some(),
+        PageId::Shots => shots.is_some(),
         PageId::Commands => commands::installed(),
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
@@ -1587,6 +1601,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
     SHOWN_QUIET.with(|s| *s.borrow_mut() = quiet);
     SHOWN_FILES.with(|s| *s.borrow_mut() = files);
+    SHOWN_SHOTS.with(|s| *s.borrow_mut() = shots);
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
     hotkeys::refuse(None);
@@ -1603,6 +1618,12 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         PageId::Files => {
             files::enter();
             if let Some(hooks) = FILES.with(|f| f.get()) {
+                (hooks.look)();
+            }
+        }
+        PageId::Shots => {
+            shots::enter();
+            if let Some(hooks) = SHOTS.with(|s| s.get()) {
                 (hooks.look)();
             }
         }
@@ -1830,6 +1851,7 @@ pub fn language_changed() {
     appearance::say_picture("");
     quiet::language_changed();
     files::language_changed();
+    shots::language_changed();
     command_hotkeys::language_changed();
     commands::language_changed();
     screenshot::language_changed();
@@ -2025,6 +2047,57 @@ fn files_edit(hooks: FilesHooks, edit: FilesEdit) {
     }
     files::say(list, made.err().unwrap_or_default());
     files_changed();
+}
+
+/// Installs the 搜索截图与录屏 page's hooks; from then on the window lists it. Called once, before the message loop.
+pub fn install_shots(hooks: ShotsHooks) {
+    SHOTS.with(|s| s.set(Some(hooks)));
+}
+
+/// How the screenshot search is now, for its page and the 数据 page.
+pub(crate) fn shots_now() -> Option<ShotsNow> {
+    SHOTS.with(|s| s.get()).and_then(|h| (h.current)())
+}
+
+/// The screenshot search is another way than its page shows, if it is shown.
+pub fn shots_changed() {
+    if shows(PageId::Shots) {
+        if let Some(now) = shots_now() {
+            SHOWN_SHOTS.with(|s| *s.borrow_mut() = Some(now));
+        }
+        dirty();
+    }
+}
+
+fn shots_event(event: &Event) {
+    let Some((hooks, now)) = SHOTS.with(|s| s.get()).zip(SHOWN_SHOTS.with(|s| s.borrow().clone())) else { return };
+    match shots::said(event, &now) {
+        shots::ShotsSaid::Nothing => dirty(),
+        shots::ShotsSaid::Edit(edit) => shots_edit(hooks, edit),
+        shots::ShotsSaid::ReadAgain => (hooks.read_again)(),
+        shots::ShotsSaid::Pick => {
+            let Some(owner) = window() else { return };
+            let Some(path) = crate::dialogs::pick_folder(owner, files::text::PICK.s()) else { return };
+            // It may be another way than before the dialog.
+            let Some(now) = shots_now().filter(|_| shows(PageId::Shots)) else { return };
+            match shots::picked(path, &now.choice) {
+                Ok(path) => shots_edit(hooks, ShotsEdit::Add(path)),
+                Err(why) => {
+                    shots::say(true, why);
+                    dirty();
+                }
+            }
+        }
+    }
+}
+
+fn shots_edit(hooks: ShotsHooks, edit: ShotsEdit) {
+    let made = (hooks.apply)(edit.clone());
+    if let (Ok(()), Some(now)) = (&made, shots_now()) {
+        shots::done(&edit, &now.choice);
+    }
+    shots::say(edit.on_list(), made.err().unwrap_or_default());
+    shots_changed();
 }
 
 /// Installs the 免打扰 page's hooks; from then on the window lists 免打扰. Called once, before the message loop.
@@ -3458,6 +3531,61 @@ mod tests {
             files_edit(hooks, FilesEdit::Add(files::List::Secondary, "素材库".into()));
             let (row, rows) = at().expect("a selected row");
             assert!(row == rows - 1 && rows > 6, "{row} of {rows}");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// REQ-454: 搜索截图与录屏 is there with its hooks, what the person does reaches the app, and the page follows what changes.
+    #[test]
+    fn the_shot_search_is_set_on_its_page() {
+        std::thread::spawn(|| {
+            use ft_launcher_core::settings::{ReadPictures, ShotSearch};
+            thread_local! {
+                static NOW: RefCell<ShotsNow> = RefCell::new(shots::tests::now());
+                static AGAIN: Cell<u32> = const { Cell::new(0) };
+                static LOOKED: Cell<u32> = const { Cell::new(0) };
+            }
+            fn choice() -> ShotSearch {
+                NOW.with(|n| n.borrow().choice.clone())
+            }
+            let apply = |edit| {
+                NOW.with(|n| {
+                    let mut n = n.borrow_mut();
+                    n.choice = shots::edited(&n.choice, &edit).ok_or("不变")?;
+                    Ok(())
+                })
+            };
+            let texts = || format!("{:?}", build_scene().items);
+            shown_on(PageId::Launcher);
+            go(PageId::Shots);
+            assert_eq!(shown_page(), Some(PageId::Launcher), "not without its hooks");
+            install_shots(ShotsHooks { current: || Some(NOW.with(|n| n.borrow().clone())), apply, read_again: || AGAIN.with(|a| a.set(a.get() + 1)), look: || LOOKED.with(|l| l.set(l.get() + 1)) });
+            go(PageId::Shots);
+            assert_eq!(LOOKED.with(|l| l.get()), 1, "the languages are asked for");
+            assert_eq!(build_scene().title, "搜索截图与录屏");
+            told(Event::Click(shots::ID_READ));
+            assert_eq!(choice().read, ReadPictures::On);
+            told(Event::Click(shots::ID_AGAIN));
+            assert_eq!(AGAIN.with(|a| a.get()), 1);
+            told(Event::Choose(shots::ID_LANGUAGE, 1));
+            assert_eq!(choice().language.as_deref(), Some("zh-Hans-CN"));
+            told(Event::Choose(shots::ID_LANGUAGE, 1));
+            assert!(texts().contains("不变"), "why it was not done");
+            // K-469: the state follows the recognition.
+            NOW.with(|n| {
+                let mut n = n.borrow_mut();
+                (n.state, n.read, n.left) = (crate::shots::State::Reading, 41, 7);
+            });
+            assert!(!texts().contains("已识别 41 张"), "not before it is told");
+            shots_changed();
+            assert!(texts().contains("已识别 41 张，还剩 7 张"));
+            shots_edit(SHOTS.with(|s| s.get()).unwrap(), ShotsEdit::Add(r"D:\素材".into()));
+            told(Event::Click(shots::ID_REMOVE));
+            assert_eq!(choice().added, [""; 0], "what was added was selected");
+            told(Event::Click(shots::ID_ON));
+            told(Event::Click(shots::ID_READ));
+            assert_eq!((choice().on, choice().read), (false, ReadPictures::On), "nothing else can be changed while it is off");
         })
         .join()
         .unwrap();
