@@ -44,7 +44,7 @@ use ft_plugin_store::text;
 use ft_ui::centre::{Act, Bar, Block, Comes, Fact, Fold, Group, Hero, Leaf, Set, Setting, Sheet, Shot, Sign, Strip, Ware, SEARCH, SHEET};
 use ft_ui::picture::Picture;
 
-use super::kit::{self, Button, Event, FieldText, Id, Item, Tone};
+use super::kit::{self, Button, Event, FieldText, Id, Item, Says, Tone};
 use super::own::{self, Did, Own};
 use super::page::PageId;
 
@@ -1672,13 +1672,15 @@ fn broken_items(l: &Live, b: &BrokenNow, items: &mut Vec<Item>, foot: &mut Vec<I
     remove_items(l, &b.id, broken_name(b), items);
 }
 
-/// The switch of the built-in screenshot helper, for 截图与贴图.
-pub(super) fn shot_items(out: &mut Vec<Item>) {
-    let Some(now) = current() else { return };
-    out.push(kit::switch(ids::SHOT, SHOT_SWITCH.s(), now.shot.actions_and_hotkeys()));
+/// The switch of the built-in screenshot helper, for 截图与贴图, and the way out of the rest it is put to after it crashed again and again.
+pub(super) fn shot_rows() -> Vec<Setting> {
+    let Some(now) = current() else { return Vec::new() };
+    let mut rows = vec![kit::row(ids::SHOT, SHOT_SWITCH.s(), Set::Switch(now.shot.actions_and_hotkeys()))];
     if now.shot == ft_shot_core::watch::Status::Paused {
-        out.push(kit::buttons([kit::button_if(ids::RESUME_SHOT, now.shot.label(), true)]));
+        let why = tr!("扩展连续出错，截图等动作暂时不能使用。", "The extension kept crashing, so its actions don’t work for now.");
+        rows.push(kit::row(ids::RESUME_SHOT, tr!("已暂停", "Paused"), kit::act(tr!("重新启用", "Turn On Again"))).warns(why));
     }
+    rows
 }
 
 /// True when what was done was for that switch.
@@ -2393,13 +2395,9 @@ pub(crate) mod tests {
     fn paused_builtin_stays_checked_and_can_resume_or_disable() {
         use ft_shot_core::watch::Status;
         with_fake(PluginsNow { shot: Status::Paused, ..now() }, || {
-            let shown = || {
-                let mut out = Vec::new();
-                shot_items(&mut out);
-                out
-            };
-            let on = |on| kit::switch(ids::SHOT, SHOT_SWITCH.s(), on);
-            assert_eq!(shown(), [on(true), kit::buttons([kit::button(ids::RESUME_SHOT, "已暂停，点此重新启用")])]);
+            let shown = || shot_rows().into_iter().map(|r| (r.id, r.set)).collect::<Vec<_>>();
+            let on = |on| (ids::SHOT, Set::Switch(on));
+            assert_eq!(shown(), [on(true), (ids::RESUME_SHOT, kit::act("重新启用"))]);
             assert!(shot_event(&Event::Click(ids::RESUME_SHOT)));
             assert_eq!(shown(), [on(true)]);
             assert!(shot_event(&Event::Click(ids::RESUME_SHOT)) && shot_event(&Event::Click(ids::SHOT)));

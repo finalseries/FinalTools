@@ -12,7 +12,7 @@ use ft_common::name::IndexedName;
 use ft_common::text::Query;
 use ft_launcher_core::settings::Settings;
 
-use super::{appearance, apps, files, guide, hotkeys, more, plugins, quiet};
+use super::{appearance, apps, files, guide, hotkeys, more, quiet};
 
 /// A side of the centre. The column shows one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,7 +222,7 @@ impl PageId {
             PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s()],
             PageId::Account | PageId::PluginPage => vec![],
             PageId::Clipboard => vec![more::text::RECORD.s(), tr!("最大条数", "Maximum items"), tr!("保留时间", "Days to keep"), more::text::TAKE.s()],
-            PageId::Screenshot => [tr!("默认截图程序", "Default screenshot app"), plugins::SHOT_SWITCH.s()].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
+            PageId::Screenshot => super::screenshot::words(),
             PageId::Apps => vec![apps::text::JOIN.s(), apps::text::COMPOSIO, apps::text::PART.s()],
             PageId::PluginStore => vec![tr!("安装扩展", "Install Extensions"), ft_plugin_store::text::STORE_TITLE.s()],
             PageId::Guide => vec![hotkeys::text::SUMMON.s(), super::screenshot::label(0), guide::text::DEFAULT.s(), guide::text::PLUGINS.s(), tr!("引导", "Guide")],

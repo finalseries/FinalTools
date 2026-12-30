@@ -1,8 +1,8 @@
 //! Screenshot page. All values and registration states come from the launcher.
-use ft_common::{lang::Text, tr, trf};
+use ft_common::{lang::{sentences, Text}, tr, trf};
 use super::{
     hotkeys,
-    kit::{self, Event, FieldText, Id, Item},
+    kit::{self, Event, FieldText, Group, Id, Item, Says, Set, Setting},
 };
 use ft_common::summon::Hotkey;
 use ft_prefs_core::table::{Row, Slot, Status, Why};
@@ -47,6 +47,8 @@ pub enum Edit {
 #[derive(Clone, Copy)]
 struct Hooks {
     current: fn() -> Option<View>,
+    /// What 恢复默认 comes to.
+    defaults: fn() -> Option<Settings>,
     apply: fn(Edit) -> Result<(), String>,
 }
 
@@ -77,6 +79,7 @@ thread_local! {
     static LANGUAGES: RefCell<Languages> = const { RefCell::new(Languages::Unknown) };
     static ASK: Cell<Option<fn() -> Languages>> = const { Cell::new(None) };
     static SHOWN: RefCell<Option<View>> = const { RefCell::new(None) };
+    static DEFAULTS: RefCell<Option<Settings>> = const { RefCell::new(None) };
     static HOOKS: Cell<Option<Hooks>> = const { Cell::new(None) };
     static DEFAULT_HOOKS: Cell<Option<DefaultHooks>> = const { Cell::new(None) };
     /// The Settings page could not be opened.
@@ -92,20 +95,37 @@ const PICK: Id = 8300;
 const PICK_RECORDINGS: Id = 8301;
 const DEFAULT: Id = 8400;
 
-/// A shortcut's line when it works.
-const REGISTERED: ft_common::lang::Text = ft_common::lang::Text::new("已注册", "Registered");
-
-/// The block at the top of the page: which program Windows takes screenshots with.
+/// The row of the program Windows takes screenshots with.
 pub(super) mod default_text {
     use ft_common::lang::Text;
 
-    pub const YES: Text = Text::new("Windows 的默认截图程序：FinalTools", "The default screenshot app in Windows is FinalTools");
-    pub const NO: Text = Text::new("Windows 的默认截图程序：不是 FinalTools", "The default screenshot app in Windows isn’t FinalTools");
+    pub const TITLE: Text = Text::new("Windows 默认截图程序", "Default screenshot app in Windows");
+    pub const YES: Text = Text::new("现在是 FinalTools。", "It’s FinalTools.");
+    pub const NO: Text = Text::new("现在不是 FinalTools。", "It isn’t FinalTools.");
     pub const CHOOSE: Text = Text::new("在 Windows 设置中选择…", "Choose in Windows Settings…");
     pub const HOW: Text = Text::new("Windows 只允许由你本人更改默认程序：在打开的页面里找到 MS-SCREENCLIP，把它改为 FinalTools，再回到这里。", "Windows requires you to change default apps yourself. On the page that opens, find MS-SCREENCLIP, change it to FinalTools, then come back here.");
-    pub const NOT_LISTED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。请先用安装程序安装。", "This copy of FinalTools wasn’t installed with the installer, so it isn’t in the Windows list. Install FinalTools with the installer first.");
+    pub const NOT_LISTED: Text = Text::new("Windows 的列表里没有这份 FinalTools，请先用安装程序安装。", "This copy isn’t in the Windows list. Install FinalTools with the installer first.");
     pub const FAILED: Text = Text::new("无法打开 Windows 设置。请手动打开「设置 → 应用 → 默认应用」。", "Windows Settings couldn’t be opened. Go to Settings › Apps › Default apps.");
-    pub const KEY: Text = Text::new("未自行设置截图快捷键时：FinalTools 是默认截图程序则用 Alt+Shift+S，否则用 Ctrl+1。", "If you haven’t set a screenshot shortcut, it’s Alt+Shift+S when FinalTools is the default screenshot app, and Ctrl+1 otherwise.");
+}
+
+const OFF: Text = Text::new("启用后才能更改下面的设置。", "Turn this on to change the settings below.");
+const DEFAULT_KEY: Text = Text::new("截图快捷键默认是 Ctrl+1；FinalTools 是 Windows 默认截图程序时，默认是 Alt+Shift+S。", "The default screenshot shortcut is Ctrl+1, or Alt+Shift+S while FinalTools is the default screenshot app in Windows.");
+const ASKED: Text = Text::new("每次选择位置时，文件夹和格式只是预先选好的，保存时可以更改。", "If you’re asked each time, this folder and format are only the starting choice. You can change them as you save.");
+
+/// The settings under their names, what is said under each card, and each [`Key`] once.
+const GROUPS: [(Text, Option<Text>, &[Key]); 6] = [
+    (Text::new("快捷键", "Shortcuts"), Some(DEFAULT_KEY), &[Key::CaptureKey, Key::OcrKey, Key::ClipboardKey, Key::FileKey, Key::ToggleKey, Key::CloseKey]),
+    (Text::new("框选", "Selecting an area"), None, &[Key::Selection, Key::DetectWindows, Key::Loupe, Key::ColorFormat, Key::HidePins]),
+    (Text::new("保存", "Saving"), Some(ASKED), &[Key::SaveMode, Key::Folder, Key::Format, Key::Quality]),
+    (Text::new("贴图", "Pins"), None, &[Key::Topmost]),
+    (Text::new("文字识别", "Text recognition"), None, &[Key::Language, Key::OcrLayout, Key::OcrSize, Key::OcrCopy, Key::OcrPicture, Key::OcrMarks]),
+    (Text::new("录屏", "Screen recording"), None, &[Key::RecordSystem, Key::RecordMicrophone, Key::RecordKeys, Key::RecordShown, Key::RecordPointer, Key::RecordRate, Key::RecordFolder]),
+];
+
+/// What the search finds the page by: its rows and the names over them.
+pub(super) fn words() -> Vec<&'static str> {
+    let rows = GROUPS.into_iter().flat_map(|(title, _, keys)| [title.s()].into_iter().chain(keys.iter().map(|k| k.label())));
+    [default_text::TITLE.s(), super::plugins::SHOT_SWITCH.s()].into_iter().chain(rows).collect()
 }
 
 /// The capture's combination is the system's own, and another program takes Windows' screenshots.
@@ -118,8 +138,8 @@ pub fn suspended(hotkey: &str, i: u8) -> String {
     trf!("默认的 {hotkey} 已用于{0}，截图现在没有快捷键。请录制另一个，或更改{0}。", "The default shortcut {hotkey} is already used for {0}, so there’s no screenshot shortcut right now. Record another one, or change the shortcut for {0}.", label(i))
 }
 
-pub fn install(current: fn() -> Option<View>, apply: fn(Edit) -> Result<(), String>) {
-    HOOKS.with(|h| h.set(Some(Hooks { current, apply })));
+pub fn install(current: fn() -> Option<View>, defaults: fn() -> Option<Settings>, apply: fn(Edit) -> Result<(), String>) {
+    HOOKS.with(|h| h.set(Some(Hooks { current, defaults, apply })));
 }
 
 /// `follow` reads again which program the system uses; `choose` opens the Settings page.
@@ -161,8 +181,8 @@ pub fn answer_languages(list: Option<Installed>) {
     }
 }
 
-/// The options, the selected one, and what to say below them.
-fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, usize, Option<Item>) {
+/// The options, the selected one, what to say of them, and what is wrong with them.
+fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, usize, &'static str, &'static str) {
     let mut options = vec![tr!("同系统语言", "Same as Windows").to_owned()];
     let mut selected = 0;
     if let Languages::Listed(list) = languages {
@@ -180,17 +200,18 @@ fn language_row(stored: Option<&str>, languages: &Languages) -> (Vec<String>, us
             tag.to_owned()
         });
     }
-    let line = match languages {
-        Languages::Unknown => None,
-        Languages::Paused => Some(kit::note(tr!("重新启用扩展后可读取语言", "To see the available languages, turn on the extension"))),
-        Languages::Reading => Some(kit::note(tr!("正在读取可用语言…", "Loading available languages…"))),
-        Languages::Failed => Some(kit::warn(tr!("无法读取可用语言", "The available languages couldn’t be loaded"))),
+    let (says, warns) = match languages {
+        Languages::Unknown => ("", ""),
+        Languages::Paused => (tr!("重新启用扩展后可读取语言", "To see the available languages, turn on the extension"), ""),
+        Languages::Reading => (tr!("正在读取可用语言…", "Loading available languages…"), ""),
+        Languages::Failed => ("", tr!("无法读取可用语言", "The available languages couldn’t be loaded")),
         Languages::Listed(list) if list.iter().len() == 0 => {
-            Some(kit::warn(tr!("没有可用的识别语言，请在 Windows 设置中安装", "No recognition languages are available. Install one in Windows Settings")))
+            ("", tr!("没有可用的识别语言，请在 Windows 设置中安装", "No recognition languages are available. Install one in Windows Settings"))
         }
-        Languages::Listed(_) => missing.map(|_| kit::warn(tr!("所选语言不可用，将使用系统语言", "The selected language isn’t available, so the Windows language is used"))),
+        Languages::Listed(_) if missing.is_some() => ("", tr!("所选语言不可用，将使用系统语言", "The selected language isn’t available, so the Windows language is used")),
+        Languages::Listed(_) => ("", ""),
     };
-    (options, selected, line)
+    (options, selected, says, warns)
 }
 
 /// None for the entry of a stored language that is not in the list.
@@ -211,8 +232,12 @@ pub(super) fn current() -> Option<View> {
 }
 
 pub fn pull() {
-    if let Some(view) = HOOKS.with(Cell::get).and_then(|hooks| (hooks.current)()) {
+    let Some(hooks) = HOOKS.with(Cell::get) else { return };
+    if let Some(view) = (hooks.current)() {
         SHOWN.with(|v| v.replace(Some(view)));
+    }
+    if let Some(defaults) = (hooks.defaults)() {
+        DEFAULTS.with(|d| d.replace(Some(defaults)));
     }
 }
 
@@ -318,7 +343,17 @@ pub(super) fn default_failed() -> bool {
     DEFAULT_FAILED.with(Cell::get)
 }
 
+/// What a row's 恢复默认 and its cross ask for, as the buttons they were said it.
+fn plainly(event: &Event) -> Event {
+    match *event {
+        Event::Press(id, 1) if key(id, CONTROL).is_some() => Event::Click(id - CONTROL + RESET),
+        Event::Press(id, 0) if (CONTROL..CONTROL + 6).contains(&id) => Event::Click(id - CONTROL + CLEAR),
+        _ => event.clone(),
+    }
+}
+
 pub fn event(event: &Event) {
+    let event = &plainly(event);
     if *event == Event::Click(DEFAULT) {
         choose_default();
         return;
@@ -413,141 +448,138 @@ pub fn event(event: &Event) {
     apply(changed, Edit::Value(changed, Box::new(next)));
 }
 
-pub fn items(out: &mut Vec<Item>) {
-    let Some(view) = current() else { return };
-    let s = &view.values;
-    let enabled = view.enabled;
-    super::plugins::shot_items(out);
-    #[cfg(feature = "shot-test-actions")]
-    out.push(kit::warn(tr!("验收版本：含测试动作", "Acceptance build: includes test actions")));
-    if !enabled {
-        out.push(kit::note(tr!("启用后才能更改下面的设置。", "Turn this on to change the settings below.")));
-    }
-    let Standing { registered, chosen } = view.standing;
-    out.push(kit::note(if chosen { default_text::YES.s() } else { default_text::NO.s() }));
-    out.push(kit::buttons([kit::button(DEFAULT, default_text::CHOOSE.s())]));
-    if DEFAULT_FAILED.with(Cell::get) {
-        out.push(kit::warn(default_text::FAILED.s()));
-    } else if !registered {
-        out.push(kit::note(default_text::NOT_LISTED.s()));
-    } else if !chosen {
-        out.push(kit::note(default_text::HOW.s()));
-    }
-    out.push(kit::note(default_text::KEY.s()));
-    out.push(Item::Gap);
+/// Which program Windows takes screenshots with; how to change it only while there is something to change.
+fn default_row(standing: Standing) -> Setting {
+    let failed = default_failed();
+    let detail = match standing {
+        Standing { chosen: true, .. } => default_text::YES.to_string(),
+        _ if failed => default_text::NO.to_string(),
+        Standing { registered, .. } => sentences([default_text::NO, if registered { default_text::HOW } else { default_text::NOT_LISTED }]),
+    };
+    kit::row(DEFAULT, default_text::TITLE.s(), kit::act(default_text::CHOOSE.s())).detail(&detail).warns(if failed { default_text::FAILED.s() } else { "" })
+}
+
+/// How the six keys are set, and why one of them does not work.
+fn hotkey(i: usize, view: &View) -> (Set, String) {
+    let slot = Slot::Plugin(i as u8);
     let rec = super::RECORDING.with(Cell::get);
-    let said = super::HOTKEY_SAID.with(|s| s.borrow().clone());
-    for (i, &k) in Key::ALL.iter().enumerate() {
-        let id = CONTROL + i as Id;
-        let name = k.label();
-        let readout = |value: &str| kit::note(&trf!("{name}：{value}", "{name}: {value}"));
-        let choice = |opts: &[&str], n: usize| {
-            if enabled {
-                kit::choice(id, name, opts, Some(n))
-            } else {
-                readout(opts[n])
-            }
-        };
-        let switch = |value| {
-            if enabled {
-                kit::switch(id, name, value)
-            } else {
-                readout(if value { tr!("开", "On") } else { tr!("关", "Off") })
-            }
-        };
-        let mut buttons = Vec::new();
-        let mut line = String::new();
-        let mut said_below = None;
-        let item = match k {
-            Key::Selection => choice(&[tr!("显示工具栏", "Show toolbar"), tr!("复制", "Copy"), tr!("保存", "Save"), tr!("贴图", "Pin")], s.selection as usize),
-            Key::HidePins => switch(s.hide_pins),
-            Key::SaveMode => choice(&[tr!("每次选择位置", "Ask where to save each time"), tr!("自动保存到文件夹", "Automatically save to folder")], s.save_mode as usize),
-            Key::Folder => {
-                buttons.push(kit::button_if(PICK, tr!("选择…", "Choose…"), enabled));
-                readout(&s.folder)
-            }
-            Key::RecordFolder => {
-                buttons.push(kit::button_if(PICK_RECORDINGS, tr!("选择…", "Choose…"), enabled));
-                readout(&s.record_folder)
-            }
-            Key::RecordRate => choice(&Rate::ALL.map(Rate::label), s.record_rate as usize),
-            Key::Format => choice(&["PNG", "JPEG"], s.format as usize),
-            Key::Quality => QUALITY.with(|q| {
+    let recording = rec.slot == Some(slot) && rec.recorder.recording();
+    let text = &view.names[i];
+    let said = super::HOTKEY_SAID.with(|s| s.borrow().clone()).filter(|(other, _)| *other == slot);
+    let line = if let Some((_, reason)) = said {
+        reason
+    } else if let Some(row) = view.rows[i] {
+        match row.status {
+            Status::Registered(_) | Status::Yielded => String::new(),
+            Status::Unavailable(Why::Taken) if i == 0 && crate::snip::frees(row.stored, view.standing) => held_by_system(text),
+            Status::Unavailable(why) => hotkeys::text::unavailable(text, why),
+        }
+    } else {
+        view.suspended.clone().filter(|_| i == 0 && view.enabled).unwrap_or_default()
+    };
+    let says = if recording { hotkeys::text::RECORDING.s() } else { tr!("未设置", "Not set") };
+    (kit::keys(text, says, recording, true), line)
+}
+
+fn setting(k: Key, view: &View, defaults: Option<&Settings>) -> Setting {
+    let (i, s) = (k as usize, &view.values);
+    let id = CONTROL + i as Id;
+    let choose = |button: Id| Set::Buttons(vec![kit::button_if(button, tr!("选择…", "Choose…"), view.enabled)]);
+    let (mut detail, mut warns) = (String::new(), String::new());
+    let set = match k {
+        Key::CaptureKey | Key::OcrKey | Key::ClipboardKey | Key::FileKey | Key::ToggleKey | Key::CloseKey => {
+            let (set, line) = hotkey(i, view);
+            warns = line;
+            set
+        }
+        Key::Selection => kit::pick(&[tr!("显示工具栏", "Show toolbar"), tr!("复制", "Copy"), tr!("保存", "Save"), tr!("贴图", "Pin")], Some(s.selection as usize)),
+        Key::HidePins => {
+            detail = tr!("开启后，贴图不会被截进去。", "When this is on, pins don’t appear in your screenshots.").into();
+            Set::Switch(s.hide_pins)
+        }
+        Key::SaveMode => kit::pick(&[tr!("每次选择位置", "Ask where to save each time"), tr!("自动保存到文件夹", "Automatically save to folder")], Some(s.save_mode as usize)),
+        Key::Folder => {
+            detail.clone_from(&s.folder);
+            choose(PICK)
+        }
+        Key::RecordFolder => {
+            detail.clone_from(&s.record_folder);
+            choose(PICK_RECORDINGS)
+        }
+        Key::Format => kit::pick(&["PNG", "JPEG"], Some(s.format as usize)),
+        Key::Quality => {
+            // Whatever the format above: a name that ends in .jpg makes a JPEG too (SC-REQ-311).
+            detail = tr!("1 到 100，越大越清晰，文件也越大。", "1 to 100. Higher looks better, but files are larger.").into();
+            QUALITY.with(|q| {
                 let mut q = q.borrow_mut();
                 q.show_unless_typed(&s.quality.to_string());
-                if enabled {
-                    q.item(id, name)
-                } else {
-                    readout(q.text())
-                }
-            }),
-            Key::Topmost => switch(s.topmost),
-            Key::Loupe => switch(s.loupe),
-            Key::ColorFormat => choice(&[tr!("十六进制", "Hexadecimal"), "RGB", tr!("纯数字", "Numbers only")], s.color_format as usize),
-            Key::DetectWindows => switch(s.detect_windows),
-            Key::OcrLayout => choice(&Layout::ALL.map(Layout::label), s.ocr_layout as usize),
-            Key::OcrCopy => switch(s.ocr_copy),
-            Key::OcrPicture => switch(s.ocr_picture),
-            Key::OcrMarks => switch(s.ocr_marks),
-            Key::RecordSystem => switch(s.record_system),
-            Key::RecordMicrophone => switch(s.record_microphone),
-            Key::RecordKeys => {
-                said_below = Some(kit::note(READS_KEYS.s()));
-                switch(s.record_keys)
-            }
-            Key::RecordShown => {
-                said_below = Some(kit::note(SHOWS_PASSWORDS.s()));
-                choice(&Shown::ALL.map(Shown::label), s.record_shown as usize)
-            }
-            Key::RecordPointer => switch(s.record_pointer),
-            Key::OcrSize => choice(&TextSize::ALL.map(TextSize::label), s.ocr_size as usize),
-            Key::Language => {
-                let (options, selected, below) =
-                    LANGUAGES.with(|l| language_row(s.language.as_deref(), &l.borrow()));
-                said_below = below.filter(|_| enabled);
-                choice(
-                    &options.iter().map(String::as_str).collect::<Vec<_>>(),
-                    selected,
-                )
-            }
-            _ => {
-                buttons.push(kit::button_if(CLEAR + i as Id, tr!("清除", "Clear"), enabled));
-                let slot = Slot::Plugin(i as u8);
-                let recording = rec.slot == Some(slot) && rec.recorder.recording();
-                let text = view.names[i].clone();
-                if let Some((_, reason)) = said.as_ref().filter(|(other, _)| *other == slot) {
-                    line.clone_from(reason);
-                } else if let Some(row) = view.rows[i] {
-                    line = match row.status {
-                        Status::Registered(_) | Status::Yielded => REGISTERED.to_string(),
-                        Status::Unavailable(Why::Taken) if i == 0 && crate::snip::frees(row.stored, view.standing) => held_by_system(&text),
-                        Status::Unavailable(why) => hotkeys::text::unavailable(&text, why),
-                    };
-                } else if let Some(why) = view.suspended.as_ref().filter(|_| i == 0 && enabled) {
-                    line.clone_from(why);
-                }
-                if enabled {
-                    Item::Hotkey {
-                        id,
-                        label: name.into(),
-                        text: if recording { hotkeys::text::RECORDING.into() } else { text },
-                        recording,
-                    }
-                } else {
-                    readout(&text)
-                }
-            }
-        };
-        out.push(item);
-        buttons.push(kit::button_if(RESET + i as Id, tr!("恢复默认", "Restore Default"), enabled));
-        out.push(kit::buttons(buttons));
-        if let Some((_, msg)) = WARNING.with(|w| w.borrow().clone()).filter(|(key, _)| *key == k) {
-            out.push(kit::warn(&msg));
-        } else if !line.is_empty() {
-            out.push(if line == REGISTERED { kit::note(&line) } else { kit::warn(&line) });
+                kit::field(q.item(id, ""))
+            })
         }
-        out.extend(said_below);
+        Key::Topmost => Set::Switch(s.topmost),
+        Key::Loupe => {
+            detail = tr!("放大指针旁的像素。关闭后也不能取色。", "Enlarges the pixels at the pointer. When this is off, you can’t copy colors either.").into();
+            Set::Switch(s.loupe)
+        }
+        Key::ColorFormat => {
+            detail = trf!("取色时复制成 {}", "Colors are copied like this: {}", ["#1A2B3C", "rgb(26, 43, 60)", "26, 43, 60"][s.color_format as usize]);
+            kit::pick(&[tr!("十六进制", "Hexadecimal"), "RGB", tr!("纯数字", "Numbers only")], Some(s.color_format as usize))
+        }
+        Key::DetectWindows => {
+            detail = tr!("框出指针所在的窗口，点一下就选中。", "Outlines the window at the pointer. Click to select it.").into();
+            Set::Switch(s.detect_windows)
+        }
+        Key::Language => {
+            // Always a menu: how many there are is known only once they are read.
+            let (options, selected, says, wrong) = LANGUAGES.with(|l| language_row(s.language.as_deref(), &l.borrow()));
+            if view.enabled {
+                (detail, warns) = (says.into(), wrong.into());
+            }
+            Set::Popup(options, Some(selected))
+        }
+        Key::OcrLayout => kit::pick(&Layout::ALL.map(Layout::label), Some(s.ocr_layout as usize)),
+        Key::OcrSize => kit::pick(&TextSize::ALL.map(TextSize::label), Some(s.ocr_size as usize)),
+        Key::OcrCopy => Set::Switch(s.ocr_copy),
+        Key::OcrPicture => Set::Switch(s.ocr_picture),
+        Key::OcrMarks => Set::Switch(s.ocr_marks),
+        Key::RecordSystem => Set::Switch(s.record_system),
+        Key::RecordMicrophone => Set::Switch(s.record_microphone),
+        Key::RecordKeys => {
+            detail = READS_KEYS.into();
+            Set::Switch(s.record_keys)
+        }
+        Key::RecordShown => {
+            detail = SHOWS_PASSWORDS.into();
+            kit::pick(&Shown::ALL.map(Shown::label), Some(s.record_shown as usize))
+        }
+        Key::RecordPointer => Set::Switch(s.record_pointer),
+        Key::RecordRate => kit::pick(&Rate::ALL.map(Rate::label), Some(s.record_rate as usize)),
+    };
+    if let Some((_, why)) = WARNING.with(|w| w.borrow().clone()).filter(|(key, _)| *key == k) {
+        warns = why;
     }
+    let changed = defaults.is_some_and(|d| {
+        let mut reset = s.clone();
+        reset.copy_from(k, d);
+        reset != *s
+    });
+    kit::row(id, k.label(), set).detail(&detail).warns(&warns).enabled(view.enabled).undo_if(changed, hotkeys::text::DEFAULT.s())
+}
+
+pub fn items(out: &mut Vec<Item>) {
+    let Some(view) = current() else { return };
+    let mut first = super::plugins::shot_rows();
+    first.push(default_row(view.standing));
+    let warns = if cfg!(feature = "shot-test-actions") { tr!("验收版本：含测试动作", "Acceptance build: includes test actions") } else { "" };
+    let note = if view.enabled { "" } else { OFF.s() };
+    out.push(Item::Group(Group { warns: warns.into(), note: note.into(), ..kit::group("", first) }));
+    DEFAULTS.with(|d| {
+        let d = d.borrow();
+        for (title, note, keys) in GROUPS {
+            let rows = keys.iter().map(|&k| setting(k, &view, d.as_ref()));
+            out.push(Item::Group(kit::noted(kit::group(title.s(), rows), note.map_or("", Text::s))));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -572,45 +604,52 @@ mod tests {
         }
     }
 
+    fn defaults() -> Option<Settings> {
+        Some(Settings { language: None, ..view(true).values })
+    }
+
+    fn groups() -> Vec<Group> {
+        let mut out = Vec::new();
+        items(&mut out);
+        out.into_iter().map(|i| if let Item::Group(g) = i { g } else { panic!("{i:?}") }).collect()
+    }
+
+    fn row_of(k: Key) -> Setting {
+        groups().into_iter().flat_map(|g| g.rows).find(|r| r.id == CONTROL + k as Id).unwrap()
+    }
+
+    /// SC-REQ-123: all of them, under a name, in their real form whether they can be set or not.
     #[test]
-    fn every_setting_has_a_reset_and_disabled_values_are_read_only() {
+    fn every_setting_stands_on_the_page_once() {
+        assert!(Key::ALL.iter().enumerate().all(|(i, k)| *k as usize == i));
         std::thread::spawn(|| {
             for enabled in [true, false] {
-                install(if enabled { || Some(view(true)) } else { || Some(view(false)) }, |_| {
-                    panic!("unexpected save")
-                });
+                install(if enabled { || Some(view(true)) } else { || Some(view(false)) }, defaults, |_| panic!("unexpected save"));
                 enter();
-                let mut out = Vec::new();
-                items(&mut out);
-                let mut reset = Vec::new();
-                for item in &out {
-                    match item {
-                        Item::Buttons(buttons) if buttons[0].id == DEFAULT => assert!(buttons[0].enabled),
-                        Item::Gap => {}
-                        Item::Buttons(buttons) => {
-                            let last = buttons.last().unwrap();
-                            assert_eq!(last.label, "恢复默认");
-                            assert!(buttons.iter().all(|b| b.enabled == enabled));
-                            reset.push(last.id);
-                        }
-                        Item::Text { .. } => {}
-                        _ => assert!(enabled),
-                    }
+                let all = groups();
+                assert_eq!(all[0].note, if enabled { "" } else { OFF.s() });
+                assert!(all[0].rows.iter().all(|r| !r.off), "what turns it on, and Windows' own setting");
+                assert!(all[1..].iter().all(|g| !g.title.is_empty() && !g.rows.is_empty()));
+                let rows: Vec<Setting> = all.into_iter().skip(1).flat_map(|g| g.rows).collect();
+                for &k in Key::ALL {
+                    assert_eq!(rows.iter().filter(|r| r.id == CONTROL + k as Id && r.title == k.label()).count(), 1, "{k:?}");
                 }
-                assert_eq!(reset, (RESET..RESET + Key::ALL.len() as Id).collect::<Vec<_>>());
+                assert_eq!(rows.len(), Key::ALL.len());
+                assert!(rows.iter().all(|r| r.off != enabled && !matches!(r.set, Set::Info(..))));
+                assert_eq!(rows.iter().filter(|r| matches!(r.set, Set::Hotkey { .. })).count(), 6);
+                assert!(matches!(&row_of(Key::Language).set, Set::Popup(options, Some(1)) if options[1] == "zh-Hans"));
+                assert!(words().iter().all(|w| groups().iter().any(|g| g.title == *w || g.rows.iter().any(|r| r.title == *w)) || *w == super::super::plugins::SHOT_SWITCH));
                 if enabled {
-                    assert_eq!(out.iter().filter(|i| matches!(i, Item::Hotkey { .. })).count(), 6);
-                    assert!(out
-                        .iter()
-                        .any(|i| matches!(i, Item::Choice { options, selected: Some(1), .. } if options[1].label == "zh-Hans")));
                     event(&Event::Typed(CONTROL + 11, "101".into()));
                     assert!(!commit());
+                    assert!(row_of(Key::Quality).warns.contains("100"));
                     event(&Event::Escape(CONTROL + 11));
-                    assert!(commit());
+                    assert!(commit() && row_of(Key::Quality).warns.is_empty());
                 } else {
-                    assert!(out.contains(&kit::note("启用后才能更改下面的设置。")));
-                    for id in reset {
-                        event(&Event::Click(id));
+                    for i in 0..Key::ALL.len() as Id {
+                        event(&Event::Click(RESET + i));
+                        event(&Event::Press(CONTROL + i, 1));
+                        event(&Event::Press(CONTROL + i, 0));
                     }
                     event(&Event::Choose(CONTROL + 10, 1));
                 }
@@ -620,28 +659,90 @@ mod tests {
         .unwrap();
     }
 
+    /// 恢复默认 stands on what is not the default, and a cross on a key that is set; both do what their old buttons did.
+    #[test]
+    fn only_what_was_changed_can_be_put_back() {
+        thread_local! {
+            static DONE: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        }
+        std::thread::spawn(|| {
+            install(
+                || {
+                    let mut v = view(true);
+                    v.values.capture_key = Some(String::new());
+                    v.values.quality = 60;
+                    v.names[1] = "Ctrl+Alt+K".into();
+                    v.values.ocr_key = Some("Ctrl+Alt+K".into());
+                    Some(v)
+                },
+                defaults,
+                |edit| {
+                    DONE.with(|d| {
+                        d.borrow_mut().push(match edit {
+                            Edit::Reset(k) => format!("reset {k:?}"),
+                            Edit::Clear(i) => format!("clear {i}"),
+                            Edit::Record(..) | Edit::Value(..) => panic!("another edit"),
+                        })
+                    });
+                    Ok(())
+                },
+            );
+            enter();
+            let undo: Vec<Key> = Key::ALL.iter().copied().filter(|k| !row_of(*k).undo.is_empty()).collect();
+            assert_eq!(undo, [Key::CaptureKey, Key::OcrKey, Key::Quality, Key::Language]);
+            assert!(matches!(row_of(Key::CaptureKey).set, Set::Hotkey { keys, says, .. } if keys.is_empty() && says == "未设置"));
+            assert!(matches!(row_of(Key::OcrKey).set, Set::Hotkey { keys, clears: true, .. } if keys == ["Ctrl", "Alt", "K"]));
+            for e in [Event::Press(CONTROL + 11, 1), Event::Click(RESET + 11), Event::Press(CONTROL, 1), Event::Press(CONTROL + 1, 0), Event::Click(CLEAR + 1)] {
+                event(&e);
+            }
+            // No cross on any other row.
+            event(&Event::Press(CONTROL + 11, 0));
+            assert_eq!(DONE.with(RefCell::take), ["reset Quality", "reset Quality", "reset CaptureKey", "clear 1", "clear 1"]);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// A key that works says nothing; one that does not says why.
+    #[test]
+    fn a_key_says_only_what_is_wrong() {
+        std::thread::spawn(|| {
+            let held = ft_prefs_core::table::HotkeyId::from_message(1).unwrap();
+            for (status, says) in [(Status::Registered(held), false), (Status::Yielded, false), (Status::Unavailable(Why::Taken), true)] {
+                let mut v = view(true);
+                v.names[1] = "Ctrl+Alt+K".into();
+                v.rows[1] = Some(Row { stored: Hotkey::DEFAULT, status });
+                SHOWN.with(|s| s.replace(Some(v)));
+                assert_eq!(!row_of(Key::OcrKey).warns.is_empty(), says, "{status:?}");
+            }
+            SHOWN.with(|s| s.replace(Some(View { suspended: Some("why".into()), ..view(true) })));
+            assert_eq!((row_of(Key::CaptureKey).warns, row_of(Key::OcrKey).warns), ("why".into(), String::new()));
+        })
+        .join()
+        .unwrap();
+    }
+
     /// Each standing has its own words, and only a program Windows lists is explained how to choose.
     #[test]
-    fn the_default_program_block_says_what_the_person_can_do() {
+    fn the_default_program_row_says_what_the_person_can_do() {
         std::thread::spawn(|| {
             let shown = |standing: Standing| {
                 SHOWN.with(|s| s.replace(Some(View { standing, ..view(true) })));
-                let mut out = Vec::new();
-                items(&mut out);
-                out
+                groups().remove(0).rows.pop().unwrap()
             };
             for (standing, has, hasnt) in [
                 (Standing { registered: false, chosen: false }, [default_text::NO, default_text::NOT_LISTED], default_text::HOW),
                 (Standing { registered: true, chosen: false }, [default_text::NO, default_text::HOW], default_text::NOT_LISTED),
-                (Standing { registered: true, chosen: true }, [default_text::YES, default_text::KEY], default_text::HOW),
+                (Standing { registered: true, chosen: true }, [default_text::YES; 2], default_text::HOW),
             ] {
-                let out = shown(standing);
-                assert!(has.iter().all(|t| out.contains(&kit::note(t))), "{standing:?}");
-                assert!(!out.contains(&kit::note(hasnt.s())), "{standing:?}");
+                let row = shown(standing);
+                assert!(has.iter().all(|t| row.detail.contains(t.s())), "{standing:?}");
+                assert!(!row.detail.contains(hasnt.s()) && row.warns.is_empty(), "{standing:?}");
             }
+            assert_eq!(groups()[1].note, DEFAULT_KEY);
             install_default(|| {}, || false);
             event(&Event::Click(DEFAULT));
-            assert!(shown(Standing { registered: true, chosen: false }).contains(&kit::warn(default_text::FAILED.s())));
+            assert_eq!(shown(Standing { registered: true, chosen: false }).warns, default_text::FAILED);
         })
         .join()
         .unwrap();
@@ -662,23 +763,24 @@ mod tests {
     fn the_language_row_follows_what_is_known() {
         let known = listed(&[("en-US", "英语(美国)"), ("ja", "日语")]);
         let row = |stored, languages: &Languages| {
-            let (options, selected, line) = language_row(stored, languages);
-            (options.join("|"), selected, line)
+            let (options, selected, says, warns) = language_row(stored, languages);
+            (options.join("|"), selected, says, warns)
         };
         assert_eq!(
             row(None, &known),
-            ("同系统语言|英语(美国)|日语".into(), 0, None)
+            ("同系统语言|英语(美国)|日语".into(), 0, "", "")
         );
         assert_eq!(
             row(Some("JA"), &known),
-            ("同系统语言|英语(美国)|日语".into(), 2, None)
+            ("同系统语言|英语(美国)|日语".into(), 2, "", "")
         );
         assert_eq!(
             row(Some("fr-FR"), &known),
             (
                 "同系统语言|英语(美国)|日语|fr-FR（不可用）".into(),
                 3,
-                Some(kit::warn("所选语言不可用，将使用系统语言"))
+                "",
+                "所选语言不可用，将使用系统语言"
             )
         );
         assert_eq!(
@@ -686,20 +788,18 @@ mod tests {
             (
                 "同系统语言".into(),
                 0,
-                Some(kit::warn("没有可用的识别语言，请在 Windows 设置中安装"))
+                "",
+                "没有可用的识别语言，请在 Windows 设置中安装"
             )
         );
-        for (state, line) in [
-            (Languages::Unknown, None),
-            (
-                Languages::Paused,
-                Some(kit::note("重新启用扩展后可读取语言")),
-            ),
-            (Languages::Reading, Some(kit::note("正在读取可用语言…"))),
-            (Languages::Failed, Some(kit::warn("无法读取可用语言"))),
+        for (state, says, warns) in [
+            (Languages::Unknown, "", ""),
+            (Languages::Paused, "重新启用扩展后可读取语言", ""),
+            (Languages::Reading, "正在读取可用语言…", ""),
+            (Languages::Failed, "", "无法读取可用语言"),
         ] {
-            assert_eq!(row(None, &state), ("同系统语言".into(), 0, line.clone()));
-            assert_eq!(row(Some("ja"), &state), ("同系统语言|ja".into(), 1, line));
+            assert_eq!(row(None, &state), ("同系统语言".into(), 0, says, warns));
+            assert_eq!(row(Some("ja"), &state), ("同系统语言|ja".into(), 1, says, warns));
         }
     }
 
@@ -717,23 +817,18 @@ mod tests {
     #[test]
     fn the_page_asks_on_every_visit_and_shows_the_answer() {
         std::thread::spawn(|| {
-            install(|| Some(view(true)), |_| Ok(()));
+            install(|| Some(view(true)), defaults, |_| Ok(()));
             install_languages(|| Languages::Reading);
             for answer in [None, Some(vec![].try_into().unwrap())] {
                 enter();
-                let shown = || {
-                    let mut out = Vec::new();
-                    items(&mut out);
-                    out
-                };
-                assert!(shown().contains(&kit::note("正在读取可用语言…")));
+                assert_eq!(row_of(Key::Language).detail, "正在读取可用语言…");
                 let line = if answer.is_some() {
                     "没有可用的识别语言，请在 Windows 设置中安装"
                 } else {
                     "无法读取可用语言"
                 };
                 answer_languages(answer);
-                assert!(shown().contains(&kit::warn(line)));
+                assert_eq!(row_of(Key::Language).warns, line);
             }
         })
         .join()
