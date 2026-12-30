@@ -476,7 +476,7 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
 ### 7.3 Taking the summon hotkey back (2026-12-23)
 
 The owner's request: another program that registered Alt+Space first should not keep it. `RegisterHotKey` fails for a
-combination another program registered, so the switch 被其他程序占用时抢回呼出快捷键 on 快捷键 (`take_back_summon`, off by
+combination another program registered, so the switch 被其他程序占用时抢回 on 快捷键 (`take_back_summon`, off by
 default) uses a low-level keyboard hook (`takeback.rs`).
 
 **Against a hook of the other program (2026-12-26).** The owner reported a program that keeps Alt+Space with the switch on.
@@ -1344,8 +1344,8 @@ reparented; what the person sees is one surface changing its size:
 ## 15. 快速设置 (2026-12-23)
 
 The owner's request: what the installer's hotkey step has, for someone who installed long ago. The page is the second under
-系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐扩展, each with how it stands and the button
-that leads to where it is set; its first line says how many are open. Nothing on it has to be set. While it shows, the
+系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐扩展, each a row with how it stands at its end
+that leads to where it is set; the first row says how many are open. Nothing on it has to be set. While it shows, the
 registrations that failed are tried again and Windows' choice is read every two seconds, so a combination another program
 let go of appears without a click. The plug-ins and their words are the installer's (`guide::PLUGINS`; a test compares
 them with the script).

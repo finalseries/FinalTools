@@ -789,9 +789,12 @@ fn page_event(page: PageId, event: &Event) {
             let said = hotkeys::said(event);
             // A click anywhere but on a hotkey field, and the keyboard going to a text field, end a recording, as the
             // focus leaving the field did: what is typed next is that field's, not a combination (REQ-414).
-            let elsewhere = matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Focus(_));
+            let elsewhere = matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Press(..) | Event::Focus(_));
             if elsewhere && !matches!(said, hotkeys::HotkeysSaid::Arm(_)) {
                 cancel_recording("focus lost");
+            }
+            if said != hotkeys::HotkeysSaid::Nothing {
+                hotkeys::refuse(None);
             }
             match said {
                 hotkeys::HotkeysSaid::Nothing => {}
@@ -1025,8 +1028,7 @@ fn build_scene() -> Scene {
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::items(&mut items),
         PageId::Screenshot => screenshot::items(&mut items),
         PageId::Guide => {
-            let said = said.filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
-            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), app.as_ref(), said, &mut items);
+            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), app.as_ref(), &mut items);
         }
         PageId::Apps => {
             drawn = apps::drawn(app.as_ref());
@@ -1587,6 +1589,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     SHOWN_FILES.with(|s| *s.borrow_mut() = files);
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    hotkeys::refuse(None);
     match id {
         PageId::General => general::enter(),
         PageId::Launcher => launcher::enter(&now.launcher),
@@ -1820,6 +1823,7 @@ pub fn palette_changed(p: Palette, high_contrast: bool) {
 /// what was said of an earlier step is not said again.
 pub fn language_changed() {
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    hotkeys::refuse(None);
     general::language_changed();
     launcher::language_changed();
     appearance::say("");
@@ -2429,16 +2433,18 @@ fn hotkeys_apply(edit: HotkeysEdit) {
     hotkeys_changed(now);
 }
 
-/// One of the page's switches: what it is to be, from what the page shows. A refusal goes on the summon's line.
+/// One of the page's switches: what it is to be, from what the page shows. A refusal goes on its row.
 fn hotkeys_switch(to: impl FnOnce(&HotkeysNow) -> HotkeysSwitch) {
     let (Some(hooks), Some(shown)) = (HOTKEYS.with(|h| h.get()), SHOWN_HOTKEYS.with(|s| s.get())) else { return };
-    match (hooks.switch)(to(&shown)) {
+    let edit = to(&shown);
+    match (hooks.switch)(edit) {
         Ok(now) => {
+            hotkeys::refuse(None);
             hotkeys_say(Slot::Summon, None);
             hotkeys_changed(&now);
         }
         Err(reason) => {
-            hotkeys_say(Slot::Summon, Some(reason));
+            hotkeys::refuse(Some((edit.row(), reason)));
             dirty();
         }
     }
