@@ -26,10 +26,12 @@ use crate::scenery::{self, Around};
 use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
+mod offers;
 mod roster;
 mod shop;
 pub(crate) mod sign;
 
+pub use offers::Offer;
 pub use roster::{Entering, Member, PickRow, Roster, RosterLine, Token};
 pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Strip, Ware, SHEET};
 pub use sign::Sign;
@@ -170,6 +172,8 @@ pub enum Item {
     Switch { id: Id, label: String, on: bool, enabled: bool },
     /// One of a few options, all shown.
     Choice { id: Id, label: String, options: Vec<Opt>, selected: Option<usize>, enabled: bool },
+    /// One of a few options, each with what is to be known of it: [`Event::Choose`].
+    Offers { id: Id, offers: Vec<Offer>, selected: Option<usize>, enabled: bool },
     /// A one-line text field. The window puts `value` in it when it is made and whenever `epoch` changes; what the
     /// person types in between stays (the host hears it as [`Event::Typed`]). `hint` stands beside it. `limit` is
     /// the field's length in UTF-16 units: an insertion past it is refused whole and told as [`Event::Cut`].
@@ -856,7 +860,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 flush(&mut run, &mut apart, items, &mut out);
                 apart = true;
             }
-            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
+            Item::List { .. } | Item::Box { .. } | Item::Offers { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -1872,6 +1876,7 @@ impl Centre {
                 Some(div().w_full().flex().flex_col().gap(px(6.0)).px(px(2.0)).children(made).into_any_element())
             }
             Part::Own(at) => match &scene.items[*at] {
+                Item::Offers { id, offers, selected, enabled } => Some(self.offers(*id, offers, *selected, *enabled, look)),
                 Item::Shelf { id, rows, empty } => Some(self.shelf(*id, rows, empty, look, window, cx)),
                 Item::Strip(strip) => Some(self.strip(strip, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
@@ -2176,6 +2181,7 @@ mod tests {
     const CANCEL: Id = 9;
     const OK: Id = 10;
     const ASK: Id = 11;
+    const OFFERS: Id = 12;
 
     impl CentreHost for Pages {
         fn scene(&self) -> Rc<Scene> {
@@ -2204,6 +2210,8 @@ mod tests {
             items.splice(1..1, more);
             if self.asks.get() {
                 items.insert(1, Item::Choice { id: ASK, label: "选择".to_string(), options: ["甲", "乙"].map(Opt::plain).to_vec(), selected: Some(1), enabled: !self.fixed.get() });
+                let offers = ["甲", "乙"].map(|label| Offer { label: label.to_string(), text: "说明".to_string(), ..Offer::default() });
+                items.insert(1, Item::Offers { id: OFFERS, offers: offers.to_vec(), selected: Some(1), enabled: !self.fixed.get() });
             }
             Rc::new(Scene { chip: "设置".to_string(), search: "搜索".to_string(), home: Some("管理中心".to_string()), in_settings: true, nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get(), ..Scene::default() })
         }
@@ -2347,9 +2355,12 @@ mod tests {
         redraw(&view, &mut cx);
         click(&mut cx, "ft-option-11-0");
         assert_eq!(host.told(), [Event::Choose(ASK, 0)]);
+        click(&mut cx, "ft-option-12-0");
+        enter(&mut cx);
+        assert_eq!(host.told(), [Event::Choose(OFFERS, 0), Event::Choose(OFFERS, 0)]);
         host.fixed.set(true);
         redraw(&view, &mut cx);
-        for option in ["ft-option-11-0", "ft-option-11-1"] {
+        for option in ["ft-option-11-0", "ft-option-11-1", "ft-option-12-0", "ft-option-12-1"] {
             click(&mut cx, option);
             enter(&mut cx);
         }

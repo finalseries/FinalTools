@@ -9,6 +9,8 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
 use ft_files_core::block::{Listing, Store};
+use ft_files_core::tier::names_from_records;
+use ft_files_core::wire::{Computer, Unsearched};
 use windows::core::{GUID, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES,
@@ -176,13 +178,86 @@ pub fn volume(f: &File) -> io::Result<(u64, bool)> {
     Ok((serial.into(), name.starts_with(&"NTFS\0".encode_utf16().collect::<Vec<_>>())))
 }
 
-/// `C:` and the others that are built in.
-pub fn fixed_drives() -> Vec<String> {
-    const DRIVE_FIXED: u32 = 3;
+/// The drives with a letter, `C:` for example, and why one is not searched. A disc drive is none of them.
+fn drives() -> Vec<(String, Result<(), Unsearched>)> {
+    // The numbers `GetDriveTypeW` gives.
+    // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew
+    const REMOVABLE: u32 = 2;
+    const FIXED: u32 = 3;
+    const REMOTE: u32 = 4;
     // SAFETY: neither call has more than a constant or a string that outlives it.
     let all = unsafe { GetLogicalDrives() };
     let there = (0..26u8).filter(|n| all >> n & 1 == 1).map(|n| format!("{}:", (b'A' + n) as char));
-    there.filter(|d| unsafe { GetDriveTypeW(&HSTRING::from(format!(r"{d}\"))) } == DRIVE_FIXED).collect()
+    let kind = |d: &String| unsafe { GetDriveTypeW(&HSTRING::from(format!(r"{d}\"))) };
+    there
+        .filter_map(|d| match kind(&d) {
+            REMOVABLE => Some((d, Err(Unsearched::Removable))),
+            REMOTE => Some((d, Err(Unsearched::Network))),
+            FIXED => {
+                let top: Vec<u16> = d.encode_utf16().collect();
+                // One that is locked, for example, is not there now.
+                let ntfs = open_folder(&top).and_then(|f| volume(&f)).ok()?.1;
+                Some((d, if ntfs { Ok(()) } else { Err(Unsearched::Format) }))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Those that are searched.
+pub fn fixed_drives() -> Vec<String> {
+    drives().into_iter().filter(|d| d.1.is_ok()).map(|d| d.0).collect()
+}
+
+/// What the choices need to know of the computer. Nothing is read from a drive for it.
+pub fn look() -> Computer {
+    let (searched, left_out): (Vec<_>, Vec<_>) = drives().into_iter().partition(|d| d.1.is_ok());
+    let records = searched.iter().map(|d| records(&d.0)).sum::<Option<u64>>();
+    Computer {
+        memory: installed(),
+        names: records.map(names_from_records),
+        hard_disk: searched.iter().any(|d| hard_disk(&d.0)),
+        left_out: left_out.into_iter().filter_map(|(d, why)| Some((d, why.err()?))).collect(),
+    }
+}
+
+/// The memory built in, or what Windows can use of it when the computer does not say.
+fn installed() -> u64 {
+    use windows::Win32::System::SystemInformation::{
+        GetPhysicallyInstalledSystemMemory, GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
+    let mut kb = 0;
+    // SAFETY: both calls fill what they are given, whose size the second reads from it.
+    if unsafe { GetPhysicallyInstalledSystemMemory(&mut kb) }.is_ok() {
+        return kb << 10;
+    }
+    let mut s = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    let _ = unsafe { GlobalMemoryStatusEx(&mut s) };
+    s.ullTotalPhys
+}
+
+/// How many file records an NTFS drive has room for in its table.
+fn records(drive: &str) -> Option<u64> {
+    use windows::Win32::System::Ioctl::{FSCTL_GET_NTFS_VOLUME_DATA, NTFS_VOLUME_DATA_BUFFER};
+    // Any folder of the drive will do, and the drive itself will not without special rights.
+    let f = open_folder(&drive.encode_utf16().collect::<Vec<_>>()).ok()?;
+    let (mut data, mut len) = (NTFS_VOLUME_DATA_BUFFER::default(), 0);
+    // SAFETY: the handle is open and the call writes at most the size of the structure.
+    // https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-fsctl_get_ntfs_volume_data
+    unsafe {
+        DeviceIoControl(
+            handle(&f),
+            FSCTL_GET_NTFS_VOLUME_DATA,
+            None,
+            0,
+            Some((&raw mut data).cast()),
+            size_of_val(&data) as u32,
+            Some(&mut len),
+            None,
+        )
+    }
+    .ok()?;
+    u64::try_from(data.MftValidDataLength).ok()?.checked_div(data.BytesPerFileRecordSegment.into())
 }
 
 /// Desktop, documents, downloads, pictures, music, videos and OneDrive, where there are such folders.

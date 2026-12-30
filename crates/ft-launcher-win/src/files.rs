@@ -7,7 +7,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ft_files_core::wire::{self, frame, receive, FromFiles, Settings, State, Status, ToFiles};
+use ft_files_core::wire::{self, frame, receive, Computer, FromFiles, Settings, State, Status, ToFiles};
 use ft_launcher_core::files::{FilePath, FileRow};
 use ft_win_common::child;
 
@@ -473,16 +473,40 @@ fn row(f: wire::File) -> FileRow {
     FileRow { name: f.name, name_marks: f.marks, folder: f.folder, is_folder: f.is_folder, path: FilePath(path) }
 }
 
+/// 次要位置 as it is until the person changes it.
+pub fn secondary() -> Vec<String> {
+    ft_files_core::rules::secondary(&std::env::var("SystemRoot").unwrap_or_default())
+}
+
 /// `ft-files.exe` in the folder of this program.
+fn program() -> io::Result<PathBuf> {
+    Ok(std::env::current_exe()?.with_file_name("ft-files.exe"))
+}
+
+/// Whether this copy of FinalTools has it.
+pub fn is_there() -> bool {
+    program().is_ok_and(|p| p.is_file())
+}
+
+/// Starts it, with `more` after its path. The job ends it with this program, even when that is ended from outside.
+fn begin(more: &str) -> io::Result<(child::Started, child::Job)> {
+    use std::os::windows::ffi::OsStrExt;
+    let path = program()?;
+    let quote = [u16::from(b'"')];
+    let line = quote.into_iter().chain(path.as_os_str().encode_wide()).chain(quote).chain(more.encode_utf16()).chain([0]).collect();
+    let job = child::Job::new()?;
+    Ok((child::start(&path, line, None, Some(&job), "files-writer")?, job))
+}
+
+/// What the choices need to know of this computer. Waits for the program that says it.
+pub fn look() -> io::Result<Computer> {
+    let (started, _job) = begin(" look")?;
+    receive(&mut io::BufReader::new(started.incoming))
+}
+
 pub fn launch() -> Launch {
     Box::new(|hear| {
-        use std::os::windows::ffi::OsStrExt;
-        let path = std::env::current_exe()?.with_file_name("ft-files.exe");
-        let quote = [u16::from(b'"')];
-        let line = quote.into_iter().chain(path.as_os_str().encode_wide()).chain(quote).chain([0]).collect();
-        // Without it a program could stay when this one is ended from outside.
-        let job = child::Job::new()?;
-        let child::Started { process, incoming, outgoing } = child::start(&path, line, None, Some(&job), "files-writer")?;
+        let (child::Started { process, incoming, outgoing }, job) = begin("")?;
         let mut from = io::BufReader::new(incoming);
         std::thread::Builder::new().name("files-reader".into()).spawn(move || while receive(&mut from).is_ok_and(|m| hear.say(m)) {})?;
         Ok(Box::new(Held { process, outgoing: Some(outgoing), _job: job }) as Box<dyn Program>)

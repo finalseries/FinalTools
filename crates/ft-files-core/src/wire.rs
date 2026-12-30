@@ -82,6 +82,34 @@ pub enum FromFiles {
     Rebuilding {},
 }
 
+/// What the choices need to know of the computer (REQ-1406, REQ-1407): what `ft-files.exe look` says, and nothing else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Computer {
+    /// Bytes of memory built into it.
+    pub memory: u64,
+    /// How many files and folders its drives have at most; nothing when one of them does not say.
+    pub names: Option<u64>,
+    /// One of the drives that are searched is a hard disk.
+    pub hard_disk: bool,
+    /// Drives that are not searched.
+    pub left_out: Vec<(String, Unsearched)>,
+}
+
+impl Computer {
+    pub fn recommended(&self) -> Tier {
+        crate::tier::recommended(self.memory, self.names, self.hard_disk)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Unsearched {
+    Network,
+    Removable,
+    /// It is not NTFS.
+    Format,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum State {

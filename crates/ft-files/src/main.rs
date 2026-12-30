@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use ft_files::engine::{Engine, Places, Setup, Times};
-use ft_files_core::wire::{answer, receive, FromFiles, State, Status, ToFiles, VERSION};
+use ft_files_core::wire::{answer, receive, send, FromFiles, State, Status, ToFiles, VERSION};
 
 fn main() {
     // A thread that is gone would leave the search half alive: FinalTools starts the program again.
     std::panic::set_hook(Box::new(|_| std::process::exit(3)));
+    if std::env::args_os().nth(1).is_some_and(|a| a == "look") {
+        std::process::exit(send(&mut io::stdout(), &ft_files::win::look()).is_err().into());
+    }
     std::process::exit(match run(io::stdin().lock(), io::stdout()) {
         Ok(()) => 0,
         Err(_) => 1,
