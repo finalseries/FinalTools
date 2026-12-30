@@ -5354,7 +5354,8 @@ mod panel_tests {
 
     /// A program that reads its input and says nothing: a plug-in that never gets ready, at work until it is stopped.
     pub(super) fn silent_program() -> Vec<u8> {
-        std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")).unwrap()
+        // Not one of Windows' own: `sort` ends at a byte 0x1A, which the length of what it is told may have.
+        [&std::fs::read(echo_program()).unwrap()[..], b"silent"].concat()
     }
 
     include!("../../../../examples/plugins/echo/built.rs");
