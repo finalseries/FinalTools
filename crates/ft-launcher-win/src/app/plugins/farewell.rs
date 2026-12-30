@@ -119,7 +119,7 @@ pub(super) fn begin(id: &str, confirmed: bool) {
         return;
     }
     if runs(id) {
-        with_live(|l| l.say_of(id, false, text::close_to_remove(&name)));
+        with_live(|l| l.say_of(id, false, to_close(found_in(l, id), text::close_to_remove(&name))));
         return;
     }
     let started = with_live(|l| {
@@ -133,6 +133,20 @@ pub(super) fn begin(id: &str, confirmed: bool) {
     if started.is_some() {
         changed();
     }
+}
+
+fn found_in<'a>(l: &'a Live, id: &str) -> Option<&'a Found> {
+    l.found.iter().find(|f| f.id == id)
+}
+
+/// `line` asks the person to close the plug-in `found`: where it may be running, too, if that is not a window.
+fn to_close(found: Option<&Found>, line: String) -> String {
+    if found.is_some_and(|f| f.plugin.as_ref().is_ok_and(|p| p.may_stay)) { text::or_in_the_taskbar(&line) } else { line }
+}
+
+/// What is said where plug-in `id`, called `name`, is not updated because it runs.
+pub(super) fn close_to_update(l: &Live, id: &str, name: &str) -> String {
+    to_close(found_in(l, id), text::close_to_update(name))
 }
 
 fn name_of(found: &Found) -> String {
@@ -200,7 +214,7 @@ impl Launch {
         let wake_up: Wake = Arc::new(move || {
             let _ = woken.send(());
         });
-        let mut plugin = Native::start(&self.exe, &self.folder, self.dark, Limits::default(), stop.clone(), wake_up)?;
+        let mut plugin = Native::start(&self.exe, &self.folder, self.dark, None, Limits::default(), stop.clone(), wake_up)?;
         let mut came = plugin.removing()?;
         let go = loop {
             if let Some(go) = came.iter().find_map(|a| if let Action::Removal { go } = a { Some(*go) } else { None }) {
@@ -281,7 +295,7 @@ pub(super) fn go_on() {
     let Some(Farewell { id, name, .. }) = goes.flatten() else { return };
     // Opened while it was asked.
     if runs(&id) {
-        with_live(|l| l.say_of(&id, false, text::close_to_remove(&name)));
+        with_live(|l| l.say_of(&id, false, to_close(found_in(l, &id), text::close_to_remove(&name))));
         return;
     }
     remove(&id);
@@ -395,7 +409,7 @@ fn all_go(data_dir: &Path, dark: bool, runs: &dyn Fn(&Path) -> bool, person: &mu
     let found = install::scan(&StdFs, &plugins_dir).unwrap_or_default();
     let closed = |f: &Found, person: &mut dyn Person| {
         while runs(&install::plugin_dir(&plugins_dir, &f.id)) {
-            if !person.closes(text::close_to_uninstall(&name_of(f))) {
+            if !person.closes(to_close(Some(f), text::close_to_uninstall(&name_of(f)))) {
                 return false;
             }
         }
@@ -589,6 +603,22 @@ mod tests {
         install_package(&package, "Echo");
         assert_eq!(version(), "0.2.0");
         WITHDRAW.with(|w| *w.borrow_mut() = None);
+        done(&data);
+    }
+
+    /// With no window to close, it is found by its icon.
+    #[test]
+    fn one_that_may_run_unseen_is_to_be_looked_for_in_the_taskbar() {
+        let data = temp_dir("farewell-unseen");
+        store_over(&data);
+        put(&data, "echo", "", &format!(r#"{ASKS},"panel":false,"may_stay":true"#));
+        RUNS.set("echo");
+        read_again(&data);
+        act(PluginsAct::Remove("echo".into()));
+        assert_eq!((there(&data), line()), (true, text::or_in_the_taskbar(&text::close_to_remove("echo 插件"))));
+        getting::get("echo", Version::parse("0.2.0").unwrap());
+        assert_eq!(line(), text::or_in_the_taskbar(&text::close_to_update("echo 插件")));
+        RUNS.set("");
         done(&data);
     }
 

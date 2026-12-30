@@ -23,6 +23,8 @@ pub(super) struct Background {
     pub(super) read: bool,
     /// The program ends, or an installer is about to end it: none is started any more.
     over: bool,
+    /// What the person set in a plug-in's own window, by its process: whether it is to be kept running.
+    asks: Vec<(u64, bool)>,
     /// The notices of plug-ins with no panel to show them in, for the notice window.
     said: Vec<String>,
     waits: [Duration; 3],
@@ -30,7 +32,7 @@ pub(super) struct Background {
 
 impl Default for Background {
     fn default() -> Background {
-        Background { list: Vec::new(), runs: 0, read: false, over: false, said: Vec::new(), waits: RESTART_AFTER }
+        Background { list: Vec::new(), runs: 0, read: false, over: false, asks: Vec::new(), said: Vec::new(), waits: RESTART_AFTER }
     }
 }
 
@@ -41,6 +43,8 @@ struct Resident {
     run: u64,
     /// It is kept in the background; otherwise it has windows of its own, or was kept until the person turned that off.
     kept: bool,
+    /// What it was told last of that, for one the person may have kept.
+    told: Option<bool>,
     /// The person chose it, and is waiting for its window.
     chosen: bool,
     /// In a row, the ones it was started again after.
@@ -113,6 +117,12 @@ impl Background {
     /// Process `run` is being ended with its panel.
     pub(super) fn forget(&mut self, run: u64) {
         self.list.retain(|r| r.run != run);
+    }
+
+    /// Process `run` asked to be kept running, or not to be.
+    pub(super) fn asked(&mut self, run: u64, on: bool) {
+        self.asks.retain(|(r, _)| *r != run);
+        self.asks.push((run, on));
     }
 
     /// The plug-in process `run` is.
@@ -300,12 +310,12 @@ impl Plugins {
             // One that was there for its settings and is on its way out saves nothing over what this one reads.
             self.edited.entry(plugin.id.clone()).or_default().store(0, Ordering::Release);
         }
-        let status = Arc::new(Status { run, alone, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(for_own), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
+        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(for_own), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
         let what = if for_own { " for its settings" } else if plugin.background { " in the background" } else { "" };
         log(&format!("plugin {}: started{what}", plugin.id));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
-        self.background.list.push(Resident { kept: plugin.background, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
+        self.background.list.push(Resident { kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
         Some((run, calls, stop))
     }
 
@@ -323,13 +333,22 @@ impl Plugins {
             let kept = now.is_some_and(|p| p.background);
             if let State::Runs { status, .. } = &r.state {
                 status.stays.store(kept, Ordering::Release);
+                fence(Ordering::SeqCst);
             }
             let edited = matches!(&r.state, State::Runs { status, .. } if status.is_edited());
-            let ends = now.is_none() || r.kept && !kept && r.run != open && !edited;
+            // The person is at work in its window, and may have turned it off there: it goes on as one that was only opened.
+            let shown = r.plugin.may_stay && matches!(&r.state, State::Runs { status, .. } if status.windows.load(Ordering::Acquire));
+            let ends = now.is_none() || r.kept && !kept && r.run != open && !edited && !shown;
+            if let State::Runs { calls, .. } = &r.state {
+                if !ends && r.told.is_some_and(|told| told != kept) {
+                    r.told = Some(kept);
+                    let _ = calls.send(Call::Stays(kept));
+                }
+            }
             if ends {
                 ending.push((r.plugin.id.clone(), std::mem::replace(&mut r.state, State::Down)));
-            } else if kept {
-                r.kept = true;
+            } else {
+                r.kept = kept || r.kept && !shown;
             }
             !ends
         });
@@ -378,6 +397,19 @@ impl Plugins {
         self.background.said.push(said);
     }
 
+    /// What the person set in the plug-ins' own windows since, by the plug-in.
+    pub fn take_asks(&mut self) -> Vec<(u64, String, bool)> {
+        let asks = std::mem::take(&mut self.background.asks);
+        asks.into_iter().filter_map(|(run, on)| Some((run, self.background.plugin(run)?.id.clone(), on))).collect()
+    }
+
+    /// Nothing came of what process `run` asked: it is told how it is.
+    pub fn as_before(&self, run: u64) {
+        if let Some(told) = self.background.list.iter().find(|r| r.run == run).and_then(|r| r.told) {
+            self.background.tell_one(run, Call::Stays(told));
+        }
+    }
+
     /// What is to be said in the notice window, once.
     pub fn take_said(&mut self) -> Vec<String> {
         std::mem::take(&mut self.background.said)
@@ -394,14 +426,16 @@ impl Plugins {
         self.own_over(run, fault.as_ref());
         let Some(at) = self.background.list.iter().position(|r| r.run == run) else { return outcome };
         let r = &mut self.background.list[at];
-        let State::Runs { stop, since, .. } = std::mem::replace(&mut r.state, State::Down) else { return outcome };
+        let State::Runs { stop, status, since, .. } = std::mem::replace(&mut r.state, State::Down) else { return outcome };
         let (id, name) = (r.plugin.id.clone(), r.plugin.name.clone());
         let fault = fault.filter(|f| *f != Fault::Cancelled);
-        // One with windows of its own is done when it says that all is well, however soon; one that is stopped never does.
-        let left = !r.kept && stop.exit_code() == Some(0);
+        // One with windows of its own is done when it says that all is well, however soon; one that is stopped never does. So is
+        // one the person may have kept, which is where they end it.
+        let left = (!r.kept || r.plugin.may_stay) && stop.exit_code() == Some(0);
+        let seen = !r.kept || if r.plugin.may_stay { status.windows.load(Ordering::Acquire) } else { r.chosen };
         let why = fault.filter(|_| !left);
         log(&format!("plugin {id}: ended{}", why.as_ref().map(|f| format!("; {f:?}")).unwrap_or_default()));
-        let mut said = why.as_ref().filter(|_| !r.plugin.opens_panel() && !edited && (r.chosen || !r.kept)).map(|f| match f {
+        let mut said = why.as_ref().filter(|_| !r.plugin.opens_panel() && !edited && seen).map(|f| match f {
             Fault::Launch(_) => NOT_STARTED,
             Fault::Time => TIMED_OUT,
             _ => EXITED,
@@ -411,13 +445,17 @@ impl Plugins {
             self.background.list.remove(at);
         } else if why.is_some() {
             r.chosen = false;
-            if since.elapsed() >= RAN_WELL {
+            if r.plugin.may_stay {
+                // Not again by itself: the person does, or FinalTools' next start.
+            } else if since.elapsed() >= RAN_WELL {
                 r.crashes = 0;
             }
-            wait = self.background.waits.get(r.crashes).copied();
-            match wait {
-                Some(_) => (r.state, r.crashes) = (State::Waits, r.crashes + 1),
-                None => said = Some(LEFT_STOPPED),
+            if !r.plugin.may_stay {
+                wait = self.background.waits.get(r.crashes).copied();
+                match wait {
+                    Some(_) => (r.state, r.crashes) = (State::Waits, r.crashes + 1),
+                    None => said = Some(LEFT_STOPPED),
+                }
             }
         }
         if let Some(said) = said {
@@ -490,7 +528,7 @@ impl Plugins {
                 if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
                     self.background.runs += 1;
                     self.background.list.retain(|r| r.plugin.id != id);
-                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, state: State::Down });
+                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, told: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, state: State::Down });
                 }
                 self.close();
             }
@@ -552,6 +590,7 @@ mod tests {
 
     const KEPT: &str = r#","background":true"#;
     const OWN: &str = r#","panel":false"#;
+    const MAY: &str = r#","panel":false,"may_stay":true"#;
 
     fn echo(name: &str, kind: &str) -> PathBuf {
         let data = temp_dir(name);
@@ -571,6 +610,11 @@ mod tests {
     fn open(p: &mut Plugins, text: &str) {
         assert!(p.open_row(0, text).is_some() && p.is_open(), "{text}");
         p.settle();
+    }
+
+    /// As its manifest has it.
+    fn the_plugin(data: &Path) -> Plugin {
+        install::look(&StdFs, &data.join("plugins"), "echo").unwrap().plugin.unwrap()
     }
 
     fn folder_in(data: &Path) -> PathBuf {
@@ -956,7 +1000,7 @@ mod tests {
         let switch = |p: &mut Plugins, on: bool| {
             let file = data.join(record::FILE);
             let mut record = install::read_record(&StdFs, &file).unwrap().unwrap();
-            install::set_background(&StdFs, &data.join("plugins"), &mut record, "echo", on).unwrap();
+            install::set_background(&StdFs, &data.join("plugins"), &mut record, &the_plugin(&data), on).unwrap();
             install::write_record(&StdFs, &file, &record).unwrap();
             assert!(p.rescan());
             assert!(!rescanned(p).closed);
@@ -1060,6 +1104,117 @@ mod tests {
         assert!(p.open_row(0, "echo").is_some());
         assert!(!p.end_plugin("echo").closed && p.running().is_empty());
         threads_end(&p, Duration::from_secs(5));
+        drop(p);
+        gone(&data);
+    }
+
+    /// One the person may have kept is as any with windows of its own until they say so, in its window or in 我的扩展, and says then
+    /// how it is. Kept, it goes on with no window, where it holds up nothing, and with FinalTools' next start.
+    #[test]
+    fn one_that_may_stay_does_only_once_the_person_says_so() {
+        let data = echo("may-stay", MAY);
+        let command = |c: &str| {
+            std::fs::create_dir_all(folder_in(&data)).unwrap();
+            std::fs::write(folder_in(&data).join("on-open.txt"), c).unwrap();
+        };
+        let open = |p: &mut Plugins, c: &str| {
+            command(c);
+            assert!(p.open_row(0, "echo").is_some());
+        };
+        let said = |p: &mut Plugins, line: &str| {
+            until(p, |p| !p.background.said.is_empty());
+            assert_eq!(p.take_said(), [format!("echo 插件：{line}")]);
+        };
+        // What the window does with what is asked for in the plug-in.
+        let asked = |p: &mut Plugins, on: bool| {
+            until(p, |p| !p.background.asks.is_empty());
+            let asks = p.take_asks();
+            assert_eq!(asks.iter().map(|(_, id, on)| (id.as_str(), *on)).collect::<Vec<_>>(), [("echo", on)]);
+            asks[0].0
+        };
+        let set = |p: &mut Plugins, on: bool| {
+            let file = data.join(record::FILE);
+            let mut record = install::read_record(&StdFs, &file).unwrap().unwrap();
+            install::set_background(&StdFs, &data.join("plugins"), &mut record, &the_plugin(&data), on).unwrap();
+            install::write_record(&StdFs, &file, &record).unwrap();
+            assert!(p.rescan());
+            assert!(!rescanned(p).closed);
+        };
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), System::real());
+        assert!(p.rescan());
+        rescanned(&mut p);
+        assert!(p.running().is_empty(), "not before they say so");
+        open(&mut p, "stays");
+        said(&mut p, "Some(false)");
+        // It could not be written down, or is so already: it is told how it is.
+        open(&mut p, "stay on");
+        let run = asked(&mut p, true);
+        p.as_before(run);
+        said(&mut p, "told false");
+        open(&mut p, "stay on");
+        asked(&mut p, true);
+        set(&mut p, true);
+        said(&mut p, "told true");
+        assert!(p.busy(), "its window is up");
+        open(&mut p, "close");
+        soon("with no window it holds up nothing", || !p.busy());
+        assert_eq!(p.running().len(), 1);
+        // A window from its icon in the taskbar, which the program did not open.
+        open(&mut p, "opened 200");
+        soon("the first is gone", || !p.busy());
+        soon("the other is up", || p.busy());
+        // Turned off with that up: it ends with it, not before.
+        set(&mut p, false);
+        said(&mut p, "told false");
+        assert_eq!(p.running().len(), 1);
+        open(&mut p, "close");
+        until(&mut p, |p| p.running().is_empty());
+        assert!(p.take_said().is_empty());
+        // Turned on in 我的扩展 while it does not run, it starts, and off again it ends at once.
+        set(&mut p, true);
+        assert_eq!(p.running().len(), 1);
+        soon("it is at rest", || !p.busy());
+        set(&mut p, false);
+        assert!(p.running().is_empty());
+        set(&mut p, true);
+        drop(p);
+        let mut p = begun(&data, Limits::default());
+        assert_eq!(p.running().len(), 1, "with FinalTools, from then on");
+        open(&mut p, "stays");
+        said(&mut p, "Some(true)");
+        drop(p);
+        gone(&data);
+    }
+
+    /// It ends itself where the person has it end, and is not started again by itself then, nor after a crash. One nobody saw goes
+    /// without a word: it says so itself when it is opened next.
+    #[test]
+    fn one_that_may_stay_is_not_started_again_by_itself() {
+        let data = echo("may-stay-ends", MAY);
+        let file = data.join(record::FILE);
+        let mut record = Record::default();
+        install::set_background(&StdFs, &data.join("plugins"), &mut record, &the_plugin(&data), true).unwrap();
+        // Of a folder made here, which the person let run.
+        if let Ok(Ok(was)) = install::read_record(&StdFs, &file) {
+            let mark = record.settings("echo");
+            record = was;
+            let s = record.plugins.entry("echo".into()).or_default();
+            (s.background, s.install) = (mark.background, mark.install);
+        }
+        install::write_record(&StdFs, &file, &record).unwrap();
+        let mut p = begun(&data, Limits::default());
+        assert_eq!(p.running().len(), 1);
+        std::fs::create_dir_all(folder_in(&data)).unwrap();
+        for (command, said) in [("leaves 100 0", None), ("leaves 100 3", None), ("exit 0", None), ("exit 3", Some(NOT_STARTED))] {
+            std::fs::write(folder_in(&data).join("on-open.txt"), command).unwrap();
+            // Whether it runs or not, this opens it.
+            assert!(p.open_row(0, "echo").is_some());
+            assert_eq!(p.running().len(), 1);
+            until(&mut p, |p| p.running().is_empty());
+            assert_eq!(p.take_said(), Vec::from_iter(said.map(|s| format!("echo 插件：{s}"))), "{command}");
+            p.replace(Box::new(Installed::scan(&data, Limits::default())), HashMap::new());
+            assert!(p.running().is_empty(), "{command}: it stays ended");
+        }
         drop(p);
         gone(&data);
     }
@@ -1272,7 +1427,7 @@ mod tests {
         assert_eq!(p.own_now(), Some(("echo".into(), OwnNow::Coming)));
         let file = data.join(record::FILE);
         let mut record = install::read_record(&StdFs, &file).unwrap().unwrap_or_default();
-        install::set_background(&StdFs, &data.join("plugins"), &mut record, "echo", false).unwrap();
+        install::set_background(&StdFs, &data.join("plugins"), &mut record, &the_plugin(&data), false).unwrap();
         install::write_record(&StdFs, &file, &record).unwrap();
         p.own_news = false;
         assert!(p.rescan());

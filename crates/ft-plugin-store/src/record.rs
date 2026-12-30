@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use ft_plugin_core::manifest::{is_keyword, MAX_KEYWORDS};
+use ft_plugin_core::manifest::{is_keyword, Plugin, MAX_KEYWORDS};
 use serde::{Deserialize, Serialize};
 
 pub const FILE: &str = "plugins.json";
@@ -33,7 +33,7 @@ pub struct Settings {
     /// The folder put there by hand that the person allowed to run ([`crate::install::Found::allowance`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed: Option<String>,
-    /// Whether a plug-in that runs all the time does (在后台运行); `None` means that it does.
+    /// Whether a plug-in that runs all the time, or may, does (在后台运行); `None` is what its manifest says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
     /// Whether a plug-in that shows something in the input row does (在输入栏显示); `None` means that it does.
@@ -88,14 +88,16 @@ impl Record {
         s
     }
 
-    /// The person switched 在后台运行 of `id`, as installed with the mark `install`.
-    pub fn set_background(&mut self, id: &str, on: bool, install: Option<&str>) {
-        self.of_installation(id, install).background = (!on).then_some(false);
+    /// The person switched 在后台运行 of `plugin`, as installed with the mark `install`.
+    pub fn set_background(&mut self, plugin: &Plugin, on: bool, install: Option<&str>) {
+        self.of_installation(&plugin.id, install).background = (on != plugin.background).then_some(on);
     }
 
-    /// Whether `id`, installed with the mark `install`, runs all the time if it is made to: unless the person said not.
-    pub fn in_background(&self, id: &str, install: Option<&str>) -> bool {
-        self.plugins.get(id).is_none_or(|s| s.background != Some(false) || s.install.as_deref() != install)
+    /// Whether `plugin`, installed with the mark `install`, is to run all the time: as the person said, and until then if it is
+    /// made to. One that is not even made to be asked about never is.
+    pub fn in_background(&self, plugin: &Plugin, install: Option<&str>) -> bool {
+        let said = self.plugins.get(&plugin.id).filter(|s| s.install.as_deref() == install).and_then(|s| s.background);
+        (plugin.background || plugin.may_stay) && said.unwrap_or(plugin.background)
     }
 
     /// The person switched 在输入栏显示 of `id`, as installed with the mark `install`.
@@ -202,22 +204,42 @@ mod tests {
     #[test]
     fn a_plugin_runs_in_the_background_until_the_person_says_not_for_that_installation() {
         let mut r = Record::default();
-        assert!(r.in_background("e", Some("1")));
+        let e = &Plugin { background: true, ..plugin("e") };
+        assert!(r.in_background(e, Some("1")));
         r.set_keywords("e", Some(vec!["k".into()]), Some("1")).unwrap();
-        r.set_background("e", false, Some("1"));
-        assert!(!r.in_background("e", Some("1")) && r.in_background("e", Some("2")));
+        r.set_background(e, false, Some("1"));
+        assert!(!r.in_background(e, Some("1")) && r.in_background(e, Some("2")));
         assert!(r.settings("e").keywords.is_some(), "the keywords stay");
         assert_eq!(decode(&encode(&r)), Ok(r.clone()));
-        r.set_background("e", true, Some("1"));
-        assert!(r.in_background("e", Some("1")) && !encode(&r).contains("background"));
-        r.set_background("hand-made", false, None);
-        assert!(!r.in_background("hand-made", None));
+        r.set_background(e, true, Some("1"));
+        assert!(r.in_background(e, Some("1")) && !encode(&r).contains("background"));
+        let hand_made = &Plugin { background: true, ..plugin("hand-made") };
+        r.set_background(hand_made, false, None);
+        assert!(!r.in_background(hand_made, None));
         // 在输入栏显示 is a switch of its own.
         r.set_gauges("e", false, Some("1"));
-        assert!(!r.in_input_row("e", Some("1")) && r.in_input_row("e", Some("2")) && r.in_background("e", Some("1")));
+        assert!(!r.in_input_row("e", Some("1")) && r.in_input_row("e", Some("2")) && r.in_background(e, Some("1")));
         assert_eq!(decode(&encode(&r)), Ok(r.clone()));
         r.set_gauges("e", true, Some("1"));
         assert!(r.in_input_row("e", Some("1")) && !encode(&r).contains("gauges"));
+    }
+
+    fn plugin(id: &str) -> Plugin {
+        let m = ft_plugin_core::manifest::Manifest { id: id.into(), ..crate::package::tests::manifest() };
+        ft_plugin_core::manifest::check(&m).unwrap()
+    }
+
+    #[test]
+    fn one_that_may_stay_does_once_the_person_says_so_and_any_other_never() {
+        let mut r = Record::default();
+        let e = &Plugin { may_stay: true, ..plugin("e") };
+        assert!(!r.in_background(e, Some("1")));
+        r.set_background(e, true, Some("1"));
+        assert!(r.in_background(e, Some("1")) && !r.in_background(e, Some("2")), "another installation is asked about anew");
+        assert_eq!(decode(&encode(&r)), Ok(r.clone()));
+        assert!(!r.in_background(&plugin("e"), Some("1")), "a version that no longer may does not");
+        r.set_background(e, false, Some("1"));
+        assert!(!r.in_background(e, Some("1")) && !encode(&r).contains("background"));
     }
 
     #[test]

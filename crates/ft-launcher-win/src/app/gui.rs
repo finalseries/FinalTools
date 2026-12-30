@@ -633,6 +633,11 @@ fn plugin_results() {
     if let Some(out) = with(|a| a.plugins.poll()).flatten() {
         plugin_outcome(out);
     }
+    for (run, id, on) in with(|a| a.plugins.take_asks()).unwrap_or_default() {
+        if !plugins::stay(&id, on) {
+            with(|a| a.plugins.as_before(run));
+        }
+    }
     for text in with(|a| a.plugins.take_said()).unwrap_or_default() {
         super::show_notice(&text);
     }

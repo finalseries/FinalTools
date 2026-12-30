@@ -32,7 +32,9 @@
 //! `!moving` shows one with a picture of its own that moves, until a `!strip`;
 //! `!settings <n>` makes `n` pages of settings, as a thread would;
 //! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
-//! also where nothing is typed, and the one in `on-start.txt` when the process starts. Before its removal it does as
+//! also where nothing is typed, and the one in `on-start.txt` when the process starts. `!stay on` and `!stay off` ask to be kept running or not, and
+//! what came of it is a notice, as `!stays` gives one of how that is; `!opened <ms>` says that much later that a window is up,
+//! and `!leaves <ms> <code>` that it is gone, with the process's end that much later. Before its removal it does as
 //! `on-removing.txt` says: `stay` answers that it is not to go, `later` that it is, a moment after and from a thread, `exit` ends
 //! without an answer and `silent` gives none; otherwise it may go.
 
@@ -138,6 +140,10 @@ impl Plugin for Echo {
             }
         };
         self.show_strip(host);
+    }
+
+    fn stays(&mut self, on: bool, host: &mut Host) {
+        host.notify(&format!("told {on}"), Level::Info);
     }
 
     fn settings(&mut self, host: &mut Host) -> Page {
@@ -558,6 +564,25 @@ impl Echo {
                 self.typed = "printed".into();
             }
             "close" => host.close(),
+            "stay" => host.stay(arg == "on"),
+            "stays" => host.notify(&format!("{:?}", host.stays()), Level::Info),
+            "opened" => {
+                let (remote, after) = (host.remote(), Duration::from_millis(arg.parse().unwrap_or(0)));
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    remote.opened();
+                });
+                host.close();
+            }
+            "leaves" => {
+                let (after, code) = arg.split_once(' ').unwrap_or((arg, "0"));
+                let (after, code) = (Duration::from_millis(after.parse().unwrap_or(0)), code.parse().unwrap_or(0));
+                host.close();
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    std::process::exit(code);
+                });
+            }
             "exit" => std::process::exit(arg.parse().unwrap_or(3)),
             "child" | "outlive" => {
                 // A program every Windows has that runs for a minute.
