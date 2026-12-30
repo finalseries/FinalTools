@@ -6,7 +6,7 @@
 //! In a test there is no FinalTools. [`deliver`] hands a message over and [`sent`] gives what came back.
 
 use std::ops::Deref;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use ft_plugin_core::protocol::{FileId, FromPlugin, Gauge, Level, RecordOutcome, RequestId, ToPlugin};
@@ -101,8 +101,8 @@ impl Deref for Host {
 #[derive(Clone, Debug)]
 pub struct Remote {
     way: Way,
-    /// Which time the settings are open; 0 while they are not.
-    settings: Arc<AtomicU32>,
+    /// Which time the settings are open, and one: 0 while they are not.
+    settings: Arc<AtomicU64>,
 }
 
 impl Default for Remote {
@@ -211,10 +211,7 @@ impl Remote {
     /// The settings as they are now, whole, from a thread that did what took long or saw something change. Passed over while
     /// the person does not look at them.
     pub fn settings(&self, mut page: Page) {
-        let session = self.settings.load(Ordering::Acquire);
-        if session == 0 {
-            return;
-        }
+        let Some(session) = self.settings.load(Ordering::Acquire).checked_sub(1).and_then(|s| u32::try_from(s).ok()) else { return };
         let pictures = std::mem::take(&mut page.pictures);
         page.images = pictures.iter().map(|p| p.len() as u32).collect();
         self.send(&FromPlugin::Settings { session, page: Box::new(page) }, &pictures.concat());
@@ -338,7 +335,7 @@ impl Remote {
 fn hand<P: Plugin>(plugin: &mut P, message: ToPlugin, payload: &[u8], host: &mut Host) {
     let trouble = match message {
         ToPlugin::SettingsOpen { session, record } => {
-            host.remote.settings.store(session, Ordering::Release);
+            host.remote.settings.store(u64::from(session) + 1, Ordering::Release);
             plugin.settings_open(record, payload, host);
             None
         }
@@ -360,7 +357,7 @@ fn hand<P: Plugin>(plugin: &mut P, message: ToPlugin, payload: &[u8], host: &mut
 thread_local! {
     /// The frames sent in the test that runs on this thread.
     static OUTBOX: Arc<Outbox> = Arc::default();
-    static SETTINGS: Arc<AtomicU32> = Arc::default();
+    static SETTINGS: Arc<AtomicU64> = Arc::default();
 }
 
 /// In a test: the frames sent since the last call, decoded, in order; those of a thread of the plug-in's too, as far as

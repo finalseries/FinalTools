@@ -247,7 +247,7 @@ fn the_settings_are_set_with_no_panel_and_beside_one() {
         other => panic!("{other:?}"),
     };
     let is_on = |p: &Page| matches!(p.row("rings").unwrap().kind, Row::Switch { on: true });
-    run.host.open_settings(1, Some(Record::Empty));
+    run.host.open_settings(0, Some(Record::Empty));
     assert!(!is_on(&page(run.done())));
     assert_eq!(run.host.set("rings", Value::On(true)), None);
     assert!(is_on(&page(run.done())));

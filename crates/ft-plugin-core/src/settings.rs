@@ -668,9 +668,12 @@ mod tests {
         }
     }
 
+    /// What is done to a page that was right, and what it is refused for then.
+    type Case = (Fault, Box<dyn Fn(&mut Page)>);
+
     #[test]
     fn what_is_wrong_is_named() {
-        let mut cases: Vec<(Fault, Box<dyn Fn(&mut Page)>)> = vec![
+        let mut cases: Vec<Case> = vec![
             (Fault::Id("a b".into()), Box::new(|p| p.groups[0].rows[0].id = "a b".into())),
             (Fault::Repeated("on".into()), Box::new(|p| p.pages[0].groups[0].rows[0].id = "on".into())),
             (Fault::Text("on".into()), Box::new(|p| p.groups[0].rows[0].title = " ".into())),
@@ -688,7 +691,7 @@ mod tests {
             (Fault::TooMany("groups".into()), Box::new(|p| p.groups = vec![Group::new(); MAX_GROUPS + 1])),
             (Fault::TooMany("rows".into()), Box::new(|p| p.groups[0].rows = vec![p.groups[0].rows[0].clone(); MAX_ROWS + 1])),
         ];
-        let set = |fault: Fault, id: &'static str, kind: Kind| -> (Fault, Box<dyn Fn(&mut Page)>) {
+        let set = |fault: Fault, id: &'static str, kind: Kind| -> Case {
             (fault, Box::new(move |p| p.groups.iter_mut().flat_map(|g| &mut g.rows).find(|r| r.id == id).unwrap().kind = kind.clone()))
         };
         let one = |id: &str, title: &str| vec![Choice { id: id.into(), title: title.into() }];

@@ -367,8 +367,9 @@ impl Host {
         if !matches!(self.state, State::Starting(_) | State::Running) {
             return;
         }
-        self.session.close_settings();
+        // The panel's first: one that is not at work takes up one of the two before the end.
         self.session.close();
+        self.session.close_settings();
         self.hand_over();
         self.session.drop_waiting();
         // The writer's queue holds the few frames that may be on their way.
