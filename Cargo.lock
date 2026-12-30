@@ -1056,6 +1056,7 @@ dependencies = [
  "ft-clip-core",
  "ft-common",
  "ft-shot-core",
+ "ft-shots-core",
  "image",
  "windows 0.101.0",
  "windows-core 0.101.0",

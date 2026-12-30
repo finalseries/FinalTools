@@ -1,6 +1,7 @@
 //! All that can be found, and one search in it (REQ-1511 to REQ-1518).
 
 use crate::class::{classify, half, Facts, Half, SAME_MS};
+use crate::record::Own;
 use crate::query::{folded, is_han, Asked, Query, Word};
 use crate::texts::{Key, Text, Texts};
 use crate::{Class, Place, TextKey, Time};
