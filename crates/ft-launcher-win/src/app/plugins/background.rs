@@ -877,6 +877,10 @@ mod tests {
         seen(&mut p, |p| p.strip().is_some());
         assert_eq!(p.strip().unwrap().images.iter().map(|i| i.as_ref().map(Picture::size)).collect::<Vec<_>>(), [Some((96, 96)); 2]);
         p.end_all();
+        drop(p);
+        let mut p = begun(&data, Limits::default());
+        seen(&mut p, |p| p.gauges().iter().any(|g| g.moving.is_some()));
+        p.end_all();
         gone(&data);
     }
 

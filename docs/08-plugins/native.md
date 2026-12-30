@@ -219,7 +219,7 @@ Which row for what, and what the person sees:
   store, removal) stand under the plug-in's.
 
 **A picture of its own that moves** (2026-12-30). For an effect that no other plug-in has, a plug-in sends the frames and FinalTools
-plays them. Nothing in them is run. The model is `ft-plugin-core`'s `moving`; `examples/plugins/echo/src/settings.rs` has one (`COMET`).
+plays them. Nothing in them is run. The model is `ft-plugin-core`'s `moving`; `examples/plugins/echo/src/comet.rs` draws one.
 
 | | |
 | --- | --- |

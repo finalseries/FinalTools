@@ -1,16 +1,15 @@
 //! The example's settings in 我的扩展: one row of each kind, previews drawn by the host, a page below the first and the ways a
 //! change goes wrong. They are kept in `settings.txt` in the plug-in's folder, a line each, in use from the moment they are set.
 use ft_plugin_guest::core::blocks::{Layout, Line, Node, Progress, Style as TextStyle};
-use ft_plugin_guest::core::moving::Frames;
 use ft_plugin_guest::core::protocol::{Gauge, Glow, GlowLook, Level, Ring};
 use ft_plugin_guest::core::settings::{Confirm, Group, Kind, Page, Place, Preview, Style, Value};
-use ft_plugin_guest::Moving;
 use std::path::{Path, PathBuf};
+
+use crate::comet::{comet, FRAMES};
 
 const LOOKS: [(&str, &str, GlowLook); 5] =
     [("stripes", "警示条纹", GlowLook::Stripes), ("crumble", "消散", GlowLook::Crumble), ("dust", "星尘", GlowLook::Dust), ("count", "倒数", GlowLook::Count), ("fuse", "引线", GlowLook::Fuse)];
-/// A look of its own beside those FinalTools has: two dots that go round, 24 frames of 96 by 96 pixels side by side.
-pub(super) const COMET: Moving = Moving { light: include_bytes!("comet.png"), dark: include_bytes!("comet-dark.png"), frames: Frames { count: 24, fps: 12 } };
+/// A look of its own beside those FinalTools has.
 const OWN: (&str, &str) = ("comet", "彗星（自带动画）");
 const STRIPS: [(&str, &str); 3] = [("lyrics", "三行歌词"), ("line", "一行歌词"), ("bar", "只有进度")];
 
@@ -19,7 +18,7 @@ pub(super) struct Settings {
     pub rings: bool,
     days: String,
     pub glow: GlowLook,
-    /// [`COMET`] is chosen, and `glow` stands in for it where it is not played.
+    /// [`comet`] is chosen, and `glow` stands in for it where it is not played.
     pub own: bool,
     strip: String,
     room: String,
@@ -57,11 +56,11 @@ impl Settings {
                 return Ok(());
             }
             "glow" => {
-                self.own = value == OWN.0;
-                if self.own {
-                    return Ok(());
+                let own = value == OWN.0;
+                if !own {
+                    self.glow = LOOKS.iter().find(|l| l.0 == value).map(|l| l.2).ok_or("没有这种样式")?;
                 }
-                self.glow = LOOKS.iter().find(|l| l.0 == value).map(|l| l.2).ok_or("没有这种样式")?;
+                self.own = own;
                 return Ok(());
             }
             "days" => &mut self.days,
@@ -111,9 +110,9 @@ impl Settings {
     /// `moves`: this FinalTools plays a picture of the plug-in's own. Where it does not, that look is not offered.
     pub fn page(&self, moves: bool) -> Page {
         let mut page = Page::new();
-        let comet = moves.then(|| (page.picture(COMET.light), Some(page.picture(COMET.dark))));
+        let comet = moves.then(comet).map(|c| (page.picture(c.light), Some(page.picture(c.dark))));
         let mut looks: Vec<Style> = LOOKS.map(|(id, title, look)| Style::glow(id, title, look)).into();
-        looks.extend(comet.map(|(light, dark)| Style::around(OWN.0, OWN.1, light, dark, COMET.frames)));
+        looks.extend(comet.map(|(light, dark)| Style::around(OWN.0, OWN.1, light, dark, FRAMES)));
         let chosen = if self.own && !moves { "" } else { self.glow_id() };
         let rings = vec![Ring { value: 64, ..Ring::default() }, Ring { value: 30, level: Level::Warning, mark: None }];
         let glow = Glow { step: 2, left: 20, of: 72, look: self.glow };
@@ -121,7 +120,7 @@ impl Settings {
         let key = if self.key.is_empty() { ("未填写", Level::Warning) } else { ("已填入", Level::Info) };
         let preview = Preview::gauge(row, None);
         let preview = match comet.filter(|_| self.own && self.rings) {
-            Some((light, dark)) => preview.around(light, dark, COMET.frames),
+            Some((light, dark)) => preview.around(light, dark, FRAMES),
             None => preview,
         };
         page.group(
@@ -211,6 +210,8 @@ mod tests {
         assert!(matches!(wrong.row("key").unwrap().kind, Kind::Secret { filled: false, .. }));
         let own = set("glow", Value::Chosen("comet".into()));
         assert_eq!((own.moving().len(), own.images.len()), (2, 2), "in the preview and among the looks");
+        let unknown = set("glow", Value::Chosen("none".into()));
+        assert_eq!((unknown.trouble.is_some(), unknown.moving().len()), (true, 2), "refused, and the look is as it was");
         assert_eq!(super::Settings::default().page(false).moving(), [], "not where it is not played");
         let right = set("key", Value::Text("key-1".into()));
         assert!(right.trouble.is_none() && matches!(right.row("key").unwrap().kind, Kind::Secret { filled: true, .. }));

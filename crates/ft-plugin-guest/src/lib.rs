@@ -188,7 +188,7 @@ impl Remote {
         let gauges = gauges.iter().map(|(icon, gauge, moving)| {
             let moving = moving.filter(|_| takes);
             payload.extend_from_slice(icon);
-            moving.iter().for_each(|m| payload.extend([m.light, m.dark].concat()));
+            moving.iter().flat_map(|m| [m.light, m.dark]).for_each(|part| payload.extend_from_slice(part));
             let around = moving.map(|m| Around { light: m.light.len() as u32, dark: m.dark.len() as u32, frames: m.frames });
             Gauge { icon: icon.len() as u32, moving: around, ..gauge.clone() }
         });

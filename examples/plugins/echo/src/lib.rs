@@ -37,6 +37,7 @@
 //! without an answer and `silent` gives none; otherwise it may go.
 
 mod blocks;
+mod comet;
 mod settings;
 #[cfg(windows)]
 pub mod window;
@@ -108,6 +109,11 @@ impl Plugin for Echo {
     fn started(&mut self, host: &mut Host) {
         if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-start.txt")) {
             self.command(command.trim_end(), host);
+        }
+        // What was switched on in its settings is there again after a restart.
+        if self.own_settings(host).rings {
+            self.gauge = Some(64);
+            self.show_gauge(host);
         }
     }
 
@@ -298,7 +304,7 @@ impl Echo {
         let card = |value: u8| GaugeCard { title: "Echo".into(), subtitle: "示例额度".into(), lines: vec![line("5 小时", value, "3 小时后重置"), line("7 天", value / 2, "周日 08:00 重置")], foot: "每次显示少 1%".into() };
         let other = |badge: &str, value: u8, note: &str, halo| GaugeOther { title: format!("echo {badge} · {value}%"), note: note.into(), rings: vec![Ring { value, ..Ring::default() }], badge: badge.into(), halo, ..GaugeOther::default() };
         let others = || vec![other("Ab", 64, "9小时后重置，还剩很多", Some(Level::Info)), other("Cd", 12, "快用完", Some(Level::Error)), other("Ef", 91, "5天后重置", None)];
-        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), others: others(), glow: self.settings.as_ref().filter(|s| s.rings).map(|s| Glow { step: 2, left: 20, of: 72, look: s.glow }), ..Gauge::default() }, self.settings.as_ref().filter(|s| s.rings && s.own).map(|_| settings::COMET))).collect();
+        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), others: others(), glow: self.settings.as_ref().filter(|s| s.rings).map(|s| Glow { step: 2, left: 20, of: 72, look: s.glow }), ..Gauge::default() }, self.settings.as_ref().filter(|s| s.rings && s.own).map(|_| comet::comet()))).collect();
         host.moving_gauges(&gauges);
     }
 
