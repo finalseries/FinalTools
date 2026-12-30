@@ -1,6 +1,6 @@
 //! A page of settings as groups of rows: what is set on the left, how it stands on the right, and over a group what its rows
-//! come to, drawn as it will be ([`Stage`]). A plug-in's own settings are drawn with these (`docs/08-plugins/native.md`,
-//! section 3), and what the program sets of a plug-in beside them.
+//! come to, drawn as it will be ([`Stage`]). The program's own settings are drawn with these, and so are a plug-in's
+//! (`docs/08-plugins/native.md`, section 3).
 //!
 //! What moves (a switch's knob, the mark under a segment, a page that comes) moves once, from where it stood; under the
 //! system's switch for animations it is there at once.
@@ -13,6 +13,7 @@ use ft_plugin_core::protocol::Level;
 use ft_plugin_core::settings::Place;
 use gpui::{linear_color_stop, linear_gradient, Canvas, NavigationDirection, ObjectFit};
 
+pub use super::sketch::Sketch;
 use super::roster::{keycaps, menu_at};
 use super::*;
 use crate::blocks::{self, Local};
@@ -34,6 +35,8 @@ const VALUE_WIDE: f32 = 260.0;
 /// How long a knob or a mark takes, and a page.
 const MOVES: Duration = Duration::from_millis(220);
 const COMES: Duration = Duration::from_millis(260);
+/// How long the row looked for stays lit.
+const SOUGHT: Duration = Duration::from_millis(1800);
 /// How far a page comes from.
 const FROM: f32 = 40.0;
 /// The bar over a page with a way back, and over one without: where that has its title, then how far the page is scrolled
@@ -45,6 +48,9 @@ const HEAD_GONE: (f32, f32) = (28.0, 52.0);
 const STAGE_WIDE: f32 = 560.0;
 const STAGE_ROW: f32 = 50.0;
 const STAGE_PICTURE: f32 = 220.0;
+/// A colour to choose, and the room for the ring round the one chosen.
+const DOT: f32 = 18.0;
+const DOT_ROOM: f32 = 26.0;
 /// The least widths of a look to choose: a gauge, a picture, a strip.
 const TILE: f32 = 92.0;
 const TILE_PICTURE: f32 = 150.0;
@@ -69,6 +75,11 @@ pub struct Setting {
     pub title: String,
     /// Smaller, under the title.
     pub detail: String,
+    /// Under that: why what was asked of it was not done, or what is wrong with it.
+    pub warns: String,
+    /// Puts back the value it came with: a small button that says this, before how it is set ([`Event::Press`] with 1). Empty
+    /// while that is the value it has.
+    pub undo: String,
     /// It stands there and cannot be used.
     pub off: bool,
     pub set: Set,
@@ -83,17 +94,31 @@ pub enum Set {
     Segments(Vec<String>, Option<usize>),
     /// What is chosen, with a menu behind it: [`Event::Menu`].
     Menu(String),
+    /// The same for a few options that are all known here: the host puts up the menu and takes what is chosen as
+    /// [`Event::Choose`].
+    Popup(Vec<String>, Option<usize>),
     /// Each option on a line of its own: [`Event::Choose`].
     Listed(Vec<String>, Option<usize>),
+    /// The same, each with what it does and what it costs: [`Event::Choose`].
+    Offers(Vec<Offer>, Option<usize>),
+    /// Colours, each a dot; one without is the person's own: [`Event::Choose`].
+    Swatches(Vec<Opt>, Option<usize>),
     /// Each option drawn as it will be: [`Event::Choose`].
     Styles(Vec<(String, Option<Stage>)>, Option<usize>),
     /// An [`Item::Field`], with buttons after it. A `masked` one shows no letter of what it holds; `clears`: a cross takes
     /// away what is there ([`Event::Press`]).
     Field { field: Box<Item>, masked: bool, clears: bool, buttons: Vec<Button> },
-    /// [`Event::Click`] has the host record keys, and the cross is [`Event::Press`]. `says` stands there while there are none.
-    Hotkey { keys: Vec<String>, says: String, recording: bool },
+    /// [`Event::Click`] has the host record keys, and the cross, where they may be taken away, is [`Event::Press`]. `says`
+    /// stands there while there are none.
+    Hotkey { keys: Vec<String>, says: String, recording: bool, clears: bool },
     /// [`Event::Click`]. Without a label the whole row is the button.
     Button { label: String, danger: bool, busy: bool },
+    /// Several, each with its own [`Event::Click`].
+    Buttons(Vec<Button>),
+    /// An [`Item::List`] over the card's whole width, with what is done to its rows under it.
+    List { list: Box<Item>, buttons: Vec<Button> },
+    /// A text to read, so many lines high, that scrolls.
+    Box(String, u8),
     /// Leads to another page: [`Event::Click`].
     Link(String, Level),
     Info(String, Level),
@@ -120,6 +145,7 @@ pub enum View {
     /// A picture, and another for the dark theme.
     Picture(Picture, Option<Picture>),
     Moving(Moving),
+    Sketch(Sketch),
 }
 
 // No number in it is ever not a number: they come out of JSON, which has none.
@@ -157,6 +183,9 @@ pub(super) struct Rows {
     slides: Slides,
     /// The next frame of what moves.
     again: Again,
+    /// The number of the last [`Scene::seek`], and in the frame that brings its row into sight, that.
+    sought: Option<u32>,
+    pub(super) brings: bool,
 }
 
 impl Rows {
@@ -167,6 +196,13 @@ impl Rows {
             *turn = (turn.1, now, turn.2 + 1);
         }
         (turn.0, turn.2)
+    }
+
+    /// The row `asked` for, once for each new number.
+    pub(super) fn seek(&mut self, asked: Option<&(String, u32)>) {
+        let number = asked.map(|(_, number)| *number);
+        self.brings = number.is_some() && self.sought != number;
+        self.sought = number;
     }
 
     /// Another page shows.
@@ -193,7 +229,18 @@ impl Group {
     }
 
     pub(super) fn all_buttons(&self) -> Vec<&Button> {
-        self.rows.iter().flat_map(|r| if let Set::Field { buttons, .. } = &r.set { buttons.as_slice() } else { &[] }).collect()
+        fn of(set: &Set) -> &[Button] {
+            match set {
+                Set::Field { buttons, .. } | Set::Buttons(buttons) | Set::List { buttons, .. } => buttons,
+                _ => &[],
+            }
+        }
+        self.rows.iter().flat_map(|r| of(&r.set)).collect()
+    }
+
+    /// The lists on it.
+    pub(super) fn lists(&self) -> impl Iterator<Item = &Item> {
+        self.rows.iter().filter_map(|r| if let Set::List { list, .. } = &r.set { Some(&**list) } else { None })
     }
 }
 
@@ -220,12 +267,22 @@ fn moving(name: &'static str, id: Id, (was, is, n): (f32, f32, usize), made: imp
 }
 
 impl Centre {
-    pub(super) fn group(&mut self, group: &Group, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn group(&mut self, group: &Group, scene: &Rc<Scene>, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = look.t;
         let small = |text: &str| div().px(px(PAD)).text_size(px(NOTE)).line_height(px(NOTE_LINE)).child(shared(text));
         let mut lines: Vec<AnyElement> = Vec::new();
         for row in &group.rows {
-            self.setting(row, look, window, cx, &mut lines);
+            let first = lines.len();
+            self.setting(row, scene, look, window, cx, &mut lines);
+            if let Some((_, number)) = scene.seek.as_ref().filter(|(title, _)| *title == row.title || !group.title.is_empty() && *title == group.title && row.id == group.rows[0].id) {
+                // What the person looked for is brought into sight, and lit until they have seen which it is.
+                let brings = self.rows.brings.then(|| into_sight(&self.scroll));
+                let glow = div().absolute().inset_0().rounded(px(glass::ROW_RADIUS)).bg(look.accent).moves(("ft-sought", *number as usize), Move::once(SOUGHT), |d, k| d.opacity(0.22 * (1.0 - k * k)));
+                if let Some(line) = lines.get_mut(first) {
+                    let made = std::mem::replace(line, div().into_any_element());
+                    *line = div().debug_selector(|| "ft-sought".into()).relative().w_full().child(glow).child(made).children(brings).into_any_element();
+                }
+            }
         }
         let made = lines.into_iter().enumerate().map(|(i, line)| {
             let between = (i > 0).then(|| glass::hairline(&t, PAD).right_0().top_0());
@@ -248,7 +305,7 @@ impl Centre {
     }
 
     /// The lines of one row: a list of options has one for each.
-    fn setting(&mut self, row: &Setting, look: &Look, window: &Window, cx: &mut Context<Self>, out: &mut Vec<AnyElement>) {
+    fn setting(&mut self, row: &Setting, scene: &Rc<Scene>, look: &Look, window: &Window, cx: &mut Context<Self>, out: &mut Vec<AnyElement>) {
         let t = look.t;
         let id = row.id;
         let text = |colour: Hsla, value: Option<(&str, Level)>| {
@@ -261,7 +318,29 @@ impl Centre {
                 .child(div().text_color(colour).child(shared(&row.title)))
                 .children((!row.detail.is_empty()).then(|| detail(&row.detail, t.secondary.into())))
                 .children(under.map(|(v, level)| detail(v, tone(level, &t))))
+                .children((!row.warns.is_empty()).then(|| detail(&row.warns, t.warning.into()).debug_selector(move || format!("ft-warns-{id}"))))
         };
+        let undo = (!row.undo.is_empty() && !row.off).then(|| {
+            let host = self.host.clone();
+            pressable(("ft-undo", id as usize), look, move |_| host.event(Event::Press(id, 1)))
+                .debug_selector(move || format!("ft-undo-{id}"))
+                // A press on it is not one on the row under it.
+                .occlude()
+                .flex_none()
+                .h(px(22.0))
+                .px(px(8.0))
+                .flex()
+                .items_center()
+                .rounded_full()
+                .border_1()
+                .border_color(gpui::transparent_black())
+                .whitespace_nowrap()
+                .text_size(px(NOTE))
+                .line_height(px(NOTE_LINE))
+                .text_color(t.mark)
+                .hover(|s| glass::lit(s, &t, look.hover))
+                .child(shared(&row.undo))
+        });
         let plain: Hsla = if row.off { t.disabled.into() } else { t.text.into() };
         let line = |d: Stateful<Div>| {
             d.w_full().min_h(px(HIGH)).px(px(PAD - INSET - 1.0)).py(px(5.0)).flex().flex_row().items_center().gap(px(12.0)).rounded(px(glass::ROW_RADIUS)).border_1().border_color(gpui::transparent_black())
@@ -281,14 +360,19 @@ impl Centre {
                 let (was, n) = self.rows.turned(id, usize::from(*on));
                 let (on, look, off) = (*on, *look, row.off);
                 let knob = moving("ft-knob", id, (was as f32, f32::from(u8::from(on)), n), move |at| Self::track_at(on, at, &look).when(off, |d| d.opacity(0.5)));
-                out.push(press(self, Event::Click).child(text(plain, None)).child(knob).into_any_element());
+                out.push(press(self, Event::Click).child(text(plain, None)).children(undo).child(knob).into_any_element());
             }
             Set::Segments(options, chosen) => {
                 let made = self.segments(id, options, *chosen, row.off, look);
                 let wide = options.len() as f32 * segment_wide(options) > SEGMENTS_WIDE;
-                out.push(still(div()).when(wide, |d| d.flex_col().items_start().gap(px(8.0)).pb(px(8.0))).child(text(plain, None)).child(made).into_any_element());
+                out.push(still(div()).when(wide, |d| d.flex_col().items_start().gap(px(8.0)).pb(px(8.0))).child(text(plain, None)).children(undo).child(made).into_any_element());
             }
-            Set::Menu(chosen) => {
+            Set::Menu(_) | Set::Popup(..) => {
+                let chosen = match &row.set {
+                    Set::Menu(chosen) => chosen.as_str(),
+                    Set::Popup(options, chosen) => chosen.and_then(|at| options.get(at)).map_or("", String::as_str),
+                    _ => return,
+                };
                 let host = self.host.clone();
                 let base = if row.off { still(div()) } else {
                     line(pressable_at(("ft-setting", id as usize), look, move |place, window, _| host.event(Event::Menu { id, row: 0, at: menu_at(place, window.scale_factor()) })))
@@ -298,7 +382,7 @@ impl Centre {
                 let chosen = roster::cut(chosen).max_w(px(VALUE_WIDE)).text_color(t.secondary);
                 // ChevronUp and ChevronDown, one over the other.
                 let marks = div().flex_none().w(px(10.0)).flex().flex_col().items_center().text_color(t.secondary).children(["\u{E70E}", "\u{E70D}"].map(|g| Self::glyph(g, 7.0).line_height(px(7.0))));
-                out.push(base.child(text(plain, None)).child(chosen).child(marks).into_any_element());
+                out.push(base.child(text(plain, None)).children(undo).child(chosen).child(marks).into_any_element());
             }
             Set::Listed(options, chosen) => {
                 if !row.title.is_empty() {
@@ -312,6 +396,22 @@ impl Centre {
                     out.push(base.debug_selector(move || format!("ft-option-{id}-{i}")).child(div().flex_1().min_w_0().text_color(plain).child(shared(option))).child(mark).into_any_element());
                 }
             }
+            Set::Offers(options, chosen) => {
+                if !row.title.is_empty() {
+                    out.push(still(div()).child(text(plain, None)).into_any_element());
+                }
+                for (i, option) in options.iter().enumerate() {
+                    let (host, on) = (self.host.clone(), *chosen == Some(i));
+                    let name = ("ft-listed", (id as usize) << 8 | i);
+                    let base = if row.off { line(div().id(name)) } else { line(pressable(name, look, move |_| host.event(Event::Choose(id, i)))).hover(|s| glass::lit(s, &t, look.hover)) };
+                    out.push(base.debug_selector(move || format!("ft-option-{id}-{i}")).py(px(7.0)).children(Self::offer(option, on, row.off, look)).into_any_element());
+                }
+            }
+            Set::Swatches(options, chosen) => {
+                let dots = options.iter().enumerate().map(|(i, option)| self.dot((id, i), option, (*chosen == Some(i), row.off), look));
+                let dots = div().flex_none().max_w_full().flex().flex_row().flex_wrap().gap(px(2.0)).children(dots);
+                out.push(still(div()).flex_wrap().child(text(plain, None)).children(undo).child(dots).into_any_element());
+            }
             Set::Styles(options, chosen) => {
                 let title = (!row.title.is_empty()).then(|| div().px(px(PAD - 8.0)).pt(px(3.0)).pb(px(6.0)).child(text(plain, None)));
                 let tiles: Vec<AnyElement> = options.iter().enumerate().map(|(i, (name, stage))| self.style((id, i), (name, stage.as_ref()), (*chosen == Some(i), row.off), look, window, cx)).collect();
@@ -322,16 +422,16 @@ impl Centre {
                 let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) };
                 let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
                 let cross = (*clears && !row.off).then(|| self.cross(id, look));
-                out.push(still(div()).flex_wrap().child(text(plain, None)).children(buttons).children(boxed).children(cross).into_any_element());
+                out.push(still(div()).flex_wrap().child(text(plain, None)).children(undo).children(buttons).children(boxed).children(cross).into_any_element());
             }
-            Set::Hotkey { keys, says, recording } => {
+            Set::Hotkey { keys, says, recording, clears } => {
                 let shown = if keys.is_empty() || *recording {
                     div().flex_none().text_color(if *recording { t.mark } else { t.secondary }).child(shared(says))
                 } else {
                     keycaps(keys, plain, t.edge)
                 };
-                let cross = (!keys.is_empty() && !*recording && !row.off).then(|| self.cross(id, look));
-                out.push(press(self, Event::Click).when(*recording, |d| d.border_color(look.accent)).child(text(plain, None)).child(shown).children(cross).into_any_element());
+                let cross = (*clears && !keys.is_empty() && !*recording && !row.off).then(|| self.cross(id, look));
+                out.push(press(self, Event::Click).when(*recording, |d| d.border_color(look.accent)).child(text(plain, None)).children(undo.filter(|_| !*recording)).child(shown).children(cross).into_any_element());
             }
             Set::Button { label, danger, busy } => {
                 let colour = if *danger { red(&t) } else { t.mark.into() };
@@ -351,10 +451,69 @@ impl Centre {
                 };
                 out.push(still(div()).child(text(plain, None)).children(ring).child(made.child(shared(label))).into_any_element());
             }
+            Set::Buttons(buttons) => {
+                let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
+                let buttons = div().flex_none().max_w_full().flex().flex_row().flex_wrap().justify_end().gap(px(6.0)).children(buttons);
+                out.push(still(div()).flex_wrap().when(row.title.is_empty(), |d| d.justify_start()).when(!row.title.is_empty(), |d| d.child(text(plain, None))).children(undo).child(buttons).into_any_element());
+            }
+            Set::List { list, buttons } => {
+                if !row.title.is_empty() {
+                    out.push(still(div()).child(text(plain, None)).into_any_element());
+                }
+                out.extend(self.list(list, true, scene, look, cx));
+                if !buttons.is_empty() || row.title.is_empty() && !row.warns.is_empty() {
+                    let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
+                    let said = (row.title.is_empty() && !row.warns.is_empty()).then(|| text(plain, None).flex_none().w_full());
+                    out.push(still(div()).flex_wrap().gap(px(6.0)).children(buttons).children(said).into_any_element());
+                }
+            }
+            Set::Box(text, rows) => out.push(
+                div()
+                    .id(("ft-setting", id as usize))
+                    .w_full()
+                    .h(px(NOTE_LINE * f32::from((*rows).max(1)) + 14.0))
+                    .px(px(PAD - INSET))
+                    .py(px(7.0))
+                    .overflow_y_scroll()
+                    .text_size(px(SMALL))
+                    .line_height(px(NOTE_LINE))
+                    .text_color(t.secondary)
+                    .child(shared(text))
+                    .into_any_element(),
+            ),
             // ChevronRight.
             Set::Link(v, level) => out.push(press(self, Event::Click).child(text(plain, Some((v, *level)))).children(value(v, *level)).child(Self::glyph("\u{E76C}", 10.0).text_color(t.secondary)).into_any_element()),
             Set::Info(v, level) => out.push(still(div()).child(text(plain, Some((v, *level)))).children(value(v, *level)).into_any_element()),
         }
+    }
+
+    /// A colour to choose, with its name over it once a pointer rests there.
+    fn dot(&self, (id, i): (Id, usize), option: &Opt, (on, off): (bool, bool), look: &Look) -> AnyElement {
+        let t = look.t;
+        let host = self.host.clone();
+        let name = ("ft-dot", (id as usize) << 8 | i);
+        let tip = self.tells(&option.label).map(|label| sign::Told(shared(label)));
+        let dot = div().size(px(DOT)).rounded_full().border_1().border_color(t.edge);
+        let dot = match option.swatch {
+            Some((r, g, b)) => dot.bg(gpui::rgb(u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b))),
+            // The person's own, before they have one: many colours.
+            None => dot.bg(linear_gradient(135.0, linear_color_stop(gpui::rgb(0xf2994a), 0.0), linear_color_stop(gpui::rgb(0x7b61ff), 1.0))),
+        };
+        if off { div().id(name).opacity(0.5) } else { pressable(name, look, move |_| host.event(Event::Choose(id, i))) }
+            .debug_selector(move || format!("ft-option-{id}-{i}"))
+            .relative()
+            .flex_none()
+            .size(px(DOT_ROOM))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_full()
+            .border_2()
+            .border_color(if on { t.mark.into() } else { gpui::transparent_black() })
+            .when(!on && !off, |d| d.hover(|s| s.border_color(t.edge)))
+            .child(dot)
+            .children(tip)
+            .into_any_element()
     }
 
     /// The switch in a page's head.
@@ -471,7 +630,7 @@ impl Centre {
         let t = look.t;
         let least = match stage.map(|s| &s.view) {
             Some(View::Layout { .. }) => TILE_STRIP,
-            Some(View::Picture(..) | View::Moving(_)) => TILE_PICTURE,
+            Some(View::Picture(..) | View::Moving(_) | View::Sketch(_)) => TILE_PICTURE,
             _ => TILE,
         };
         let seen = stage.map(|s| self.view(&s.view, look, window, cx));
@@ -566,6 +725,7 @@ impl Centre {
             (high * w as f32 / h.max(1) as f32, high)
         };
         match view {
+            View::Sketch(sketch) => sketch.drawn(look),
             View::Gauge(g) => {
                 let plays = gauge::pace(g, &t, still).map(|after| self.plays(after, cx));
                 gauge::draw(g, &t, scale, still, 1.0).children(plays).into_any_element()

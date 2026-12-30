@@ -1,7 +1,7 @@
 //! What the pages share: how a page says what it shows (the window's [`Item`]s), and a text field's text as the
 //! page holds it.
 
-pub use ft_ui::centre::{Button, Event, Id, Item, Opt, Row, Tone};
+pub use ft_ui::centre::{Button, Event, Group, Id, Item, Offer, Opt, Row, Set, Setting, Sketch, Stage, Tone, View};
 
 /// A text field of a page. The window puts `shown` in the field when the field is made and each time `epoch` moves;
 /// what the person types in between is theirs and comes here as `typed`.
@@ -141,9 +141,180 @@ pub fn sortable_list(id: Id, rows: Vec<Row>, selected: Option<usize>, visible: u
     Item::List { id, rows, selected, visible, two_lines: false, empty: empty.to_string(), sortable: true }
 }
 
+/// The most options that lie side by side in a row; more are a menu.
+const SIDE_BY_SIDE: usize = 4;
+/// The most those may take together, as [`about_wide`] counts them, so that they stay on the row's own line.
+const SHORT: usize = 34;
+
+/// About how wide a text is, in halves of a Chinese character.
+fn about_wide(text: &str) -> usize {
+    text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum()
+}
+
+/// Rows on one card, under `title`, which may be empty.
+pub fn group(title: &str, rows: impl IntoIterator<Item = Setting>) -> Group {
+    Group { title: title.to_string(), rows: rows.into_iter().collect(), ..Group::default() }
+}
+
+/// One setting: what it is called, and how it is set.
+pub fn row(id: Id, title: &str, set: Set) -> Setting {
+    Setting { id, title: title.to_string(), set, ..Setting::default() }
+}
+
+/// What makes a [`Setting`] say more.
+pub trait Says: Sized {
+    /// What it does, under its title.
+    fn detail(self, text: &str) -> Self;
+    /// Why something about it was not done; nothing while empty.
+    fn warns(self, text: &str) -> Self;
+    /// Whether it can be set now.
+    fn enabled(self, on: bool) -> Self;
+    /// `label` puts back what it came with, while that is not what it has.
+    fn undo_if(self, changed: bool, label: &str) -> Self;
+}
+
+impl Says for Setting {
+    fn detail(self, text: &str) -> Setting {
+        Setting { detail: text.to_string(), ..self }
+    }
+
+    fn warns(self, text: &str) -> Setting {
+        Setting { warns: text.to_string(), ..self }
+    }
+
+    fn enabled(self, on: bool) -> Setting {
+        Setting { off: !on, ..self }
+    }
+
+    fn undo_if(self, changed: bool, label: &str) -> Setting {
+        Setting { undo: if changed { label.to_string() } else { String::new() }, ..self }
+    }
+}
+
+/// A card's own notes, on the ground under it.
+pub fn noted(group: Group, note: &str) -> Group {
+    Group { note: note.to_string(), ..group }
+}
+
+/// One of a few options: side by side while they are few and short, else in a menu. Either is told as [`Event::Choose`].
+pub fn pick(options: &[&str], chosen: Option<usize>) -> Set {
+    let words = options.iter().map(|o| o.to_string()).collect();
+    if options.len() <= SIDE_BY_SIDE && options.iter().map(|o| about_wide(o) + 3).sum::<usize>() <= SHORT {
+        Set::Segments(words, chosen)
+    } else {
+        Set::Popup(words, chosen)
+    }
+}
+
+/// A text field at the row's end: `field` is one of [`FieldText`]'s, whose own label and hint are not drawn there.
+pub fn field(field: Item) -> Set {
+    Set::Field { field: Box::new(field), masked: false, clears: false, buttons: Vec::new() }
+}
+
+/// A button at the row's end. One whose label ends in 「…」 asks more before it does anything.
+pub fn act(label: &str) -> Set {
+    Set::Button { label: label.to_string(), danger: false, busy: false }
+}
+
+/// The same for what takes something away.
+pub fn danger(label: &str) -> Set {
+    Set::Button { label: label.to_string(), danger: true, busy: false }
+}
+
+/// What a row says and cannot be set.
+pub fn info(value: &str) -> Set {
+    Set::Info(value.to_string(), Default::default())
+}
+
+/// Leads to another page.
+pub fn link(value: &str) -> Set {
+    Set::Link(value.to_string(), Default::default())
+}
+
+/// The keys of a hotkey's text (`Ctrl+K`), each by itself; none of `says`, which stands there while there is none or one is
+/// being recorded.
+pub fn keys(text: &str, says: &str, recording: bool, clears: bool) -> Set {
+    Set::Hotkey { keys: text.split('+').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect(), says: says.to_string(), recording, clears }
+}
+
+/// A picture of what a setting comes to, by itself.
+pub fn sketch(sketch: Sketch) -> Option<Stage> {
+    Some(Stage { place: ft_plugin_core::settings::Place::Plain, view: View::Sketch(sketch) })
+}
+
+/// A group as the items its rows would be by themselves, each with what it says after it: what the state of a test build and
+/// the pages' own tests read.
+#[cfg(any(test, feature = "desktop-tests"))]
+pub fn plain(items: Vec<Item>) -> Vec<Item> {
+    let mut out = Vec::new();
+    for item in items {
+        let Item::Group(group) = item else {
+            out.push(item);
+            continue;
+        };
+        if !group.title.is_empty() {
+            out.push(Item::Heading(group.title));
+        }
+        for r in group.rows {
+            let (id, label, enabled) = (r.id, r.title.clone(), !r.off);
+            let press = |label: &str, on: bool| buttons([button_if(id, label, on)]);
+            let of = |options: Vec<Opt>, selected| Item::Choice { id, label: label.clone(), options, selected, enabled };
+            match r.set {
+                Set::Switch(on) => out.push(switch_if(id, &r.title, on, enabled)),
+                Set::Segments(options, chosen) | Set::Popup(options, chosen) | Set::Listed(options, chosen) => out.push(of(options.into_iter().map(Opt::plain).collect(), chosen)),
+                Set::Offers(options, chosen) => out.push(of(options.into_iter().map(|o| Opt::plain(o.label)).collect(), chosen)),
+                Set::Styles(options, chosen) => out.push(of(options.into_iter().map(|(name, _)| Opt::plain(name)).collect(), chosen)),
+                Set::Swatches(options, chosen) => out.push(of(options, chosen)),
+                Set::Field { field, buttons: after, .. } => {
+                    out.push(match *field {
+                        Item::Field { id, value, epoch, placeholder, hint, wide, limit, .. } => Item::Field { id, label: r.title, value, epoch, placeholder, hint, wide, limit },
+                        other => other,
+                    });
+                    out.push(buttons(after));
+                }
+                Set::Hotkey { keys, says, recording, .. } => out.push(Item::Hotkey { id, label: r.title, text: if recording || keys.is_empty() { says } else { keys.join("+") }, recording }),
+                Set::Button { label, busy, .. } if label.is_empty() => out.push(press(&r.title, enabled && !busy)),
+                Set::Button { label, busy, .. } => out.extend([text(&r.title), press(&label, enabled && !busy)]),
+                Set::Buttons(all) => out.extend([text(&r.title), buttons(all)]),
+                Set::List { list, buttons: under } => out.extend([text(&r.title), *list, buttons(under)]),
+                Set::Link(value, _) => out.extend([press(&r.title, enabled), note(&value)]),
+                Set::Menu(value) | Set::Info(value, _) => out.extend([text(&r.title), note(&value)]),
+                Set::Box(text, rows) => out.push(Item::Box { text, rows }),
+            }
+            out.extend([note(&r.detail), warn(&r.warns)]);
+        }
+        out.extend([warn(&group.warns), note(&group.note)]);
+    }
+    out.retain(|i| !matches!(i, Item::Text { text, .. } if text.is_empty()) && !matches!(i, Item::Buttons(all) if all.is_empty()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn few_short_options_lie_side_by_side_and_others_are_a_menu() {
+        assert!(matches!(pick(&["跟随系统", "浅色", "深色"], Some(0)), Set::Segments(_, Some(0))));
+        assert!(matches!(pick(&["1", "2", "3", "4", "5"], None), Set::Popup(..)));
+        assert!(matches!(pick(&["鼠标指针所在屏幕", "主屏幕", "呼出前前台窗口所在屏幕"], None), Set::Popup(..)));
+    }
+
+    #[test]
+    fn a_group_by_itself_keeps_its_controls_and_all_it_says() {
+        let rows = [
+            row(1, "开关", Set::Switch(true)).detail("说明").warns("没有保存"),
+            row(2, "选择", pick(&["甲", "乙"], Some(1))).enabled(false),
+            row(3, "快捷键", keys("Ctrl+K", "", false, false)),
+            row(4, "清空", danger("清空…")),
+        ];
+        let out = plain(vec![Item::Group(noted(group("一组", rows), "注"))]);
+        assert_eq!(out[0], heading("一组"));
+        assert_eq!(out[1..4], [switch(1, "开关", true), note("说明"), warn("没有保存")]);
+        assert_eq!(out[4], choice_if(2, "选择", &["甲", "乙"], Some(1), false));
+        assert!(matches!(&out[5], Item::Hotkey { id: 3, text, .. } if text == "Ctrl+K"));
+        assert_eq!(out[6..], [text("清空"), buttons([button(4, "清空…")]), note("注")]);
+    }
 
     #[test]
     fn a_field_keeps_typed_text_until_it_is_shown_a_value() {

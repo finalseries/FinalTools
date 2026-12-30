@@ -28,12 +28,13 @@ struct Page {
     sheet: RefCell<Option<Sheet>>,
     visit: Cell<u32>,
     comes: Cell<Comes>,
+    seek: RefCell<Option<(String, u32)>>,
     told: RefCell<Vec<Event>>,
 }
 
 impl CentreHost for Page {
     fn scene(&self) -> Rc<Scene> {
-        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), search: self.search.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), sheet: self.sheet.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), ..Scene::default() })
+        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), search: self.search.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), sheet: self.sheet.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), seek: self.seek.borrow().clone(), ..Scene::default() })
     }
 
     fn event(&self, event: Event) {
@@ -91,7 +92,7 @@ fn each() -> Vec<Setting> {
         row(LIST, Set::Listed(words(&["甲", "乙"]), Some(0))),
         row(LOOKS, Set::Styles(vec![("一".into(), Some(gauge())), ("二".into(), None)], Some(0))),
         row(SECRET, secret()),
-        row(KEYS, Set::Hotkey { keys: words(&["Ctrl", "K"]), says: "未设置".into(), recording: false }),
+        row(KEYS, Set::Hotkey { keys: words(&["Ctrl", "K"]), says: "未设置".into(), recording: false, clears: true }),
         row(CLEAR, Set::Button { label: String::new(), danger: true, busy: false }),
         row(TEST, Set::Button { label: "检查".into(), danger: false, busy: false }),
         row(LINK, Set::Link("已填入".into(), Level::Warning)),
@@ -104,7 +105,7 @@ fn shown(cx: &mut TestAppContext, items: Vec<Item>) -> (Rc<Page>, gpui::Entity<C
         crate::theme::install(cx);
         crate::text_field::bind_keys(cx);
     });
-    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), search: Cell::default(), bar: RefCell::default(), sheet: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), told: RefCell::default() });
+    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), search: Cell::default(), bar: RefCell::default(), sheet: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), seek: RefCell::default(), told: RefCell::default() });
     let for_view = host.clone() as Rc<dyn CentreHost>;
     let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
     let view = window.root(cx).expect("the window's view");
@@ -380,4 +381,65 @@ fn a_knob_moves_from_where_it_was() {
     assert_eq!([rows.turned(1, 0), rows.turned(1, 0), rows.turned(1, 1), rows.turned(1, 1), rows.turned(1, 0)], [(0, 0), (0, 0), (0, 1), (0, 1), (1, 2)]);
     rows.page_turned();
     assert_eq!(rows.turned(1, 1), (1, 0));
+}
+
+#[gpui::test]
+fn the_program_s_own_kinds_of_row_tell_what_was_pressed(cx: &mut TestAppContext) {
+    let colour = |label: &str, swatch| Opt { label: label.into(), swatch };
+    let offer = |label: &str| Offer { label: label.into(), mark: "推荐".into(), cost: "约 1 MB".into(), text: "说明".into() };
+    let list = Item::List { id: 25, rows: vec![Row::plain("一"), Row::plain("二")], selected: None, visible: 3, two_lines: false, empty: String::new(), sortable: true };
+    let rows = vec![
+        row(20, Set::Popup(words(&["甲", "乙"]), Some(1))),
+        row(21, Set::Offers(vec![offer("快"), offer("慢")], Some(0))),
+        row(22, Set::Swatches(vec![colour("蓝", Some((0, 0, 255))), colour("自定义", None)], Some(0))),
+        row(23, Set::Buttons(vec![Button::new(30, "导出…"), Button::new(31, "导入…")])),
+        Setting { undo: "恢复默认".into(), ..row(24, Set::Switch(true)) },
+        row(26, Set::List { list: Box::new(list), buttons: vec![Button::new(32, "移除")] }),
+        row(27, Set::Box("许可".into(), 3)),
+    ];
+    let (host, _view, mut cx) = shown(cx, vec![group(rows)]);
+    let pressed: [(&'static str, Event); 7] = [
+        ("ft-option-21-1", Event::Choose(21, 1)),
+        ("ft-option-22-1", Event::Choose(22, 1)),
+        ("ft-item-31", Event::Click(31)),
+        ("ft-undo-24", Event::Press(24, 1)),
+        ("ft-item-24", Event::Click(24)),
+        ("ft-item-32", Event::Click(32)),
+        ("ft-item-30", Event::Click(30)),
+    ];
+    for (selector, event) in pressed {
+        click(&mut cx, selector);
+        assert_eq!(host.told(), [event], "{selector}");
+    }
+    click(&mut cx, "ft-item-20");
+    assert!(matches!(host.told()[..], [Event::Menu { id: 20, row: 0, .. }]), "the host puts up the menu");
+    let list = at(&mut cx, "ft-item-25");
+    cx.simulate_click(list.origin + gpui::point(px(30.0), px(ROW * 1.5)), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(host.told(), [Event::Select(25, 1)]);
+}
+
+#[gpui::test]
+fn what_a_row_says_went_wrong_stands_on_it(cx: &mut TestAppContext) {
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![Setting { warns: "没有保存".into(), ..row(SWITCH, Set::Switch(false)) }, row(LINK, Set::Link(String::new(), Level::Info))])]);
+    let (says, whole) = (at(&mut cx, "ft-warns-1"), at(&mut cx, "ft-item-1"));
+    assert!(whole.contains(&says.origin) && says.bottom() <= whole.bottom());
+}
+
+#[gpui::test]
+fn the_row_looked_for_is_brought_into_sight_once(cx: &mut TestAppContext) {
+    let rows = |n: Id| (0..60).map(|i| row(n + i, Set::Switch(false))).collect::<Vec<_>>();
+    let (host, view, mut cx) = shown(cx, vec![group(rows(100))]);
+    assert!(cx.debug_bounds("ft-sought").is_none());
+    host.seek.replace(Some(("第 155 行".into(), 1)));
+    again(&view, &mut cx);
+    again(&view, &mut cx);
+    let there = at(&mut cx, "ft-sought");
+    assert!(there.top() >= px(0.0) && there.bottom() <= px(1200.0), "{there:?}");
+    view.update(&mut cx, |v, _| v.scroll.set_offset(gpui::point(px(0.0), px(0.0))));
+    again(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |v, _| v.scroll.offset().y), px(0.0), "the person scrolls away from it as they like");
+    host.seek.replace(Some(("第 155 行".into(), 2)));
+    again(&view, &mut cx);
+    assert!(view.read_with(&cx, |v, _| v.scroll.offset().y) < px(0.0), "looked for again");
 }

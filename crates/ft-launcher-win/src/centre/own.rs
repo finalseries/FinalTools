@@ -278,7 +278,7 @@ impl Own {
             Kind::Hotkey { value } => {
                 let value = flipped.and_then(Value::text).unwrap_or(value);
                 let recording = recording && self.records.as_deref() == Some(&row.id);
-                Set::Hotkey { keys: caps(value), says: if recording { text::PRESS } else { text::NOT_SET }.to_string(), recording }
+                Set::Hotkey { keys: caps(value), says: if recording { text::PRESS } else { text::NOT_SET }.to_string(), recording, clears: true }
             }
             Kind::Button { label, danger, busy, .. } => Set::Button { label: label.clone(), danger: *danger, busy: *busy },
             Kind::Link { value, level, .. } => Set::Link(value.clone(), *level),
@@ -289,7 +289,7 @@ impl Own {
                 Set::default()
             }
         };
-        Setting { id, title: row.title.clone(), detail, off, set }
+        Setting { id, title: row.title.clone(), detail, off, set, ..Setting::default() }
     }
 
     /// What is asked before a button of the plug-in's does what it does.

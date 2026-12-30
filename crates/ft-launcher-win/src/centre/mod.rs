@@ -189,6 +189,9 @@ thread_local! {
     static HANDLING: Cell<bool> = const { Cell::new(false) };
     /// What the window is to give the keyboard to ([`focus_on`]), with the count of such asks.
     static FOCUS: Cell<Option<(kit::Id, u32)>> = const { Cell::new(None) };
+    /// The setting the box's text found on the page gone to, and how many were gone to so.
+    static SEEK: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    static SEEKS: Cell<u32> = const { Cell::new(0) };
     static FOCUS_ASKS: Cell<u32> = const { Cell::new(0) };
 
     /// Set for the whole of an open: the window then counts as one of ours (D9).
@@ -684,6 +687,7 @@ fn on_told(told: Told) {
                 go_to(*id);
             }
         }
+        Told::Ui(Event::Menu { id, at, .. }) if choose_in_menu(page, id, at) => {}
         Told::Ui(event) => page_event(page, &event),
     }
 }
@@ -693,8 +697,43 @@ fn go_to(id: PageId) {
     let first = SEARCHED.with(|s| plugins::first_found(&s.borrow())).filter(|_| id == PageId::PluginsInstalled);
     match first {
         Some(plugin) => leads_to(plugins::Way::Manage(plugin)),
-        None => switch_to(id),
+        None => {
+            // What of the page the box's text found is brought into sight there.
+            let what = found().into_iter().find(|(p, what)| *p == id && !what.is_empty()).map(|(_, what)| what.to_string());
+            switch_to(id);
+            if shows(id) {
+                seek(what);
+            }
+        }
     }
+}
+
+/// The page shown brings the setting called `what` into sight and lights it, or none.
+fn seek(what: Option<String>) {
+    let number = SEEKS.with(|n| n.replace(n.get().wrapping_add(1)));
+    SEEK.with(|s| *s.borrow_mut() = what.map(|what| (what, number)));
+    dirty();
+}
+
+/// The menu of a setting with a few options ([`ft_ui::centre::Set::Popup`]), which is told as a choice made on the page. False when no such
+/// setting asked for it.
+fn choose_in_menu(page: PageId, id: kit::Id, at: (i32, i32)) -> bool {
+    let popup_of = || {
+        let groups = build_scene().items.into_iter().filter_map(|i| if let Item::Group(g) = i { Some(g.rows) } else { None });
+        groups.flatten().find_map(|r| match r.set {
+            kit::Set::Popup(options, chosen) if r.id == id => Some((options, chosen)),
+            _ => None,
+        })
+    };
+    let Some((options, chosen)) = popup_of() else { return false };
+    // CheckMark.
+    let entry = |(i, o): (usize, &String)| if chosen == Some(i) { crate::dialogs::MenuEntry::with_glyph(o, '\u{E73E}') } else { crate::dialogs::MenuEntry::plain(o) };
+    let picked = popup(&options.iter().enumerate().map(entry).collect::<Vec<_>>(), at);
+    // While a menu is up the program goes on: what it was about may be gone, or offer something else.
+    if let Some(i) = picked.filter(|_| shows(page) && popup_of().is_some_and(|(now, _)| now == options)) {
+        page_event(page, &Event::Choose(id, i));
+    }
+    true
 }
 
 /// What the person did on page `page`.
@@ -1027,6 +1066,7 @@ fn build_scene() -> Scene {
         title: if named { page.title().to_string() } else { String::new() },
         items,
         focus: FOCUS.with(|f| f.get()),
+        seek: SEEK.with(|s| s.borrow().clone()),
         bar: drawn.bar,
         comes: drawn.comes,
     }
@@ -1666,6 +1706,7 @@ fn switch_to(id: PageId) {
     }
     let (Some(now), false, true) = (current(), refusal_shown(), pending(|p| p.is_empty())) else { return };
     cancel_recording("page switch");
+    SEEK.with(|s| *s.borrow_mut() = None);
     let from = (PAGE.with(|p| p.get()), VISIT.with(|v| v.get()));
     let came = TRAIL.with(|t| t.borrow().last().copied()).filter(|(up, _)| *up == id && from.0 == PageId::PluginPage);
     if enter_page(id, now, came.map(|(_, visit)| visit)) {
@@ -3017,7 +3058,7 @@ pub fn test_lines() -> String {
     for fold in scene.nav.iter().flat_map(|g| &g.pages).filter_map(|p| p.fold.as_ref()) {
         out.push_str(&format!("settings_list_{}\t{}\t{}\n", fold.id, fold.selected.map_or(-1, |r| r as i64), fold.rows.len()));
     }
-    for item in scene.items.into_iter().chain(scene.foot) {
+    for item in kit::plain(scene.items).into_iter().chain(scene.foot) {
         match item {
             Item::Shelf { id, rows, empty } => {
                 out.push_str(&format!("settings_list_{id}\t-1\t{}\n", rows.len()));
