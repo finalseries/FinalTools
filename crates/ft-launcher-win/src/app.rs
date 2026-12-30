@@ -90,6 +90,7 @@ mod hgui;
 mod files;
 mod notes;
 mod shots;
+mod shot_results;
 pub(crate) use notes::is_other as notes_is_other;
 pub(crate) use decor::again as pictures_again;
 mod notice;
@@ -1047,6 +1048,37 @@ fn ends_session(action: &Action) -> bool {
     matches!(action, Action::Named(n) if n.power().is_some_and(Power::ends_session))
 }
 
+/// The window in front at the summon, which a failure of what runs with this ticket gives the focus back to.
+fn keep_summoner(ticket: u64) {
+    with(|a| {
+        if let Some(window) = a.hidden_origin.take() {
+            a.running.insert(ticket, Summoner { window, showings: a.showings });
+        }
+    });
+}
+
+/// Does `act` on a thread of its own; its outcome comes back as [`Event::ActionFinished`] with this ticket.
+fn on_action_thread(ticket: u64, act: impl FnOnce(&ThisRun<'_>) -> ActionOutcome + Send + 'static) {
+    let hwnd = handles().hwnd.0 as isize;
+    // One deadline from here, and the showing this run belongs to: a file action starts or hands over nothing
+    // once either has passed (03's 5.4).
+    let deadline = Instant::now() + RUN_WITHIN;
+    let Some((mailbox, system, engine, started)) = with(|a| (a.acted.clone(), a.system.clone(), a.engine_slot.clone(), a.showings)) else { return };
+    let seen = seen_reporter(hwnd);
+    let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
+        let _apartment = Apartment::enter();
+        let run = ThisRun { base: &*system, engine: &engine, deadline, started, seen: &*seen };
+        let outcome = guarded("action", || act(&run)).unwrap_or(ActionOutcome::Failed(Failure::Refused));
+        // Queued first, then announced; a lost announcement is made up by the next message.
+        if !mailbox.deliver(hwnd, WM_ACTED, ticket, outcome) {
+            log("action outcome queued; its message could not be posted");
+        }
+    });
+    if spawned.is_err() {
+        action_finished(ticket, ActionOutcome::Failed(Failure::Refused));
+    }
+}
+
 /// Runs an action on its own thread. One that ends the Windows session first has `flush` put the data on disk; when
 /// it cannot, in time or at all, the action does not run (the operator's decision).
 fn run_action(action: &Action, system: &dyn System, flush: impl FnOnce() -> bool) -> ActionOutcome {
@@ -1258,6 +1290,7 @@ fn drain_effects(session: &mut Session, now: u64, events: Vec<Event>, mut past: 
 /// (REQ-306) when [`gives_focus_back`] says so. The log has the ticket and the outcome only: an address, a search
 /// text or a path is the user's.
 fn action_finished(ticket: u64, outcome: ActionOutcome) {
+    let outcome = shot_results::then_pin(ticket, outcome);
     log(&format!("action {ticket}: {outcome:?}"));
     let found = with(|a| a.running.remove(&ticket).map(|s| (s, a.showings, a.surface.shown().is_none()))).flatten();
     if let (ActionOutcome::Failed(_), Some((s, showings, hidden))) = (outcome, found) {
@@ -1962,42 +1995,20 @@ fn apply(effect: Effect) {
             }
         }
         Effect::Run { ticket, action } => {
-            let hwnd = h.hwnd.0 as isize;
-            // One deadline from here, and the showing this run belongs to: a file action starts or hands over nothing
-            // once either has passed (03's 5.4).
-            let deadline = Instant::now() + RUN_WITHIN;
-            let Some((mailbox, system, flusher, engine, started)) = with(|a| {
-                if let Some(window) = a.hidden_origin.take() {
-                    a.running.insert(ticket, Summoner { window, showings: a.showings });
-                }
-                (a.acted.clone(), a.system.clone(), a.store.flusher(), a.engine_slot.clone(), a.showings)
-            }) else {
-                return;
-            };
+            keep_summoner(ticket);
             // 11-notes' REQ-1104: the notes are this thread's. They answer when the note is on the disk.
             if let Action::Content(ContentAction::SaveAsNote(s)) = &action {
                 return notes::save_text(ticket, s.text());
             }
-            let seen = seen_reporter(hwnd);
             // The notes are this thread's. What was typed is on the disk within a second anyhow, so there is hardly ever
             // anything to wait for here.
             if ends_session(&action) && !notes::may_end_session() {
                 action_finished(ticket, ActionOutcome::Failed(Failure::Unsaved));
                 return;
             }
-            let spawned = std::thread::Builder::new().name("action".into()).spawn(move || {
-                let _apartment = Apartment::enter();
-                let run = ThisRun { base: &*system, engine: &engine, deadline, started, seen: &*seen };
-                // Sign out, restart and shut down wait for the data on this thread; the window thread never waits.
-                let outcome = run_action(&action, &run, || flusher.flush(FLUSH_WITHIN));
-                // Queued first, then announced; a lost announcement is made up by the next message.
-                if !mailbox.deliver(hwnd, WM_ACTED, ticket, outcome) {
-                    log("action outcome queued; its message could not be posted");
-                }
-            });
-            if spawned.is_err() {
-                action_finished(ticket, ActionOutcome::Failed(Failure::Refused));
-            }
+            let Some(flusher) = with(|a| a.store.flusher()) else { return };
+            // Sign out, restart and shut down wait for the data on that thread; the window thread never waits.
+            on_action_thread(ticket, move |run| run_action(&action, run, || flusher.flush(FLUSH_WITHIN)));
         }
         Effect::ShowMenu { key, items } => {
             let at = menu_point();
@@ -2040,7 +2051,15 @@ fn apply(effect: Effect) {
         Effect::FileGone { path } => files::gone(path),
         Effect::FindShots { id, text, all } => shots::find(id, text, all),
         Effect::ShotGone { place } => shots::gone(place),
-        Effect::OpenClip { .. } | Effect::ShowShotMenu { .. } | Effect::UseShot { .. } => {}
+        Effect::OpenClip { clip } => open_clip(clip),
+        Effect::ShowShotMenu { place, items } => {
+            if let Some(item) = show_menu(items, shot_results::look, menu_point()) {
+                dispatch(Event::ShotMenuChosen { place, item });
+            }
+            after_modal();
+        }
+        Effect::UseShot { ticket, place, item } => shot_results::use_it(ticket, place, item),
+        Effect::ReadPictures { on } => shot_results::read_pictures(on),
         Effect::ShowFileMenu { path, items } => {
             if let Some(item) = show_menu(items, file_look, menu_point()) {
                 dispatch(Event::FileMenuChosen { path, item });

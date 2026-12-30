@@ -75,6 +75,7 @@ impl H {
                 Pick::Entry(_) => None,
                 Pick::Extension(_) => None,
                 Pick::Note(_) | Pick::File(_) | Pick::MoreFiles => None,
+                Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => unreachable!("nothing of 15 is looked for here"),
             })
             .collect()
     }
