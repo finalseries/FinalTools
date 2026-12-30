@@ -2,7 +2,7 @@
 //! threads of its own. No picture reaches the host or the disk (SC-SAFE-15).
 #[cfg(not(feature = "shot-test-actions"))]
 mod clipboard;
-mod decode;
+pub mod decode;
 pub mod dialog;
 mod file;
 #[cfg(not(feature = "shot-test-actions"))]

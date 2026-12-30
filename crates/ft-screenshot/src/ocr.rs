@@ -59,7 +59,7 @@ pub fn report_languages() {
 }
 
 /// https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr.ocrengine.availablerecognizerlanguages
-fn languages() -> Option<Languages> {
+pub fn languages() -> Option<Languages> {
     let _runtime = Runtime::enter().ok()?;
     installed()
 }
@@ -121,10 +121,10 @@ fn text(wide: &[u16]) -> Option<String> {
 
 /// The runtime on a thread that has no other use of COM.
 /// https://learn.microsoft.com/en-us/windows/win32/api/roapi/nf-roapi-roinitialize
-struct Runtime;
+pub struct Runtime;
 
 impl Runtime {
-    fn enter() -> windows::core::Result<Self> {
+    pub fn enter() -> windows::core::Result<Self> {
         static KEPT: Mutex<bool> = Mutex::new(false);
         let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
         if !*kept {
