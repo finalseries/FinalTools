@@ -511,8 +511,6 @@ struct Drag {
 struct ListState {
     row: Option<String>,
     target: Option<String>,
-    /// What the first press of a double one was on.
-    first: Option<String>,
     scroll: UniformListScrollHandle,
     /// The row index last brought into view, so a selection that stayed leaves the list where it was scrolled.
     shown: Option<usize>,
@@ -586,6 +584,8 @@ pub(crate) struct Panel {
     rings: rings::States,
     /// The list the pointer is over, and where, if there are rings of the same things.
     over_list: Option<(String, Point<Pixels>)>,
+    /// The list and the row that the first press of a double one was on, if it was on a row.
+    first_row: Option<(String, String)>,
     /// How loud what each slider is for is drawn.
     sounds: sound::Sounds,
     /// What a panel that is a talk has besides, and the window it is in.
@@ -617,6 +617,7 @@ impl Panel {
             turns: HashMap::new(),
             rings: HashMap::new(),
             over_list: None,
+            first_row: None,
             sounds: sound::Sounds::default(),
             talk: chat::Talk::default(),
             around: chat::Around::default(),
@@ -824,7 +825,7 @@ impl Panel {
         // Lists: the selected row stays while it is there; otherwise the first row.
         self.lists.retain(|id, _| lists.contains_key(id));
         for (id, rows) in lists {
-            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, first: None, scroll: UniformListScrollHandle::new(), shown: None, marked: None, slots: None });
+            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None, marked: None, slots: None });
             if let Some(row) = state.row.as_ref().and_then(|id| rows.iter().find(|row| &row.id == id)) {
                 if state.target.as_ref().is_some_and(|id| !row.buttons.iter().any(|b| &b.id == id)) {
                     state.target = None;
@@ -1998,14 +1999,20 @@ impl Panel {
         frame.child(body).child(listing::bar_of_scroll(scrolled, &t)).into_any_element()
     }
 
+    /// The button goes down, before anything has the press.
+    pub(crate) fn pressed(&mut self, e: &MouseDownEvent) {
+        if e.click_count <= 1 {
+            self.first_row = None;
+        }
+    }
+
     /// Whether a press on this row is for it. The second of a double press (`again`) is on what the first brought there, unless
     /// that is the row it was on.
     fn meant(&mut self, list: &str, row: &str, again: bool) -> bool {
-        let Some(state) = self.lists.get_mut(list) else { return true };
         if !again {
-            state.first = Some(row.to_string());
+            self.first_row = Some((list.to_string(), row.to_string()));
         }
-        state.first.as_deref() == Some(row)
+        self.first_row.as_ref().is_some_and(|(of, first)| of == list && first == row)
     }
 
     /// A row or a row button was clicked: the list takes the focus, the row the selection, `target` the choice.

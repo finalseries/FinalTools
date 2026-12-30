@@ -1654,7 +1654,8 @@ impl Render for InputWindow {
             .font_family(UI_FONT)
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+            .capture_any_mouse_down(cx.listener(|this, e, _, _| {
+                this.panel.pressed(e);
                 this.panel.touch();
             }))
             .child(scenery::ground(&ground, |d| d.input.as_ref(), Around { row: input_height, foot: footer::HEIGHT, tallest: scenery::TALLEST, by: scenery::CHARACTER_BY }, cx))
@@ -3353,7 +3354,8 @@ mod tests {
     /// So does one on a row of a list: the row that comes in its place by the second press is not pressed.
     #[gpui::test]
     fn a_double_press_on_a_row_goes_one_step(cx: &mut TestAppContext) {
-        let list = |ids: &[&str]| Tree { root: node("l", Kind::List { rows: ids.iter().map(|id| row(id, id, &[])).collect() }) };
+        let of = |id: &str, ids: &[&str]| node(id, Kind::List { rows: ids.iter().map(|id| row(id, id, &[])).collect() });
+        let list = |ids: &[&str]| Tree { root: of("l", ids) };
         let host = PanelHost::open(list(&["a", "b"]));
         let (_shared, view, window) = panel_window(cx, host.clone());
         redraw(cx, &view, window);
@@ -3372,6 +3374,20 @@ mod tests {
         redraw(cx, &view, window);
         assert_eq!((press(cx, 2), press(cx, 3)), (vec![], vec![]), "the first was on something else");
         assert_eq!(press(cx, 1), clicked("in a"));
+        // Nor is it the row that a press long before was on: another list is there, then a button.
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: of("m", &["x"]) }));
+        redraw(cx, &view, window);
+        press(cx, 1);
+        *host.tree.borrow_mut() = Some(Rc::new(list(&["in a"])));
+        redraw(cx, &view, window);
+        assert_eq!(press(cx, 2), vec![], "the first was in another list");
+        press(cx, 1);
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("wide", Kind::Text { text: "一".into(), style: TextStyle::Body }) }));
+        redraw(cx, &view, window);
+        assert_eq!(press(cx, 1), vec![]);
+        *host.tree.borrow_mut() = Some(Rc::new(list(&["in a"])));
+        redraw(cx, &view, window);
+        assert_eq!(press(cx, 2), vec![], "the first was on no row");
     }
 
     /// The rings are one stop. The arrows go round and from ring to ring, Enter and Space press, and Backspace is the middle, where
