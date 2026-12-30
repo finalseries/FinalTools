@@ -1,5 +1,10 @@
 //! The settings this module needs (REQ-60). 04-preferences edits them; changes apply without a restart.
 
+use std::fmt;
+
+use ft_files_core::rules::Range;
+use ft_files_core::tier::Tier;
+use ft_files_core::wire;
 use serde::{Deserialize, Serialize};
 
 pub use ft_common::summon::{Hotkey, SummonPosition};
@@ -30,6 +35,61 @@ impl PinLook {
     pub const ALL: [PinLook; 3] = [PinLook::Tray, PinLook::Plain, PinLook::Focus];
 }
 
+/// 搜索范围 (14's REQ-1401 and REQ-1403).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FileRange {
+    /// The person has not chosen yet: nothing is searched, and they are told that it can be.
+    #[default]
+    Unasked,
+    /// 不搜索文件
+    Off,
+    Personal,
+    Usual,
+    All,
+}
+
+/// 搜索文件 (14's REQ-1404, REQ-1410 and REQ-1411). `Debug` shows no path (14's SAFE-1404).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FileSearch {
+    pub range: FileRange,
+    pub tier: Tier,
+    /// 另外搜索的文件夹
+    pub added: Vec<String>,
+    /// 不搜索的文件夹
+    pub excluded: Vec<String>,
+    /// 次要位置, `None` as long as the list was not changed.
+    pub secondary: Option<Vec<String>>,
+}
+
+impl Default for FileSearch {
+    fn default() -> FileSearch {
+        FileSearch { range: FileRange::Unasked, tier: Tier::Packed, added: Vec::new(), excluded: Vec::new(), secondary: None }
+    }
+}
+
+impl fmt::Debug for FileSearch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let FileSearch { range, tier, added, excluded, secondary } = self;
+        write!(f, "FileSearch({range:?}, {tier:?}, {} added, {} excluded, {:?} secondary)", added.len(), excluded.len(), secondary.as_ref().map(Vec::len))
+    }
+}
+
+impl FileSearch {
+    /// What is searched, as the program that does it takes it; `None` when nothing is.
+    pub fn wanted(&self) -> Option<wire::Settings> {
+        let range = match self.range {
+            FileRange::Unasked | FileRange::Off => return None,
+            FileRange::Personal => Range::Personal,
+            FileRange::Usual => Range::Usual,
+            FileRange::All => Range::All,
+        };
+        let FileSearch { tier, added, excluded, secondary, .. } = self.clone();
+        Some(wire::Settings { range, tier, added, excluded, secondary })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -42,6 +102,7 @@ pub struct Settings {
     pub recents_limit: u16,
     /// 11's REQ-1138.
     pub show_notes: bool,
+    pub files: FileSearch,
 }
 
 impl Default for Settings {
@@ -55,6 +116,30 @@ impl Default for Settings {
             pinned_limit: 10,
             recents_limit: 10,
             show_notes: true,
+            files: FileSearch::default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::persist::{decode_settings, encode_settings};
+
+    #[test]
+    fn files_are_searched_only_after_a_choice() {
+        let old = decode_settings(r#"{ "v": 1, "data": { "show_notes": false } }"#).unwrap();
+        assert_eq!((old.files.range, old.show_notes), (FileRange::Unasked, false), "a file from before");
+        assert!(old.files.wanted().is_none());
+        let off = FileSearch { range: FileRange::Off, added: vec![r"D:\工作".into()], ..FileSearch::default() };
+        assert!(off.wanted().is_none());
+        assert!(!format!("{off:?}").contains("工作"));
+        for (mine, range) in [(FileRange::Personal, Range::Personal), (FileRange::Usual, Range::Usual), (FileRange::All, Range::All)] {
+            let files = FileSearch { range: mine, tier: Tier::Drive, secondary: Some(vec!["cache".into()]), ..off.clone() };
+            let settings = Settings { files: files.clone(), ..Settings::default() };
+            assert_eq!(decode_settings(&encode_settings(&settings)).unwrap(), settings);
+            let sent = files.wanted().unwrap();
+            assert!(sent.range == range && sent.tier == Tier::Drive && sent.added == files.added && sent.secondary == files.secondary);
         }
     }
 }

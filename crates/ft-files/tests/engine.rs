@@ -3,15 +3,16 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use ft_files::engine::{Engine, Places, Setup, Times};
 use ft_files::win::{open_folder, Journal};
 use ft_files_core::rules::Range;
 use ft_files_core::tier::Tier;
-use ft_files_core::wire::{File, FromFiles, Settings, State, Status};
+use ft_files_core::wire::{self, File, FromFiles, Settings, State, Status};
 
 /// A folder that is gone at the end of the test.
 struct Room(PathBuf);
@@ -57,11 +58,14 @@ const SOON: Duration = Duration::from_secs(180);
 
 impl Run {
     fn new(room: &Room, settings: Settings, follow: bool) -> Run {
+        Run::reading_again(room, settings, follow, Duration::from_millis(200))
+    }
+    fn reading_again(room: &Room, settings: Settings, follow: bool, again: Duration) -> Run {
         let (tell, from) = channel();
         let places =
             Places { drives: vec![room.path("")[..2].into()], personal: vec![room.path("docs")], windows: "".into() };
         let ms = Duration::from_millis;
-        let times = Times { look: ms(50), places: ms(300), again: ms(200), save: ms(200), retry: ms(50) };
+        let times = Times { look: ms(50), places: ms(300), again, save: ms(200), retry: ms(50) };
         let setup = Setup {
             folder: room.0.join("index"),
             settings,
@@ -108,6 +112,34 @@ impl Run {
                 Ok(FromFiles::Status(s)) => self.status = Some(s),
                 Ok(_) => {}
                 Err(_) => panic!("the state is {:?}", self.status),
+            }
+        }
+    }
+    /// Whether it is told that the last answer is old, within this time.
+    fn changed(&mut self, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        loop {
+            match self.from.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(FromFiles::Changed {}) => return true,
+                Ok(FromFiles::Status(s)) => self.status = Some(s),
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+        }
+    }
+    /// Tells it of a gone file, and whether it has looked within this time.
+    fn looks(&mut self, room: &Room, gone: &str) -> u64 {
+        self.asked += 1;
+        self.engine.as_ref().unwrap().look(self.asked, room.path(gone).encode_utf16().collect());
+        self.asked
+    }
+    fn looked(&mut self, want: u64, within: Duration) -> bool {
+        let end = Instant::now() + within;
+        loop {
+            match self.from.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(FromFiles::Looked { id }) if id == want => return true,
+                Ok(_) => {}
+                Err(_) => return false,
             }
         }
     }
@@ -171,6 +203,97 @@ fn finds_what_is_there_and_follows_what_changes() {
 }
 
 #[test]
+fn an_answer_that_grew_old_is_told_once() {
+    let room = Room::new("old");
+    room.write(r"docs\report one.txt");
+    let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
+    run.finds(&room, "report", &[r"docs\report one.txt"]);
+    run.current();
+    run.search("report");
+    room.write(r"docs\report two.txt");
+    assert!(run.changed(SOON));
+    room.write(r"docs\report three.txt");
+    assert!(!run.changed(Duration::from_millis(500)), "nobody has asked since");
+    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\report two.txt", r"docs\report three.txt"]);
+}
+
+#[test]
+fn looks_where_a_file_turned_out_to_be_gone() {
+    let room = Room::new("look");
+    room.write(r"docs\report one.txt");
+    room.write(r"docs\a\b\report two.txt");
+    // Without a journal, and not read again by itself.
+    let mut run = Run::reading_again(&room, settings(Range::Personal), false, Duration::from_secs(3600));
+    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\a\b\report two.txt"]);
+    run.current();
+    for (gone, removed, left) in [(r"docs\report one.txt", None, 1), (r"docs\a\b\report two.txt", Some(r"docs\a"), 0)] {
+        match removed {
+            None => fs::remove_file(room.0.join(gone)).unwrap(),
+            Some(folder) => fs::remove_dir_all(room.0.join(folder)).unwrap(),
+        }
+        let look = run.looks(&room, gone);
+        assert!(run.looked(look, SOON));
+        assert_eq!(run.search("report").1, left, "{gone}");
+    }
+    run.engine.as_ref().unwrap().look(99, vec![0x43]);
+    assert!(run.looked(99, SOON), "told whatever the path is");
+}
+
+/// What is at the path of the folder now is not the folder the file was in.
+#[test]
+fn looks_above_a_folder_that_a_link_took_the_place_of() {
+    for follow in ways(&Room::new("ways")) {
+        let room = Room::new(&format!("replaced-{follow}"));
+        room.write(r"docs\a\report one.txt");
+        room.write(r"docs\b\other.txt");
+        let mut run = Run::reading_again(&room, settings(Range::Personal), follow, Duration::from_secs(3600));
+        run.finds(&room, "report", &[r"docs\a\report one.txt"]);
+        run.current();
+        fs::remove_dir_all(room.0.join(r"docs\a")).unwrap();
+        link(&room, r"docs\a", r"docs\b");
+        let look = run.looks(&room, r"docs\a\report one.txt");
+        assert!(run.looked(look, SOON));
+        assert_eq!(run.search("report").1, 0);
+        assert_eq!(run.search("other").1, 1);
+        fs::remove_dir(room.0.join(r"docs\a")).unwrap();
+    }
+}
+
+#[test]
+fn has_not_looked_before_the_folder_could_be_read() {
+    let room = Room::new("look-busy");
+    room.write(r"docs\busy\report one.txt");
+    let mut run = Run::reading_again(&room, settings(Range::Personal), false, Duration::from_millis(200));
+    run.finds(&room, "report", &[r"docs\busy\report one.txt"]);
+    run.current();
+    fs::remove_file(room.0.join(r"docs\busy\report one.txt")).unwrap();
+    let busy = alone(&room, r"docs\busy");
+    let look = run.looks(&room, r"docs\busy\report one.txt");
+    assert!(!run.looked(look, Duration::from_secs(1)));
+    drop(busy);
+    assert!(run.looked(look, SOON));
+    assert_eq!(run.search("report").1, 0);
+}
+
+/// Has a folder for this test alone, as another program may.
+fn alone(room: &Room, folder: &str) -> fs::File {
+    const LIST: u32 = 1;
+    const PAUSE: Duration = Duration::from_millis(20);
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let mut o = fs::OpenOptions::new();
+    o.access_mode(LIST).share_mode(0).custom_flags(BACKUP_SEMANTICS);
+    // The file search or a virus scanner may be reading it.
+    let mut tries = (0..100).map(|_| o.open(room.0.join(folder)).inspect_err(|_| std::thread::sleep(PAUSE)));
+    tries.find_map(Result::ok).expect("the folder for this test alone")
+}
+
+fn link(room: &Room, at: &str, to: &str) {
+    let mut cmd = std::process::Command::new("cmd");
+    let cmd = cmd.args(["/c", "mklink", "/J", &room.path(at), &room.path(to)]);
+    assert!(cmd.stdout(std::process::Stdio::null()).status().unwrap().success());
+}
+
+#[test]
 fn a_second_name_of_a_file_is_found_too() {
     let room = Room::new("names");
     room.write(r"more\first.txt");
@@ -202,6 +325,10 @@ fn starts_again_with_what_it_had_and_what_changed_since() {
         assert_eq!(run.search("report one").1, 1, "the index from before is there at once");
         run.finds(&room, "report", &[r"docs\report one.txt", r"docs\new\report three.txt"]);
         run.quit();
+        for f in fs::read_dir(room.0.join("index")).unwrap() {
+            let name = f.unwrap().file_name();
+            assert!([wire::NAMES, wire::INDEX].iter().any(|n| name == *n), "{name:?}");
+        }
 
         // Damaged, it is made anew.
         for file in ["index", "names"] {
@@ -220,30 +347,19 @@ fn starts_again_with_what_it_had_and_what_changed_since() {
 /// Another program has the folder for itself when it is to be read.
 #[test]
 fn a_folder_that_cannot_be_read_just_now() {
-    use std::os::windows::fs::OpenOptionsExt;
-    const LIST: u32 = 1;
-    const PAUSE: Duration = Duration::from_millis(20);
-    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let room = Room::new("busy");
     room.write(r"docs\busy\report one.txt");
     let mut run = Run::new(&room, settings(Range::Personal), followed(&room));
     run.finds(&room, "report", &[r"docs\busy\report one.txt"]);
     run.current();
-    let alone = || {
-        let mut o = fs::OpenOptions::new();
-        o.access_mode(LIST).share_mode(0).custom_flags(BACKUP_SEMANTICS);
-        // The file search or a virus scanner may be reading it.
-        let mut tries = (0..100).map(|_| o.open(room.0.join(r"docs\busy")).inspect_err(|_| std::thread::sleep(PAUSE)));
-        tries.find_map(Result::ok).expect("the folder for this test alone")
-    };
-    let busy = alone();
+    let busy = alone(&room, r"docs\busy");
     room.write(r"docs\busy\report two.txt");
     std::thread::sleep(Duration::from_secs(1));
     drop(busy);
     run.finds(&room, "report", &[r"docs\busy\report one.txt", r"docs\busy\report two.txt"]);
 
     // Nor is it forgotten when the program ends before that.
-    let busy = alone();
+    let busy = alone(&room, r"docs\busy");
     room.write(r"docs\busy\report three.txt");
     std::thread::sleep(Duration::from_secs(1));
     run.quit();
@@ -289,8 +405,36 @@ fn another_choice_is_in_force_at_once() {
     run.set(s.clone());
     run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
     // 重新建立索引
-    run.engine.as_ref().unwrap().rebuild();
-    run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
+    let index = room.0.join(r"index\index");
+    let saved = |run: &mut Run| {
+        run.current();
+        let end = Instant::now() + SOON;
+        while !index.exists() {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        fs::metadata(&index).unwrap().modified().unwrap()
+    };
+    // Also while another program has the index open.
+    for open in [false, true] {
+        saved(&mut run);
+        // Some drives do not tell two times apart that are this close.
+        let before = SystemTime::now() - Duration::from_secs(3600);
+        fs::File::options().write(true).open(&index).unwrap().set_modified(before).unwrap();
+        let held = open.then(|| fs::File::options().read(true).share_mode(1).open(&index).unwrap());
+        run.engine.as_ref().unwrap().rebuild();
+        if held.is_some() {
+            // Longer than until it is saved the next time.
+            let end = Instant::now() + Duration::from_secs(1);
+            while let Ok(m) = run.from.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                assert!(!matches!(m, FromFiles::Rebuilding {}), "the one before is still there");
+            }
+        }
+        drop(held);
+        while !matches!(run.from.recv_timeout(SOON).expect("an answer"), FromFiles::Rebuilding {}) {}
+        run.finds(&room, "report", &[r"docs\report one.txt", r"docs\private\report two.txt"]);
+        assert!(saved(&mut run) > before + Duration::from_secs(1800), "the one before is not used any more");
+    }
 }
 
 /// More than fits into the buffer the names are read into, and into one block.
@@ -313,15 +457,8 @@ fn a_folder_with_many_files() {
 fn links_are_not_followed_but_the_folder_a_person_names_may_be_one() {
     let room = Room::new("links");
     room.write(r"more\report one.txt");
-    let link = |at: &str, to: &str| {
-        let done = std::process::Command::new("cmd")
-            .args(["/c", "mklink", "/J", &room.path(at), &room.path(to)])
-            .stdout(std::process::Stdio::null())
-            .status();
-        assert!(done.unwrap().success());
-    };
-    link(r"docs\round", "docs");
-    link("other", "more");
+    link(&room, r"docs\round", "docs");
+    link(&room, "other", "more");
     let mut s = settings(Range::Personal);
     s.added = vec![room.path("other")];
     let mut run = Run::new(&room, s.clone(), followed(&room));

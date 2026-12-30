@@ -64,7 +64,7 @@ use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pic
 use crate::startup::{StartupEntry, StartupError};
 use crate::tray::{self, SelectAction, TrayCommand, TrayEvent};
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
-use crate::icons::{self, IconReady, IconRequest};
+use crate::icons::{self, IconOf, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::info;
 use crate::picker;
@@ -87,6 +87,7 @@ use crate::sources::SourceDirs;
 /// The input window drawn by GPUI, and the two message loops of the thread.
 mod gui;
 mod hgui;
+mod files;
 mod notes;
 pub(crate) use notes::is_other as notes_is_other;
 pub(crate) use decor::again as pictures_again;
@@ -371,8 +372,8 @@ struct App {
     from_indexer: Receiver<FromIndexer>,
     icon_tx: Sender<IconRequest>,
     icon_rx: Receiver<IconReady>,
-    icons: HashMap<(EntryKey, u32), Option<ft_ui::picture::Picture>>,
-    icons_asked: HashSet<(EntryKey, u32)>,
+    icons: HashMap<(IconOf, u32), Option<ft_ui::picture::Picture>>,
+    icons_asked: HashSet<(IconOf, u32)>,
     /// The confirm step whose shown report was posted: reported once, after a frame that drew it.
     reported_step: Option<u64>,
     /// The front rows whose shown report was posted, as `(generation, rows)`: each pair once.
@@ -885,6 +886,7 @@ pub fn run(opts: Options) -> i32 {
     shot::start(h.hwnd);
     shot::update_language(lang::current());
     shot_settings::install();
+    files::start(h.hwnd, &opts.data_dir);
     // The input window's plug-ins were read before the store's start put back or cleared what an unfinished step left:
     // read again once it has. Which are switched off is known only now.
     with(put_pins);
@@ -945,6 +947,7 @@ pub fn run(opts: Options) -> i32 {
         info::close_exit();
         settings::close_exit();
     });
+    guarded("the file search at exit", files::finish);
     // Dropping the app finishes every pending write and stops its threads: the history's workers first, then the
     // engine. Copy path is refused from here on; a copy already handed to the engine is waited for, at most
     // `EXIT_WAIT`, and one still in flight then keeps the engine until the process ends.
@@ -1311,6 +1314,7 @@ fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
     let changed = with(|a| *a.session.settings() != s).unwrap_or(false);
     if changed {
         dispatch(Event::SettingsChanged(s.clone()));
+        files::follow();
         // The settings window shows the values in effect, in every field with nothing typed or waiting (REQ-406).
         if let Some(now) = with(|a| a.session.settings().clone()) {
             settings::changed(&settings::Current { launcher: now });
@@ -2005,8 +2009,8 @@ fn apply(effect: Effect) {
                 dispatch(Event::NoteMenuChosen(note));
             }
         }
-        // The files are looked for by a program of their own, which nothing starts yet.
-        Effect::FindFiles { .. } | Effect::FileGone { .. } => {}
+        Effect::FindFiles { id, text, limit } => files::find(id, text, limit),
+        Effect::FileGone { path } => files::gone(path),
         Effect::ShowFileMenu { path, items } => {
             if let Some(item) = show_menu(items, file_look, menu_point()) {
                 dispatch(Event::FileMenuChosen { path, item });
@@ -3022,6 +3026,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             write_test_state();
             Some(LRESULT(0))
         }
+        files::WM_FILES => {
+            files::on_news();
+            Some(LRESULT(0))
+        }
         shot::WM_SHOT => {
             shot::on_reply();
             Some(LRESULT(0))
@@ -3041,6 +3049,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 shot::session(true);
+                files::end();
                 update::session_ending();
                 // Told only: Windows waits for them as for any program.
                 with(|a| a.plugins.quit_all());
@@ -3069,6 +3078,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_DESTROY => {
             shot::stop();
+            files::end();
             shot_settings::stop();
             crate::guard::close();
             drop(with(|a| a.key_hook.take()));

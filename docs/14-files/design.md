@@ -3,12 +3,11 @@
 `specs/14-files.md` is built in parts:
 
 1. `ft-files-core`: everything that needs no operating system.
-2. `ft-files`: the program that reads the drives, follows their changes and answers searches (`ft-files.exe`). Nothing
-   starts it yet, and the installer does not have it yet.
-3. Files among the results of the input window: which show, where, what can be done with them. Nothing looks for them yet,
-   so none show.
-4. Starting the program, asking it and drawing with the icons; then the settings and the notice after an update; then the
-   installer.
+2. `ft-files`: the program that reads the drives, follows their changes and answers searches (`ft-files.exe`).
+3. Files among the results of the input window: which show, where, what can be done with them.
+4. FinalTools starts the program, asks it and draws with the icons. The choice is in `settings.json`, but no page has it
+   yet, so nothing is searched. The installer does not have the program yet.
+5. The settings and the notice after an update; then the installer.
 
 ## 1. Where things are
 
@@ -114,6 +113,22 @@ rights of the user and asks for no others.
 to every other program, and one that does not, for folders that changed. One thread answers searches. A worker gives way
 only while it holds no lock. Otherwise a search would wait for a thread that waits for the whole computer.
 
+**Giving way.** Workers have the lowest priority for the processor, and what they read is the first that Windows drops
+from its cache. On a hard disk they give way for the drive too (Windows' background mode). Not on a solid state drive:
+there Windows holds such a read back until no other program has used the drive for a while, and one often does. Measured
+with 8 workers while another program read a page every millisecond:
+
+| | names read in a second | the other program's reads: middle, 95%, 99% |
+| --- | --- | --- |
+| nothing is read | | 0.11, 0.18, 0.45 ms |
+| background mode | 1,500 | 0.11, 0.19, 0.43 ms |
+| lowest priority | 112,000 | 0.11, 0.35, 1.1 ms |
+
+So on a hard disk that another program uses all the time, the first reading waits until that is over.
+
+**Memory** that packing and searching gave back is still held by Windows for the program. A second after the last of
+them it is let go of. The list of folders grows by a thirty-second part at a time, not to twice its size.
+
 **Reading a drive.** The personal folders first, then the rest, each folder by itself, so that what has been read can be
 searched. The place in the change journal is taken before. A folder is opened by its path and its number is compared,
 which takes two thirds of the time that opening by the number takes.
@@ -148,6 +163,13 @@ saved after the first reading, after another choice, every half hour if somethin
 **Messages.** One JSON object after its length. None of the types with names or typed text can be printed (SAFE-1404).
 The state has numbers only, and the letters of drives that cannot be followed.
 
+**An old answer.** After a change the last search may have another answer. The program says so once for each answer, a
+second after it at the earliest, and later when the search took long. So a drive on which something changes all the time
+costs nothing while nobody asks. Of a file that turned out to be gone it reads the folder again and answers in any case,
+because a drive that cannot be followed tells nothing by itself. It reads the nearest folder above the file that is still
+the one the index has at that path: a link or a new folder may have taken the place. The answer comes when the folder is
+read, however often it has to be tried.
+
 ## 8. In the input window
 
 `ft_launcher_core::files` has what a file is among the results, `session` the rest. The host answers
@@ -171,12 +193,36 @@ another line stands now. The window reports that frame with `Event::FilesShown`,
 
 **Opening.** The path is passed on in UTF-16 as Windows gave it. The window has hidden by then and forgets the files,
 so one that is gone does not stay. The window may show again before that is known: the file is then taken out, stays
-out until an answer to a question asked after a change, and `Effect::FileGone` tells the search about it (REQ-1424).
+out until an answer to a question asked after the search has looked at its folder. `Effect::FileGone` asks for that and
+`Event::FileGoneKnown` says it is done; another change on the drives says nothing of this file (REQ-1424).
 The notice is not written to the log (SAFE-1404).
 
 **Not an entry.** A file has no key, so it cannot be pinned, be recent or be learned (REQ-1423).
 
-## 9. Measuring
+## 9. Holding the program
+
+`ft_launcher_win::files` starts `ft-files.exe`, from the folder FinalTools is in, on a thread of its own; `app::files` is
+between it and the session. Nothing on the window's thread waits for it.
+
+- **When it runs.** Only while a range is chosen (REQ-1401). `settings.json` has `files` with the range, the tier, the
+  added and excluded folders and the secondary places; the range is `unasked` until the person chooses. A backup from
+  before leaves the choice as it is.
+- **When it ends by itself**, it is started again after 1 second, then 2, 4 and so on up to 5 minutes, and asked again
+  what has no answer yet (SAFE-1405). What shows already is asked for once more, and a file that was gone is told of
+  again. After three ends in a row within a minute each, the index is removed first, because it may be the reason:
+  nothing is started with it even if it cannot be removed yet. A program that is missing or of another version does not
+  count.
+- **不搜索文件** ends it without saving. The three files of the index are removed. When one cannot be, the file
+  `files.given-up` beside the folder keeps the rest from being used again, by the next FinalTools too. Nothing else in the folder is touched.
+- **At the end** of FinalTools its input is closed. It has 5 seconds to save and is ended after that. It is in a job, so it
+  does not stay either when FinalTools is ended from outside (SAFE-1406).
+- **The log** has the state, the number of names and the sizes.
+
+**Icons.** A file has the icon of its type and a folder the usual one. Asking the file itself would open it, which
+SAFE-1402 forbids, and fetch it when it is in the cloud only (REQ-1419). So a program among the files has the general icon
+of programs. The types are asked for again when the installed programs change.
+
+## 10. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
 twelve times and prints memory and times. `-- han 2` makes up two million Chinese names. It prints and leaves no names.
@@ -192,8 +238,8 @@ of several with 8 threads, without the wait for typing to pause and without draw
 | `report`, 6,828 found | 6 ms | 8 ms | 10 ms |
 | `in`, 1.4 million found | 45 ms | 56 ms | 59 ms |
 
-- The packed sizes are too good here, because `C:\Users` has a great many copies of the same packages. The appendix of
-  the specification has the sizes of the whole drive, measured with the prototype.
+- The packed sizes are too good here, because `C:\Users` has a great many copies of the same packages. The whole drive
+  is below.
 - The drive's reads came from the Windows cache.
 - Two million Chinese names, the search by readings: 60 to 170 ms in all tiers, without memory of its own.
 - Taking in 2,000 changed folders: 4 ms. Looking for the folders that went, among a million: less than 60 ms. Packing
@@ -203,3 +249,19 @@ of several with 8 threads, without the wait for typing to pause and without draw
 `cargo build --release -p ft-files`, then `cargo run --release -p ft-files --example files-run -- all packed`, runs the
 program over the drives of the computer: reading, searches from question to answer, how soon a new file is found, the
 tiers, ending and starting again. It prints numbers only and removes its files.
+
+Measured with it on the same day, on the same computer in use, its whole drive C: 16.4 million names in 2 million
+folders. Read for the first time in 81 to 125 seconds. The times are from the question to the answer, the middle of nine:
+
+| | 极速 | 快 | 省内存 |
+| --- | --- | --- | --- |
+| Memory a few seconds after the change of tier (allowed by PERF-1404) | 420 MB (478) | 212 MB (233) | 100 to 104 MB (102) |
+| `report`, 22,355 found | 13 ms | 27 ms | 33 ms |
+| `.json`, 585,000 found | 25 ms | 45 ms | 53 ms |
+| `in`, 2.8 million found | 39 ms | 65 ms | 75 ms |
+
+- A new file was found after at most 1.04 s, a deleted one was gone after at most 1.02 s (PERF-1403).
+- Started again, the program answered after 1.1 s and had taken in what had changed by then.
+- 省内存 started as such has 99 to 100 MB. 65 MB of them are the folders, 32 bytes each, and 8 MB a list of them by
+  number.
+- The index takes 189 MB on the drive. The times of 省内存 are with the drive's blocks in the Windows cache.

@@ -11,7 +11,7 @@ use ft_prefs_core::commands::CommandId;
 use ft_ui::centre::RowIcon;
 use ft_ui::picture::Picture;
 
-use crate::icons::{self, IconReady, IconRequest};
+use crate::icons::{self, IconOf, IconReady, IconRequest};
 
 /// What the shell is asked for to get an entry's icon; `None` when there is no such entry.
 pub type Source = fn(&EntryKey) -> Option<String>;
@@ -88,7 +88,7 @@ pub fn picture(name: &str, px: u32) -> Option<Picture> {
             *l = Some(Loader::new(ask, ready));
         }
         let l = l.as_mut()?;
-        if l.ask.send(IconRequest { key: id.0.clone(), source: source.clone(), px }).is_ok() {
+        if l.ask.send(IconRequest { of: IconOf::Entry(id.0.clone()), source: source.clone(), px }).is_ok() {
             l.last += 1;
             l.unanswered.push_back(l.last);
             l.icons.insert(id, Icon { source, number: l.last, state: State::Waited });
@@ -105,7 +105,8 @@ pub fn arrived() -> bool {
         let mut any = false;
         while let Ok(r) = l.ready.try_recv() {
             let number = l.unanswered.pop_front();
-            let Some(icon) = l.icons.get_mut(&(r.key, r.px)).filter(|i| Some(i.number) == number) else { continue };
+            let IconOf::Entry(key) = r.of else { continue };
+            let Some(icon) = l.icons.get_mut(&(key, r.px)).filter(|i| Some(i.number) == number) else { continue };
             icon.state = r.pixels.and_then(|p| Picture::from_premultiplied_bgra(r.px, r.px, &p)).map_or(State::Missing, State::Here);
             any = true;
         }
@@ -160,9 +161,9 @@ mod tests {
         assert_eq!(requests(), [("source of a".to_string(), 2), ("source of a".to_string(), 3), ("source of b".to_string(), 2)]);
         assert!(!arrived());
 
-        send.send(IconReady { key: EntryKey::new("a"), px: 2, pixels: Some(vec![255; 16]) }).unwrap();
-        send.send(IconReady { key: EntryKey::new("a"), px: 3, pixels: Some(vec![255; 36]) }).unwrap();
-        send.send(IconReady { key: EntryKey::new("b"), px: 2, pixels: None }).unwrap();
+        send.send(IconReady { of: IconOf::Entry(EntryKey::new("a")), px: 2, pixels: Some(vec![255; 16]) }).unwrap();
+        send.send(IconReady { of: IconOf::Entry(EntryKey::new("a")), px: 3, pixels: Some(vec![255; 36]) }).unwrap();
+        send.send(IconReady { of: IconOf::Entry(EntryKey::new("b")), px: 2, pixels: None }).unwrap();
         assert!(arrived());
         assert_eq!(picture("a", 2).map(|p| p.size()), Some((2, 2)));
         assert!(picture("a", 3).is_some() && picture("b", 2).is_none());
@@ -174,7 +175,7 @@ mod tests {
 
         forget();
         assert!(!arrived());
-        assert!(send.send(IconReady { key: EntryKey::new("a"), px: 3, pixels: None }).is_err());
+        assert!(send.send(IconReady { of: IconOf::Entry(EntryKey::new("a")), px: 3, pixels: None }).is_err());
     }
 
     /// An entry that goes, or whose file is another one now, does not keep the icon it had, whether that was here or
@@ -188,7 +189,7 @@ mod tests {
         let (send, ready) = std::sync::mpsc::channel();
         install(|_| NOW.with(|n| n.get()).map(str::to_string));
         LOADER.with(|l| *l.borrow_mut() = Some(Loader::new(ask, ready)));
-        let answer = |side: u8| send.send(IconReady { key: EntryKey::new("a"), px: 1, pixels: Some(vec![side, side, side, 255]) }).unwrap();
+        let answer = |side: u8| send.send(IconReady { of: IconOf::Entry(EntryKey::new("a")), px: 1, pixels: Some(vec![side, side, side, 255]) }).unwrap();
         let requests = || asked.try_iter().map(|r: IconRequest| r.source).collect::<Vec<_>>();
 
         assert!(picture("a", 1).is_none());
