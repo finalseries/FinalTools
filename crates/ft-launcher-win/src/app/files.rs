@@ -2,7 +2,8 @@
 //! and what that says comes back here.
 
 use super::*;
-use crate::files::{Files, News};
+use crate::files::{Files, Health, News};
+use ft_files_core::wire::Computer;
 use ft_launcher_core::files::FilePath;
 use ft_launcher_core::settings::FileSearch;
 
@@ -13,6 +14,10 @@ struct Search {
     news: Receiver<News>,
     /// What it was told to search last, if anything yet.
     told: Option<FileSearch>,
+    health: Health,
+    /// What was found out of the computer last, and where the next answer comes from while one is awaited.
+    computer: Option<Computer>,
+    looking: Option<Receiver<Computer>>,
 }
 
 thread_local! {
@@ -30,7 +35,11 @@ pub(super) fn start(hwnd: HWND, data_dir: &std::path::Path) {
     };
     match Files::new(data_dir.join("files"), crate::files::launch(), tell) {
         Ok(files) => {
-            SEARCH.with(|s| *s.borrow_mut() = Some(Search { files, news, told: None }));
+            let search = Search { files, news, told: None, health: Health::Off, computer: None, looking: None };
+            SEARCH.with(|s| *s.borrow_mut() = Some(search));
+            if crate::files::is_there() {
+                settings::install_files(settings::FilesHooks { current, apply, rebuild, look });
+            }
             follow();
         }
         Err(_) => log("files: the thread could not be started"),
@@ -44,6 +53,10 @@ pub(super) fn follow() {
     let changed = SEARCH.with(|s| {
         let mut s = s.borrow_mut();
         let Some(s) = s.as_mut().filter(|s| s.told.as_ref() != Some(&now)) else { return false };
+        if s.told.as_ref().and_then(|t| t.wanted()) != wanted {
+            // The numbers are those of the choice before.
+            s.health = if wanted.is_some() { Health::Starting } else { Health::Off };
+        }
         s.files.choose(wanted.clone());
         s.told = Some(now);
         true
@@ -52,7 +65,62 @@ pub(super) fn follow() {
         dispatch(Event::FilesOn(wanted.is_some()));
         // What shows may be out of what is searched now. The answer waits for the new choice.
         dispatch(Event::FilesChanged);
+        settings::files_changed();
     }
+}
+
+/// What the 搜索文件 page shows.
+fn current() -> Option<settings::FilesNow> {
+    let choice = with(|a| a.session.settings().files.clone())?;
+    SEARCH.with(|s| s.borrow().as_ref().map(|s| settings::FilesNow { choice, health: s.health.clone(), computer: s.computer.clone() }))
+}
+
+/// An edit of the page over the choice in effect, which another program may have changed in the settings file.
+fn apply(edit: settings::FilesEdit) -> Result<(), &'static str> {
+    let not_saved = settings::files::text::NOT_SAVED.s();
+    drain_mailboxes();
+    let mut next = with(|a| a.session.settings().clone()).ok_or(not_saved)?;
+    // It may have been switched off in the settings file meanwhile.
+    if !edit.fits(&next.files) {
+        return Err(not_saved);
+    }
+    let computer = SEARCH.with(|s| s.borrow().as_ref()?.computer.clone()).unwrap_or_else(settings::files::unknown);
+    let Some(files) = settings::files::edited(&next.files, &edit, computer.recommended()) else { return Ok(()) };
+    next.files = files;
+    if ft_prefs_core::fields::boundary(&next).is_err() {
+        log("settings: the choice for the file search could not be saved");
+        return Err(not_saved);
+    }
+    apply_settings(next);
+    Ok(())
+}
+
+fn rebuild() {
+    tell(Files::rebuild);
+}
+
+/// Has the computer looked at, on a thread of its own: a drive that sleeps takes seconds to answer.
+fn look() {
+    let hwnd = handles().hwnd.0 as isize;
+    SEARCH.with(|s| {
+        let mut s = s.borrow_mut();
+        let Some(s) = s.as_mut().filter(|s| s.looking.is_none()) else { return };
+        let (told, looking) = std::sync::mpsc::channel();
+        let instead = told.clone();
+        let looks = std::thread::Builder::new().name("files-look".into()).spawn(move || {
+            let computer = crate::files::look().unwrap_or_else(|e| {
+                log(&format!("files: the computer could not be looked at ({:?})", e.kind()));
+                settings::files::unknown()
+            });
+            let _ = told.send(computer);
+            post_to(hwnd, WM_FILES);
+        });
+        if looks.is_err() {
+            let _ = instead.send(settings::files::unknown());
+            post_to(hwnd, WM_FILES);
+        }
+        s.looking = Some(looking);
+    });
 }
 
 fn tell(what: impl FnOnce(&Files)) {
@@ -74,9 +142,26 @@ pub(super) fn on_news() {
             News::Found { id, total, files } => dispatch(Event::FilesFound { id, total, files }),
             News::Changed => dispatch(Event::FilesChanged),
             News::Known(path) => dispatch(Event::FileGoneKnown(path)),
-            // For the settings, which do not show it yet.
-            News::Health(_) => {}
+            News::Health(health, of) => {
+                SEARCH.with(|s| {
+                    let mut s = s.borrow_mut();
+                    // Said before the choice that is in effect now was heard of, it is not of that one.
+                    if let Some(s) = s.as_mut().filter(|s| s.told.as_ref().and_then(|t| t.wanted()) == of) {
+                        s.health = health;
+                    }
+                });
+                settings::files_changed();
+            }
         }
+    }
+    let looked = SEARCH.with(|s| {
+        let mut s = s.borrow_mut();
+        let s = s.as_mut()?;
+        s.computer = Some(s.looking.as_ref()?.try_recv().ok()?);
+        s.looking.take()
+    });
+    if looked.is_some() {
+        settings::files_changed();
     }
 }
 

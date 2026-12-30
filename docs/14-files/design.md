@@ -222,7 +222,24 @@ between it and the session. Nothing on the window's thread waits for it.
 SAFE-1402 forbids, and fetch it when it is in the cloud only (REQ-1419). So a program among the files has the general icon
 of programs. The types are asked for again when the installed programs change.
 
-## 10. Measuring
+## 10. In the settings
+
+`ft_launcher_win::centre::files` is the page 搜索文件 under 设置 › 功能. The window lists it only when `ft-files.exe` is
+beside FinalTools.
+
+- **What it knows of the computer** comes from `ft-files.exe look`, which prints one message (`wire::Computer`) and ends:
+  the memory built in, the drives that are searched and those that are left out, whether one is a hard disk, and how many names there are
+  at most. That last number is the size of NTFS's own table, which any account may ask for through a folder of the
+  drive; one record has up to 1.6 names on the computer it was measured on. It takes 0.05 seconds and is asked for each
+  time the page is opened, on a thread of its own, because a drive that sleeps answers late. Until the first answer
+  nothing can be switched on, since the recommended tier is not known.
+- **Every option is a row** with what it does, for whom it is, what it costs and what a change to it brings (REQ-1430 to
+  REQ-1432): `ft_ui::centre::Item::Offers`. A tier shows its limit (PERF-1404) for the number of names there are, and the
+  one in use what it really takes. For 个人文件夹 no number shows before the folders have been read.
+- **An edit** is made over the choice in effect, not over what the page showed, and is saved like any other setting.
+- **恢复默认设置** takes the choice back too: nothing is searched and the index goes, as before the first choice.
+
+## 11. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
 twelve times and prints memory and times. `-- han 2` makes up two million Chinese names. It prints and leaves no names.

@@ -16,6 +16,7 @@ pub mod appearance;
 pub mod apps;
 pub mod command_hotkeys;
 pub mod commands;
+pub mod files;
 pub mod general;
 mod grow;
 pub mod guide;
@@ -61,6 +62,7 @@ pub(crate) use grow::{wanted as animates, AHEAD as FRAME_AHEAD};
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
 pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
 pub use fields::{Change, Done};
+pub use files::{FilesEdit, FilesHooks, FilesNow};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow, HotkeysSwitch};
 pub use page::{Current, PageId, Section, Side};
@@ -256,6 +258,8 @@ thread_local! {
     static HOTKEY_SAID: RefCell<Option<(Slot, String)>> = const { RefCell::new(None) };
     static QUIET: Cell<Option<QuietHooks>> = const { Cell::new(None) };
     static SHOWN_QUIET: RefCell<Option<QuietNow>> = const { RefCell::new(None) };
+    static FILES: Cell<Option<FilesHooks>> = const { Cell::new(None) };
+    static SHOWN_FILES: RefCell<Option<FilesNow>> = const { RefCell::new(None) };
     /// Each add the 免打扰 page sent to the hub since start (8.3): session-wide, kept outside the page, so a test can
     /// read it across a page change and with the window closed.
     static QUIET_COMMITS: Cell<u64> = const { Cell::new(0) };
@@ -764,6 +768,7 @@ fn page_event(page: PageId, event: &Event) {
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => {
             let _ = more::event(event);
         }
+        PageId::Files => files_event(event),
         PageId::Screenshot => screenshot::event(event),
         PageId::Guide => match guide::said(event) {
             guide::GuideSaid::Nothing => {}
@@ -950,6 +955,11 @@ fn build_scene() -> Scene {
                 quiet::items(&now, &mut items);
             }
         }
+        PageId::Files => {
+            if let Some(now) = SHOWN_FILES.with(|f| f.borrow().clone()) {
+                files::items(&now, &mut items);
+            }
+        }
         PageId::Commands => {
             let page = commands::drawn(recording, said.filter(|(slot, _)| matches!(slot, Slot::Command(_))).map(|(_, text)| text));
             (roster, items, drawn.sheet) = (Some(page.roster), page.items, page.sheet);
@@ -1050,6 +1060,7 @@ fn listed(id: PageId) -> bool {
         PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
         PageId::Commands => commands::installed(),
         PageId::Quiet => QUIET.with(|q| q.get().is_some()),
+        PageId::Files => FILES.with(|f| f.get().is_some()),
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
     }
 }
@@ -1465,11 +1476,13 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     let appearance = appearance_now();
     let hotkeys = hotkeys_now();
     let quiet = quiet_now();
+    let files = files_now();
     let ready = match id {
         PageId::General => general.is_some(),
         PageId::Appearance => appearance.is_some(),
         PageId::Hotkeys => hotkeys.is_some(),
         PageId::Quiet => quiet.is_some(),
+        PageId::Files => files.is_some(),
         PageId::Commands => commands::installed(),
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
@@ -1508,6 +1521,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
     SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
     SHOWN_QUIET.with(|s| *s.borrow_mut() = quiet);
+    SHOWN_FILES.with(|s| *s.borrow_mut() = files);
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
     match id {
@@ -1520,6 +1534,12 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         }
         PageId::Screenshot | PageId::Guide => screenshot::enter(),
         PageId::Quiet => quiet::enter(),
+        PageId::Files => {
+            files::enter();
+            if let Some(hooks) = FILES.with(|f| f.get()) {
+                (hooks.look)();
+            }
+        }
         PageId::Commands => {
             command_hotkeys::enter();
             commands::enter();
@@ -1727,6 +1747,7 @@ pub fn language_changed() {
     appearance::say("");
     appearance::say_picture("");
     quiet::language_changed();
+    files::language_changed();
     command_hotkeys::language_changed();
     commands::language_changed();
     screenshot::language_changed();
@@ -1863,6 +1884,57 @@ pub fn plugins_changed() {
     } else if matches!(page, PageId::Guide | PageId::Apps) {
         dirty();
     }
+}
+
+/// Installs the 搜索文件 page's hooks; from then on the window lists 搜索文件. Called once, before the message loop.
+pub fn install_files(hooks: FilesHooks) {
+    FILES.with(|f| f.set(Some(hooks)));
+}
+
+fn files_now() -> Option<FilesNow> {
+    FILES.with(|f| f.get()).and_then(|h| (h.current)())
+}
+
+/// The file search is another way than the 搜索文件 page shows, if it is shown.
+pub fn files_changed() {
+    if shows(PageId::Files) {
+        if let Some(now) = files_now() {
+            SHOWN_FILES.with(|f| *f.borrow_mut() = Some(now));
+        }
+        dirty();
+    }
+}
+
+fn files_event(event: &Event) {
+    let Some((hooks, now)) = FILES.with(|f| f.get()).zip(SHOWN_FILES.with(|f| f.borrow().clone())) else { return };
+    match files::said(event, &now) {
+        files::FilesSaid::Nothing => dirty(),
+        files::FilesSaid::Edit(edit) => files_edit(hooks, edit),
+        files::FilesSaid::Rebuild => (hooks.rebuild)(),
+        files::FilesSaid::Pick(list) => {
+            let Some(owner) = window() else { return };
+            let Some(path) = crate::dialogs::pick_folder(owner, files::text::PICK.s()) else { return };
+            // It may be another way than before the dialog.
+            let Some(now) = files_now().filter(|_| shows(PageId::Files)) else { return };
+            match files::picked(list, path, &now) {
+                Ok(path) => files_edit(hooks, FilesEdit::Add(list, path)),
+                Err(why) => {
+                    files::say(Some(list), why);
+                    dirty();
+                }
+            }
+        }
+    }
+}
+
+fn files_edit(hooks: FilesHooks, edit: FilesEdit) {
+    let list = edit.list();
+    let made = (hooks.apply)(edit.clone());
+    if let (Ok(()), Some(now)) = (&made, files_now()) {
+        files::done(&edit, &now);
+    }
+    files::say(list, made.err().unwrap_or_default());
+    files_changed();
 }
 
 /// Installs the 免打扰 page's hooks; from then on the window lists 免打扰. Called once, before the message loop.
@@ -2948,7 +3020,7 @@ pub fn test_lines() -> String {
                 headings += 1;
             }
             Item::Switch { id, on, .. } => out.push_str(&format!("settings_switch_{id}\t{}\n", u8::from(*on))),
-            Item::Choice { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
+            Item::Choice { id, selected, .. } | Item::Offers { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
             Item::Field { id, value, .. } => out.push_str(&format!("settings_field_{id}\t{}\n", esc(value))),
             Item::Hotkey { id, text, .. } => out.push_str(&format!("settings_hotkey_{id}\t{}\n", esc(text))),
             Item::List { id, rows, selected, .. } => out.push_str(&format!("settings_list_{id}\t{}\t{}\n", selected.map_or(-1, |s| s as i64), rows.len())),
@@ -3226,6 +3298,57 @@ mod tests {
             // A page that is not listed here keeps the page shown.
             go(PageId::Commands);
             assert_eq!(shown_page(), Some(PageId::PluginsInstalled));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// 14's REQ-1401 and REQ-1429: 搜索文件 is there with its hooks, the computer is looked at when it is entered, and what the
+    /// person does reaches the app.
+    #[test]
+    fn the_file_search_is_chosen_on_its_page() {
+        std::thread::spawn(|| {
+            use ft_files_core::tier::Tier;
+            use ft_launcher_core::settings::{FileRange, FileSearch};
+            thread_local! {
+                static NOW: RefCell<FilesNow> = RefCell::new(FilesNow { choice: FileSearch::default(), health: crate::files::Health::Off, computer: None });
+                static REBUILT: Cell<u32> = const { Cell::new(0) };
+            }
+            let apply = |edit| {
+                NOW.with(|n| {
+                    let mut n = n.borrow_mut();
+                    let next = files::edited(&n.choice, &edit, Tier::Plain).ok_or("不变")?;
+                    n.choice = next;
+                    Ok(())
+                })
+            };
+            let look = || NOW.with(|n| n.borrow_mut().computer = Some(files::unknown()));
+            shown_on(PageId::Launcher);
+            go(PageId::Files);
+            assert_eq!(shown_page(), Some(PageId::Launcher), "not without its hooks");
+            install_files(FilesHooks { current: || Some(NOW.with(|n| n.borrow().clone())), apply, rebuild: || REBUILT.with(|r| r.set(r.get() + 1)), look });
+            go(PageId::Files);
+            assert_eq!(build_scene().title, "搜索文件");
+            told(Event::Click(files::ID_START));
+            assert_eq!(NOW.with(|n| n.borrow().choice.range), FileRange::Unasked, "it is not known yet what is recommended");
+            files_changed();
+            told(Event::Click(files::ID_START));
+            told(Event::Choose(files::ID_TIER, 2));
+            assert_eq!(NOW.with(|n| (n.borrow().choice.range, n.borrow().choice.tier)), (FileRange::All, Tier::Drive));
+            told(Event::Click(files::ID_REBUILD));
+            assert_eq!(REBUILT.with(|r| r.get()), 1);
+            told(Event::Choose(files::ID_TIER, 2));
+            assert!(format!("{:?}", build_scene().items).contains("不变"), "why it was not done");
+            // What was added is selected: the list is longer than what shows of it.
+            let hooks = FILES.with(|f| f.get()).unwrap();
+            let at = || {
+                let is = |i: &Item| if let Item::List { rows, selected, .. } = i { Some((selected.as_ref().copied()?, rows.len())) } else { None };
+                build_scene().items.iter().find_map(is)
+            };
+            assert_eq!(at(), None);
+            files_edit(hooks, FilesEdit::Add(files::List::Secondary, "素材库".into()));
+            let (row, rows) = at().expect("a selected row");
+            assert!(row == rows - 1 && rows > 6, "{row} of {rows}");
         })
         .join()
         .unwrap();
