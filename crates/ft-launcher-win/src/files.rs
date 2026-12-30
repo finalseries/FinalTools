@@ -171,7 +171,7 @@ struct Keeper {
     failures: u32,
     /// How many of these ended by themselves in a row.
     ends: u32,
-    /// The index may be what makes it end: it is removed before the next start.
+    /// Nothing is started with the index there is: it was given up, or may be what makes the program end.
     suspect: bool,
     /// When it is started again.
     again: Option<Instant>,
@@ -236,6 +236,7 @@ impl Keeper {
                 self.gone.clear();
                 self.ends = 0;
                 self.stop();
+                self.suspect = true;
                 self.clear = Some(Instant::now());
                 self.is(Health::Off);
             }
@@ -244,9 +245,6 @@ impl Keeper {
                     return;
                 }
                 self.wanted = Some(settings.clone());
-                if !self.suspect {
-                    self.clear = None;
-                }
                 if self.running.is_some() {
                     self.waiting.retain(|m| !matches!(m, ToFiles::Settings { .. }));
                     // Before a search that waits: it is for what is searched now.
@@ -268,6 +266,8 @@ impl Keeper {
                     self.gone.retain(|g| g.1 != path);
                     self.gone.push((self.looks, path.clone()));
                     self.wait(ToFiles::Look { id: self.looks, path });
+                    // One more is needed in its place.
+                    self.ask();
                 }
             }
             Order::Rebuild if self.wanted.is_some() && self.running.is_none() => {
@@ -292,11 +292,12 @@ impl Keeper {
             Some(FromFiles::Status(s)) if s.state == State::NoFolder => self.failed(Why::NoFolder),
             Some(FromFiles::Status(s)) => self.is(Health::Running(s)),
             Some(FromFiles::Found { id, total, hits }) => {
-                self.asked.take_if(|a| a.0 == id);
+                let limit = self.asked.take_if(|a| a.0 == id).map_or(usize::MAX, |a| a.2 as usize);
                 let mut files: Vec<FileRow> = hits.into_iter().map(row).collect();
                 let all = files.len();
                 files.retain(|f| self.gone.iter().all(|g| g.1 != f.path.0));
                 let total = total - (all - files.len()) as u64;
+                files.truncate(limit);
                 (self.tell)(News::Found { id, total, files });
             }
             Some(FromFiles::Changed {}) => (self.tell)(News::Changed),
@@ -327,9 +328,8 @@ impl Keeper {
         if self.suspect {
             self.clear();
             if self.suspect {
-                // Not with that index.
                 self.again = self.clear;
-                return;
+                return self.is(Health::Starting);
             }
         }
         self.runs += 1;
@@ -390,6 +390,8 @@ impl Keeper {
     fn ask(&mut self) {
         if let Some((id, text, limit)) = self.asked.clone() {
             self.waiting.retain(|m| !matches!(m, ToFiles::Search { .. }));
+            // The gone ones are taken out of the answer.
+            let limit = limit.saturating_add(self.gone.len() as u32);
             self.wait(ToFiles::Search { id, text, limit });
         }
     }
@@ -719,18 +721,22 @@ mod tests {
         p.ends();
         b.health(&Health::Stopped(Why::Ended));
         b.files.gone(FilePath(vec![0x44]));
+        b.files.find(2, "b".into(), 1);
         let mut q = b.started();
         q.is_started_with(&settings(Range::All));
         let ToFiles::Look { id, path } = q.gets() else { panic!() };
         assert_eq!(path, [0x44]);
+        assert!(matches!(q.gets(), ToFiles::Search { id: 2, limit: 2, .. }), "one more in its place");
         b.health(&Health::Starting);
+        let file = |c| wire::File { name: String::new(), folder: String::new(), is_folder: false, marks: vec![], exact: Some(vec![c]) };
+        let found = || FromFiles::Found { id: 2, total: 9, hits: vec![file(0x44), file(0x43)] };
+        q.says(found());
+        assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Found { total: 8, files, .. }) if files.len() == 1 && files[0].path.0 == [0x43]));
         q.says(FromFiles::Ready { version: wire::VERSION });
         assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
         // Something else changed: the file is still open.
         q.says(FromFiles::Changed {});
         assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
-        let file = |c| wire::File { name: String::new(), folder: String::new(), is_folder: false, marks: vec![], exact: Some(vec![c]) };
-        let found = || FromFiles::Found { id: 2, total: 9, hits: vec![file(0x43), file(0x44)] };
         q.says(found());
         assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Found { total: 8, files, .. }) if files.len() == 1));
         q.ends();
@@ -760,6 +766,16 @@ mod tests {
         let held = std::fs::File::options().read(true).share_mode(1).open(b.folder.join(wire::INDEX)).unwrap();
         p.ends();
         assert!(b.started.recv_timeout(pause(4) + LOCKED).is_err());
+        drop(held);
+        b.started();
+        assert!(!b.folder.exists());
+        // Nor with one that could not be removed when it was given up.
+        std::fs::create_dir_all(&b.folder).unwrap();
+        std::fs::write(b.folder.join(wire::INDEX), "x").unwrap();
+        let held = std::fs::File::options().read(true).share_mode(1).open(b.folder.join(wire::INDEX)).unwrap();
+        b.files.choose(None);
+        b.files.choose(Some(settings(Range::All)));
+        assert!(b.started.recv_timeout(LOCKED / 2).is_err());
         drop(held);
         b.started();
         assert!(!b.folder.exists());

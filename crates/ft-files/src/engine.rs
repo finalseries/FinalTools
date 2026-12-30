@@ -1143,7 +1143,7 @@ impl Keeper {
         let late = answered
             .as_ref()
             .is_some_and(|a| a.changes != changes && a.at.elapsed() >= self.times.look.max(a.took * 10));
-        if looked || late {
+        if late || (looked && answered.is_some()) {
             *answered = None;
             drop(answered);
             self.shared.tell(FromFiles::Changed {});
