@@ -167,6 +167,11 @@ mod question;
 
 pub use question::{Question, LINES as QUESTION_LINES};
 
+/// What the bar at the bottom, and the question over it when there is one, take of the window's height.
+pub fn foot(question: bool) -> f32 {
+    footer::HEIGHT + if question { question::HEIGHT } else { 0.0 }
+}
+
 /// Everything one frame draws below and beside the input box.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scene {
@@ -895,6 +900,14 @@ impl InputWindow {
                 side @ ("left" | "right") if along && m.control && m.shift => Some(InputEvent::PinShifted { back: side == "left" }),
                 "p" if m.control && !m.shift && !m.alt && !m.platform && !held => Some(InputEvent::PinToggled),
                 "k" if m.control && !m.shift && !m.alt && !m.platform && !held => Some(InputEvent::MoreMenu),
+                "p" if m.alt && !m.control && !m.shift && !m.platform => {
+                    // Held down it is one press, and the rest of it is no key of the box or of the system either.
+                    if held {
+                        cx.stop_propagation();
+                        return;
+                    }
+                    Some(InputEvent::Preview(preview::PreviewAct::Toggle))
+                }
                 _ => None,
             };
             if let Some(told) = told {
@@ -1320,7 +1333,11 @@ impl Render for InputWindow {
         }
         let sky = scene.panel.as_ref().and_then(|p| self.panel.sky(p, &t));
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, scene.still, &self.host, &t, window, cx));
-        let width = f32::from(client.width);
+        // Beside a preview the row and the lines are as wide as without one, and where they are then.
+        let preview = scene.preview.as_ref().filter(|_| scene.panel.is_none());
+        let beside = preview.is_some();
+        let wide = |all: f32| if beside { all.min(LAUNCHER_SURFACE.width_dip as f32) } else { all };
+        let width = wide(client.width.into());
         if std::mem::replace(&mut self.pins_stamp, scene.pins_stamp) != scene.pins_stamp {
             self.shared.give_up_drag();
         }
@@ -1364,7 +1381,7 @@ impl Render for InputWindow {
             .filter_map(|(k, l)| if let Line::Cells { columns, cells } = l { Some((k, *columns, cells.iter().map(|c| c.key.clone()).collect())) } else { None })
             .collect();
         // The bar at the bottom hides what a window too low for its lines has under it, and so does the question over the bar.
-        let foot = footer::HEIGHT + if scene.question.is_some() { question::HEIGHT } else { 0.0 };
+        let foot = foot(scene.question.is_some());
         let bar_top = f32::from(client.height) - foot;
         let line_at = Rc::new(move |p: gpui::Point<Pixels>| -> (Option<usize>, Option<usize>, Option<String>) {
             let frames = frames.borrow();
@@ -1527,7 +1544,8 @@ impl Render for InputWindow {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
-                    let lines = if extent.scrolls() { for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown) } else { 0 };
+                    let on_lines = !beside || f32::from(e.position.x) < width;
+                    let lines = if extent.scrolls() && on_lines { for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown) } else { 0 };
                     // Other icons come under the pointer where lines go by. A drag ends where nothing scrolls too; a press
                     // that has not moved is a click still, and no drag.
                     for_wheel.see(e.position, &rows);
@@ -1618,6 +1636,7 @@ impl Render for InputWindow {
         let chip_host = self.host.clone();
         let cards = self.cards.shows().then(|| self.cards(&t, cx));
         let input_row = bar::row(more)
+            .w(px(width))
             // Nothing under the row in a window that is the row alone, or over the tray, which has an edge of its own.
             .when(!lines.is_empty() && !self.pins || panel.is_some(), |d| d.child(glass::hairline(&t, if sky.is_some() { 0.0 } else { MARGIN }).bottom_0()))
             .children(logo.map(|p| bar::logo(&p, move || logo_host.event(InputEvent::LogoClicked))))
@@ -1662,19 +1681,19 @@ impl Render for InputWindow {
             .capture_any_mouse_down(cx.listener(|this, _, _, _| {
                 this.panel.touch();
             }))
-            .child(scenery::ground(&ground, |d| d.input.as_ref(), Around { row: input_height, foot: footer::HEIGHT, tallest: scenery::TALLEST, by: scenery::CHARACTER_BY }, cx))
+            .child(scenery::ground(&ground, |d| d.input.as_ref(), Around { row: input_height, foot: footer::HEIGHT, tallest: scenery::TALLEST, by: scenery::CHARACTER_BY, wide: beside.then_some(width) }, cx))
             .children(scene.fresh.and_then(|at| fresh::under(at, scene.still, &ground, radius)))
             .children(sky.map(|sky| div().absolute().top_0().left_0().size_full().opacity(comes).child(sky)))
             .child(mouse)
             .child(input_row)
             // As much of it as there is over the bar, which stays at the window's edge while that moves.
             .child(
-                div().w_full().flex_1().min_h_0().overflow_hidden().child(
+                div().w(px(width)).flex_1().min_h_0().overflow_hidden().child(
                     div()
                         .flex()
                         .flex_col()
                         .map(|d| match scene.travel {
-                            Some(to) => d.w(px(to.width_px as f32 / scale)).h(px((to.height_px as f32 / scale - input_height - foot).max(0.0))).opacity(to.seen),
+                            Some(to) => d.w(px(wide(to.width_px as f32 / scale))).h(px((to.height_px as f32 / scale - input_height - foot).max(0.0))).opacity(to.seen),
                             None => d.size_full(),
                         })
                         .children(panel)
@@ -1695,10 +1714,16 @@ impl Render for InputWindow {
             .children(scene.question.as_ref().map(|q| question::draw(q, &t, {
                 let host = self.host.clone();
                 move |answer| host.event(answer)
-            })))
+            }).w(px(width))))
             .child(bottom)
+            .children(preview.map(|p| preview::draw(p, preview::place(client.width.into(), client.height.into(), foot), scene.still, &t, scale, {
+                let host = self.host.clone();
+                move |act| host.event(InputEvent::Preview(act))
+            })))
             .children(under_icon.filter(|_| scene.travel.is_none()))
-            .children(scene.travel.is_none().then(|| listing::bar(extent, INPUT_HEIGHT + lines.len().saturating_sub(extent.shown) as f32 * LINE_HEIGHT, extent.shown as f32 * LINE_HEIGHT, &t)).flatten())
+            .children(scene.travel.is_none().then(|| listing::bar(extent, INPUT_HEIGHT + lines.len().saturating_sub(extent.shown) as f32 * LINE_HEIGHT, extent.shown as f32 * LINE_HEIGHT, &t)).flatten().map(|bar| {
+                div().absolute().top_0().left_0().w(px(width)).h_full().child(bar)
+            }))
             .children(gauge_card)
             // The window's edge is drawn over the picture and takes no room: the input row and the lines are where
             // 01's placement puts them, whole.
@@ -2638,6 +2663,7 @@ mod tests {
                 chip: tree.as_ref().map(|_| "扩展".to_string()),
                 chip_close: tree.is_some(),
                 question: None,
+                preview: None,
                 hint: None,
                 pins_stamp: 0,
                 gauges: self.gauges.borrow().clone(),
@@ -4900,7 +4926,7 @@ mod tests {
     impl InputHost for Shows {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
             let s = self.0.borrow();
-            Scene { lines: s.lines.clone(), extent: s.extent, footer: s.footer.clone(), pin_look: s.pin_look, question: s.question.clone(), ..Scene::default() }
+            Scene { lines: s.lines.clone(), extent: s.extent, footer: s.footer.clone(), pin_look: s.pin_look, question: s.question.clone(), preview: s.preview.clone(), hint: s.hint.clone(), gauges: s.gauges.clone(), ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -4942,6 +4968,189 @@ mod tests {
         host.1.borrow_mut().clear();
         cx.simulate_keystrokes(window, "enter");
         assert_eq!(*host.1.borrow(), [InputEvent::Key { key: Key::Enter, composing: false, held: false }]);
+    }
+
+    fn file(times: usize) -> preview::FileCard {
+        preview::FileCard { name: format!("{}.pdf", "报告2026final".repeat(times)), folder: format!(r"D:\{}", r"资料\Quarterly\".repeat(times)), detail: "1.2 MB  2026/12/30".into(), icon: None }
+    }
+
+    /// A file's row, the wheel's bar, a hint, a gauge and a question, in a window as large as it is with a preview.
+    fn beside(cx: &mut TestAppContext, preview: Option<preview::Preview>) -> (Rc<Shows>, Entity<InputWindow>, gpui::AnyWindowHandle) {
+        let row = |k: usize| Line::Row { selected: k == 0, name: Marked::plain(k.to_string()), second: None, flag: None, icon: None, pinned: true };
+        let scene = Scene {
+            lines: (0..9).map(row).collect(),
+            extent: Extent { top: 0, shown: 9, total: 30 },
+            hint: Some(("Ctrl+Enter", "问".into())),
+            gauges: vec![Gauge { plugin: "p".into(), ..Gauge::default() }],
+            footer: Footer { enter: Some("打开".into()), more: true, ..Footer::default() },
+            preview,
+            ..Scene::default()
+        };
+        let host = Rc::new(Shows(RefCell::new(scene), RefCell::default()));
+        let (_shared, view, window) = window(cx, host.clone());
+        (host, view, window)
+    }
+
+    const LARGE: (f32, f32) = (1120.0, 568.0);
+
+    fn drawn(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, id: &'static str) -> Option<Bounds<Pixels>> {
+        gpui::VisualTestContext::from_window(window, cx).debug_bounds(id)
+    }
+
+    fn resize(cx: &mut TestAppContext, view: &Entity<InputWindow>, window: gpui::AnyWindowHandle, (w, h): (f32, f32)) {
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(w), px(h)));
+        redraw(cx, view, window);
+    }
+
+    /// 14's REQ-1435: the row, the lines, the icons and the question are where they were before the window grew for a preview,
+    /// and the bar goes along under all of it.
+    #[gpui::test]
+    fn nothing_at_the_left_moves_for_a_preview(cx: &mut TestAppContext) {
+        let (host, view, window) = beside(cx, None);
+        let pins = vec![Line::Pins { from: 0, across: 3, icons: ["a", "b", "c"].map(pin).to_vec(), first: true, last: true }];
+        let question = Question { title: "可以搜索文件".into(), note: "说明".repeat(80), failed: None, answers: vec!["不搜索".into(), "开启".into()] };
+        for (lines, asks) in [(None, None), (Some(pins), None), (None, Some(question))] {
+            let rows = host.0.borrow().lines.clone();
+            if let Some(lines) = lines {
+                host.0.borrow_mut().lines = lines;
+            }
+            host.0.borrow_mut().question = asks.clone();
+            let mut seen = |preview, size: (f32, f32)| {
+                host.0.borrow_mut().preview = preview;
+                resize(cx, &view, window, size);
+                let frames = view.read_with(cx, |v, _| v.frames.borrow().clone());
+                let left = ["ft-hint", "ft-gauge-0", "ft-bar", "ft-pins", "ft-pinned", "ft-footer-menu"].map(|id| drawn(cx, window, id));
+                let below = ["ft-question", "ft-question-note", "ft-answer/0", "ft-answer/1"].map(|id| drawn(cx, window, id).map(|b| (b.left(), b.size)));
+                (frames, left.map(|b| b.map(|b| (b.left(), b.size))), left[..5].iter().map(|b| b.map(|b| b.top())).collect::<Vec<_>>(), below)
+            };
+            let before = seen(None, (640.0, LARGE.1));
+            assert!(before.1[0].is_some() && before.1[1].is_some() && before.1[2].is_some());
+            assert_eq!(seen(Some(preview::Preview::Nothing), LARGE), before);
+            assert_eq!(drawn(cx, window, "ft-footer").map(|b| (b.left(), b.size.width)), Some((px(0.0), px(LARGE.0))));
+            assert!(drawn(cx, window, "ft-footer-more").expect("the bar's end").left() > px(LARGE.0 / 2.0));
+            host.0.borrow_mut().lines = rows;
+        }
+    }
+
+    /// Where the plug-in's window goes is where the place is drawn, over the bar and the question, beside the lines.
+    #[gpui::test]
+    fn the_place_of_a_preview_is_the_one_told(cx: &mut TestAppContext) {
+        let (host, view, window) = beside(cx, Some(preview::Preview::Window));
+        for asks in [false, true] {
+            host.0.borrow_mut().question = asks.then(Question::default);
+            for (w, h) in [LARGE, (1000.0, 400.0), (900.5, 333.0)] {
+                resize(cx, &view, window, (w, h));
+                let at = drawn(cx, window, "ft-preview").expect("the place");
+                assert_eq!(at, preview::place(w, h, foot(asks)), "{w} by {h}");
+                let under = drawn(cx, window, if asks { "ft-question" } else { "ft-footer" }).expect("what is under it");
+                assert!(at.left() > px(640.0) && at.right() < px(w) && at.bottom() < under.top(), "{at:?} {under:?}");
+            }
+        }
+        // A window with no room for it still draws.
+        for (w, h) in [(640.0, 300.0), (300.0, 60.0), (1120.0, 48.0)] {
+            resize(cx, &view, window, (w, h));
+        }
+    }
+
+    /// Each state says what it is, in its place however long the names are, with its two buttons or with none.
+    #[gpui::test]
+    fn every_state_of_a_preview_is_drawn_in_its_place(cx: &mut TestAppContext) {
+        use preview::{Offer, Preview};
+        let long = "文件正在被其他程序使用，暂时读不了。".repeat(20);
+        let (host, view, window) = beside(cx, None);
+        assert!(drawn(cx, window, "ft-preview").is_none());
+        let parts = ["ft-preview-nothing", "ft-preview-reading", "ft-preview-name", "ft-preview-folder", "ft-preview-detail", "ft-preview-getting", "ft-preview-why", "ft-preview-decline", "ft-preview-take"];
+        let card = ["ft-preview-name", "ft-preview-folder", "ft-preview-detail"];
+        let with = |more: &[&'static str]| card.iter().chain(more).copied().collect::<Vec<_>>();
+        let buttons = ["ft-preview-decline", "ft-preview-take"];
+        for times in [1, 40] {
+            for (preview, says) in [
+                (Preview::Nothing, vec!["ft-preview-nothing"]),
+                (Preview::Window, vec![]),
+                (Preview::Reading(file(times)), vec!["ft-preview-reading", "ft-preview-name"]),
+                (Preview::Trouble(file(times), long.clone()), with(&["ft-preview-why"])),
+                (Preview::Offer(file(times), Offer::Install), with(&buttons)),
+                (Preview::Offer(file(times), Offer::Getting(None)), with(&["ft-preview-getting"])),
+                (Preview::Offer(file(times), Offer::Getting(Some(0.4))), with(&["ft-preview-getting"])),
+                (Preview::Offer(file(times), Offer::Failed(long.clone())), with(&["ft-preview-why", "ft-preview-decline", "ft-preview-take"])),
+                (Preview::Offer(file(times), Offer::Enable), with(&buttons)),
+                (Preview::Offer(file(times), Offer::Update), with(&buttons)),
+            ] {
+                host.0.borrow_mut().preview = Some(preview.clone());
+                resize(cx, &view, window, LARGE);
+                let place = drawn(cx, window, "ft-preview").expect("the place");
+                for id in parts {
+                    let at = drawn(cx, window, id);
+                    assert_eq!(at.is_some(), says.contains(&id), "{id} in {preview:?}");
+                    if let Some(at) = at {
+                        assert!(at.size.height > px(0.0) && at.left() >= place.left() && at.right() <= place.right() && at.top() >= place.top() && at.bottom() <= place.bottom(), "{id}: {at:?} in {place:?}, {preview:?}");
+                    }
+                }
+                // In a low window it is the words that are cut.
+                resize(cx, &view, window, (LARGE.0, 200.0));
+                let place = drawn(cx, window, "ft-preview").expect("the place");
+                for at in buttons.iter().filter_map(|id| drawn(cx, window, id)) {
+                    assert!(at.top() >= place.top() && at.bottom() <= place.bottom(), "{at:?} in {place:?}");
+                }
+            }
+        }
+    }
+
+    /// 14's REQ-1438: the buttons and Alt+P tell what they are for and nothing else, a press there is on no line, and the box
+    /// keeps the focus and what an input method has in it.
+    #[gpui::test]
+    fn a_preview_is_worked_without_taking_the_focus(cx: &mut TestAppContext) {
+        use preview::{Offer, Preview, PreviewAct};
+        let (host, view, window) = beside(cx, Some(Preview::Offer(file(1), Offer::Install)));
+        resize(cx, &view, window, LARGE);
+        let field = view.read_with(cx, |v, _| v.field.clone());
+        cx.simulate_input(window, "a");
+        cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| gpui::EntityInputHandler::replace_and_mark_text_in_range(f, None, "ni", None, window, cx))).expect("the window");
+        let place = drawn(cx, window, "ft-preview").expect("the place");
+        for (id, act) in [("ft-preview-decline", Some(PreviewAct::Decline)), ("ft-preview-take", Some(PreviewAct::Take)), ("ft-preview", None)] {
+            let at = match act {
+                Some(_) => drawn(cx, window, id).expect("a button").center(),
+                None => place.origin + point(px(4.0), px(4.0)),
+            };
+            host.1.borrow_mut().clear();
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+            let told = host.1.borrow().clone();
+            assert!(!told.iter().any(|e| matches!(e, InputEvent::LeftDown { line: Some(_), .. } | InputEvent::LeftUp { line: Some(_), .. })), "{told:?}");
+            assert_eq!(told.iter().find_map(|e| if let InputEvent::Preview(act) = e { Some(*act) } else { None }), act);
+            assert!(box_focused(cx, &view, window) && field.read_with(cx, |f, _| f.composing()), "{id}");
+        }
+        // The key is the input method's while it composes.
+        host.1.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "alt-p");
+        assert!(host.1.borrow().is_empty());
+        cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| gpui::EntityInputHandler::replace_text_in_range(f, None, "你", window, cx))).expect("the window");
+        cx.simulate_input(window, "b");
+        assert_eq!(field.read_with(cx, |f, _| f.committed()), "a你b");
+
+        // Beside a preview and without one; held down it is one press, and with other keys it is another.
+        for preview in [Some(Preview::Window), None] {
+            host.0.borrow_mut().preview = preview;
+            redraw(cx, &view, window);
+            host.1.borrow_mut().clear();
+            cx.simulate_keystrokes(window, "alt-p ctrl-alt-p");
+            let held = KeyDownEvent { keystroke: gpui::Keystroke::parse("alt-p").unwrap(), is_held: true, prefer_character_input: false };
+            gpui::VisualTestContext::from_window(window, cx).simulate_event(held);
+            assert_eq!(*host.1.borrow(), [InputEvent::Preview(PreviewAct::Toggle)]);
+            assert_eq!(field.read_with(cx, |f, _| f.committed()), "a你b");
+        }
+    }
+
+    /// The wheel is the lines' only over them.
+    #[gpui::test]
+    fn the_wheel_over_a_preview_moves_no_line(cx: &mut TestAppContext) {
+        let (host, view, window) = beside(cx, Some(preview::Preview::Nothing));
+        resize(cx, &view, window, LARGE);
+        for (x, moves) in [(800.0, false), (200.0, true)] {
+            host.1.borrow_mut().clear();
+            let wheel = ScrollEvent { position: point(px(x), px(120.0)), delta: gpui::ScrollDelta::Lines(point(0.0, -3.0)), ..Default::default() };
+            gpui::VisualTestContext::from_window(window, cx).simulate_event(wheel);
+            assert_eq!(host.1.borrow().iter().any(|e| matches!(e, InputEvent::Scrolled(_))), moves, "{x}");
+        }
     }
 
     /// Each part of the bar at the bottom tells what was pressed, Ctrl+K is its 操作, and a part with nothing to do is not

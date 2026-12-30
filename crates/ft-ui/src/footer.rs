@@ -275,6 +275,15 @@ fn turning(t: &Theme, still: bool) -> AnyElement {
         .into_any_element()
 }
 
+pub(crate) fn percent(part: f32) -> String {
+    format!("{}%", (part.clamp(0.0, 1.0) * 100.0) as u8)
+}
+
+/// How far something that is brought in is: the ring filled so far, or one that goes round while nobody knows.
+pub(crate) fn on_its_way(part: Option<f32>, t: &Theme, still: bool) -> AnyElement {
+    part.map_or_else(|| turning(t, still || t.high_contrast), |part| ring(part, t).into_any_element())
+}
+
 /// The first `part` of a check mark's length.
 fn check(part: f32) -> Lines {
     let [a, b, c] = [(4.7f32, 8.3f32), (7.1, 10.7), (11.5, 5.7)];
@@ -353,9 +362,9 @@ fn renewal(r: &Renewal, t: &Theme, still: bool, clicked: impl Fn() + 'static) ->
                 .child(words(what).text_color(t.secondary))
         }
         Renewal::Under { says, part } => shape
-            .child(part.map_or_else(|| turning(t, still), |part| ring(part, t).into_any_element()))
+            .child(on_its_way(*part, t, still))
             .child(words(says))
-            .children(part.map(|part| div().flex_none().text_color(t.secondary).child(format!("{}%", (part.clamp(0.0, 1.0) * 100.0) as u8)))),
+            .children(part.map(|part| div().flex_none().text_color(t.secondary).child(percent(part)))),
         Renewal::Done { says, at } => {
             let drawn = if still { 1.0 } else { (at - CHECKS.0) / (CHECKS.1 - CHECKS.0) };
             let out = (at / GOES_OUT).clamp(0.0, 1.0);

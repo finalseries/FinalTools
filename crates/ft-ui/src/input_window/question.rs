@@ -1,7 +1,7 @@
 //! A question the program has for the person, in the room of two result lines over the bar: what it is about, and a button for
 //! each answer. It takes no key and marks nothing, so what is typed and what Enter does stay as they are (14's REQ-1409).
 
-use gpui::{div, prelude::*, px, Div, FontWeight, SharedString};
+use gpui::{div, prelude::*, px, Div, ElementId, FontWeight, SharedString, Stateful};
 
 use super::{InputEvent, LINE_HEIGHT};
 use crate::bar::MARGIN;
@@ -26,29 +26,35 @@ pub struct Question {
     pub answers: Vec<String>,
 }
 
+/// A button for an answer; the one that is proposed is in the accent.
+pub(super) fn button(id: impl Into<ElementId>, label: &str, proposed: bool, t: &Theme) -> Stateful<Div> {
+    let theme = *t;
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(BUTTON))
+        .px(px(10.0))
+        .flex()
+        .items_center()
+        .rounded_full()
+        .border_1()
+        .text_size(px(NOTE.0))
+        .whitespace_nowrap()
+        .cursor_pointer()
+        .map(|d| match proposed {
+            true => d.border_color(t.selected_background).bg(t.selected_background).text_color(t.selected_text).font_weight(FontWeight::SEMIBOLD),
+            false => d.border_color(t.edge).text_color(t.text).hover(move |s| glass::lit(s, &theme, theme.hover)),
+        })
+        .child(SharedString::from(label.to_string()))
+}
+
 pub(super) fn draw(q: &Question, t: &Theme, answered: impl Fn(InputEvent) + Clone + 'static) -> Div {
     let last = q.answers.len().saturating_sub(1);
     let answers = q.answers.iter().enumerate().map(|(k, label)| {
-        let (answered, theme) = (answered.clone(), *t);
-        div()
-            .id(("ft-answer", k))
+        let answered = answered.clone();
+        button(("ft-answer", k), label, k == last, t)
             .debug_selector(move || format!("ft-answer/{k}"))
-            .flex_none()
-            .h(px(BUTTON))
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .rounded_full()
-            .border_1()
-            .text_size(px(NOTE.0))
-            .whitespace_nowrap()
-            .cursor_pointer()
-            .map(|d| match k == last {
-                true => d.border_color(t.selected_background).bg(t.selected_background).text_color(t.selected_text).font_weight(FontWeight::SEMIBOLD),
-                false => d.border_color(t.edge).text_color(t.text).hover(move |s| glass::lit(s, &theme, theme.hover)),
-            })
             .on_click(move |_, _, _| answered(InputEvent::Answered(k)))
-            .child(SharedString::from(label.clone()))
     });
     let (title, colour) = q.failed.as_ref().map_or((&q.title, t.text), |f| (f, t.warning));
     div()
