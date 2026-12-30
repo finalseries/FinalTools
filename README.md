@@ -39,7 +39,7 @@
 | Feature | What it does | How to open it |
 | --- | --- | --- |
 | Launcher | Finds local apps, files and folders by name, English initials, pinyin or pinyin initials, and ranks what you use most higher | <kbd>Alt</kbd>+<kbd>Space</kbd> |
-| Actions | Lock, sleep, restart or shut down, open a URL or a path, search the web | Type in the launcher |
+| Actions | Lock, sleep, restart or shut down, open a URL or a path, work out a sum such as `128*1.13`, search the web | Type in the launcher |
 | Clipboard history | Keeps copied text, pictures and files, with search, pinning and a preview; skips what an app marks as private | <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>V</kbd> |
 | Screenshots | Captures a region, a window or a detected box, with arrows, text, mosaic, blur and editable layers; or a long picture of a page while you scroll it | <kbd>Ctrl</kbd>+<kbd>1</kbd>, or type `Screenshot` in the launcher |
 | Pins and text recognition | Pins a picture on top of the screen, and reads text with the recognition built into Windows | From the screenshot toolbar |
