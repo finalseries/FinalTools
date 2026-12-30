@@ -188,17 +188,17 @@ pub mod text {
     pub const COMMANDS: Text = Text::new("应用、文件和动作的快捷键", "Shortcuts for apps, files, and actions");
     pub const DEFAULT: Text = Text::new("恢复默认", "Restore Default");
     pub const TAKE_BACK: Text = Text::new("被其他程序占用时抢回", "Priority over other apps");
-    pub const TAKE_BACK_NOTE: Text = Text::new("其他程序也在用呼出快捷键时，由 FinalTools 先收到。", "FinalTools gets the launcher shortcut first, even if another app uses it too.");
+    pub const TAKE_BACK_NOTE: Text = Text::new("其他程序也在用呼出快捷键时，由 FinalTools 先收到。前台是以管理员身份运行的程序时可能不起作用。", "FinalTools gets the launcher shortcut first, even if another app uses it too. It may not work when an app running as administrator is in front.");
     pub const TAKE_BACK_FAILED: Text = Text::new("无法启用抢回功能，呼出快捷键仍按原来的方式工作。", "This couldn’t be turned on. The launcher shortcut still works as before.");
     pub const WIN_TAP: Text = Text::new("单按 Win 键呼出", "Press Win alone to open the launcher");
-    pub const WIN_TAP_NOTE: Text = Text::new("不再打开开始菜单，它仍可从任务栏的开始按钮打开。Win+E 等组合照旧。", "Win no longer opens the Start menu, but you can still open it from the taskbar. Combinations such as Win+E still work.");
+    pub const WIN_TAP_NOTE: Text = Text::new("不再打开开始菜单，它仍可从任务栏的开始按钮打开。Win+E 等组合照旧。前台是以管理员身份运行的程序时可能不起作用。", "Win no longer opens the Start menu, but you can still open it from the taskbar. Combinations such as Win+E still work. It may not work when an app running as administrator is in front.");
     pub const WIN_TAP_FAILED: Text = Text::new("无法启用，Win 键仍打开开始菜单。", "This couldn’t be turned on. Win still opens the Start menu.");
     pub const FULLSCREEN_WIN_TAP: Text = Text::new("全屏时单按 Win 键", "Win key in full screen");
     /// In the order of [`super::FULLSCREEN_WIN_TAPS`].
     pub const FULLSCREEN_WIN_TAPS: [Text; 2] = [Text::new("打开开始菜单", "Open Start menu"), Text::new("不起作用", "Do nothing")];
     pub const FULLSCREEN_WIN_TAP_NOTE: Text = Text::new("前台是全屏程序、全屏免打扰不让输入窗出现时，Win 键怎样。", "What Win does when Do Not Disturb keeps the launcher closed.");
     /// The two that use the hook, and what it sees (REQ-440, REQ-441).
-    pub const HOOK_NOTE: Text = Text::new("「被其他程序占用时抢回」或「单按 Win 键呼出」开启时，以及录制快捷键时，会使用系统的键盘钩子。它只比对呼出快捷键和单按 Win 键，不记录、不保存任何按键。前台是以管理员身份运行的程序时，这些设置可能不起作用，Win 键照常打开开始菜单。", "FinalTools uses a Windows keyboard hook while “Priority over other apps” or “Press Win alone to open the launcher” is on, and while you record a shortcut. It only looks for the launcher shortcut and Win pressed alone, and doesn’t record or save any keys. These settings may not work when an app running as administrator is in front; Win then opens the Start menu as usual.");
+    pub const HOOK_NOTE: Text = Text::new("「被其他程序占用时抢回」或「单按 Win 键呼出」开启时，以及录制快捷键时，会使用系统的键盘钩子。它只比对呼出快捷键和单按 Win 键，不记录、不保存任何按键。", "FinalTools uses a Windows keyboard hook while “Priority over other apps” or “Press Win alone to open the launcher” is on, and while you record a shortcut. It only looks for the launcher shortcut and Win pressed alone, and doesn’t record or save any keys.");
     pub const FULLSCREEN_WIN_TAP_OFF: Text = Text::new("「全屏时单按 Win 键」要在「单按 Win 键呼出」和免打扰页的「全屏免打扰」都开启时才能修改。", "To change “Win key in full screen”, turn on both “Press Win alone to open the launcher” and, on the Do Not Disturb page, “Do Not Disturb in full screen”.");
     /// REQ-414: the summon's field, with Win alone pressed.
     pub const WIN_ALONE: Text = Text::new("只按了 Win 键，它不能录制为快捷键。想单按 Win 键呼出，请开启下面的「单按 Win 键呼出」。", "Win can’t be recorded as a shortcut by itself. To open the launcher with Win, turn on “Press Win alone to open the launcher” below.");
@@ -372,18 +372,6 @@ pub fn said(event: &Event) -> HotkeysSaid {
     }
 }
 
-/// The keys of `name`, whose last may be a plus itself (`Ctrl+Num +`).
-fn keys(name: &str, recording: bool) -> Set {
-    let mut set = kit::keys(name, text::RECORDING.s(), recording, false);
-    if let (Set::Hotkey { keys, .. }, Some(rest)) = (&mut set, name.strip_suffix('+')) {
-        *keys = rest.split('+').map(str::to_string).collect();
-        if let Some(last) = keys.last_mut() {
-            last.push('+');
-        }
-    }
-    set
-}
-
 /// The page as `now`, with the recording prompt in `recording`'s row and `said` on its slot's.
 pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str)>, out: &mut Vec<Item>) {
     let slot = |slot: Slot, id: Id, title: &str| -> Setting {
@@ -394,7 +382,7 @@ pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str
         let taken_back = slot == Slot::Summon && now.taking && said.is_none() && matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
         let (back, line) = if taken_back { (text::taken_back(&name), String::new()) } else { (String::new(), line_for(row, said, &name)) };
         let detail = if records { text::HINT.s() } else if taken_back { &back } else { text::CHANGE.s() };
-        kit::row(id, title, keys(&name, records)).detail(detail).warns(&line).undo_if(row.stored != default_of(slot), text::DEFAULT.s())
+        kit::row(id, title, kit::keys(&name, text::RECORDING.s(), records, false)).detail(detail).warns(&line).undo_if(row.stored != default_of(slot), text::DEFAULT.s())
     };
     let warns = |id: Id, failed: bool, why: &str| refused(id).unwrap_or_else(|| if failed { why.to_string() } else { String::new() });
     let chosen = FULLSCREEN_WIN_TAPS.iter().position(|t| *t == now.fullscreen_win_tap);
@@ -641,13 +629,6 @@ mod tests {
         }
         refuse(None);
         assert!(rows(&now, None, None).iter().all(|r| r.warns.is_empty()));
-    }
-
-    #[test]
-    fn a_plus_is_a_key_too() {
-        for (name, are) in [("Ctrl+Num +", vec!["Ctrl", "Num +"]), ("Ctrl+Alt++", vec!["Ctrl", "Alt", "+"]), ("Alt+Space", vec!["Alt", "Space"]), ("F9", vec!["F9"])] {
-            assert!(matches!(keys(name, false), Set::Hotkey { keys, .. } if keys == are), "{name}");
-        }
     }
 
     /// Each switch changes its own setting alone.

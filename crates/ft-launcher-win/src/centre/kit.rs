@@ -234,7 +234,14 @@ pub fn link(value: &str) -> Set {
 /// The keys of a hotkey's text (`Ctrl+K`), each by itself; none of `says`, which stands there while there is none or one is
 /// being recorded.
 pub fn keys(text: &str, says: &str, recording: bool, clears: bool) -> Set {
-    Set::Hotkey { keys: text.split('+').map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).collect(), says: says.to_string(), recording, clears }
+    // The last may be a plus itself (`Ctrl+Num +`).
+    let (rest, plus) = text.strip_suffix('+').map_or((text, ""), |rest| (rest, "+"));
+    let mut keys: Vec<String> = rest.split('+').map(str::to_string).collect();
+    if let Some(last) = keys.last_mut() {
+        last.push_str(plus);
+    }
+    keys.retain(|k| !k.is_empty());
+    Set::Hotkey { keys, says: says.to_string(), recording, clears }
 }
 
 /// A picture of what a setting comes to, by itself.
@@ -292,6 +299,13 @@ pub fn plain(items: Vec<Item>) -> Vec<Item> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plus_is_a_key_too() {
+        for (name, are) in [("Ctrl+Num +", vec!["Ctrl", "Num +"]), ("Ctrl+Alt++", vec!["Ctrl", "Alt", "+"]), ("Alt+Space", vec!["Alt", "Space"]), ("F9", vec!["F9"]), ("", vec![])] {
+            assert!(matches!(keys(name, "", false, false), Set::Hotkey { keys, .. } if keys == are), "{name}");
+        }
+    }
 
     #[test]
     fn few_short_options_lie_side_by_side_and_others_are_a_menu() {
