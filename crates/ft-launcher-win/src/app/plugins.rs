@@ -5127,7 +5127,7 @@ mod panel_tests {
         let out = |enabled| node("do", Kind::Actions { actions: vec![pui::Action { id: "out".into(), label: "x".into(), shortcut: pui::ESC.into(), enabled, danger: false }] });
         let all = move || node("all", Kind::Column { children: vec![node("d", Kind::Divider), out(true)] });
         let mut h = scripted(Box::new(move |m, _| match m {
-            Got::Event(pui::Event::Acted { .. }) => Err(Fault::Host(ft_plugin_host::Fault::Replies)),
+            Got::Event(pui::Event::Acted { .. }) => Err(Fault::Exited),
             _ => Ok(vec![ui(all())]),
         }));
         assert!(h.p.open_row(0, "p").is_some());
