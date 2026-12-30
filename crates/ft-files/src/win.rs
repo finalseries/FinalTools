@@ -185,6 +185,7 @@ fn drives() -> Vec<(String, Result<(), Unsearched>)> {
     const REMOVABLE: u32 = 2;
     const FIXED: u32 = 3;
     const REMOTE: u32 = 4;
+    const DISC: u32 = 5;
     // SAFETY: neither call has more than a constant or a string that outlives it.
     let all = unsafe { GetLogicalDrives() };
     let there = (0..26u8).filter(|n| all >> n & 1 == 1).map(|n| format!("{}:", (b'A' + n) as char));
@@ -198,7 +199,8 @@ fn drives() -> Vec<(String, Result<(), Unsearched>)> {
                 let ntfs = open_folder(&top).and_then(|f| volume(&f)).map_err(|_| Unsearched::Closed);
                 Some((d, ntfs.and_then(|(_, ntfs)| if ntfs { Ok(()) } else { Err(Unsearched::Format) })))
             }
-            _ => None,
+            DISC => None,
+            _ => Some((d, Err(Unsearched::Other))),
         })
         .collect()
 }

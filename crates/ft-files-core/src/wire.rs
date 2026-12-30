@@ -110,6 +110,8 @@ pub enum Unsearched {
     Format,
     /// It cannot be read now: it is locked, for example.
     Closed,
+    /// It is in memory, for example, or of a kind Windows does not tell.
+    Other,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

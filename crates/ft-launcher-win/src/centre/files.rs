@@ -205,6 +205,7 @@ pub mod text {
     pub const RANGE_WHY: Text = Text::new("推荐「所有文件」：什么都找得到，系统和临时文件排在最后，不会挤掉常用的文件。", "“All files” is recommended: everything can be found, and system and temporary files come last, so they don’t push out the files you use.");
     pub const EXPAND: Text = Text::new("改选后会补上其余的文件，期间原有的结果照常可以搜索。", "After the change, the other files are added. The results there are can be searched meanwhile.");
     pub const NARROW: Text = Text::new("改选后，范围以外的结果马上消失，不需要重新扫描。", "After the change, results outside of it are gone at once, without another scan.");
+    pub const OTHER: Text = Text::new("改选后，不再包含的结果马上消失，新包含的会补上，不需要从头扫描。", "After the change, results that are no longer included are gone at once and what is new is added, without scanning everything again.");
     pub const FIRST: Text = Text::new("选了之后开始扫描硬盘，已经读到的部分马上可以搜索。", "Once you choose it, the drives are scanned. What has been read can be searched at once.");
     pub const DELETES: Text = Text::new("改选后会删除索引，以后再开启要重新扫描。", "After the change, the index is deleted. Turning it on again takes another scan.");
     pub const SLOW: Text = Text::new("这台电脑有机械硬盘，搜索会比较慢。", "This PC has a hard disk drive, so searching will be slower.");
@@ -272,6 +273,7 @@ pub mod text {
             Unsearched::Network => tr!("网络磁盘", "a network drive"),
             Unsearched::Removable => tr!("可移动磁盘", "a removable drive"),
             Unsearched::Format => tr!("不支持的格式", "a format that isn’t supported"),
+            Unsearched::Other => tr!("其他种类的磁盘", "another kind of drive"),
             Unsearched::Closed => tr!("现在不能读取，例如已锁定", "can’t be read now, for example because it is locked"),
         };
         trf!("{drive}　{why}", "{drive} — {why}")
@@ -407,6 +409,11 @@ fn can_choose(now: &FilesNow) -> bool {
     now.choice.range != FileRange::Unasked || now.computer.is_some()
 }
 
+/// Whether a folder can be searched is known once the computer has been looked at.
+fn can_add(list: List, now: &FilesNow) -> bool {
+    list != List::Added || now.computer.is_some()
+}
+
 fn on_list(event: &Event, now: &FilesNow, on: bool) -> FilesSaid {
     for list in List::ALL {
         let ids = list.ids();
@@ -415,7 +422,7 @@ fn on_list(event: &Event, now: &FilesNow, on: bool) -> FilesSaid {
                 let name = list.of(&now.choice).into_iter().nth(*row);
                 STATE.with(|s| s.borrow_mut().selected[list as usize] = name);
             }
-            Event::Click(id) if on && *id == ids.add => return FilesSaid::Pick(list),
+            Event::Click(id) if on && *id == ids.add && can_add(list, now) => return FilesSaid::Pick(list),
             Event::Click(id) if on && *id == ids.remove => {
                 let name = STATE.with(|s| s.borrow().selected[list as usize].clone());
                 return name.map_or(FilesSaid::Nothing, |n| FilesSaid::Edit(FilesEdit::Remove(list, n)));
@@ -492,8 +499,10 @@ fn ranges(now: &FilesNow) -> Vec<Offer> {
             (None | Some(3), Some(3)) => "",
             (None | Some(3), _) => text::FIRST.s(),
             (_, Some(3)) => text::DELETES.s(),
-            (Some(c), Some(h)) if h < c => text::EXPAND.s(),
-            _ => text::NARROW.s(),
+            // Everything is in the first. Each of the other two has places that the other leaves out.
+            (_, Some(0)) => text::EXPAND.s(),
+            (Some(0), _) => text::NARROW.s(),
+            _ => text::OTHER.s(),
         };
         let cost = match (r, &now.health, &now.computer) {
             (r, Health::Running(s), _) if *r == now.choice.range => text::about(s.names),
@@ -568,7 +577,7 @@ pub fn items(now: &FilesNow, out: &mut Vec<Item>) {
             let row = s.selected[list as usize].as_ref().and_then(|k| all.iter().position(|p| p == k));
             let visible = all.len().clamp(2, 6) as u8;
             out.push(kit::list(ids.list, all.into_iter().map(Row::plain).collect(), row, visible, text::EMPTY.s()));
-            let mut buttons = vec![kit::button_if(ids.add, text::ADD.s(), on), kit::button_if(ids.remove, text::REMOVE.s(), on && row.is_some())];
+            let mut buttons = vec![kit::button_if(ids.add, text::ADD.s(), on && can_add(list, now)), kit::button_if(ids.remove, text::REMOVE.s(), on && row.is_some())];
             if list == List::Secondary {
                 buttons.push(kit::button_if(ids.back, text::BACK.s(), on && now.choice.secondary.is_some()));
             }
@@ -660,7 +669,10 @@ mod tests {
         assert_eq!(at, Some(1));
         assert!(ranges[0].text.ends_with(text::EXPAND.s()) && ranges[0].cost == "约 1,600 万个" && ranges[0].mark == "推荐");
         assert_eq!((ranges[1].text.as_str(), ranges[1].cost.as_str()), (text::range_note(FileRange::Usual), "约 200 万个"));
-        assert!(ranges[2].text.ends_with(text::NARROW.s()) && ranges[2].cost.is_empty());
+        assert!(ranges[2].text.ends_with(text::OTHER.s()) && ranges[2].cost.is_empty());
+        let from = |r| offers(&page(&now(r, running(5))), ID_RANGE).0.into_iter().map(|o| o.text).collect::<Vec<_>>();
+        assert!(from(FileRange::All)[1..3].iter().all(|t| t.ends_with(text::NARROW.s())));
+        assert!(from(FileRange::Personal)[1].ends_with(text::OTHER.s()), "what 常用文件 skips in personal folders goes");
         assert!(ranges[3].text.ends_with(text::DELETES.s()));
         let (tiers, at, enabled) = offers(&p, ID_TIER);
         assert_eq!((at, enabled), (Some(1), true));
@@ -690,6 +702,8 @@ mod tests {
         let mut n = now(FileRange::All, running(5));
         let ids = List::Secondary.ids();
         assert_eq!(said(&Event::Click(List::Excluded.ids().add), &n), FilesSaid::Pick(List::Excluded));
+        let not_looked = FilesNow { computer: None, ..n.clone() };
+        assert_eq!(said(&Event::Click(List::Added.ids().add), &not_looked), FilesSaid::Nothing);
         said(&Event::Typed(ids.name, " build/out/ ".into()), &n);
         let FilesSaid::Edit(edit) = said(&Event::Enter(ids.name), &n) else { panic!() };
         assert_eq!(edit, FilesEdit::Add(List::Secondary, r"build\out".into()));
