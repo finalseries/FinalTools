@@ -40,7 +40,7 @@ How it works:
    `app`. The log is `%TEMP%\FinalTools-Setup.log`.
 3. 搜索文件 comes after the files, because `ft-files.exe look` says what the computer has: its memory, its drives and about how many
    files. That is asked on a thread of its own and takes less than a second; until it is there, or if a drive that sleeps keeps it
-   for 3 seconds, the step can be used all the same, without the numbers and with 快 chosen. An update never asks, by hand or not:
+   for 3 seconds, the step can be used all the same, without the numbers and with 快 chosen. What is shown as the person goes on is what is written. An update never asks, by hand or not:
    FinalTools itself does (REQ-1409), once. The hotkeys come after the files too: a FinalTools that ran is closed by then and no longer holds them.
 4. What was chosen is written to `<data>\launcher\setup-choices.txt`; FinalTools takes it over at its next start
    (`app/setup.rs`), the hotkeys before the first registration, the plug-ins through the store. `files\t<range>\t<tier>` is taken

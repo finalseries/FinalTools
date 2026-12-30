@@ -184,6 +184,8 @@ pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut 
     let files = chosen.files.filter(|_| settings.files.range == FileRange::Unasked);
     if let Some((range, tier)) = files {
         let next = Settings { files: FileSearch { range, tier, ..settings.files.clone() }, ..settings.clone() };
+        // Refused is only what could not be read back. A write that fails is no error here: this start uses the choice,
+        // and it waits in the file (see the flush below).
         if store.save(Value::Launcher(next.clone())).is_ok() {
             *settings = next;
         }

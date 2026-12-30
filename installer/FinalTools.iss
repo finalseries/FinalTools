@@ -1738,16 +1738,16 @@ begin
   end;
 end;
 
-{ The file search chosen at an earlier install that FinalTools has not taken over yet. }
-procedure KeepFiles(var Lines: TArrayOfString);
+{ The file search chosen at an earlier install that FinalTools has not taken over yet. False as with KeepHotkeys. }
+function KeepFiles(var Lines: TArrayOfString): Boolean;
 var
   Was: TArrayOfString;
   I: Integer;
 begin
-  if ChoiceLines(ChoicesFile, Was) then
-    for I := 0 to GetArrayLength(Was) - 1 do
-      if Pos('files' + #9, Trim(Was[I])) = 1 then
-        AddLine(Lines, Trim(Was[I]));
+  Result := not FileExists(ChoicesFile) or ChoiceLines(ChoicesFile, Was);
+  for I := 0 to GetArrayLength(Was) - 1 do
+    if Pos('files' + #9, Trim(Was[I])) = 1 then
+      AddLine(Lines, Trim(Was[I]));
 end;
 
 { One choice a line, a tab between its parts; FinalTools takes the file over and removes it. Of the combinations only
@@ -1785,8 +1785,8 @@ begin
   end;
   if FilesTaken then
     AddLine(Lines, 'files' + #9 + RangeChosen + #9 + TierChosen)
-  else
-    KeepFiles(Lines);
+  else if not KeepFiles(Lines) then
+    Result := False;
   if not Result then
     Log('the choices of an earlier install could not be read; they are left')
   else if GetArrayLength(Lines) = 0 then

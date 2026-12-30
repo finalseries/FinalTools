@@ -320,6 +320,9 @@ impl AskFiles {
             chosen: RANGES.iter().position(|r| *r == self.range).unwrap_or(0),
             ..Card::default()
         };
+        if self.range == FileRange::Off {
+            return vec![range];
+        }
         let best = self.computer.as_ref().map(Computer::recommended);
         let tier = Card {
             title: files::text::TIER.s().into(),
@@ -328,7 +331,7 @@ impl AskFiles {
             chosen: Tier::ALL.iter().position(|t| *t == self.tier()).unwrap_or(0),
             ..Card::default()
         };
-        if self.range == FileRange::Off { vec![range] } else { vec![range, tier] }
+        vec![range, tier]
     }
 
     fn note(&self) -> String {
@@ -535,7 +538,8 @@ impl State {
                 Do::Nothing
             }
             (Step::Files, Event::Button(_)) => {
-                self.files.iter_mut().for_each(|f| f.taken = true);
+                // What was shown is what was agreed to, whatever a slow drive answers later.
+                self.files.iter_mut().for_each(|f| (f.tier, f.taken) = (Some(f.tier()), true));
                 self.step = Step::Keys;
                 Do::Look
             }
@@ -1032,6 +1036,13 @@ mod tests {
         assert_eq!(s.scene().cards[1].chosen, 2, "their own stays as the computer is known");
         s.event(Event::Button(0));
         assert_eq!(s.choices().files, Some((FileRange::Personal, Tier::Drive)));
+
+        // Gone on before the computer was known: the one shown then, not the one recommended a moment later.
+        let (_, mut s) = asking("asked");
+        let shown = Tier::ALL[s.scene().cards[1].chosen];
+        s.event(Event::Button(0));
+        s.files.as_mut().unwrap().computer = Some(Computer { memory: 32 << 30, names: Some(1_000_000), hard_disk: false, searched: Vec::new(), left_out: Vec::new() });
+        assert_eq!((shown, s.choices().files), (Tier::Packed, Some((FileRange::All, Tier::Packed))));
 
         let (_, mut s) = asking("asked");
         s.event(Event::Choose(0, 3));
