@@ -89,14 +89,15 @@ To decide yourself, turn off "Automatically install updates (when idle or when y
 
 ## Build from source
 
-Requires Rust 1.100 or later with the MSVC toolchain. The screenshot tool is a second program, so build both:
+Requires Rust 1.100 or later with the MSVC toolchain. The screenshot tool and the file search are programs of their own, so build all three:
 
 ```powershell
 cargo build --release --locked -p finaltools --bin finaltools
 cargo build --release --locked -p ft-screenshot --bin ft-screenshot
+cargo build --release --locked -p ft-files --bin ft-files
 ```
 
-Both programs are written to `target\release`. A copy you build yourself never updates itself.
+All of them are written to `target\release`. A copy you build yourself never updates itself.
 
 ### Testing in local worktrees
 

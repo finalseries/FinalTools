@@ -17,11 +17,11 @@
 #      concluded `success`. The script stops, saying which it is, when that run cannot be read, when there is none,
 #      when it has not finished, or when it ended with anything but success. No switch skips this; a run without
 #      -Publish does not do it;
-#   4. build both binaries in release mode offline with the committed lockfile, the C runtime linked in, using Cargo's
+#   4. build the three binaries in release mode offline with the committed lockfile, the C runtime linked in, using Cargo's
 #      reported artifacts;
 #   5. unless -SkipTests: the launcher binary's own tests (src\gate.rs tripwires) and the pure crates' tests, offline;
-#   6. both version resources, acceptance markers, no C runtime DLL needed, and the helper import table (also available
-#      via -CheckBinaries);
+#   6. the version resources, acceptance markers, no C runtime DLL needed, and the import tables of the two helpers (also
+#      available via -CheckBinaries);
 #   7. Inno Setup (ISCC.exe: $env:FINALTOOLS_ISCC, then its uninstall entry's InstallLocation under HKCU and HKLM,
 #      then the default user and machine folders) compiles installer\FinalTools.iss into
 #      <OutDir>\FinalTools-<version>-Setup.exe, with the brand icon decoded from assets\brand\app-icon.ico.b64;
@@ -225,8 +225,8 @@ function Find-Dumpbin {
   throw "dumpbin.exe not found. Run from the Visual Studio x64 developer shell."
 }
 
-function Assert-ReleaseBinaries([string]$launcher, [string]$helper, [string]$version) {
-  foreach ($file in $launcher, $helper) {
+function Assert-ReleaseBinaries([string]$launcher, [string[]]$helpers, [string]$version) {
+  foreach ($file in @($launcher) + $helpers) {
     Assert-VersionResource $file $version
     $name = Split-Path -Leaf $file
     Write-Host "$name version $version"
@@ -237,7 +237,7 @@ function Assert-ReleaseBinaries([string]$launcher, [string]$helper, [string]$ver
     Write-Host "$name acceptance marker absent"
   }
   $dumpbin = Find-Dumpbin
-  foreach ($file in $launcher, $helper) {
+  foreach ($file in @($launcher) + $helpers) {
     $name = Split-Path -Leaf $file
     $needs = @(& $dumpbin /nologo /dependents $file)
     if ($LASTEXITCODE -ne 0 -or -not ($needs -match '^\s*kernel32\.dll\s*$')) { throw "Cannot tell which DLLs $name needs" }
@@ -245,13 +245,16 @@ function Assert-ReleaseBinaries([string]$launcher, [string]$helper, [string]$ver
     if ($runtime) { throw "$name needs the C runtime's DLLs: $(($runtime | ForEach-Object { $_.Trim() }) -join ', ')" }
     Write-Host "$name brings its own C runtime"
   }
-  $imports = @(& $dumpbin /nologo /imports $helper)
-  if ($LASTEXITCODE -ne 0 -or -not ($imports -match '^\s*kernel32\.dll\s*$')) {
-    throw "Cannot verify ft-screenshot.exe imports"
+  foreach ($file in $helpers) {
+    $name = Split-Path -Leaf $file
+    $imports = @(& $dumpbin /nologo /imports $file)
+    if ($LASTEXITCODE -ne 0 -or -not ($imports -match '^\s*kernel32\.dll\s*$')) {
+      throw "Cannot verify $name imports"
+    }
+    $forbidden = $imports -match '\b(SendInput|keybd_event|mouse_event|SetWindowsHookEx\w*|AttachThreadInput|LockSetForegroundWindow|AllowSetForegroundWindow|WinHttp\w*|WinInet\w*|WinSock\w*|ws2_32|wsock32|mswsock|ws2help|urlmon)\b'
+    if ($forbidden) { throw "Forbidden $name imports: $($forbidden -join ', ')" }
+    Write-Host "$name imports passed"
   }
-  $forbidden = $imports -match '\b(SendInput|keybd_event|mouse_event|SetWindowsHookEx\w*|AttachThreadInput|LockSetForegroundWindow|AllowSetForegroundWindow|WinHttp\w*|WinInet\w*|WinSock\w*|ws2_32|wsock32|mswsock|ws2help|urlmon)\b'
-  if ($forbidden) { throw "Forbidden ft-screenshot.exe imports: $($forbidden -join ', ')" }
-  Write-Host "ft-screenshot.exe imports passed"
 }
 
 # The changes since the previous release tag that a "release" rule covers. They merged without the owner's approval.
@@ -295,7 +298,7 @@ if ($Review) {
 if ($PSBoundParameters.ContainsKey('CheckBinaries')) {
   if ($Publish) { throw "-CheckBinaries cannot be combined with -Publish" }
   $folder = (Resolve-Path -LiteralPath $CheckBinaries).Path
-  Assert-ReleaseBinaries "$folder\finaltools.exe" "$folder\ft-screenshot.exe" (Get-CargoVersion)
+  Assert-ReleaseBinaries "$folder\finaltools.exe" @("$folder\ft-screenshot.exe", "$folder\ft-files.exe") (Get-CargoVersion)
   return
 }
 
@@ -335,7 +338,7 @@ if ($SkipTagCheck) {
 # run costs no build; a run without -Publish publishes nothing and is not held up by it.
 if ($Publish) { Assert-TestsPassedOnMain $head }
 
-# 4. Keep the launcher's Windows features out of the helper build. Use only the
+# 4. Keep the launcher's Windows features out of the helpers' builds. Use only the
 # executable reported by Cargo for each invocation, even with a custom target directory.
 function Build-ReleaseBinary([string]$name) {
   Write-Host "== cargo build --release --offline --locked -p $name --bin $name"
@@ -361,18 +364,20 @@ function Build-ReleaseBinary([string]$name) {
 }
 $exe = Build-ReleaseBinary 'finaltools'
 $shot = Build-ReleaseBinary 'ft-screenshot'
+$files = Build-ReleaseBinary 'ft-files'
 Write-Host "launcher: $exe"
-Write-Host "helper: $shot"
+Write-Host "helpers: $shot, $files"
 
 # 5. Tests that need no desktop.
 if (-not $SkipTests) {
   Invoke-Checked "launcher binary tests" { cargo test --offline --locked -p finaltools --bin finaltools }
   Invoke-Checked "screenshot tests" { cargo test --offline --locked -p ft-shot-core -p ft-screenshot }
+  Invoke-Checked "file search tests" { cargo test --offline --locked -p ft-files-core -p ft-files }
   Invoke-Checked "pure crate tests" { cargo test --offline --locked -p ft-common -p ft-launcher-core -p ft-clip-core -p ft-actions-core -p ft-prefs-core -p ft-update-core -p ft-plugin-core -p ft-plugin-store }
 }
 
 # 6. Check the exact files handed to the installer.
-Assert-ReleaseBinaries $exe $shot $version
+Assert-ReleaseBinaries $exe @($shot, $files) $version
 
 # 7. The installer.
 $iscc = Find-Iscc
@@ -393,7 +398,7 @@ $setupName = "FinalTools-$version-Setup.exe"
 $setup = Join-Path $out $setupName
 if (Test-Path $setup) { Remove-Item $setup -Force }
 Invoke-Checked "ISCC installer\FinalTools.iss" {
-  & $iscc "/DAppVersion=$version" "/DExePath=$exe" "/DShotPath=$shot" "/DSetupIcon=$ico" "/DSideImages=$side" "/DCornerImages=$corner" "/O$out" /Qp "$root\installer\FinalTools.iss"
+  & $iscc "/DAppVersion=$version" "/DExePath=$exe" "/DShotPath=$shot" "/DFilesPath=$files" "/DSetupIcon=$ico" "/DSideImages=$side" "/DCornerImages=$corner" "/O$out" /Qp "$root\installer\FinalTools.iss"
 }
 if (-not (Test-Path $setup)) { throw "ISCC produced no $setup" }
 

@@ -251,7 +251,14 @@ memory it takes at most, and three answers: 不搜索文件, 改选… (the sett
   is there with the window and not a moment later. Nothing is scanned for it.
 - What was chosen is said in the bar for a few seconds, and the question does not come back.
 
-## 12. Measuring
+## 12. In the installer
+
+A first install asks as well (REQ-1408), in a step of its own after the files are in place: `docs/05-installer/design.md`. The names,
+what is recommended and the memory come from the same functions as the settings page (`centre/files.rs`), the notes are
+shorter (`app/setup_texts.rs`). What was chosen is taken over at the next start, before the file search is started, so
+the question of section 11 does not show. A silent install chooses nothing, and FinalTools asks.
+
+## 13. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
 twelve times and prints memory and times. `-- han 2` makes up two million Chinese names. It prints and leaves no names.
