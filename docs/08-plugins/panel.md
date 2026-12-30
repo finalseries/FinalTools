@@ -17,6 +17,8 @@ host stands (the mock), so the panel is tested and walked without a process.
 | `ft-ui::input_window` | `Scene::panel` (a `PanelScene` draws the panel instead of the lines), `InputEvent::Panel`, the keys while a panel is open, the replay of a drag's first move |
 | `ft-ui::picture` | `Picture::from_encoded`: PNG, JPEG, GIF, BMP and WebP (the kinds a plug-in may send), scaled down to 1,024 pixels a side |
 | `ft-launcher-win::app::plugins` | The installed plug-ins (`Installed`), the plug-in rows and their selection against the session's picks, the plug-in's thread around its session (`Running`), the open panel's state (the pictures, the reads on their way, the notice), the session's actions carried out (reads, writes, pictures, 打开所在文件夹) and the person's input, events and drops handed to it |
+| `ft-launcher-win::app::plugins::answers` | What the plug-ins say in the result list before one is opened (section 5, Answers): who is asked, when, how long the lines wait, and what the keys count for |
+| `ft-launcher-win::give` | A plug-in's text for the window before: the write, then the paste (section 5) |
 | `ft-launcher-win::app::plugins::mock` | The mock plug-in (`desktop-tests` and the unit tests): echoes its input, lists the files dropped on it and reads the first back, shows a preview, sends a picture of its own, has a masked field, writes a file and shows its folder, runs out of time on 超时, works until stopped on 忙, closes itself |
 | `ft-launcher-win::app::gui`, `app.rs` | The rows in the scene, the keys the plug-ins take before the session, the window's height for a panel, the confirm step over a panel, the state file's lines |
 
@@ -31,7 +33,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | Component | Drawn as |
 | --- | --- |
 | `column`, `row` | A flex column with an 8 unit gap; a flex row, centred, where a text field or area, select, document, drop zone, list, progress bar, slider or text stretches and anything else keeps its width; what stretches gets at least 64 units, and what has no room beside the others goes on under them |
-| `text` | `body` 15 px in the text colour, `title` 17 px semibold, `hint` 12 px in the secondary colour; line breaks are kept, long lines wrap |
+| `text` | `body` 15 px in the text colour, `title` 17 px semibold, `display` 32 px semibold on lines of 42, `hint` 12 px in the secondary colour; line breaks are kept, long lines wrap |
 | `button` | 30 units high, a hairline border, the label; the border takes the accent while it has the focus; disabled is drawn in the disabled colour and takes no click. A `strong` one is filled with the accent, disabled or not, and shows the focus as a line in its text's colour inside a ring (`docs/09-glass`) |
 | `text_field` | The crate's own `text_field` (caret, selection, clipboard, undo, the input method) in a 30 unit bordered box, the value's length limit the model's. A `masked` one (a secret such as a service key) draws a dot for each character; its text cannot be copied or cut out (Ctrl+C, Ctrl+X, Ctrl+Insert, Shift+Delete do nothing), the word keys and a double click go to the ends rather than stopping at blanks, and the plug-in still gets the value in its events. A new tree can switch it either way; the typed text stays |
 | `drop_zone` | 88 units high, a dashed border, the label centred; the border takes the accent and the box the hover tint while files are dragged over it; a `slim` one is 34 units high, with one line in the small font, cut off where it is too long. When it is the tree's only one, files dragged anywhere over the panel light up both, the zone being maybe out of sight, and are dropped on it |
@@ -125,7 +127,8 @@ The focus is GPUI's own. The input box, the enabled buttons, sliders, choices, s
 in the tree's order, each control with a focus handle the panel keeps by its id. The input window takes every key
 first (as it did before) and, while a panel is open:
 
-- **Esc** goes to the host wherever the focus is; the host closes the panel.
+- **Esc** goes to the host wherever the focus is; the host closes the panel, and the whole window where the panel was opened from what came along
+  with the summon (section 5, Answers).
 - **Tab** and **Shift+Tab** move through the box and the controls round and round.
 - **Down** and **Up** do the same from the box, a button, a slider or a text field; inside a list they move the selected row
   (and stop at the ends).
@@ -232,6 +235,35 @@ after keystrokes.
   (`View::first_is_settled`, asked again at every drawing and key, so an entry found late counts too): then that one
   stays selected, as it does for every other match. At most three
   rows show (`plugins::MAX_ROWS`), and always one line fewer than the placement has, so the session keeps a line.
+- **Answers** (the owner's wish of 2026-12-31: a word is explained without being typed, or its plug-in being named). A plug-in with `answers` in its manifest is
+  asked while the window shows (`native.md`, section 3), and what it says is one line of the list: the plug-in's icon, what it is about in 15 px semibold with
+  the note in grey after it, and the answer under them (`Line::Answer`). It is as high as every line, and each text is one line, cut short where there is
+  no room. What a plug-in only `offer`s is drawn as its row is. `app/plugins/answers.rs` decides all of this without a window or a clock.
+  - *What came along with the summon*, or was pasted, is asked about at once while nothing is typed and no confirm step is there. The window comes up at once with the
+    chip, and the lines wait for all the plug-ins that are asked, 150 ms at most; until then the area is empty and the bar names nothing. This is for the first question of a showing alone.
+    The answers stand over all lines and what is offered after them, a plug-in with one row and three rows at most. The first is selected.
+    Where the program knows the text itself (打开网址, 前往路径), what a plug-in only offers is no row.
+  - *After a keyword* the plug-in's own row says it. The keyword is typed whole and a text follows it. No line comes or goes and none changes its height; without an answer
+    the row is as it always was.
+  - *A text typed alone* is asked about where no plug-in's row, entry, named action, address or path goes by it, and nothing is attached. A row
+    comes over the others once there is an answer, and is selected. Notes, files and web searches do not count.
+  - What is typed is asked about once it has stood still for 60 ms. While the person types on, a row that had something to say stays with the new text and an empty
+    second line until the new answer is there, so that the window does not go up and down.
+  - *What the person did before counts for what they saw.* An answer that comes later goes to the top and is selected only while no key, button or wheel was used since the
+    question. Text typed on does not make a row seen: Enter, an arrow or a click made before a frame showed the new row (`Shown::answers`, `Plugins::answers_shown`) is for what was selected or stood there
+    then, and Enter made before any line was drawn is for nothing.
+  - Enter opens the panel with the whole text in the box, and the plug-in is told which answer it is opened from. In the bar Enter is what the plug-in calls it, or 打开.
+    A row that is only an answer cannot be pinned and has no menu; the plug-in's row after its keyword has both.
+    Of what came along, the chip goes and nothing of it is kept, and Esc, or Alt+F4, puts panel and window away at once and gives the focus back: the list
+    under it was not asked for. The × and Backspace close the panel alone.
+  - *The process* is started for the first question and is the one the panel and the settings use. It ends 15 seconds after the window has gone, unless its panel or its
+    settings are open or it runs in the background anyhow. One that does not start, ends, or says nothing for 2 seconds has no answer, no notice is shown, and it is not asked again
+    before the next summon; its panel opens as ever. One that is switched off or changed by the store loses its row at once.
+  - The log has the plug-in, the kind of question, how long the text was and how long the answer took, never what was said.
+- **A text for the window before** (`paste`, `crates/ft-launcher-win/src/give.rs`). It goes onto the clipboard first, with the panel still there (02's REQ-286: while
+  another program holds the clipboard nothing is lost). Then the window hides and gives the focus back, the panel closes, and the text is pasted once by the history's own way
+  (`ft_clip_win::paste::deliver`). Where that window has gone or does not come to the front nothing is sent anywhere, and a notice says 已复制，请手动粘贴（Ctrl+V）。A person who hid the
+  window, called it again, closed the panel or typed something else meanwhile gets nothing pasted (`Gives::call_off`); a panel its plug-in closes changes nothing. The write is the program's own: the history has it once, and no later summon brings it in. One at a time.
 - **A word for plug-ins lists them all** (the owner's wish of 2026-12-28). The names of the named action 我的扩展
   (`Named::MyPlugins`: `插件`, `扩展`, `外掛`, `plugin`, `extension`, `add-on` and the like), typed whole or in full pinyin, bring up
   a row for every plug-in that can be opened, one with that very keyword first, then in the plug-ins' own order. The first is
@@ -639,7 +671,8 @@ all of them at once); a piece past it is refused as one past its own limit is.
   rows' cap, a text put in by the program forgetting the selection, a stale event or drop dropped against the new
   tree, a drop's folders out before the one file, reads bounded while on their way, two hundred dropped pictures
   decoded off the thread a few at a time within the limit and let go with the tree, a confirm step over an open
-  panel keeping it (`app.rs`, with the real session), a press elsewhere told from files on their way in (`app/away.rs`), Alt+F4 closing a panel (`gui.rs`), a plug-in pinned by its row; and in
+  panel keeping it (`app.rs`, with the real session), the answers with a clock of their own, with the mock and a real session
+  and with a real process (`app/plugins/answers.rs`), a text for the window before with the keys stood in for (`give.rs`), a press elsewhere told from files on their way in (`app/away.rs`), Alt+F4 closing a panel (`gui.rs`), a plug-in pinned by its row; and in
   `ft-launcher-core`, reserved lines keeping the session's selection inside the lines left. Fix round 2: two clicks
   queued with no settle between them, only the first reaching the plug-in, and every stale event and drop behind it
   dropped by the plug-in's thread; a drop filtered on the I/O thread before the one file is taken (a gone or

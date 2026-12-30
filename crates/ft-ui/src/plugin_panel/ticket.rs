@@ -74,7 +74,7 @@ fn foot(parts: &[&Node]) -> Option<usize> {
 
 /// Whether a part of the paper is a title: one of its own, or a row of texts that starts with one.
 fn titled(node: &Node) -> bool {
-    let title = |n: &Node| matches!(n.kind, Kind::Text { style: TextStyle::Title, .. });
+    let title = |n: &Node| matches!(n.kind, Kind::Text { style: TextStyle::Title | TextStyle::Display, .. });
     match &node.kind {
         Kind::Row { children } => children.first().is_some_and(title) && children.iter().all(|n| matches!(n.kind, Kind::Text { .. })),
         _ => title(node),
@@ -352,7 +352,7 @@ impl Panel {
     fn on_paper(&mut self, node: &Node, first: bool, stopped: bool, scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> AnyElement {
         let t = look.t;
         let inner = match &node.kind {
-            Kind::Text { text, style: TextStyle::Title } => {
+            Kind::Text { text, style: TextStyle::Title | TextStyle::Display } => {
                 let (font, high) = if first { (40.0, 50.0) } else { (20.0, 30.0) };
                 line_of(text, font, high, t.text.into()).font_weight(if first { FontWeight::BOLD } else { FontWeight::SEMIBOLD }).when(first, |d| d.mb(px(6.0))).into_any_element()
             }
@@ -360,7 +360,7 @@ impl Panel {
             Kind::Row { children } if first && titled(node) => {
                 let beside = children.iter().map(|n| {
                     let Kind::Text { text, style } = &n.kind else { return div() };
-                    let line = if *style == TextStyle::Title { line_of(text, 40.0, 50.0, t.text.into()).font_weight(FontWeight::BOLD) } else { line_of(text, 17.0, 24.0, t.secondary.into()).flex_none() };
+                    let line = if matches!(style, TextStyle::Title | TextStyle::Display) { line_of(text, 40.0, 50.0, t.text.into()).font_weight(FontWeight::BOLD) } else { line_of(text, 17.0, 24.0, t.secondary.into()).flex_none() };
                     line.relative().child(recorder(self.drawn.clone(), n.id.clone()))
                 });
                 div().w_full().mb(px(6.0)).flex().items_baseline().gap(px(10.0)).children(beside).into_any_element()

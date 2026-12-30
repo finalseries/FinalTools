@@ -105,6 +105,7 @@ use ft_launcher_core::catalog::EntryKey;
 pub(super) use ft_launcher_core::session::plugin_key as pin_key;
 use ft_launcher_core::session::{Extension, PIN_PLACE, PLUGIN_PREFIX};
 use ft_plugin_core::manifest::{AccountUse, App, Plugin};
+use ft_plugin_core::process::AskFrom;
 use ft_plugin_core::settings::Value;
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::moving::{Frames, Moving};
@@ -120,6 +121,7 @@ use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::{self, Notice, PanelEvent, PanelScene};
 
 mod amount;
+pub(super) mod answers;
 pub(super) mod auto;
 mod background;
 pub(in crate::app) mod farewell;
@@ -141,7 +143,7 @@ pub use native::{Fault, Stop};
 /// nothing more is told, and [`Running::more`] gives what comes.
 pub trait Running: Send {
     /// A panel opens in a plug-in that runs, or the person chose one with windows of its own again.
-    fn open(&mut self, _record: Option<ft_plugin_host::Record>) -> Result<Vec<Action>, Fault> {
+    fn open(&mut self, _answer: Option<u32>, _record: Option<ft_plugin_host::Record>) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
     /// The panel closed, and the plug-in goes on.
@@ -149,6 +151,10 @@ pub trait Running: Send {
         Ok(Vec::new())
     }
     fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault>;
+    /// What it has to say to `text`, with no panel open: the number [`Action::Answer`] comes with, or none where it is not asked.
+    fn ask(&mut self, _text: &str, _from: AskFrom) -> Result<(Option<u32>, Vec<Action>), Fault> {
+        Ok((None, Vec::new()))
+    }
     fn event(&mut self, event: pui::Event) -> Result<Vec<Action>, Fault>;
     fn drop_files(&mut self, zone: &str, files: Vec<Dropped>) -> Result<Vec<Action>, Fault>;
     fn file_read(&mut self, request: RequestId, outcome: FileOutcome, bytes: Vec<u8>) -> Result<Vec<Action>, Fault>;
@@ -492,7 +498,7 @@ impl Runtime for Installed {
             if let Some(account) = start.account {
                 plugin.account(account)?;
             }
-            let actions = if start.open { plugin.open(record)? } else { Vec::new() };
+            let actions = if start.open { plugin.open(None, record)? } else { Vec::new() };
             Ok((Box::new(plugin) as Box<dyn Running>, actions))
         }))
     }
@@ -773,6 +779,8 @@ pub enum MatchOn {
     Alias,
     /// None of its own terms: the text asks for all of them ([`asks_for_all`]).
     All,
+    /// Nor here: it has something to say to the text that came along, or was typed ([`answers`]).
+    Answer,
 }
 
 /// A plug-in's row for the typed text.
@@ -1254,6 +1262,8 @@ impl std::fmt::Debug for Held {
 #[derive(Debug)]
 enum Call {
     Input(String),
+    /// Question `ticket` of the window's ([`answers`]), which is not one of the panel's calls: its answer is [`Back::Answered`].
+    Ask { ticket: u64, text: String, from: AskFrom },
     Event { event: pui::Event, tree: u64 },
     Drop { zone: String, files: Vec<Dropped>, tree: u64 },
     FileRead { request: RequestId, outcome: FileOutcome, bytes: Vec<u8>, held: Option<Held> },
@@ -1274,8 +1284,9 @@ enum Call {
     Account(AccountState),
     /// With what a pass was got with, if the site was asked for one.
     Pass { request: RequestId, outcome: PassOutcome, pass: Vec<u8>, leave: Option<settings::AccountLeave> },
-    /// Panel `gen` opens in the process that runs, or the plug-in, which has windows of its own, was chosen again.
-    Open { gen: u64, books: Arc<Books> },
+    /// Panel `gen` opens in the process that runs, or the plug-in, which has windows of its own, was chosen again; from its answer
+    /// of this number, if from one.
+    Open { gen: u64, books: Arc<Books>, answer: Option<u32> },
     /// The panel closed, and the process goes on.
     Leave,
     /// The person looks at the plug-in's settings, with a panel open or not ([`own`]).
@@ -1321,6 +1332,8 @@ enum Step {
     /// A picture sent, counted by its bytes and what its header says decoding takes (width × height × 4).
     Picture { picture: PictureId, bytes: Vec<u8>, held: Held },
     Reveal { path: PathBuf },
+    /// This is for the window the person came from.
+    Paste { text: String },
     Notify { text: String, level: Level },
     Close,
 }
@@ -1424,9 +1437,10 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             Action::Pass { request, ask } => Some(Step::Pass { request, ask }),
             Action::SignIn => Some(Step::SignIn),
             Action::Front => Some(Step::Front),
+            Action::Paste { text } => Some(Step::Paste { text }),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
-            Action::Gauges(_) | Action::Strip(_) | Action::Stay { .. } | Action::Opened => None,
+            Action::Gauges(_) | Action::Strip(_) | Action::Stay { .. } | Action::Opened | Action::Answer { .. } => None,
             // Taken out before, as those.
             Action::Settings { .. } => None,
             // Nobody asked it: that is [`farewell`]'s, whose plug-in has no panel.
@@ -1486,6 +1500,8 @@ enum Back {
     /// From a plug-in's thread: `calls` of the window's calls answered (its start counts as one), and what came of
     /// it.
     Plugin { gen: u64, calls: usize, result: Result<Vec<Step>, Fault> },
+    /// What came of question `ticket` ([`answers`]).
+    Answered { ticket: u64, said: Option<answers::Said> },
     /// How one of the person's services stands may have changed.
     Services,
     /// How the person's account stands may have.
@@ -1530,6 +1546,8 @@ struct Status {
     strip: Mutex<Option<Option<Shown>>>,
     /// The person looks at its settings: it goes on for them, panel or not.
     edited: AtomicBool,
+    /// It was asked something ([`answers`]): it goes on for the next question.
+    asked: AtomicBool,
     /// The page of those from now on.
     own: own::Sent,
     /// How many calls it was sent.
@@ -1540,7 +1558,11 @@ struct Status {
 
 impl Status {
     fn stays(&self) -> bool {
-        self.stays.load(Ordering::Acquire) || self.is_edited()
+        self.stays.load(Ordering::Acquire) || self.is_edited() || self.is_asked()
+    }
+
+    fn is_asked(&self) -> bool {
+        self.asked.load(Ordering::Acquire)
     }
 
     fn is_edited(&self) -> bool {
@@ -1697,6 +1719,8 @@ struct PluginLoop {
     /// How often it asked to be kept running, or not to be, and how many of those are answered.
     asked: u64,
     answered: u64,
+    /// The question it has not answered yet: its number for the plug-in, and the window's.
+    question: Option<(u32, u64)>,
     /// Its last window went before the answer, which decides whether it goes on: until then it counts as up.
     undecided: bool,
     /// The panel is over; the plug-in is told to close and ends.
@@ -1779,6 +1803,8 @@ impl PluginLoop {
         }
         let closing = matches!(call, Call::Close);
         let own_closes = matches!(call, Call::OwnClose);
+        // Of no panel's calls, which the window counts.
+        let n = if matches!(call, Call::Ask { .. }) { 0 } else { n };
         // Stopped before its `Close` began (the store withdrew it during the close's grace): the close is not begun.
         if closing && self.stop.is_stopped() {
             log(&format!("plugin {}: stopped before its close began; not told", self.id));
@@ -1800,6 +1826,14 @@ impl PluginLoop {
         let mut taken: Option<Held> = None;
         let result = match call {
             Call::Input(text) => running.input(&text),
+            Call::Ask { ticket, text, from } => {
+                let asked = running.ask(&text, from);
+                self.question = asked.as_ref().ok().and_then(|(ask, _)| *ask).map(|ask| (ask, ticket));
+                if let Ok((None, _)) = asked {
+                    self.answer(ticket, None);
+                }
+                asked.map(|(_, actions)| actions)
+            }
             Call::Event { event, tree } => {
                 if fits_latest(&self.latest, &event) {
                     running.event(event)
@@ -1847,12 +1881,12 @@ impl PluginLoop {
             Call::Shown => running.shown(),
             Call::Strip(act) => running.strip(act),
             Call::Services => app.map_or(Ok(Vec::new()), |app| running.app(app)),
-            Call::Open { gen, books } => {
+            Call::Open { gen, books, answer } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
                 (self.owed, self.untaken, self.undecided) = (0, false, false);
                 self.status.windows.store(self.status.alone, Ordering::Release);
                 app.map_or(Ok(Vec::new()), |app| running.app(app)).and_then(|mut actions| {
-                    actions.extend(running.open(self.keeper.as_mut().map(|k| k.load()))?);
+                    actions.extend(running.open(answer, self.keeper.as_mut().map(|k| k.load()))?);
                     Ok(actions)
                 })
             }
@@ -1900,7 +1934,20 @@ impl PluginLoop {
                 self.unheard = false;
                 self.waiting.push_back(call);
             }
-            call => self.waiting.push_back(call),
+            call => {
+                // The newest question is the one that counts, and none does once a panel opens.
+                if matches!(call, Call::Ask { .. } | Call::Open { .. }) {
+                    self.waiting.retain(|c| !matches!(c, Call::Ask { .. }));
+                }
+                self.waiting.push_back(call);
+            }
+        }
+    }
+
+    /// What came of the window's question `ticket`.
+    fn answer(&self, ticket: u64, said: Option<answers::Said>) {
+        if self.back.send(Back::Answered { ticket, said }).is_ok() {
+            (self.wake)();
         }
     }
 
@@ -1955,6 +2002,12 @@ impl PluginLoop {
                 return self.finish();
             }
         };
+        for action in actions.extract_if(.., |a| matches!(a, Action::Answer { .. })).collect::<Vec<_>>() {
+            let Action::Answer { ask, answer } = action else { continue };
+            if let Some((number, ticket)) = self.question.take_if(|(number, _)| *number == ask) {
+                self.answer(ticket, answer.map(|answer| answers::Said { run: self.status.run, number, answer }));
+            }
+        }
         let Some(running) = self.running.as_deref() else { return self.finish() };
         // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
         let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
@@ -2088,7 +2141,7 @@ impl PluginLoop {
                         (self.wake)();
                     }
                 }
-                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Connect | Step::SignIn | Step::Front | Step::Close => {}
+                Step::Ui { .. } | Step::Picture { .. } | Step::Reveal { .. } | Step::Paste { .. } | Step::Connect | Step::SignIn | Step::Front | Step::Close => {}
             }
         }
         answers.into_iter().rev().for_each(|a| self.waiting.push_front(a));
@@ -2154,7 +2207,7 @@ fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, (newest, gen): (&'a A
 
 /// Whether a plug-in without a panel is to hear this too.
 fn no_panels(call: &Call) -> bool {
-    matches!(call, Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Theme(_) | Call::Stays { .. } | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+    matches!(call, Call::Ask { .. } | Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Theme(_) | Call::Stays { .. } | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
 }
 
 /// How the person's account stands for `plugin`; none for one that does not use it.
@@ -2458,6 +2511,8 @@ struct Open {
     /// The dropped files being decoded.
     decoding: Vec<FileId>,
     notice: Option<Notice>,
+    /// It is of a text that came along with the summon.
+    attached: bool,
     /// The person is being asked, in the panel's place, whether the plug-in may use their account.
     asking: Option<Asking>,
 }
@@ -2586,6 +2641,10 @@ pub struct Outcome {
     pub closed: bool,
     /// The installed plug-ins were read again: the rows for the typed text may be others.
     pub rows_changed: bool,
+    /// The rows that are answers, or what they show, changed ([`answers`]).
+    pub answers: bool,
+    /// There is a text for the window the person came from ([`Plugins::take_paste`]).
+    pub paste: bool,
     /// The settings that 我的扩展 shows of a plug-in changed ([`own`]).
     pub own_changed: bool,
     /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_app`]).
@@ -2597,7 +2656,7 @@ pub struct Outcome {
 impl Outcome {
     /// What both did.
     fn and(self, o: Outcome) -> Outcome {
-        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, own_changed: self.own_changed || o.own_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
+        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, answers: self.answers || o.answers, paste: self.paste || o.paste, own_changed: self.own_changed || o.own_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
     }
 }
 
@@ -2627,6 +2686,10 @@ pub struct Plugins {
     closing: Vec<(String, Stop)>,
     /// The plug-ins that run with no panel open, or are to.
     background: background::Background,
+    /// What the plug-ins are asked and say while no panel is open.
+    answers: answers::Desk,
+    /// What the open plug-in gave for the window the person came from, until that is seen to.
+    pasting: Option<String>,
     /// The settings of a plug-in's own that 我的扩展 shows.
     own: Option<own::Own>,
     /// They are over, or started again: the pages do not know yet.
@@ -2710,6 +2773,8 @@ impl Plugins {
             withheld: Vec::new(),
             closing: Vec::new(),
             background: background::Background::default(),
+            answers: answers::Desk::default(),
+            pasting: None,
             own: None,
             own_news: false,
             sessions: 0,
@@ -2797,11 +2862,17 @@ impl Plugins {
         self.open_plugin().map(|p| p.id.clone()).unwrap_or_default()
     }
 
-    /// The plug-in rows for the typed text while no panel is open, less the plug-ins withheld.
+    /// The plug-in rows for the typed text while no panel is open, less the plug-ins withheld: those the text finds, or else those
+    /// that have something to say to it, or to what came along.
     pub fn matches(&self, text: &str) -> Vec<Match> {
         if self.open.is_some() {
             return Vec::new();
         }
+        let found = self.found(text);
+        if found.is_empty() { self.answer_rows(text) } else { found }
+    }
+
+    fn found(&self, text: &str) -> Vec<Match> {
         let plugins = self.runtime.plugins();
         let found = if asks_for_all(text) { all_of(plugins, text) } else { matches(plugins, text) };
         found.into_iter().filter(|m| plugins.get(m.index).is_some_and(|p| !self.is_withheld(&p.id))).collect()
@@ -2864,6 +2935,7 @@ impl Plugins {
             None => self.withheld.push((id.to_string(), at)),
         }
         self.selected = None;
+        self.answers.forget(id, &mut self.selected);
         let open = self.open_plugin().is_some_and(|p| p.id == id);
         if open {
             log(&format!("plugin {id}: the store changes it while its panel is open; the panel closes and it is stopped"));
@@ -2897,6 +2969,7 @@ impl Plugins {
     pub fn set_selected(&mut self, selected: Option<usize>) {
         self.selected = selected;
         self.yields = false;
+        self.answers.chose(selected);
     }
 
     /// The text of the box is now this, typed or put there by the program: an exact match, or a text that begins a
@@ -2904,7 +2977,12 @@ impl Plugins {
     /// session's selection.
     pub fn text_changed(&mut self, text: &str) {
         self.top = 0;
-        let first = self.matches(text).into_iter().next().filter(|m| m.begins);
+        self.answers.typing(text);
+        let first = self.matches(text).into_iter().next();
+        if first.as_ref().is_none_or(|m| m.on != MatchOn::Answer) {
+            self.answers.lose_rows();
+        }
+        let first = first.filter(|m| m.begins);
         self.selected = first.as_ref().map(|_| 0);
         self.yields = first.is_some_and(|m| !m.exact);
     }
@@ -2932,9 +3010,9 @@ impl Plugins {
             && !with_live(|l| l.found.iter().any(|f| f.id == id && f.plugin.is_ok())).unwrap_or(false)
     }
 
-    /// What the plug-in of row `row` for `text` is pinned by.
+    /// What the plug-in of row `row` for `text` is pinned by; none for a row that is only an answer.
     pub fn key_of_row(&self, row: usize, text: &str) -> Option<EntryKey> {
-        let m = self.matches(text).into_iter().nth(row)?;
+        let m = self.matches(text).into_iter().nth(row).filter(|m| m.on != MatchOn::Answer)?;
         self.runtime.plugins().get(m.index).map(|p| pin_key(&p.id))
     }
 
@@ -2960,6 +3038,10 @@ impl Plugins {
         for (j, m) in found.into_iter().enumerate().skip(top).take(rows) {
             let Some(p) = self.runtime.plugins().get(m.index) else { continue };
             let (id, name) = (p.id.clone(), p.name.clone());
+            if let Some(line) = self.answer_line(&m, text, selected == Some(j), m.on != MatchOn::Answer && pinned.contains(&pin_key(&id))) {
+                out.push(line);
+                continue;
+            }
             let icon = self.icon(&id);
             let mut name = Marked::plain(name);
             let mut second = Marked::plain(format!("{ROW_PREFIX}{}", m.keyword));
@@ -2980,17 +3062,29 @@ impl Plugins {
         if lines { text } else { text.replace('\n', " ") }
     }
 
-    /// Return the same initial input to the edit box that the plug-in receives. One without a panel runs then, and none is
-    /// open ([`Plugins::is_open`]).
+    /// [`Plugins::open_pasted`] where nothing was pasted.
+    #[cfg(test)]
     pub fn open_row(&mut self, row: usize, text: &str) -> Option<String> {
+        self.open_pasted(row, text, text)
+    }
+
+    /// Return the same initial input to the edit box that the plug-in receives. One without a panel runs then, and none is
+    /// open ([`Plugins::is_open`]). The rows are those of `text`, as the box has it in one line; `pasted` is the same with the
+    /// line breaks it was pasted with.
+    pub fn open_pasted(&mut self, row: usize, text: &str, pasted: &str) -> Option<String> {
         let m = self.matches(text).into_iter().nth(row)?;
+        let from = self.opens_from(&m, text);
+        // An answer is to the text in the box: a plug-in without lines is given that very one.
+        let lines = self.runtime.plugins().get(m.index).is_some_and(|p| p.lines);
+        let typed = if from.said.is_some() && !lines { text } else { pasted };
         let input = match m.on {
-            MatchOn::Amount => text.trim().to_string(),
-            _ if m.pass_rest => rest_of(self.runtime.plugins(), text),
+            MatchOn::Answer if from.attached => self.answers.along().unwrap_or_default().to_string(),
+            MatchOn::Amount | MatchOn::Answer => typed.trim().to_string(),
+            _ if m.pass_rest => rest_of(self.runtime.plugins(), typed),
             _ => String::new(),
         };
         let input = self.in_lines_of(m.index, input);
-        self.open_index(m.index, &input).then_some(input)
+        self.open_from(m.index, &input, from).then_some(input)
     }
 
     /// The plug-in Ctrl+Enter gives the typed text while no panel is open, less those withheld.
@@ -3028,6 +3122,10 @@ impl Plugins {
     }
 
     fn open_index(&mut self, index: usize, rest: &str) -> bool {
+        self.open_from(index, rest, answers::OpensFrom::default())
+    }
+
+    fn open_from(&mut self, index: usize, rest: &str, from: answers::OpensFrom) -> bool {
         self.close();
         let Some(plugin) = self.runtime.plugins().get(index) else { return false };
         let id = plugin.id.clone();
@@ -3035,8 +3133,8 @@ impl Plugins {
             log(&format!("plugin {id}: being changed by the store; not opened until the plug-ins are read again"));
             return false;
         }
-        // One with settings of its own has a single process for them and its panel.
-        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || plugin.settings || !plugin.opens_panel());
+        // One with settings of its own, or with answers, has a single process for them and its panel.
+        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || plugin.settings || plugin.answers.is_some() || !plugin.opens_panel());
         self.gens += 1;
         let gen = self.gens;
         // Before this panel's plug-in reads its record: a save of an earlier one is on disk by then or not done.
@@ -3046,7 +3144,7 @@ impl Plugins {
             // The generation is live before the loop can end it.
             self.live.store(gen, Ordering::Release);
         }
-        let started = if goes_on { self.open_background(index, gen, &books) } else { self.start_loop(index, gen, &books, Arc::default()).map(|(calls, stop)| (0, calls, stop)) };
+        let started = if goes_on { self.open_background(index, gen, &books, from.said) } else { self.start_loop(index, gen, &books, Arc::default()).map(|(calls, stop)| (0, calls, stop)) };
         let Some((run, calls, stop)) = started else {
             log(&format!("plugin {id}: could not be opened"));
             self.live.store(0, Ordering::Release);
@@ -3080,6 +3178,7 @@ impl Plugins {
             decoded: HashMap::new(),
             decoding: Vec::new(),
             notice: None,
+            attached: from.attached,
             asking: None,
         });
         if !rest.is_empty() {
@@ -3134,6 +3233,7 @@ impl Plugins {
             unheard: false,
             asked: 0,
             answered: 0,
+            question: None,
             undecided: false,
             closing: false,
             fault: None,
@@ -3562,6 +3662,7 @@ impl Plugins {
                 Outcome::default()
             }
             Back::Over { run, fault } => self.over(run, fault),
+            Back::Answered { ticket, said } => Outcome { answers: self.answered(ticket, said), ..Outcome::default() },
             Back::Stay { run, on, asked } => {
                 self.background.asked(run, on, asked);
                 Outcome::default()
@@ -3861,7 +3962,12 @@ impl Plugins {
                 log(&format!("plugin {id}: shows the folder of a file it wrote"));
                 self.submit(IoJob { stamp, work: Work::Reveal { path } });
             }
-            // As a `Reveal`: once for what the person did.
+            // As a `Reveal`: once for what the person did. The window sees to it, and closes the panel then.
+            Step::Paste { text } => {
+                log(&format!("plugin {id}: gives {} characters to the window the person came from", text.chars().count()));
+                self.pasting = Some(text);
+                return Outcome { paste: true, ..Outcome::default() };
+            }
             Step::Connect => return Outcome { connect: true, ..Outcome::default() },
             Step::Pass { request, ask } => {
                 let run = open.run;
@@ -3887,6 +3993,11 @@ impl Plugins {
     #[cfg(feature = "desktop-tests")]
     pub fn open_id(&self) -> Option<String> {
         self.open_plugin().map(|p| p.id.clone())
+    }
+
+    /// The text of an [`Outcome::paste`], once.
+    pub fn take_paste(&mut self) -> Option<String> {
+        self.pasting.take()
     }
 
     /// The open panel's notice.
@@ -3999,6 +4110,7 @@ mod panel_tests {
             gauges: false,
             strip: false,
             settings: false,
+            answers: None,
             hosted: false,
             icon: None,
             app: None,
@@ -4510,6 +4622,45 @@ mod panel_tests {
         assert!(p.settle().closed && !p.is_open(), "the plug-in closed itself");
         threads_end(&p, Duration::from_secs(5));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_text_for_the_window_before_is_handed_over_once_and_the_panel_stays_until_then() {
+        let mut h = scripted(Box::new(|got, _| match got {
+            Got::Input(text) => Ok(vec![Action::Paste { text: text.clone() }]),
+            _ => Ok(Vec::new()),
+        }));
+        assert!(h.p.open_row(0, "p").is_some());
+        h.p.settle();
+        h.p.input("ubiquitous");
+        let out = h.p.settle();
+        assert!(out.paste && !out.closed && h.p.is_open());
+        let text = h.p.take_paste().expect("a text");
+        assert_eq!((text.as_str(), h.p.take_paste()), ("ubiquitous", None));
+        // Written first, with all as it was; pasted once the window has gone, into the one it came up over.
+        let gives = crate::give::Gives::with_keys(|origin, paste, _| {
+            assert!(paste && origin == Some(7));
+            ft_clip_win::paste::Delivered::Sent
+        });
+        assert!(gives.start(text, 1, (0, 0), |text| {
+            assert_eq!(text, "ubiquitous");
+            ft_actions_core::action::Outcome::Done
+        }));
+        let next = || loop {
+            if let Some(news) = gives.news().pop() {
+                return news;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let crate::give::News::Written(written) = next() else { panic!("not written") };
+        let (mut session, _) = crate::app::tests::shown_session();
+        assert!(crate::app::is_still_there(written.showing, 1, session.visible()) && h.p.is_open());
+        let hidden = session.handle(9, ft_launcher_core::session::Event::ToolOpened { hand_back: true });
+        assert_eq!(hidden, [ft_launcher_core::session::Effect::Hide { restore_previous: true }]);
+        h.p.close();
+        written.paste(Some(7));
+        assert!(matches!(next(), crate::give::News::Ended(crate::give::Given::Pasted)));
+        assert!(!crate::app::is_still_there(1, 1, session.visible()) && !crate::app::is_still_there(1, 2, true), "nothing is pasted once the person went on");
     }
 
     /// A plug-in that faults (other than running out of time) is stopped and its panel is gone.
@@ -9933,6 +10084,7 @@ mod tests {
             gauges: false,
             strip: false,
             settings: false,
+            answers: None,
             hosted: false,
             icon: None,
             app: None,

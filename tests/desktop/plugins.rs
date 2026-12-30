@@ -53,6 +53,7 @@ fn shell_manifest() -> Manifest {
         gauges: false,
         strip: false,
         settings: false,
+        answers: None,
         hosted: false,
         lines: false,
         icon: None,

@@ -64,6 +64,7 @@ use crate::dialogs::{ask_alias, ask_clear, counts_as_ours, modal_open, ours, pic
 use crate::startup::{StartupEntry, StartupError};
 use crate::tray::{self, SelectAction, TrayCommand, TrayEvent};
 use crate::front::{classify, Classified, Give, OnSummon, Reads};
+use crate::give::{self, Gives};
 use crate::icons::{self, IconOf, IconReady, IconRequest};
 use crate::indexer::{self, FromIndexer, Indexer, ToIndexer};
 use crate::info;
@@ -188,6 +189,8 @@ const WM_ENGINE_STARTED: u32 = WM_APP + 9;
 const WM_HISTORY_OPS: u32 = WM_APP + 10;
 /// An action thread finished (03).
 const WM_ACTED: u32 = WM_APP + 12;
+/// A plug-in's text is on the clipboard for the window before, or how that went ([`crate::give`]). 0x40 is `files`'.
+const WM_GIVE: u32 = WM_APP + 0x41;
 /// A paste key's reader finished (03's REQ-328).
 const WM_PASTED: u32 = WM_APP + 14;
 /// The read of File Explorer's folder ended; its answer waits in the app's slot (03's REQ-303).
@@ -238,6 +241,8 @@ const HOLD_TIMER: usize = 11;
 const AWAY_TIMER: usize = 12;
 /// The input window came up by itself to say that an update is in, and goes again if nobody takes it ([`renew`]).
 const TOLD_TIMER: usize = 13;
+/// What the plug-ins are asked, or have not answered, is due ([`plugins::answers`]).
+const ANSWERS_TIMER: usize = 14;
 
 pub struct Options {
     pub data_dir: PathBuf,
@@ -311,6 +316,8 @@ struct App {
     plugins: plugins::Plugins,
     /// The plug-in's input, taken out of the box while a confirm step shows over its panel ([`cover_panel`]).
     covered_input: Option<String>,
+    /// The texts the plug-ins gave for the window before, on their way there.
+    gives: Gives,
     /// The history mode (02-clipboard).
     history: HistoryMode,
     /// Each hotkey slot: what the settings store and whether the system holds it for us (REQ-415, REQ-416).
@@ -773,6 +780,7 @@ pub fn run(opts: Options) -> i32 {
         session,
         plugins,
         covered_input: None,
+        gives: Gives::default(),
         history,
         table,
         clip_link: links.clip.clone(),
@@ -1129,6 +1137,7 @@ fn drain_mailboxes_held() {
         action_finished(ticket, outcome);
     }
     pasted();
+    given();
     if let Some(s) = settings {
         apply_settings(s);
     }
@@ -1535,7 +1544,7 @@ fn dispatch_counted(event: Event) -> Option<usize> {
         event,
         Event::CatalogReady(_) | Event::UserItemsChecked(_) | Event::Command(_) | Event::ActionSettingsChanged(_) | Event::DisabledEntries(_)
     );
-    let mut changed = None;
+    let (mut changed, mut answers) = (None, false);
     let effects = with(|a| {
         let now = a.start.elapsed().as_millis() as u64;
         let marks = changes_marks(a, &event);
@@ -1548,7 +1557,9 @@ fn dispatch_counted(event: Event) -> Option<usize> {
         if let Some(effects) = &mut effects {
             effects.extend(guarded("notes found", || find_notes(&mut a.session, now)).unwrap_or_default());
         }
-        // 08-plugins: the plug-in rows for the text as it is now take their lines from the session's.
+        // 08-plugins: what the plug-ins are asked about the text as it is now, before a frame shows the lines; then the rows
+        // for it take theirs from the session's.
+        answers = settle_answers(a);
         reserve_lines(a);
         effects
     })
@@ -1560,6 +1571,10 @@ fn dispatch_counted(event: Event) -> Option<usize> {
             break;
         }
     }
+    if answers {
+        gui::answers_changed();
+    }
+    arm_answers();
     gui::refresh();
     show_step();
     // A target that went or came back (a scan, a removed user item, a disabled entry): the marks on 快捷键 (REQ-419).
@@ -1578,6 +1593,26 @@ fn find_notes(session: &mut Session, now: u64) -> Vec<Effect> {
     let Some(text) = session.notes_wanted().map(str::to_owned) else { return Vec::new() };
     let notes = notes::find(&text);
     session.handle(now, Event::NotesFound { text, notes })
+}
+
+/// The questions that are due go to the plug-ins, and what has waited long enough is given up ([`plugins::answers`]). Whether the
+/// lines are others for it: [`gui::answers_changed`] then draws them, once the app's state is free.
+fn settle_answers(a: &mut App) -> bool {
+    a.plugins.answers_settle(&plugins::answers::Look::of(&a.session), Instant::now())
+}
+
+/// The same is done again when it is next due, though nothing happens until then.
+fn arm_answers() {
+    let hwnd = Some(handles().hwnd);
+    let left = with(|a| a.plugins.answers_due()).flatten().map(|at| at.saturating_duration_since(Instant::now()));
+    // SAFETY: a timer on our own window.
+    unsafe {
+        match left {
+            // Not a moment early: it would find nothing due.
+            Some(left) => drop(SetTimer(hwnd, ANSWERS_TIMER, left.as_millis() as u32 + 1, None)),
+            None => drop(KillTimer(hwnd, ANSWERS_TIMER)),
+        }
+    }
 }
 
 /// The chip's label for what is attached.
@@ -1858,6 +1893,42 @@ fn pasted() {
         with(|a| a.brought_age = None);
         dispatch(Event::Pasted(PastedPaths(paths)));
     }
+}
+
+/// What became of a text a plug-in gave for the window before ([`crate::give`]). Once it is on the clipboard the input window goes,
+/// and its panel, and the text is pasted there; a person who went on meanwhile, or closed the panel, gets nothing pasted.
+fn given() {
+    let Some(gives) = with(|a| a.gives.clone()) else { return };
+    for news in gives.news() {
+        match news {
+            give::News::Written(w) => {
+                let to = with(|a| {
+                    let shows = a.surface.shown() == Some(Mode::Launcher) && a.session.visible();
+                    // Read before the hide, which forgets it.
+                    (w.is_wanted() && is_still_there(w.showing, a.showings, shows)).then(|| a.surface.origin())
+                });
+                let Some(origin) = to.flatten() else {
+                    log("paste back: the panel was closed, or the input window has gone or came up again; nothing is pasted");
+                    continue;
+                };
+                dispatch(Event::ToolOpened { hand_back: true });
+                if with(|a| a.plugins.is_open()).unwrap_or(false) {
+                    gui::leave_panel();
+                }
+                w.paste(origin.map(|o| o.0 as isize));
+            }
+            give::News::Ended(how) => {
+                if let Some(text) = how.words() {
+                    hold_or_show(text);
+                }
+            }
+        }
+    }
+}
+
+/// Whether the input window shows (`shows`) as it did in the showing `then`, of `now` so far.
+fn is_still_there(then: u64, now: u64, shows: bool) -> bool {
+    shows && then == now
 }
 
 /// Hands the foreground on as the surface says, then hides the window.
@@ -2968,6 +3039,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             renew::look();
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == ANSWERS_TIMER => {
+            gui::answers_settle();
+            Some(LRESULT(0))
+        }
         WM_TIMER if wp.0 == FRONT_READ_TIMER => {
             front_read_late();
             Some(LRESULT(0))
@@ -2997,7 +3072,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             drain_icons();
             Some(LRESULT(0))
         }
-        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS | WM_ACTED | WM_ACTION_SETTINGS | WM_PASTED | WM_PREFS | WM_STORE => {
+        WM_LAUNCHED | WM_SETTINGS | WM_CLIP_SETTINGS | WM_ACTED | WM_ACTION_SETTINGS | WM_PASTED | WM_GIVE | WM_PREFS | WM_STORE => {
             drain_mailboxes();
             Some(LRESULT(0))
         }

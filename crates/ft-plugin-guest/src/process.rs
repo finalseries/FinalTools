@@ -32,6 +32,8 @@ pub(crate) struct Link {
     six: bool,
     settings: bool,
     moving: bool,
+    answers: bool,
+    pastes: bool,
     hosted: bool,
     /// Whether it is kept running: [`NOT_ASKED`], or 0 or 1.
     stays: AtomicU8,
@@ -101,6 +103,14 @@ impl Link {
 
     pub(crate) fn takes_moving(&self) -> bool {
         self.moving
+    }
+
+    pub(crate) fn takes_answers(&self) -> bool {
+        self.answers
+    }
+
+    pub(crate) fn takes_paste(&self) -> bool {
+        self.pastes
     }
 
     pub(crate) fn takes_strip(&self) -> bool {
@@ -174,9 +184,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, host: of_host, stays, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();
@@ -214,6 +224,7 @@ pub fn run<P: Plugin>() -> ! {
             }
             Ok((ToProcess::Shown, _)) => plugin.shown(&mut host),
             Ok((ToProcess::Strip(act), _)) => plugin.strip(act, &mut host),
+            Ok((ToProcess::Ask { ask, text, from }, _)) => plugin.ask(ask, &text, from, &mut host),
             Ok((ToProcess::Removing, _)) => plugin.removing(&mut host),
             Ok((ToProcess::Quit, _)) => {
                 plugin.quit(&mut host);

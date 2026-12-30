@@ -21,6 +21,7 @@ use ft_ui::scenery::Decor;
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
 
+use super::plugins::answers::Enter;
 use super::*;
 
 /// The input window told the app something: the events wait in this thread's queue.
@@ -551,6 +552,7 @@ fn scrolled(lines: i32) {
     if with(|a| a.session.confirm().is_some() || a.plugins.is_open()).unwrap_or(true) {
         return;
     }
+    answers_pressed();
     let turned = with(|a| {
         let (rows, own) = (plugin_rows(a), a.session.view().top);
         a.plugins.scroll(rows, lines, own)
@@ -621,7 +623,7 @@ fn close_asked(held: bool, how: &str) {
         CloseAs::Nothing => {}
         CloseAs::Panel => {
             log(&format!("input window: {how}, taken as Esc; the plug-in's panel closes"));
-            leave_panel();
+            escape_panel();
             write_test_state();
         }
         CloseAs::Escape => {
@@ -647,6 +649,44 @@ fn plugin_results() {
     for text in with(|a| a.plugins.take_said()).unwrap_or_default() {
         super::show_notice(&text);
     }
+}
+
+/// What the plug-ins are asked about the window's text, and say to it, as it stands now ([`plugins::answers`]): after what was told
+/// here, and when [`ANSWERS_TIMER`] says so. A dispatch does it for itself.
+pub(super) fn answers_settle() {
+    if with(settle_answers) == Some(true) {
+        answers_changed();
+    }
+    arm_answers();
+}
+
+/// Their rows are others, or say something else: the session's lines make room for them, and the window has their height.
+pub(super) fn answers_changed() {
+    let moved = with(|a| {
+        reserve_lines(a);
+        a.plugins.answers_unshown().is_some()
+    });
+    if moved == Some(true) {
+        // What a button still held was pressed on stands elsewhere now.
+        PRESSED.with(|p| p.set(None));
+    }
+    plugin_resize();
+    write_test_state();
+}
+
+/// The person pressed something that is no text ([`plugins::Plugins::answers_pressed`]).
+fn answers_pressed() {
+    if with(|a| a.plugins.answers_pressed()) == Some(true) {
+        answers_changed();
+    }
+}
+
+/// The open plug-in's text for the window before goes onto the clipboard; [`given`] goes on from there.
+fn give_back() {
+    let taken = with(|a| Some((a.plugins.take_paste()?, a.gives.clone(), a.system.clone(), a.engine_slot.clone(), a.showings)));
+    let Some((text, gives, system, engine, showing)) = taken.flatten() else { return };
+    let hwnd = handles().hwnd.0 as isize;
+    gives.start(text, showing, (hwnd, WM_GIVE), give::copying(system, engine, showing, seen_reporter(hwnd)));
 }
 
 /// 结束 on the 我的扩展 page ([`plugins::Plugins::end_plugin`]).
@@ -676,7 +716,13 @@ fn plugin_outcome(out: plugins::Outcome) {
                 reserve_lines(a);
             });
         }
+        if out.answers {
+            answers_changed();
+        }
         plugin_resize();
+    }
+    if out.paste {
+        give_back();
     }
     if out.own_changed {
         settings::plugins_changed();
@@ -729,16 +775,17 @@ pub(super) fn withdraw_plugin(id: &str) -> bool {
 /// Opens the plug-in of row `row` for the typed text: the box then holds what followed the keyword, for the plug-in. One
 /// without a panel has the foreground for a window of its own instead, as an entry that is started has.
 fn open_plugin_row(row: usize) {
-    open_typed(|p, text| p.open_row(row, text));
+    open_typed(|p, text, pasted| p.open_pasted(row, text, pasted));
 }
 
 /// Opens a plug-in with the typed text as `open` does, which returns what the plug-in was given. The session has the text in
-/// one line, as the box shows it; a plug-in may take what was pasted with the breaks it had.
-fn open_typed(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) {
+/// one line, as the box shows it, and the rows go by that; a plug-in may take what was pasted with the breaks it had, which
+/// `open` gets after it.
+fn open_typed(open: impl FnOnce(&mut plugins::Plugins, &str, &str) -> Option<String>) {
     glide::hold();
     let text = with(|a| a.session.text().to_string()).unwrap_or_default();
-    let text = input().map_or(text.clone(), |i| i.as_pasted(&text));
-    let rest = with(|a| open(&mut a.plugins, &text)).flatten();
+    let pasted = input().map_or(text.clone(), |i| i.as_pasted(&text));
+    let rest = with(|a| open(&mut a.plugins, &text, &pasted)).flatten();
     plugin_opened(rest);
 }
 
@@ -752,6 +799,7 @@ pub(super) fn open_plugin(id: &str, input: &str) {
 
 /// The box then holds `rest`, unless none was opened.
 fn plugin_opened(rest: Option<String>) {
+    call_off_gives();
     if !with(|a| a.plugins.is_open()).unwrap_or(false) {
         glide::let_go();
     }
@@ -763,14 +811,31 @@ fn plugin_opened(rest: Option<String>) {
             i.set_text(&rest);
         }
     }
+    // What came along with the summon is in the box now, and no more beside it. The session has no text then, and Backspace on its
+    // empty box is how that goes.
+    if with(|a| a.plugins.opened_from_attached()).unwrap_or(false) {
+        dispatch(Event::Key { key: Key::Backspace, composing: false });
+    }
     plugin_resize();
+    answers_settle();
     write_test_state();
+}
+
+/// The person went on from the panel, or from where it was: a text it gave for the window before is not pasted any more.
+fn call_off_gives() {
+    with(|a| a.gives.call_off());
+}
+
+/// The person closes the panel.
+fn close_panel() {
+    call_off_gives();
+    leave_panel();
 }
 
 /// The panel closes: the plug-in is told, the box is emptied, and the session searches for nothing again. Under a
 /// confirm step (the plug-in closed itself, or the store took it away) the box and the keys are the step's: it stands,
 /// and the session's query is what shows after it.
-fn leave_panel() {
+pub(super) fn leave_panel() {
     glide::let_go();
     let step = with(|a| {
         a.plugins.close();
@@ -805,6 +870,9 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
     } else {
         plugin_resize();
     }
+    if out.paste {
+        give_back();
+    }
     if out.connect {
         connect_app();
     }
@@ -814,10 +882,25 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
     write_test_state();
 }
 
+/// Esc on the open panel: it closes. One of a text that came along with the summon takes the window with it, back to where the
+/// person was, as there is nothing under it that they asked for.
+fn escape_panel() {
+    let whole = with(|a| a.plugins.opened_from_attached()).unwrap_or(false);
+    close_panel();
+    if whole {
+        dispatch(Event::Key { key: Key::Escape, composing: false });
+    }
+}
+
 /// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc and Backspace close it and
 /// Enter is told to the plug-in and the arrows do nothing of the session's; while plug-in rows show, the arrows walk them with the picks as
 /// one column and Enter on a selected row opens it. `true` when the session is not to see the key.
 fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
+    if matches!(key, ui::Key::Up | ui::Key::Down | ui::Key::Left | ui::Key::Right) {
+        // From what was selected when it was made.
+        with(|a| a.plugins.answers_go_back(at, plugin_selected(a)));
+        answers_pressed();
+    }
     let Some((open, rows, selected, picks, session_selected, confirm)) = with(|a| {
         let v = a.session.view();
         (a.plugins.is_open(), plugin_rows(a), plugin_selected(a), v.pick_count(), v.selected, a.session.confirm().is_some())
@@ -831,15 +914,20 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     // Ctrl+Enter is Enter where it asks no plug-in: in a panel, on a blank box, or when none has a question mark as keyword.
     if key == ui::Key::Ask && with(|a| a.ask_offered().is_some()).unwrap_or(false) {
         if !held {
-            open_typed(plugins::Plugins::ask);
+            open_typed(|p, _, pasted| p.ask(pasted));
         }
         return true;
     }
     if open {
         match key {
-            ui::Key::Escape | ui::Key::Backspace => {
+            ui::Key::Escape => {
                 if !held {
-                    leave_panel();
+                    escape_panel();
+                }
+            }
+            ui::Key::Backspace => {
+                if !held {
+                    close_panel();
                 }
             }
             ui::Key::Enter | ui::Key::Ask => {
@@ -851,6 +939,19 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             ui::Key::Up | ui::Key::Down | ui::Key::Left | ui::Key::Right => {}
         }
         return true;
+    }
+    if matches!(key, ui::Key::Enter | ui::Key::Ask) {
+        // For what was selected in the frame the person pressed it on, whatever plug-in's row came since.
+        return match with(|a| a.plugins.answers_enter(at, selected)) {
+            Some(Enter::Row(row)) => {
+                if !held {
+                    open_plugin_row(row);
+                }
+                true
+            }
+            Some(Enter::Nothing) => true,
+            Some(Enter::Session) | None => false,
+        };
     }
     if rows.reach == 0 {
         return false;
@@ -873,16 +974,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
             write_test_state();
             true
         }
-        ui::Key::Enter | ui::Key::Ask => match selected {
-            Some(row) => {
-                if !held {
-                    open_plugin_row(row);
-                }
-                true
-            }
-            None => false,
-        },
-        ui::Key::Escape | ui::Key::Backspace | ui::Key::Left | ui::Key::Right => false,
+        ui::Key::Enter | ui::Key::Ask | ui::Key::Escape | ui::Key::Backspace | ui::Key::Left | ui::Key::Right => false,
     }
 }
 
@@ -896,6 +988,7 @@ pub(super) fn drain() {
     }
     let _ = guarded("strip events", strip::drain);
     let _ = guarded("plug-in results", plugin_results);
+    let _ = guarded("plug-ins' answers", answers_settle);
     let _ = guarded("strip", strip::settle);
     let _ = guarded("a plug-in's window", hosted::settle);
 }
@@ -918,6 +1011,11 @@ fn on_event(event: InputEvent, at: u32) {
         InputEvent::LeftUp { .. } if panel_open => InputEvent::LeftUp { line: None, pin: None },
         other => other,
     };
+    // 08-plugins: made before the lines stood where they do, for a plug-in's answer came since or they are still held back for one.
+    let early = with(|a| a.plugins.answers_early(at)).unwrap_or(false);
+    if matches!(event, InputEvent::RowMenuKey | InputEvent::MoreMenu | InputEvent::PinToggled | InputEvent::LeftDown { .. } | InputEvent::RightUp { .. }) {
+        answers_pressed();
+    }
     // What the window tells belongs to the launcher's session; the history has its own window.
     match event {
         // 08-plugins: the box is the open plug-in's; otherwise the text may bring up plug-in rows.
@@ -925,6 +1023,7 @@ fn on_event(event: InputEvent, at: u32) {
             if panel_open {
                 plugin_step(|a| a.plugins.input(&text));
             } else {
+                call_off_gives();
                 with(|a| a.plugins.text_changed(&text));
                 dispatch(Event::TextChanged(text));
             }
@@ -949,6 +1048,7 @@ fn on_event(event: InputEvent, at: u32) {
         // D10 and K-410: Alt+F4 acts as Esc; held down while a confirm step shows, its repeats are no fresh close.
         // 08-plugins: with a panel open it closes the panel, as Esc does.
         InputEvent::CloseKey { held } => close_asked(held, "Alt+F4"),
+        InputEvent::RowMenuKey | InputEvent::MoreMenu | InputEvent::PinToggled | InputEvent::RightUp { line: Some(_), .. } if early => {}
         InputEvent::RowMenuKey => row_menu(MenuAt::Row, at),
         InputEvent::MoreMenu => {
             if !panel_open {
@@ -973,7 +1073,7 @@ fn on_event(event: InputEvent, at: u32) {
         // Every left press reaches the session, which voids a confirm step on any press but a fresh one on a choice.
         InputEvent::LeftDown { line, pin, double } => {
             let confirm = with(|a| a.session.confirm().is_some()).unwrap_or(false);
-            PRESSED.with(|p| p.set(if confirm { None } else { line.map(|l| (l, pin)) }));
+            PRESSED.with(|p| p.set(if confirm || early { None } else { line.map(|l| (l, pin)) }));
             let spot = if confirm { spot_of(line) } else { Spot::Elsewhere };
             // SAFETY: plain query.
             let double_click_ms = unsafe { GetDoubleClickTime() };
@@ -1056,7 +1156,7 @@ fn on_event(event: InputEvent, at: u32) {
         InputEvent::ChipClosed => {
             if panel_open {
                 log("input window: the plug-in's × clicked; its panel closes");
-                leave_panel();
+                close_panel();
                 write_test_state();
             }
         }
@@ -1170,7 +1270,7 @@ fn footer_menu() {
             settings::show_app(&id);
         }
         (Some(FooterItem::PluginPin { .. }), Some((id, ..))) => dispatch(Event::PluginPinToggled(ft_launcher_core::session::plugin_key(&id))),
-        (Some(FooterItem::PluginClose { .. }), Some((id, ..))) if still(&id) => leave_panel(),
+        (Some(FooterItem::PluginClose { .. }), Some((id, ..))) if still(&id) => close_panel(),
         (Some(_), _) => {}
     }
 }
@@ -1214,7 +1314,7 @@ fn presented(shown: ui::Shown, at: u32) {
             taken.elapsed().as_secs_f64() * 1000.0
         ));
     }
-    if shown.step.is_none() && shown.front.is_none() && shown.files.is_none() {
+    if shown.step.is_none() && shown.front.is_none() && shown.files.is_none() && shown.answers.is_none() {
         return;
     }
     // SAFETY: waiting for the compositor to put the frame on the screen.
@@ -1226,6 +1326,9 @@ fn presented(shown: ui::Shown, at: u32) {
     if let Some((generation, rows)) = front_to_report(shown.front, true, composed, with(|a| a.reported_front).flatten()) {
         with(|a| a.reported_front = Some((generation, rows)));
         dispatch(Event::FrontShown { front: generation, rows, at });
+    }
+    if let Some(change) = shown.answers.filter(|_| composed) {
+        with(|a| a.plugins.answers_shown(change, at));
     }
     // The session counts the first frame alone.
     if let Some(generation) = shown.files.filter(|_| composed) {

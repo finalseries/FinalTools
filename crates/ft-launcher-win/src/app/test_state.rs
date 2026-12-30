@@ -136,6 +136,13 @@ pub(super) fn write_test_state() {
             out.push_str(&format!("plugin_notice\t{text}\n"));
         }
         out.push_str(&format!("plugin_rows\t{}\t{}\n", plugin_lines(a), plugin_selected(a).map_or("-".to_string(), |s| s.to_string())));
+        // Whether the lines are held back for the plug-ins' answers, or changed for one and no frame has shown that; and the answers.
+        out.push_str(&format!("plugin_answers\t{}\t{}\n", u8::from(a.plugins.answers_hold()), u8::from(a.plugins.answers_unshown().is_some())));
+        for line in a.plugins.lines(a.session.text(), plugin_lines(a), None, &[]) {
+            if let SceneLine::Answer { title, note, text, .. } = line {
+                out.push_str(&format!("plugin_answer\t{title}\t{note}\t{text}\n"));
+            }
+        }
         out.push_str(&strip::state());
         if let Some(s) = shot::launcher::stickers() {
             out.push_str(&format!("stickers\t{}\t{}\n", s.count, s.text));

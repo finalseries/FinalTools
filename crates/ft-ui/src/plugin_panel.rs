@@ -108,6 +108,9 @@ const BODY_FONT: f32 = 13.0;
 const BODY_LINE: f32 = 20.0;
 const TITLE_FONT: f32 = 17.0;
 const TITLE_LINE: f32 = 24.0;
+/// The one text a panel is about ([`TextStyle::Display`]).
+const DISPLAY_FONT: f32 = 32.0;
+const DISPLAY_LINE: f32 = 42.0;
 const SMALL_FONT: f32 = 12.0;
 const SMALL_LINE: f32 = 17.0;
 const ICON: f32 = 28.0;
@@ -260,12 +263,13 @@ fn node_height(node: &Node, list_rows: usize) -> f32 {
         Kind::Row { children } => children.iter().map(|c| node_height(c, list_rows)).fold(0.0, f32::max),
         Kind::Text { text, style } => {
             let lines = text.split('\n').count() as f32;
-            lines
-                * match style {
-                    TextStyle::Body => BODY_LINE,
-                    TextStyle::Title => TITLE_LINE,
-                    TextStyle::Hint => SMALL_LINE,
-                }
+            match style {
+                TextStyle::Body => lines * BODY_LINE,
+                TextStyle::Title => lines * TITLE_LINE,
+                TextStyle::Hint => lines * SMALL_LINE,
+                // So large that a long word alone goes on in the next line.
+                TextStyle::Display => parts::lines(text, DISPLAY_FONT, parts::ROOM) * DISPLAY_LINE,
+            }
         }
         Kind::Button { .. } => BUTTON_HEIGHT,
         Kind::TextField { .. } => FIELD_HEIGHT,
@@ -1373,6 +1377,7 @@ impl Panel {
                 let (size, line, colour, weight) = match style {
                     TextStyle::Body => (BODY_FONT, BODY_LINE, Hsla::from(t.text), FontWeight::NORMAL),
                     TextStyle::Title => (TITLE_FONT, TITLE_LINE, Hsla::from(t.text), FontWeight::SEMIBOLD),
+                    TextStyle::Display => (DISPLAY_FONT, DISPLAY_LINE, Hsla::from(t.text), FontWeight::SEMIBOLD),
                     TextStyle::Hint => (SMALL_FONT, SMALL_LINE, Hsla::from(t.secondary), FontWeight::NORMAL),
                 };
                 div().w_full().text_size(px(size)).line_height(px(line)).text_color(colour).font_weight(weight).child(SharedString::from(text.clone())).into_any_element()
@@ -2220,6 +2225,13 @@ mod tests {
         assert_eq!(wanted_height(&scene(vec![node("r", Kind::Row { children: vec![select] })])), MENU_ROOM);
         let area = node("a", Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 10 });
         assert_eq!(node_height(&area, LIST_ROWS), 10.0 * BODY_LINE + 12.0);
+    }
+
+    #[test]
+    fn the_largest_text_has_room_for_a_word_that_goes_on() {
+        let high = |text: &str| node_height(&node("w", Kind::Text { text: text.into(), style: TextStyle::Display }), LIST_ROWS);
+        assert_eq!([high("love"), high("internationalization"), high("一\n二")], [DISPLAY_LINE, DISPLAY_LINE, 2.0 * DISPLAY_LINE]);
+        assert_eq!(high("pneumonoultramicroscopicsilicovolcanoconiosis"), 2.0 * DISPLAY_LINE);
     }
 
     #[test]

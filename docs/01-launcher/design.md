@@ -346,9 +346,15 @@ lines (REQ-60's 9) is what it was, and the window is 40 units higher.
   there; the program sends nothing itself, and the address holds nothing of the person's.
   With a panel open the plug-in's icon and name stand there instead (`08-plugins/panel.md`, section 2). During a confirm step a
   click there is the window menu's: it answers the step with no.
-- At its right end stand what Enter does with the highlighted row (打开, 执行, 搜索, 复制 or 保存) with its key, and 操作 with Ctrl+K,
-  which opens the row's item menu over the bar. Neither is there while nothing is highlighted, and 操作 is not for a row without
-  a menu. Both can be clicked and do what the keys do.
+- At its right end stand what Enter does with the highlighted row (打开, 执行, 搜索, 复制 or 保存, or what a plug-in calls it on
+  its answer) with its key, and 操作 with Ctrl+K, which opens the row's item menu over the bar. Neither is there while nothing is
+  highlighted or the lines wait for a plug-in (below), and 操作 is not for a row without a menu. Both can be clicked and do what the keys do.
+
+**The lines may come a moment after the window (2026-12-31).** Where a text came along with the summon and a plug-in answers such
+texts, the window shows at once with the chip, and its lines at most 150 ms later (`08-plugins/panel.md`, section 5, Answers). The
+plug-ins' rows over the session's lines are the app's; the session keeps the room for them (`Session::set_reserved_lines`) and its
+own selection, so a key made before such a row was seen goes to the session as it was. While hidden, one timer may run, once and
+for at most 15 seconds, to end a plug-in's process that was started to be asked.
 
 - Pinning: 固定 in the item menu, or Ctrl+P on the highlighted row, a plug-in's too, which is also what unpins it. The highlight stays on
   the entry where it still shows. A found row that is pinned has a pin at its end. A pin past the display limit

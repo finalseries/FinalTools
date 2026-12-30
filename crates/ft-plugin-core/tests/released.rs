@@ -94,3 +94,49 @@ fn every_row_of_the_settings_is_still_read_and_written_as_it_was() {
         assert!(SETTINGS.contains(&format!(r#""kind":"{}""#, name.to_ascii_lowercase())), "{name} has no line in released-settings.jsonl");
     }
 }
+
+const MESSAGES: &str = include_str!("released-messages.jsonl");
+
+/// The messages about being asked, the ones that grew a field for it, and the manifest, on the same terms.
+#[test]
+fn a_message_is_still_read_and_written_as_it_was() {
+    use ft_plugin_core::{manifest, process::ToProcess, protocol};
+    fn again<T: serde::Serialize + serde::de::DeserializeOwned>(was: &Value) -> serde_json::Result<Value> {
+        serde_json::to_value(serde_json::from_value::<T>(was.clone())?)
+    }
+    for line in MESSAGES.lines() {
+        let whole: Value = serde_json::from_str(line).unwrap();
+        let (of, was) = whole.as_object().unwrap().iter().next().unwrap();
+        let now = match of.as_str() {
+            "to_process" => again::<ToProcess>(was),
+            "to_plugin" => again::<protocol::ToPlugin>(was),
+            "from_plugin" => again::<protocol::FromPlugin>(was),
+            "manifest" => manifest::decode(&was.to_string()).map_err(|e| panic!("{line}: {e}")).and_then(|p| serde_json::to_value(p.to_manifest())),
+            other => panic!("{other}"),
+        };
+        let now = now.unwrap_or_else(|e| panic!("{line}: {e}"));
+        assert!(holds(&now, was), "{line}\nis now\n{now}");
+    }
+}
+
+/// What a FinalTools and a plug-in from before the questions made of what is new: read with the fields they had.
+#[test]
+fn one_from_before_the_questions_reads_what_is_new_as_what_it_knew() {
+    use ft_plugin_core::process::{AskFrom, ToProcess};
+    use ft_plugin_core::protocol::ToPlugin;
+    #[derive(Debug, PartialEq, serde::Deserialize)]
+    #[serde(tag = "type", rename_all = "snake_case")]
+    enum Older {
+        Hello { api: u32, dark: bool },
+        Open { api: u32 },
+    }
+    let older = |message: Value| serde_json::from_value::<Older>(message);
+    let hello = ToProcess::Hello { api: 2, data_dir: "x".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, answers: true, pastes: true, host: 7, stays: None };
+    assert_eq!(older(serde_json::to_value(hello).unwrap()).unwrap(), Older::Hello { api: 2, dark: true });
+    let open = |answer| serde_json::to_value(ToPlugin::Open { api: 2, record: None, app: None, account: None, answer }).unwrap();
+    assert_eq!(older(open(Some(3))).unwrap(), Older::Open { api: 2 });
+    assert_eq!(open(None), serde_json::json!({ "type": "open", "api": 2 }), "nothing new where there is nothing");
+    // Read as a message to the process and then as one to the plug-in, and as neither: the SDK passes it over, and is done with it.
+    let question = serde_json::to_value(ToProcess::Ask { ask: 1, text: "x".into(), from: AskFrom::Typed }).unwrap();
+    assert!(older(question.clone()).is_err() && serde_json::from_value::<ToPlugin>(question).is_err());
+}
