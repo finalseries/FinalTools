@@ -634,13 +634,15 @@ impl Echo {
             // There is something to go back from while something is typed.
             return Tree { root: Node { id: "window".into(), kind: Kind::Window { window, height: 240, back: !self.typed.is_empty(), keys: self.takes_keys() } } };
         }
+        // From an answer the panel is about the text alone.
+        let answered = self.answered && !self.typed.is_empty();
+        let said = if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() };
         let mut children = vec![
             Node { id: "title".into(), kind: Kind::Text { text: "Echo".into(), style: TextStyle::Title } },
-            Node { id: "typed".into(), kind: Kind::Text { text: if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() }, style: TextStyle::Hint } },
+            Node { id: "typed".into(), kind: Kind::Text { text: said, style: if answered { TextStyle::Display } else { TextStyle::Hint } } },
             Node { id: "drop".into(), kind: Kind::DropZone { label: "把文件拖到这里".into(), accept: vec![], multiple: true, slim: false } },
         ];
-        if self.answered && !self.typed.is_empty() {
-            children[1] = Node { id: "typed".into(), kind: Kind::Text { text: self.typed.clone(), style: TextStyle::Display } };
+        if answered {
             children.push(Node { id: "paste".into(), kind: Kind::Button { label: "贴回".into(), enabled: true, strong: true } });
         }
         if let Some(app) = self.app {

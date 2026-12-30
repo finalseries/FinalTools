@@ -396,7 +396,7 @@ fn is_no(b: &bool) -> bool {
 
 impl Answer {
     pub fn fits(&self) -> bool {
-        let line = |text: &str, most: usize| text.chars().nth(most).is_none() && !text.chars().any(char::is_control);
+        let line = |text: &str, most: usize| text.chars().nth(most).is_none() && !text.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'));
         !self.title.trim().is_empty() && line(&self.title, MAX_ANSWER_TITLE) && line(&self.note, MAX_ANSWER_TITLE) && line(&self.text, MAX_ANSWER) && line(&self.enter, MAX_ANSWER_ENTER)
     }
 }
@@ -960,6 +960,9 @@ mod tests {
             Answer { title: "a\nb".into(), ..least.clone() },
             Answer { note: "a\u{7f}".into(), ..least.clone() },
             Answer { text: "a\tb".into(), ..least.clone() },
+            // No control characters, and breaks of a line all the same.
+            Answer { text: "a\u{2028}b".into(), ..least.clone() },
+            Answer { note: "a\u{2029}b".into(), ..least.clone() },
             Answer { enter: "\u{0}".into(), ..least },
         ] {
             assert_eq!(check(bad.clone()), Err(Fault::Answer), "{bad:?}");

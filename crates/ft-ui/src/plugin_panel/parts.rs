@@ -51,11 +51,15 @@ fn above(before: Option<&Block>, block: &Block) -> f32 {
 /// What a panel as wide as the launcher has room for.
 pub(super) const ROOM: f32 = LAUNCHER_SURFACE.width_dip as f32 - 2.0 * MARGIN;
 
+/// About how wide `line` is.
+pub(super) fn wide(line: &str, font: f32) -> f32 {
+    line.chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).sum::<f32>() * font
+}
+
 /// About how many lines `text` takes in `width`. Where they break is not known before it is laid out: a character counts as
 /// wide as its script's usually are.
 pub(super) fn lines(text: &str, font: f32, width: f32) -> f32 {
-    let wide = |line: &str| line.chars().map(|c| if c.is_ascii() { 0.55 } else { 1.0 }).sum::<f32>() * font;
-    text.split('\n').map(|line| (wide(line) / width).ceil().max(1.0)).sum()
+    text.split('\n').map(|line| (wide(line, font) / width).ceil().max(1.0)).sum()
 }
 
 /// About how high a toggle is: its label goes on in the next line where it is long, for a person has to read what they agree

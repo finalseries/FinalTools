@@ -2934,8 +2934,11 @@ impl Plugins {
             Some(w) => w.1 = at,
             None => self.withheld.push((id.to_string(), at)),
         }
-        self.selected = None;
+        // While it is known which row was selected: Enter that was pressed on it is for nothing else.
         self.answers.forget(id, &mut self.selected);
+        if !self.answers.has_rows() {
+            self.selected = None;
+        }
         let open = self.open_plugin().is_some_and(|p| p.id == id);
         if open {
             log(&format!("plugin {id}: the store changes it while its panel is open; the panel closes and it is stopped"));
@@ -4638,7 +4641,7 @@ mod panel_tests {
         let text = h.p.take_paste().expect("a text");
         assert_eq!((text.as_str(), h.p.take_paste()), ("ubiquitous", None));
         // Written first, with all as it was; pasted once the window has gone, into the one it came up over.
-        let gives = crate::give::Gives::with_keys(|origin, paste, _| {
+        let gives = crate::give::Gives::with_keys(|origin, paste, _, _| {
             assert!(paste && origin == Some(7));
             ft_clip_win::paste::Delivered::Sent
         });
@@ -4658,7 +4661,7 @@ mod panel_tests {
         let hidden = session.handle(9, ft_launcher_core::session::Event::ToolOpened { hand_back: true });
         assert_eq!(hidden, [ft_launcher_core::session::Effect::Hide { restore_previous: true }]);
         h.p.close();
-        written.paste(Some(7));
+        written.paste(Some(7), || true);
         assert!(matches!(next(), crate::give::News::Ended(crate::give::Given::Pasted)));
         assert!(!crate::app::is_still_there(1, 1, session.visible()) && !crate::app::is_still_there(1, 2, true), "nothing is pasted once the person went on");
     }

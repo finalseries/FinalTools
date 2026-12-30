@@ -1915,7 +1915,8 @@ fn given() {
                 if with(|a| a.plugins.is_open()).unwrap_or(false) {
                     gui::leave_panel();
                 }
-                w.paste(origin.map(|o| o.0 as isize));
+                let then = w.showing;
+                w.paste(origin.map(|o| o.0 as isize), move || SHOWINGS.load(std::sync::atomic::Ordering::SeqCst) == then);
             }
             give::News::Ended(how) => {
                 if let Some(text) = how.words() {

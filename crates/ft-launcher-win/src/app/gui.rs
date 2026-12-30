@@ -718,8 +718,9 @@ fn plugin_outcome(out: plugins::Outcome) {
         }
         if out.answers {
             answers_changed();
+        } else {
+            plugin_resize();
         }
-        plugin_resize();
     }
     if out.paste {
         give_back();

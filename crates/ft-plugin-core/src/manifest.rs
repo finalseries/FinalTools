@@ -140,7 +140,9 @@ pub enum Typed {
 }
 
 fn known<'de, D: Deserializer<'de>>(from: D) -> Result<Option<Typed>, D::Error> {
-    Ok(Typed::deserialize(Value::deserialize(from)?).ok())
+    // Serde would also take `{"latin":null}` for it.
+    let kind = Some(Value::deserialize(from)?).filter(Value::is_string);
+    Ok(kind.and_then(|kind| Typed::deserialize(kind).ok()))
 }
 
 impl Answers {
@@ -600,7 +602,7 @@ mod tests {
         assert_eq!(with(r#"{"attached":1}"#), answers(Some(1), None));
         assert_eq!(with("{}"), answers(None, None), "after its keyword alone");
         assert_eq!(with("null"), Ok(None));
-        for later in [r#""kana""#, r#"["latin","kana"]"#, "7", "null"] {
+        for later in [r#""kana""#, r#"["latin","kana"]"#, r#"{"latin":null}"#, "7", "null"] {
             assert_eq!(with(&format!(r#"{{"typed":{later},"files":true}}"#)), answers(None, None), "{later}");
         }
         for bad in [0, 2001, u16::MAX] {

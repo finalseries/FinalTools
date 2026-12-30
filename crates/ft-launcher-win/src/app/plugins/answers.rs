@@ -28,6 +28,8 @@ const STILL: Duration = Duration::from_millis(60);
 const HOLD: Duration = Duration::from_millis(150);
 /// A plug-in that has not answered by then has nothing to say, and is not asked again until the next summon.
 const GIVES_UP: Duration = Duration::from_secs(2);
+/// Input is handled well within this time of being made, in milliseconds: which rows a frame before that showed does not matter any more.
+const LONG_AGO: u32 = 10_000;
 /// How long a process goes on that is of no use but for the next question.
 const STANDS_BY: Duration = Duration::from_secs(15);
 
@@ -167,7 +169,7 @@ impl Question {
     }
 }
 
-/// The last change of the rows that input may have been made before.
+/// A change of the rows that input may have been made before.
 struct Late {
     /// Which it is, for the frame that shows it.
     change: u64,
@@ -196,7 +198,8 @@ pub(super) struct Desk {
     question: Option<Question>,
     /// The person pressed something since the question came up.
     touched: bool,
-    late: Option<Late>,
+    /// The oldest first. Only the last can be without a frame.
+    late: Vec<Late>,
     changes: u64,
     tickets: u64,
     /// Since when the processes are of no use, by plug-in.
@@ -215,7 +218,7 @@ impl Desk {
     }
 
     fn drop_question(&mut self, selected: &mut Option<usize>) -> bool {
-        self.late = None;
+        self.late.clear();
         let Some(q) = self.question.take() else { return false };
         if !q.rows.is_empty() {
             *selected = None;
@@ -255,7 +258,9 @@ impl Desk {
         let each = w.who.iter().map(|id| Each { id: id.clone(), state: State::Waits, still: still(id) }).collect();
         self.touched = false;
         // A row that goes on was maybe not seen yet when what is typed next was pressed: that is still before it.
-        self.late.take_if(|_| rows.is_empty());
+        if rows.is_empty() {
+            self.late.clear();
+        }
         if w.from != AskFrom::Keyword {
             *selected = (!rows.is_empty()).then_some(0);
         }
@@ -294,8 +299,7 @@ impl Desk {
         let late: Vec<String> = q.each.iter().filter(|e| matches!(e.state, State::Asked { at, .. } if at + GIVES_UP <= now)).map(|e| e.id.clone()).collect();
         let mut changed = false;
         for id in late {
-            log(&format!("plugin {id}: no answer in {GIVES_UP:?}; not asked again before the next summon"));
-            changed |= self.failed(&id, selected);
+            changed |= self.gives_up(&id, selected);
         }
         if self.question.as_ref().and_then(|q| q.hold).is_some_and(|until| until <= now) {
             changed |= self.release(selected);
@@ -316,33 +320,60 @@ impl Desk {
         // See [`Look::recognized`].
         let said = said.filter(|said| !(q.recognized && said.answer.offer));
         let e = q.each.iter_mut().find(|e| matches!(e.state, State::Asked { ticket: t, .. } if t == ticket))?;
-        let (id, still) = (e.id.clone(), e.still);
+        let id = e.id.clone();
         if let State::Asked { at, .. } = e.state {
+            // The window was busy, and [`Desk::tick`] has not come to it yet.
+            if at + GIVES_UP <= now {
+                return Some(self.gives_up(&id, selected));
+            }
             let what = if said.is_some() { "an answer" } else { "nothing to say" };
             log(&format!("plugin {id}: asked about {} characters ({:?}); {what} after {} ms", q.text.chars().count(), q.from, now.saturating_duration_since(at).as_millis()));
         }
         let Some(said) = said else { return Some(self.silent(&id, selected)) };
-        let offer = said.answer.offer;
         e.state = State::Said(said);
         if q.hold.is_some() {
             return Some(self.release_if_all(selected));
         }
-        if q.from == AskFrom::Keyword || still && q.rows.contains(&id) {
-            return Some(true);
+        // A row that is there already says something else now, also where it stays.
+        let says = q.from == AskFrom::Keyword || q.rows.contains(&id);
+        Some(self.arrange(Some(&id), selected) || says)
+    }
+
+    /// The rows stand as they are to by what was said until now, the answers over what is only offered, as many as there is room
+    /// for. One that is there stays where it is among its kind, one that `came` goes over its kind, and one there was no room for
+    /// before goes under it. The person's selection stays with its plug-in, whose row is not the one to make room.
+    fn arrange(&mut self, came: Option<&str>, selected: &mut Option<usize>) -> bool {
+        let Some(q) = self.question.as_ref().filter(|q| q.from != AskFrom::Keyword && q.hold.is_none()) else { return false };
+        let state = |id: &str| q.each.iter().find(|e| e.id == id).map(|e| &e.state);
+        let offers = |id: &str| matches!(state(id), Some(State::Said(s)) if s.answer.offer);
+        let chosen = selected.filter(|_| self.touched).and_then(|s| q.rows.get(s)).cloned();
+        let mut rows: Vec<String> = q.rows.iter().filter(|id| q.shows(id).is_some()).cloned().collect();
+        if let Some(id) = came.filter(|id| !rows.iter().any(|r| r == id)) {
+            // Those of its kind that are read already do not go for it.
+            let room = rows.len() < MAX_ROWS || !offers(id) && rows.iter().any(|r| offers(r) && chosen.as_ref() != Some(r));
+            rows.insert(if room { 0 } else { rows.len() }, id.to_string());
         }
-        if q.rows.len() >= MAX_ROWS {
-            return Some(false);
+        for e in q.each.iter().filter(|e| matches!(e.state, State::Said(_))) {
+            if !rows.contains(&e.id) {
+                rows.push(e.id.clone());
+            }
+        }
+        rows.sort_by_key(|id| offers(id));
+        while rows.len() > MAX_ROWS {
+            let last = rows.iter().rposition(|id| chosen.as_ref() != Some(id)).expect("one row at most is chosen");
+            rows.remove(last);
+        }
+        if rows == q.rows {
+            return false;
         }
         self.mark(*selected);
-        let q = self.question.as_mut()?;
-        let at = if offer { q.rows.iter().take_while(|r| !q.offers(r)).count() } else { 0 };
-        q.rows.insert(at, id);
-        if !self.touched {
-            *selected = q.first();
-        } else if let Some(s) = selected.as_mut().filter(|s| **s >= at) {
-            *s += 1;
-        }
-        Some(true)
+        let q = self.question.as_mut().expect("it is there");
+        q.rows = rows;
+        *selected = match chosen {
+            Some(id) => q.rows.iter().position(|r| *r == id),
+            None => q.first().filter(|_| !self.touched),
+        };
+        true
     }
 
     /// Plug-in `id` has nothing to say to this.
@@ -352,16 +383,13 @@ impl Desk {
         if let Some(e) = q.each(id) {
             (e.state, e.still) = (State::Silent, false);
         }
-        let Some(at) = q.rows.iter().position(|r| r == id) else { return self.release_if_all(selected) || shown };
-        self.mark(*selected);
-        let q = self.question.as_mut().expect("it is there");
-        q.rows.remove(at);
-        *selected = match *selected {
-            Some(s) if s > at => Some(s - 1),
-            Some(s) if s == at => q.first().filter(|_| !self.touched),
-            other => other,
-        };
-        true
+        self.release_if_all(selected) || self.arrange(None, selected) || shown
+    }
+
+    /// Plug-in `id` has had its time.
+    fn gives_up(&mut self, id: &str, selected: &mut Option<usize>) -> bool {
+        log(&format!("plugin {id}: no answer in {GIVES_UP:?}; not asked again before the next summon"));
+        self.failed(id, selected)
     }
 
     /// Plug-in `id` did not start, ended or takes too long. What it said before stays.
@@ -394,7 +422,7 @@ impl Desk {
         q.rows = answers.into_iter().chain(offers).take(MAX_ROWS).collect();
         *selected = q.first().filter(|_| !self.touched);
         self.changes += 1;
-        self.late = Some(Late { change: self.changes, at: None, before: Before::Nothing });
+        self.late = vec![Late { change: self.changes, at: None, before: Before::Nothing }];
         true
     }
 
@@ -402,11 +430,11 @@ impl Desk {
     fn mark(&mut self, selected: Option<usize>) {
         self.changes += 1;
         // Of several before a frame showed any, what was on the screen is what the first came to.
-        let before = match self.late.take() {
-            Some(Late { at: None, before, .. }) => before,
-            _ => self.row_of(selected),
+        let before = match self.late.pop_if(|l| l.at.is_none()) {
+            Some(late) => late.before,
+            None => self.row_of(selected),
         };
-        self.late = Some(Late { change: self.changes, at: None, before });
+        self.late.push(Late { change: self.changes, at: None, before });
     }
 
     fn row_of(&self, selected: Option<usize>) -> Before {
@@ -426,27 +454,35 @@ impl Desk {
 
     /// They, and not a row that came, made this the selection.
     pub fn chose(&mut self, selected: Option<usize>) {
-        let before = self.row_of(selected);
-        if let Some(late) = self.late.as_mut().filter(|l| l.before != Before::Nothing) {
-            late.before = before;
+        for at in 0..self.late.len() {
+            if self.late[at].before != Before::Nothing {
+                self.late[at].before = self.row_of(selected);
+            }
         }
     }
 
     /// The change no frame has shown yet.
     pub fn unshown(&self) -> Option<u64> {
-        self.late.as_ref().filter(|l| l.at.is_none() && !self.holds()).map(|l| l.change)
+        self.late.last().filter(|l| l.at.is_none() && !self.holds()).map(|l| l.change)
     }
 
     /// The frame that shows `change` was on the screen at `at`, on the messages' clock.
     pub fn shown(&mut self, change: u64, at: u32) {
-        if let Some(late) = self.late.as_mut().filter(|l| l.change == change) {
+        if let Some(late) = self.late.iter_mut().find(|l| l.change == change) {
             late.at.get_or_insert(at);
+            self.late.retain(|l| l.at.is_none_or(|then| at.wrapping_sub(then) <= LONG_AGO));
         }
     }
 
-    /// Whether input made at `made` is from before the rows were seen as they are. An equal time cannot be told apart.
+    /// What was selected on the screen when input was made at `made`, where the rows were seen otherwise since. An equal time
+    /// cannot be told apart.
+    fn before(&self, made: u32) -> Option<&Before> {
+        self.late.iter().find(|l| l.at.is_none_or(|at| made.wrapping_sub(at) as i32 <= 0)).map(|l| &l.before)
+    }
+
+    /// Whether input made at `made` is from before the rows were seen as they are.
     pub fn is_early(&self, made: u32) -> bool {
-        self.holds() || self.late.as_ref().is_some_and(|l| l.at.is_none_or(|at| made.wrapping_sub(at) as i32 <= 0))
+        self.holds() || self.before(made).is_some()
     }
 
     pub fn enter(&self, made: u32, selected: Option<usize>) -> Enter {
@@ -454,12 +490,17 @@ impl Desk {
         if self.holds() {
             return Enter::Nothing;
         }
-        match self.late.as_ref().filter(|_| self.is_early(made)).map(|l| &l.before) {
+        match self.before(made) {
             None => now,
             Some(Before::Nothing) => Enter::Nothing,
             Some(Before::Session) => Enter::Session,
             Some(Before::Row(id)) => self.question.as_ref().and_then(|q| q.rows.iter().position(|r| r == id)).map_or(Enter::Nothing, Enter::Row),
         }
+    }
+
+    /// Whether the selection is among the question's own rows.
+    pub fn has_rows(&self) -> bool {
+        self.question.as_ref().is_some_and(|q| !q.rows.is_empty())
     }
 
     /// The plug-ins with a row of their own for what the box holds, from the top.
@@ -827,8 +868,94 @@ mod tests {
         assert_eq!(b.rows(""), ["b", "a"]);
         b.says("c", "x", true);
         assert_eq!((b.rows(""), b.selected), (vec!["b", "c", "a"], Some(0)));
-        assert_eq!(b.says("d", "x", false), Some(false), "no more than there is room for");
-        assert_eq!(b.rows("").len(), MAX_ROWS);
+        assert_eq!((b.says("d", "x", false), b.rows("")), (Some(true), vec!["d", "b", "c"]), "an answer takes the room of what is offered");
+        assert_eq!((b.says("e", "x", true), b.rows("").len()), (Some(false), MAX_ROWS), "no more than there is room for");
+    }
+
+    /// The person has the last of what is offered selected: that one stays, and still is what Enter is for.
+    #[test]
+    fn what_the_person_selected_makes_no_room() {
+        let mut b = Bench::new();
+        b.wants(Attached, "love", &["a", "b", "c", "d"]);
+        for id in ["a", "b", "c"] {
+            b.says(id, "x", true);
+        }
+        b.at(150);
+        b.desk.pressed(&mut b.selected);
+        b.selected = Some(2);
+        assert_eq!((b.says("d", "x", false), b.rows(""), b.selected), (Some(true), vec!["d", "a", "c"], Some(2)));
+    }
+
+    #[test]
+    fn rows_that_go_on_are_put_in_order_by_what_they_say_now() {
+        let mut b = Bench::new();
+        b.wants(Alone, "love", &["a", "b"]);
+        b.at(60);
+        b.says("b", "x", true);
+        b.says("a", "x", false);
+        assert_eq!(b.rows("love"), ["a", "b"]);
+        b.frame(70);
+        for touched in [false, true] {
+            // The other way round for this text.
+            let text = if touched { "lovely" } else { "lovel" };
+            let (first, second) = if touched { ("b", "a") } else { ("a", "b") };
+            b.wants(Alone, text, &["a", "b"]);
+            b.at(b.at.as_millis() as u64 + 60);
+            if touched {
+                b.desk.pressed(&mut b.selected);
+            }
+            assert_eq!((b.rows(text), b.selected), (vec![first, second], Some(0)));
+            b.says(first, "x", true);
+            assert_eq!((b.rows(text), b.selected), (vec![second, first], Some(usize::from(touched))), "one that has not said yet may still be an answer");
+            assert!(b.desk.unshown().is_some(), "a frame has to show that");
+            assert_eq!(b.says(second, "x", false), Some(true));
+            assert_eq!(b.rows(text), [second, first]);
+        }
+    }
+
+    #[test]
+    fn an_answer_there_was_no_room_for_takes_the_place_of_a_row_that_goes() {
+        let mut b = Bench::new();
+        b.wants(Alone, "love", &["a", "b", "c", "d"]);
+        b.at(60);
+        for id in ["a", "b", "c"] {
+            b.says(id, "x", false);
+        }
+        b.silent("d");
+        b.wants(Alone, "lovel", &["a", "b", "c", "d"]);
+        b.at(120);
+        assert_eq!((b.says("d", "x", false), b.rows("lovel").len()), (Some(false), MAX_ROWS));
+        for id in ["a", "b", "c"] {
+            assert_eq!(b.silent(id), Some(true));
+        }
+        assert_eq!((b.rows("lovel"), b.selected), (vec!["d"], Some(0)));
+    }
+
+    #[test]
+    fn an_answer_after_its_time_is_none_whoever_comes_first() {
+        let mut b = Bench::new();
+        b.wants(Alone, "love", &["a"]);
+        b.at(60);
+        // The window was busy, and hears of the answer before it looks at the clock.
+        b.at = ms(2060);
+        assert_eq!((b.says("a", "x", false), b.rows("love").len()), (Some(false), 0));
+        b.wants(Alone, "lovely", &["a"]);
+        b.at(2200);
+        assert_eq!(b.asks.len(), 1, "nor is it asked again");
+    }
+
+    #[test]
+    fn enter_is_for_what_was_seen_then_however_many_rows_came_since() {
+        let mut b = Bench::new();
+        b.wants(Alone, "love", &["a", "b"]);
+        b.at(60);
+        b.says("a", "x", false);
+        b.frame(100);
+        b.says("b", "x", false);
+        let enter = |b: &Bench, made| b.desk.enter(made, b.selected);
+        assert_eq!((enter(&b, 95), enter(&b, 105)), (Enter::Session, Enter::Row(1)));
+        b.frame(110);
+        assert_eq!((enter(&b, 95), enter(&b, 105), enter(&b, 111)), (Enter::Session, Enter::Row(1), Enter::Row(0)));
     }
 
     #[test]
@@ -1540,7 +1667,8 @@ mod tests {
     #[test]
     fn a_real_process_is_started_for_the_question_and_shared_with_the_settings() {
         const ANSWERS: &str = r#","settings":true,"answers":{"attached":2000,"typed":"latin"}"#;
-        let now = Instant::now();
+        // Ahead of the clock its answer is timed by: on a busy computer the program may take longer to start than it has to answer.
+        let now = Instant::now() + Duration::from_secs(60);
         for (name, program) in [("answers-echo", std::fs::read(echo_program()).unwrap()), ("answers-silent", silent_program())] {
             let data = temp_dir(name);
             install_kind(&data, "echo", &program, ANSWERS);

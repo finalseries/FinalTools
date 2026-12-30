@@ -201,6 +201,16 @@ fn line_of(text: &str, font: f32, high: f32, colour: Hsla) -> Div {
     div().min_w_0().text_size(px(font)).line_height(px(high)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(one_line(text))
 }
 
+/// What a ticket is about, which is larger where it comes `first`, or a text that is as large in every panel.
+fn large_line(text: &str, style: TextStyle, first: bool, colour: Hsla) -> Div {
+    let (font, high, weight) = match style {
+        TextStyle::Display => (DISPLAY_FONT, DISPLAY_LINE, FontWeight::SEMIBOLD),
+        _ if first => (40.0, 50.0, FontWeight::BOLD),
+        _ => (20.0, 30.0, FontWeight::SEMIBOLD),
+    };
+    line_of(text, font, high, colour).font_weight(weight)
+}
+
 impl Panel {
     /// The panel of a ticket.
     #[allow(clippy::too_many_arguments)]
@@ -352,15 +362,14 @@ impl Panel {
     fn on_paper(&mut self, node: &Node, first: bool, stopped: bool, scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>, animate: &mut bool) -> AnyElement {
         let t = look.t;
         let inner = match &node.kind {
-            Kind::Text { text, style: TextStyle::Title | TextStyle::Display } => {
-                let (font, high) = if first { (40.0, 50.0) } else { (20.0, 30.0) };
-                line_of(text, font, high, t.text.into()).font_weight(if first { FontWeight::BOLD } else { FontWeight::SEMIBOLD }).when(first, |d| d.mb(px(6.0))).into_any_element()
+            Kind::Text { text, style: style @ (TextStyle::Title | TextStyle::Display) } => {
+                large_line(text, *style, first, t.text.into()).when(first, |d| d.mb(px(6.0))).into_any_element()
             }
             // The large text with what is said beside it, on one line.
             Kind::Row { children } if first && titled(node) => {
                 let beside = children.iter().map(|n| {
                     let Kind::Text { text, style } = &n.kind else { return div() };
-                    let line = if matches!(style, TextStyle::Title | TextStyle::Display) { line_of(text, 40.0, 50.0, t.text.into()).font_weight(FontWeight::BOLD) } else { line_of(text, 17.0, 24.0, t.secondary.into()).flex_none() };
+                    let line = if matches!(style, TextStyle::Title | TextStyle::Display) { large_line(text, *style, true, t.text.into()) } else { line_of(text, 17.0, 24.0, t.secondary.into()).flex_none() };
                     line.relative().child(recorder(self.drawn.clone(), n.id.clone()))
                 });
                 div().w_full().mb(px(6.0)).flex().items_baseline().gap(px(10.0)).children(beside).into_any_element()

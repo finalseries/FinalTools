@@ -1,5 +1,5 @@
 //! A plug-in's text into the window the person came from (08-plugins, `Paste`): written to the clipboard, then pasted
-//! there once, by 02's own rules and its own keys ([`ft_clip_win::paste::deliver`]).
+//! there once, by 02's own rules and its own keys ([`ft_clip_win::paste::deliver_while`]).
 //!
 //! **Order.** The clipboard is written first, with the input window and the panel still showing (02's REQ-286: while a
 //! busy clipboard is waited for, and when it stays busy, the window stays). Only then does the window hide, giving the
@@ -31,7 +31,7 @@ use std::time::Instant;
 use ft_actions_core::action::{Failure, Outcome};
 use ft_actions_win::{Seen, System};
 use ft_clip_win::engine::Engine;
-use ft_clip_win::paste::{deliver, Delivered};
+use ft_clip_win::paste::{deliver_while, Delivered};
 use ft_common::tr;
 
 use crate::copy::{EngineSlot, ThisRun, RUN_WITHIN};
@@ -80,8 +80,8 @@ pub enum News {
     Ended(Given),
 }
 
-/// The paste keys, as [`deliver`] sends them.
-type Keys = fn(Option<isize>, bool, Option<Instant>) -> Delivered;
+/// The paste keys, as [`deliver_while`] sends them.
+type Keys = fn(Option<isize>, bool, Option<Instant>, &dyn Fn() -> bool) -> Delivered;
 
 /// The window and the message that tell it of news.
 type Window = (isize, u32);
@@ -114,12 +114,13 @@ impl Written {
     }
 
     /// Pastes once into `origin`, a window handle, on a thread of its own. After the hide: the surface forgets the origin
-    /// then, so it is read before.
-    pub fn paste(self, origin: Option<isize>) {
+    /// then, so it is read before. `away`, asked on that thread until right before the keys: the window has not come up again since.
+    /// It may, and go again, before the origin is in front.
+    pub fn paste(self, origin: Option<isize>, away: impl Fn() -> bool + Send + 'static) {
         let Written { showing, at, gives, window, turn, .. } = self;
         let from = gives.clone();
         let spawned = std::thread::Builder::new().name("give".into()).spawn(move || {
-            let delivered = guarded("paste back", || (from.keys)(origin, true, Some(at)));
+            let delivered = guarded("paste back", || (from.keys)(origin, true, Some(at), &away));
             log(&format!("paste back: {delivered:?}"));
             drop(turn);
             from.tell(window, showing, News::Ended(if delivered == Some(Delivered::Sent) { Given::Pasted } else { Given::ByHand }));
@@ -142,7 +143,7 @@ pub struct Gives {
 
 impl Default for Gives {
     fn default() -> Gives {
-        Gives { news: Mailbox::default(), out: Arc::default(), called_off: Arc::default(), keys: deliver }
+        Gives { news: Mailbox::default(), out: Arc::default(), called_off: Arc::default(), keys: deliver_while }
     }
 }
 
@@ -225,10 +226,10 @@ mod tests {
     const GONE: isize = 2;
     const BLOCKED: isize = 3;
 
-    /// Stands in for [`deliver`]: no key is sent and no window is looked at.
-    fn keys(origin: Option<isize>, paste: bool, written: Option<Instant>) -> Delivered {
+    /// Stands in for [`deliver_while`]: no key is sent and no window is looked at.
+    fn keys(origin: Option<isize>, paste: bool, written: Option<Instant>, wanted: &dyn Fn() -> bool) -> Delivered {
         assert!(paste && written.is_some());
-        match origin {
+        match origin.filter(|_| wanted()) {
             Some(THERE) => Delivered::Sent,
             Some(BLOCKED) => Delivered::NotInserted,
             _ => Delivered::NoOrigin,
@@ -280,7 +281,7 @@ mod tests {
         assert_eq!(w.showing, 7);
         std::thread::sleep(Duration::from_millis(20));
         assert!(g.news().is_empty(), "nothing goes on until the window says so");
-        w.paste(Some(THERE));
+        w.paste(Some(THERE), || true);
         assert_eq!(ended(&g), Given::Pasted);
         assert_eq!(Given::Pasted.words(), None);
         assert_eq!(clipboard.lock().unwrap().len(), 1);
@@ -291,10 +292,19 @@ mod tests {
         for origin in [None, Some(GONE), Some(BLOCKED)] {
             let g = gives();
             assert!(g.start("love".into(), 1, NO_WINDOW, |_| Outcome::Done));
-            written(&g).paste(origin);
+            written(&g).paste(origin, || true);
             assert_eq!(ended(&g), Given::ByHand, "{origin:?}");
         }
         assert!(Given::ByHand.words().is_some());
+    }
+
+    #[test]
+    fn a_window_that_came_up_again_before_the_keys_gets_none() {
+        let g = gives();
+        assert!(g.start("love".into(), 1, NO_WINDOW, |_| Outcome::Done));
+        written(&g).paste(Some(THERE), || false);
+        assert_eq!(ended(&g), Given::ByHand);
+        assert!(g.start("love".into(), 2, NO_WINDOW, |_| Outcome::Done), "the turn is free");
     }
 
     /// 02's REQ-286: the window is not told to hide, so it stays, and nothing is pasted.
@@ -352,7 +362,7 @@ mod tests {
         assert!(!second());
         let w = written(&g);
         assert!(!second(), "not while its paste is to come");
-        w.paste(Some(THERE));
+        w.paste(Some(THERE), || true);
         assert_eq!(ended(&g), Given::Pasted);
         assert!(g.start("third".into(), 1, NO_WINDOW, |_| Outcome::Done));
     }
