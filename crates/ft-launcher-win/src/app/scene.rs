@@ -174,9 +174,12 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let chip = chip_label(a);
     let rows = plugin_rows(a);
     let plugin_rows = rows.shown;
+    // Once: what it leaves room for is what is drawn.
+    let question = files::question(a);
+    let over = if question.is_some() { ft_ui::input_window::QUESTION_LINES } else { 0 };
     let shown = Shown {
         step: a.session.confirm_unshown(),
-        front: a.session.front_unshown(lines_inside(height_px - px(dpi, files::question_lines(a) as u32 * LINE_HEIGHT_DIP), dpi, shown_lines(a)).saturating_sub(plugin_rows)),
+        front: a.session.front_unshown(lines_inside(height_px - px(dpi, over as u32 * LINE_HEIGHT_DIP), dpi, shown_lines(a)).saturating_sub(plugin_rows)),
         files: a.session.files_unshown(),
         showing: None,
     };
@@ -346,7 +349,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let room = a.session.text().is_empty() && chip.is_none();
     let gauges = if room { a.plugins.gauges() } else { Vec::new() };
     let stickers = if room { shot::launcher::stickers() } else { None };
-    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question: files::question(a), footer: launcher_footer(a), ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, footer: launcher_footer(a), ..Scene::default() }
 }
 
 /// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`, over the bar at its

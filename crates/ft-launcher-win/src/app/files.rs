@@ -94,8 +94,13 @@ fn current() -> Option<settings::FilesNow> {
 
 /// An edit of the page over the choice in effect, which another program may have changed in the settings file.
 fn apply(edit: settings::FilesEdit) -> Result<(), &'static str> {
-    let not_saved = settings::files::text::NOT_SAVED.s();
     drain_mailboxes();
+    apply_now(edit)
+}
+
+/// The same, once what arrived before it was taken in.
+fn apply_now(edit: settings::FilesEdit) -> Result<(), &'static str> {
+    let not_saved = settings::files::text::NOT_SAVED.s();
     let mut next = with(|a| a.session.settings().clone()).ok_or(not_saved)?;
     // It may have been switched off in the settings file meanwhile.
     if !edit.fits(&next.files) {
@@ -238,7 +243,8 @@ const ANSWERS: [(ft_common::lang::Text, Answer); 3] = {
 
 /// One of its buttons was pressed.
 pub(super) fn answered(which: usize) {
-    // It may have been chosen elsewhere since that was drawn.
+    // It may have been chosen elsewhere since that was drawn, and that may still be on its way.
+    drain_mailboxes();
     if !with(|a| question_lines(a) > 0).unwrap_or(false) {
         return;
     }
@@ -248,7 +254,7 @@ pub(super) fn answered(which: usize) {
         Some(Answer::Other) => return open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::Files)),
         None => return,
     };
-    let made = apply(edit);
+    let made = apply_now(edit);
     let range = with(|a| a.session.settings().files.range).unwrap_or(FileRange::Unasked);
     SEARCH.with(|s| {
         if let Some(s) = s.borrow_mut().as_mut() {
