@@ -220,6 +220,7 @@ pub static NAMED: [NamedRow; 16] = [
 /// recent or learned (REQ-305).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ContentKind {
+    Calculate,
     OpenUrl,
     GoToPath,
     WebSearch,
@@ -244,10 +245,18 @@ pub struct ContentRow {
     pub rules: &'static [Rule],
 }
 
-/// In the order of [`ContentKind`], which is the order they show in: REQ-301's section 2 (the two recognizers,
+/// In the order of [`ContentKind`], which is the order they show in: the result of a sum, above everything else (REQ-338), then
+/// REQ-301's section 2 (the two recognizers,
 /// in the fixed order REQ-320 asks for), then its section 4 (web search), then the file actions, which never meet a text,
 /// and its section 5 (save as note), which is always the last.
-pub static CONTENT: [ContentRow; 6] = [
+pub static CONTENT: [ContentRow; 7] = [
+    ContentRow {
+        kind: ContentKind::Calculate,
+        id: "calculate",
+        display: Text::new("计算", "Calculate"),
+        names: &["计算", "Calculate", "計算"],
+        rules: &[Rule::Text { chars: 1..=usize::MAX, form: TextForm::Sum }],
+    },
     ContentRow {
         kind: ContentKind::OpenUrl,
         id: "open-url",

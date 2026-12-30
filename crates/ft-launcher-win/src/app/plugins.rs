@@ -4256,6 +4256,21 @@ mod panel_tests {
         assert_eq!(matches(&plugins, "100 users"), matches(&plugins, "100"));
     }
 
+    /// 03's REQ-338, K-34, K-37: over what a sum comes to stands no plug-in, though its first number is a keyword.
+    #[test]
+    fn no_plugin_stands_over_a_sum() {
+        let money = Plugin { amounts: vec!["usd".into()], ..plugin("fx", &["hl"]) };
+        let plugins = vec![plugin("puzzle", &["24"]), plugin("hash", &["md5"]), money];
+        let mut h = scripted_among(plugins, Box::new(|_, _| Ok(vec![])));
+        let (mut s, _) = super::super::tests::shown_session();
+        for (text, rows) in [("24", 1), ("24 * 3", 0), ("5", 1), ("5 - 3", 0), ("(100+20)*3 usd", 1), ("24 *", 1)] {
+            h.p.text_changed(text);
+            s.handle(3, ft_launcher_core::session::Event::TextChanged(text.into()));
+            assert_eq!(super::super::scene::rows_over(&s, &h.p).shown, rows, "{text}");
+            assert_eq!(s.view().leads_with_sum(), rows == 0, "{text}");
+        }
+    }
+
     /// The pin of a plug-in is its id's, on its row and back again; what else is pinned is nobody's.
     #[test]
     fn a_plugin_is_pinned_by_its_row_and_has_a_pin_there() {

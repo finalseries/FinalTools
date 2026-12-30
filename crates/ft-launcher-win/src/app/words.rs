@@ -97,11 +97,25 @@ fn attached_failed_text(kind: ContentKind, engine: Option<&str>, failure: Failur
         (ContentKind::OpenUrl, _) => trf!("无法打开附带的网址：{NO_BROWSER}", "The attached address couldn’t be opened. {NO_BROWSER}"),
         (ContentKind::GoToPath, Failure::Missing) => tr!("无法前往附带的路径：路径不存在，或没有访问权限。", "The attached path couldn’t be opened. It may not exist, or you may not have permission.").to_string(),
         (ContentKind::GoToPath, _) => tr!("无法前往附带的路径：系统拒绝了打开这个位置。", "The attached path couldn’t be opened because Windows blocked it.").to_string(),
+        (ContentKind::Calculate, _) => sum_failed_text(failure),
         (ContentKind::CopyPath | ContentKind::OpenInTerminal, _) => file_failed_text(kind, failure),
         // The note is there and is tried again: nothing is lost while the program runs (11's REQ-1136).
         (ContentKind::SaveAsNote, Failure::Unsaved) => tr!("「存为笔记」还没有写进磁盘：文字在笔记窗里，会自动重试。请检查磁盘空间，以及数据文件夹能不能写入。", "Your note hasn’t been saved to disk yet. The text is in the Notes window, and FinalTools will keep trying to save it. Make sure the disk has free space and the data folder can be written to.").to_string(),
         (ContentKind::SaveAsNote, _) => tr!("没有存为笔记：这段文字放不进一条笔记，或者笔记现在不能用。", "The text wasn’t saved. It’s too long for one note, or Notes isn’t available right now.").to_string(),
     }
+}
+
+/// Why the result of a sum was not copied (03's REQ-307), never the sum or its result (SAFE-308).
+fn sum_failed_text(failure: Failure) -> String {
+    match failure {
+        Failure::ClipboardBusy => tr!("剪贴板被其他程序占用，没有复制计算结果。", "Another app is using the clipboard, so the result wasn’t copied."),
+        Failure::ClipboardEmptied => tr!("复制计算结果没有完成，剪贴板已被清空。", "The result couldn’t be copied, and the clipboard is now empty."),
+        Failure::ClipboardLate => tr!("复制计算结果没有及时完成，剪贴板可能稍后改变。", "Copying the result is taking longer than expected. The clipboard may still change."),
+        Failure::TooLate => tr!("没有复制计算结果：已超时或已重新呼出。", "The result wasn’t copied because it took too long, or the launcher was opened again."),
+        // Copying fails in no other way.
+        _ => tr!("无法复制计算结果：系统拒绝了这个操作。", "The result couldn’t be copied because Windows blocked it."),
+    }
+    .into()
 }
 
 /// Why copy path or open in terminal failed (03's REQ-307): one text per failure, never the path or the command.
@@ -151,6 +165,7 @@ fn action_failed_text(action: &Action, failure: Failure) -> String {
         (ContentAction::GoToPath(p), _) => trf!("无法前往「{}」：系统拒绝了打开这个位置。", "“{}” couldn’t be opened because Windows blocked it.", clipped(p.text())),
         (ContentAction::OpenUrl(u), _) => trf!("无法打开「{}」：{NO_BROWSER}", "“{}” couldn’t be opened. {NO_BROWSER}", clipped(u.address())),
         (ContentAction::WebSearch(_), _) => trf!("无法打开「{}」：{NO_BROWSER}", "“{}” couldn’t be opened. {NO_BROWSER}", clipped(&c.display())),
+        (ContentAction::Calculate(_), _) => sum_failed_text(failure),
         (ContentAction::CopyPath(_) | ContentAction::OpenInTerminal(_), _) => file_failed_text(c.kind(), failure),
         // The session keeps none of the text, so this is not asked for: [`Notice::AttachedFailed`] is.
         (ContentAction::SaveAsNote(_), _) => attached_failed_text(c.kind(), None, failure),
@@ -232,6 +247,7 @@ pub(super) fn action_face(action: &Action) -> (String, char) {
         Action::Named(n) => return (n.row().english().to_owned(), named_glyph(*n)),
     };
     match c {
+        ContentAction::Calculate(s) => (s.line(), content_glyph(ContentKind::Calculate)),
         ContentAction::OpenUrl(u) => (u.address().to_owned(), content_glyph(ContentKind::OpenUrl)),
         ContentAction::GoToPath(p) => (p.text().to_owned(), content_glyph(ContentKind::GoToPath)),
         ContentAction::WebSearch(s) => (s.query().to_owned(), content_glyph(ContentKind::WebSearch)),
@@ -265,6 +281,7 @@ pub(super) fn shown_target(target: String, one_line: bool) -> String {
 /// A content action's glyph from Segoe MDL2 Assets.
 pub(crate) fn content_glyph(kind: ContentKind) -> char {
     match kind {
+        ContentKind::Calculate => '\u{E8EF}',
         ContentKind::OpenUrl => '\u{E774}',
         ContentKind::GoToPath => '\u{E838}',
         ContentKind::WebSearch => '\u{E721}',
@@ -360,6 +377,10 @@ fn action_text(row: &ActionRow) -> (Marked, Marked, char) {
 /// Otherwise show the alternate name itself so highlights always have a home.
 pub(super) fn labelled_action_text(row: &ActionRow, name: String) -> (Marked, Marked, char) {
     let (target, glyph) = action_face(&row.action);
+    // Its name is a number, and the line under it says whether that was rounded (03's REQ-345).
+    if matches!(row.action, Action::Content(ContentAction::Calculate(_))) {
+        return (Marked::plain(name), Marked::plain(target), glyph);
+    }
     let marked = |text: String, byte: usize| {
         let shift = text[..byte].chars().count() as u32;
         let marks = row.highlights.iter().map(|i| i + shift).collect();
@@ -383,7 +404,7 @@ pub(super) fn content_verb(kind: ContentKind) -> &'static str {
     match kind {
         ContentKind::OpenUrl | ContentKind::GoToPath | ContentKind::OpenInTerminal => tr!("打开", "Open"),
         ContentKind::WebSearch => tr!("搜索", "Search"),
-        ContentKind::CopyPath => tr!("复制", "Copy"),
+        ContentKind::Calculate | ContentKind::CopyPath => tr!("复制", "Copy"),
         ContentKind::SaveAsNote => tr!("保存", "Save"),
     }
 }
@@ -539,8 +560,7 @@ mod tests {
     fn attached_failure_text_names_no_target() {
         let t = notice_text(&Notice::AttachedFailed { kind: ContentKind::WebSearch, engine: Some("必应".into()), failure: Failure::Refused });
         assert_eq!(t, "无法用必应搜索附带的文字：系统没有可用的默认浏览器，或拒绝了打开。");
-        let kinds =
-            [ContentKind::OpenUrl, ContentKind::GoToPath, ContentKind::WebSearch, ContentKind::CopyPath, ContentKind::OpenInTerminal, ContentKind::SaveAsNote];
+        let kinds = ft_actions_core::registry::CONTENT.iter().map(|r| r.kind);
         for kind in kinds {
             for failure in [Failure::Missing, Failure::Refused, Failure::Unsaved] {
                 let t = attached_failed_text(kind, None, failure);
@@ -549,6 +569,73 @@ mod tests {
             }
         }
         assert_eq!(status_text(Status::NoActions), "没有适用于附带内容的动作；输入名称可照常搜索");
+    }
+
+    /// The row of a typed sum.
+    fn sum_row(typed: &str) -> ActionRow {
+        use ft_actions_core::content::Context;
+        use ft_actions_core::offer::{offer, Offer};
+        let Offer::Query { after, .. } = offer(&Context { attached: None, typed, window: None }, &ActionSettings::default()) else { panic!("a query") };
+        let sum = after.into_iter().find(|c| c.kind() == ContentKind::Calculate).unwrap_or_else(|| panic!("{typed:?} is a sum"));
+        ActionRow { action: Action::Content(sum), section: Section::Sum, highlights: Vec::new(), matched: None }
+    }
+
+    /// 03's REQ-345: the result in groups of three, and under it the sum as typed with `=`, or `≈` when it was rounded; the
+    /// bar says what Enter does (REQ-346).
+    #[test]
+    fn a_sum_shows_its_result_over_itself() {
+        use ft_common::lang::{with, Lang};
+        for (typed, result, line) in [
+            ("128*1.13", "144.64", "128*1.13 ="),
+            ("2026-12-31=", "1,983", "2026-12-31 ="),
+            ("1234567.5-0", "1,234,567.5", "1234567.5-0 ="),
+            ("0-1000", "-1,000", "0-1000 ="),
+            ("（1.5万＋2,000）×３", "51,000", "（1.5万＋2,000）×３ ="),
+            ("10/3", "3.33333333333333", "10/3 ≈"),
+        ] {
+            for lang in [Lang::Zh, Lang::En] {
+                let (name, second, glyph) = with(lang, || action_text(&sum_row(typed)));
+                assert_eq!((name.text.as_str(), second.text.as_str()), (result, line), "{typed}");
+                assert!(name.marks.is_empty() && second.marks.is_empty());
+                assert_eq!(glyph, content_glyph(ContentKind::Calculate));
+            }
+        }
+        // Found by its name beside other text: the same two lines.
+        let found = ActionRow { section: Section::Results, highlights: vec![0, 1], matched: Some("计算".into()), ..sum_row("10/3") };
+        let (name, second, _) = action_text(&found);
+        assert_eq!((name, second), (Marked::plain("3.33333333333333"), Marked::plain("10/3 ≈")));
+        assert_eq!((with(Lang::Zh, || content_verb(ContentKind::Calculate)), with(Lang::En, || content_verb(ContentKind::Calculate))), ("复制", "Copy"));
+    }
+
+    /// 03's REQ-307, SAFE-308: each way the copy can fail is said in both languages, with neither the sum nor its result, typed
+    /// or attached.
+    #[test]
+    fn a_sum_that_was_not_copied_is_told_without_it() {
+        use ft_common::lang::{with, Lang};
+        use Failure::*;
+        let all = [
+            Missing, Refused, Unsupported, Unsaved, DevelopmentBuild, NoFolder, SeveralTabs, NoAnswer, Gone, NotInstalled, CommandRefused, TooLong, Semicolon,
+            ClipboardBusy, ClipboardEmptied, ClipboardLate, TooLate, NoWindow, Disabled, NoFocus,
+        ];
+        let action = sum_row("7777*3").action;
+        let han = |t: &str| t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        for lang in [Lang::Zh, Lang::En] {
+            let told = |failure| {
+                with(lang, || {
+                    let typed = notice_text(&Notice::ActionFailed { action: action.clone(), failure });
+                    assert_eq!(typed, notice_text(&Notice::AttachedFailed { kind: ContentKind::Calculate, engine: None, failure }), "{failure:?}");
+                    typed
+                })
+            };
+            for failure in all {
+                let t = told(failure);
+                assert_eq!(han(&t), lang == Lang::Zh, "{failure:?}: {t}");
+                assert!(t.contains(if lang == Lang::Zh { "计算结果" } else { "result" }), "{failure:?}: {t}");
+                assert!(!t.contains(|c: char| c.is_ascii_digit() || matches!(c, '*' | '=' | '≈')), "{failure:?}: {t}");
+            }
+            let own = [ClipboardBusy, ClipboardEmptied, ClipboardLate, TooLate, Refused].map(told);
+            assert_eq!(std::collections::HashSet::from(own.clone()).len(), own.len(), "{own:?}");
+        }
     }
 
     /// Every way copy path or open in terminal can fail has its own notice, with none of the path in it.

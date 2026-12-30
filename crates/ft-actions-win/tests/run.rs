@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use ft_actions_core::content::{Attached, Context, FileRef, FrontWindow, ItemKind, Unread, WindowKind};
-use ft_actions_core::offer::{offer, Offer};
+use ft_actions_core::offer::{offer, ContentAction, Offer};
 use ft_actions_core::registry::ContentKind;
 use ft_actions_core::settings::{decode, ActionSettings, TerminalSetting};
 use ft_actions_core::terminal::Terminal;
@@ -469,6 +469,24 @@ fn copy_path_hands_the_text_over() {
     let window = file_action(None, explorer(Ok(r"D:\资料".into())), ContentKind::CopyPath, Terminal::SystemDefault, "");
     assert_eq!(run(&window, &fake), Outcome::Done);
     assert_eq!(fake.calls(), [Call::Copy("D:\\a.txt\r\nE:\\工程 A&B".into()), Call::Copy(r"D:\资料".into())]);
+}
+
+/// REQ-346: the result as it is copied, with no comma, the rounded one where it was rounded, and nothing else is touched.
+#[test]
+fn a_sum_hands_its_result_over() {
+    for (typed, copied) in [("128*1.13", "144.64"), ("1234567.5+0", "1234567.5"), ("（1.5万＋2,000）×３", "51000"), ("10/3 =", "3.33333333333333"), ("-2^2", "-4")] {
+        let fake = Fake::new();
+        let action = offered(typed, ContentKind::Calculate);
+        let Action::Content(ContentAction::Calculate(sum)) = &action else { panic!("{action:?}") };
+        assert_eq!(run(&action, &fake), Outcome::Done, "{typed}");
+        assert_eq!(fake.calls(), [Call::Copy(copied.into())], "{typed}");
+        assert_eq!(sum.shown().replace(',', ""), copied, "SAFE-308: what is shown is what is copied");
+    }
+    let busy = Fake { answer: Some(Outcome::Failed(Failure::ClipboardBusy)), ..Fake::new() };
+    assert_eq!(run(&offered("1+1", ContentKind::Calculate), &busy), Outcome::Failed(Failure::ClipboardBusy));
+    let late = Fake { stopped: true, ..Fake::new() };
+    assert_eq!(run(&offered("1+1", ContentKind::Calculate), &late), Outcome::Failed(Failure::TooLate));
+    assert_eq!(late.calls(), [], "SAFE-305: the clipboard is left as it is");
 }
 
 /// REQ-331, REQ-307: a window that gave no folder fails each action with its reason and touches nothing.

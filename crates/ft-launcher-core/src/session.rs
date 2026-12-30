@@ -57,6 +57,8 @@ pub enum Key {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
+    /// What the typed or attached sum comes to, above everything else (03's REQ-338).
+    Sum,
     Results,
     Pinned,
     Recent,
@@ -316,8 +318,8 @@ pub struct View {
     pub selected: Option<usize>,
     /// The first visible line (REQ-69).
     pub top: usize,
-    /// The first pick stands there for more than matching the typed text: it was learned for it (REQ-56), or it leads
-    /// the results for it ([`Extension::leads`]).
+    /// The first pick stands there for more than matching the typed text: it was learned for it (REQ-56), it leads
+    /// the results for it ([`Extension::leads`]), or it is what the text comes to (03's REQ-338).
     pub first_is_settled: bool,
 }
 
@@ -519,6 +521,11 @@ impl View {
         self.notes = notes;
         self.named = false; // A resize can set this pin layout flag even without pins.
         self.reset_selection();
+    }
+
+    /// What the text comes to stands first (03's REQ-338).
+    pub fn leads_with_sum(&self) -> bool {
+        matches!(self.lines.first(), Some(Line::Action(a)) if self.actions[*a].section == Section::Sum)
     }
 
     /// Every pick in display order, with its line.
@@ -2857,7 +2864,7 @@ impl Session {
     fn row_query(&self, section: Section) -> Option<Box<str>> {
         match section {
             Section::Results => Query::parse(&self.text).map(|q| q.key),
-            Section::Pinned | Section::Recent | Section::Recognized | Section::Notes | Section::Files => None,
+            Section::Sum | Section::Pinned | Section::Recent | Section::Recognized | Section::Notes | Section::Files => None,
             Section::Shots | Section::Films | Section::OtherPictures => None,
             Section::WebSearch | Section::SaveNote | Section::Front => None,
         }
@@ -3477,9 +3484,14 @@ impl Session {
                     Offer::Query { searched, after } => (searched, after),
                     Offer::Idle(_) | Offer::Attached(_) => (Vec::new(), Vec::new()),
                 };
+                let (sum, after): (Vec<_>, Vec<_>) = after.into_iter().partition(|c| c.kind() == ContentKind::Calculate);
+                for c in sum {
+                    view.lines.push(Line::Action(view.actions.len()));
+                    view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
+                }
                 let content = search_content(&q, searched.into_iter().map(ContentItem::new).collect(), &mut self.matcher);
                 let ranked = ranked(hits, named, content);
-                view.first_is_settled = ranked.first().is_some_and(Ranked::is_learned);
+                view.first_is_settled = !view.lines.is_empty() || ranked.first().is_some_and(Ranked::is_learned);
                 for r in ranked {
                     match r {
                         Ranked::Entry(h) => {
@@ -3620,6 +3632,7 @@ impl Session {
 /// Where a content action shows outside the name search (03's REQ-301 sections 2, 4 and 5).
 fn section_of(c: &ContentAction) -> Section {
     match c.kind() {
+        ContentKind::Calculate => Section::Sum,
         ContentKind::WebSearch => Section::WebSearch,
         ContentKind::SaveAsNote => Section::SaveNote,
         ContentKind::OpenUrl | ContentKind::GoToPath | ContentKind::CopyPath | ContentKind::OpenInTerminal => Section::Recognized,
