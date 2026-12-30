@@ -372,6 +372,11 @@ impl Index {
         self.view.get_or_init(|| View::new(&self.items))
     }
 
+    /// Stands for what the picture there holds.
+    pub fn text_key(&self, place: &Place) -> Option<TextKey> {
+        Some(self.items[self.by_place[self.find_place(place).ok()?] as usize].text.into())
+    }
+
     /// What FinalTools said of it when it made it.
     pub fn own(&self, place: &Place) -> Option<Own> {
         let i = &self.items[self.by_place[self.find_place(place).ok()?] as usize];

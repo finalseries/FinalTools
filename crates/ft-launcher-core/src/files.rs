@@ -117,13 +117,20 @@ impl FilesFound {
         let there: Vec<&FileRow> = self.files.iter().filter(|f| !gone(&f.path)).collect();
         let total = self.total.saturating_sub((self.files.len() - there.len()) as u64);
         let shot = Shown::of(shots);
-        let as_shots = there.iter().filter(|f| shot.has(f)).count();
-        let mut files: Vec<FileRow> = there.iter().filter(|f| (known.is_empty() || !shows(f)) && !shot.has(f)).map(|f| (*f).clone()).collect();
+        let (as_shots, others): (Vec<&FileRow>, Vec<&FileRow>) = there.iter().partition(|f| shot.has(f));
+        let as_shots = as_shots.len();
+        let mut files: Vec<FileRow> = others.into_iter().filter(|f| known.is_empty() || !shows(f)).cloned().collect();
         let others = total.saturating_sub((there.len() - files.len()) as u64);
         files.truncate(if self.all { MAX_FILES } else { FEW_FILES });
         let more = !self.all && others > files.len() as u64;
         FilesShown { files, total, more, as_shots }
     }
+}
+
+/// Whether both are the same file: as Windows compares paths where they are text, as they are elsewhere.
+pub(crate) fn same_path(a: &[u16], b: &[u16]) -> bool {
+    let key = |p: &[u16]| String::from_utf16(p).ok().map(|p| PathKey::from_windows_path(&p));
+    a == b || key(a).is_some_and(|a| Some(a) == key(b))
 }
 
 /// The paths of those of 15 that show: as they are, and as Windows compares them where they are text.

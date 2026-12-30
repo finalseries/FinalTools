@@ -7,7 +7,7 @@ use ft_launcher_core::catalog::{CatalogBuilder, ScanOutcome, SOURCES};
 use ft_launcher_core::files::{FilePath, FileRow, FEW_FILES};
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
 use ft_launcher_core::session::{
-    Action, ActionOutcome, ActionSettings, Command, Effect, Event, Failure, Key, Line, NoteRow, Notice, PastedPaths, Pick, Section, Session, Spot,
+    Action, ActionOutcome, ActionSettings, Command, Effect, Event, Failure, Key, LaunchOutcome, Line, NoteRow, Notice, PastedPaths, Pick, Section, Session, Spot,
 };
 use ft_launcher_core::settings::{ReadPictures, Settings};
 use ft_launcher_core::shots::{ShotItem, ShotPart};
@@ -559,6 +559,59 @@ fn a_file_that_is_gone_is_gone_from_the_files_too() {
     show(&mut h);
     let fx = h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Failed(Failure::Missing) });
     assert!(fx.iter().any(|e| matches!(e, Effect::FileGone { .. })), "{fx:?}");
+    assert_eq!(h.picks(), ["b.txt", SEARCH, SAVE]);
+}
+
+/// Windows compares paths without case, and the two that look for files may write one in different ways.
+#[test]
+fn one_file_with_two_spellings_is_one() {
+    let both = || {
+        let mut h = H::new();
+        h.ev(Event::FilesOn(true));
+        h.type_text("截图 a");
+        h
+    };
+    // The selection stays on it as it moves up to those of 15.
+    let mut h = both();
+    h.answer_files(&["A1.PNG", "A2.PNG"]);
+    h.drawn(10);
+    h.key(Key::Down, 20);
+    assert_eq!(h.selected(), "A2.PNG");
+    h.answer(found(Asked::Shots, shots(&["a2.png", "a0.png"]), vec![]));
+    assert_eq!((h.selected().as_str(), h.picks().len()), ("a2.png", 5));
+
+    // So does a key from before that showed.
+    let mut h = both();
+    h.answer_files(&["A1.PNG", "A2.PNG"]);
+    h.drawn(10);
+    h.answer(found(Asked::Shots, shots(&["a0.png", "a2.png"]), vec![]));
+    h.key(Key::Down, 20);
+    assert_eq!(h.selected(), "a2.png");
+
+    // One that is gone is gone in both, whichever it was opened as.
+    let mut h = both();
+    h.answer(found(Asked::Shots, shots(&["a.png"]), vec![]));
+    h.answer_files(&["A.PNG", "b.txt"]);
+    h.drawn(10);
+    let (ticket, ..) = used(&h.key(Key::Enter, 20)).unwrap();
+    h.ev(Event::Hotkey { focused: false, at: AT });
+    h.answer(found(Asked::Shots, shots(&["a.png"]), vec![]));
+    h.answer_files(&["A.PNG", "b.txt"]);
+    h.drawn(30);
+    h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Failed(Failure::Missing) });
+    assert_eq!(h.picks(), ["b.txt", SEARCH, SAVE]);
+
+    let mut h = both();
+    h.answer_files(&["A.PNG", "b.txt"]);
+    h.drawn(10);
+    let fx = h.key(Key::Enter, 20);
+    let ticket = fx.iter().find_map(|e| if let Effect::Launch { ticket, .. } = e { Some(*ticket) } else { None }).expect("a file opens");
+    h.ev(Event::Hotkey { focused: false, at: AT });
+    h.answer(found(Asked::Shots, shots(&["a.png"]), vec![]));
+    h.answer_files(&["A.PNG", "b.txt"]);
+    h.drawn(30);
+    let fx = h.ev(Event::LaunchFinished { ticket, outcome: LaunchOutcome::Gone });
+    assert!(fx.iter().any(|e| matches!(e, Effect::FileGone { .. })) && fx.iter().any(|e| matches!(e, Effect::ShotGone { .. })), "{fx:?}");
     assert_eq!(h.picks(), ["b.txt", SEARCH, SAVE]);
 }
 

@@ -66,6 +66,8 @@ pub enum News {
     Found { id: u64, found: Found },
     /// Other results than the last ones may be there now.
     Changed,
+    /// The file there holds something else than before, or is gone.
+    Other(Place),
     Now(ShotsNow),
     /// `None` when none can be made.
     Thumb { place: Place, width: u32, height: u32, picture: Option<Picture> },
@@ -436,9 +438,16 @@ impl Worker {
                             if self.whole && !facts.film && facts.at > now_ms() - NEW {
                                 self.is_fresh(facts.text);
                             }
+                            if self.index.text_key(&facts.place).is_some_and(|was| was != facts.text) {
+                                (self.world.tell)(News::Other(facts.place.clone()));
+                            }
                             self.index.put(*facts);
                         }
-                        Change::Gone(path) => self.index.remove(&Place::File(path)),
+                        Change::Gone(path) => {
+                            let place = Place::File(path);
+                            self.index.remove(&place);
+                            (self.world.tell)(News::Other(place));
+                        }
                     }
                 }
                 self.sweep.get_or_insert(now + SWEPT);
@@ -1498,6 +1507,19 @@ mod tests {
         }
         assert_eq!(b.w.said.as_ref().unwrap().languages.as_ref().unwrap().len(), 1);
         assert_eq!(b.state().0, State::Off);
+    }
+
+    #[test]
+    fn a_picture_that_became_another_one_is_told() {
+        let mut b = Bench::new();
+        let others = |b: &Bench| b.news.try_iter().filter_map(|n| if let News::Other(place) = n { Some(place) } else { None }).collect::<Vec<_>>();
+        b.whole(vec![shot(1, 1), shot(2, 2)]);
+        b.files(vec![shot(1, 5)]);
+        assert!(others(&b).is_empty(), "it holds the same");
+        let Change::Put(mut other) = shot(1, 1) else { unreachable!() };
+        other.text = key(7);
+        b.files(vec![Change::Put(other), Change::Gone(path(2))]);
+        assert!(others(&b) == [Place::File(path(1)), Place::File(path(2))]);
     }
 
     #[test]

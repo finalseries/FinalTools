@@ -153,7 +153,9 @@ pub(super) fn use_it(ticket: u64, place: Place, item: ShotItem) {
         (Place::File(path), ShotItem::Open) => work(ticket, move |_| opened(path, FileUse::Open)),
         (Place::File(path), ShotItem::OpenLocation) => work(ticket, move |_| opened(path, FileUse::OpenLocation)),
         (Place::File(path), ShotItem::CopyPath) => {
-            let copy = CopyPath::of(String::from_utf16_lossy(&path));
+            // The session does not offer it for a path that is no text.
+            let Ok(path) = String::from_utf16(&path) else { return action_finished(ticket, Outcome::Failed(Failure::Refused)) };
+            let copy = CopyPath::of(path);
             work(ticket, move |run| run_action(&Action::Content(ContentAction::CopyPath(copy)), run, || true));
         }
         (Place::File(path), ShotItem::CopyPicture) => {
@@ -171,7 +173,7 @@ pub(super) fn use_it(ticket: u64, place: Place, item: ShotItem) {
             work(ticket, move |run| {
                 let Some((source, own)) = origin.get(run.deadline) else { return Outcome::Failed(Failure::Refused) };
                 let (Source::File { path } | Source::Pixels { path }) = &source;
-                if !is_there(path) {
+                if is_gone(path) {
                     return Outcome::Failed(Failure::Missing);
                 }
                 let _ = found.set((source, own));
@@ -212,13 +214,15 @@ fn opened(path: Vec<u16>, how: FileUse) -> Outcome {
     }
 }
 
-fn is_there(path: &[u16]) -> bool {
+/// Whether Windows says that there is no such file. One it cannot ask about may be there.
+fn is_gone(path: &[u16]) -> bool {
     use std::os::windows::ffi::OsStringExt;
-    PathBuf::from(std::ffi::OsString::from_wide(path)).is_file()
+    let path = PathBuf::from(std::ffi::OsString::from_wide(path));
+    path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn unread(path: &[u16]) -> Outcome {
-    Outcome::Failed(if is_there(path) { Failure::Refused } else { Failure::Missing })
+    Outcome::Failed(if is_gone(path) { Failure::Missing } else { Failure::Refused })
 }
 
 #[cfg(test)]
@@ -250,6 +254,15 @@ mod tests {
         assert_eq!(found.text, "5 分钟前  ·  共计发票金额");
         let marked: String = found.marks.iter().filter_map(|m| found.text.chars().nth(*m as usize)).collect();
         assert_eq!(marked, "发票");
+    }
+
+    #[test]
+    fn only_a_file_that_is_not_there_is_gone() {
+        let wide = |p: &std::path::Path| p.to_str().unwrap().encode_utf16().collect::<Vec<u16>>();
+        let here = std::env::current_exe().unwrap();
+        assert!(!is_gone(&wide(&here)) && is_gone(&wide(&here.with_extension("gone"))) && is_gone(&wide(&here.with_extension("gone").join("a.png"))));
+        // Windows cannot be asked about these: a name it does not take.
+        assert!(!is_gone(&wide(&here.with_file_name("a|b?.png"))));
     }
 
     #[test]

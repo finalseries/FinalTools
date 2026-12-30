@@ -41,6 +41,8 @@ struct Thumbs {
     /// Those used last at the end. The size is the one that was asked for.
     ready: Vec<(Place, (u32, u32), Option<Picture>)>,
     asked: Vec<(Place, (u32, u32))>,
+    /// Those asked for whose picture became another one since: what comes is of no use.
+    old: Vec<Place>,
 }
 
 /// So many bytes of pixels, and so many thumbnails.
@@ -63,11 +65,26 @@ impl Thumbs {
         Err(new)
     }
 
-    /// Whether it is one that is waited for.
+    /// The picture there is another one now, or gone. Whether the window is to be drawn for it.
+    fn forget(&mut self, place: &Place) -> bool {
+        if self.asked.iter().any(|a| a.0 == *place) && !self.old.contains(place) {
+            self.old.push(place.clone());
+        }
+        let before = self.ready.len();
+        self.ready.retain(|t| t.0 != *place);
+        self.ready.len() < before
+    }
+
+    /// Whether the window is to be drawn for it.
     fn put(&mut self, place: Place, size: (u32, u32), picture: Option<Picture>) -> bool {
         self.asked.retain(|a| a.0 != place || a.1 != size);
         if !self.shown {
             return false;
+        }
+        if let Some(i) = self.old.iter().position(|o| *o == place) {
+            // It is asked for again as it is drawn.
+            self.old.remove(i);
+            return true;
         }
         self.ready.retain(|t| t.0 != place);
         self.ready.push((place, size, picture));
@@ -244,6 +261,7 @@ pub(super) fn on_news() {
             News::On(on) => dispatch(Event::ShotsOn(on)),
             News::Found { id, found } => dispatch(Event::ShotsFound { id, found }),
             News::Changed => dispatch(Event::ShotsChanged),
+            News::Other(place) => redraw |= SEARCH.with(|s| s.borrow_mut().as_mut().is_some_and(|s| s.thumbs.forget(&place))),
             News::Now(now) => {
                 SEARCH.with(|s| s.borrow_mut().as_mut().map(|s| s.now = Some(now)));
                 settings::shots_changed();
@@ -295,6 +313,14 @@ mod tests {
             t.put(Place::Clip(n), (512, 512), picture(512));
         }
         assert!(t.ready.iter().any(|r| r.0 == Place::Clip(1)) && !t.ready.iter().any(|r| r.0 == Place::Clip(10)));
+        // A file that was written anew, while its thumbnail was there, and while it was being made.
+        t.put(Place::Clip(3), (64, 64), None);
+        assert!(t.forget(&Place::Clip(3)) && !t.forget(&Place::Clip(3)));
+        assert!(matches!(t.get(&Place::Clip(3), (64, 64)), Err(true)));
+        assert!(!t.forget(&Place::Clip(3)) && matches!(t.get(&Place::Clip(3), (64, 64)), Err(false)));
+        assert!(t.put(Place::Clip(3), (64, 64), picture(64)), "drawn, which asks again");
+        assert!(matches!(t.get(&Place::Clip(3), (64, 64)), Err(true)));
+        assert!(t.put(Place::Clip(3), (64, 64), picture(64)) && matches!(t.get(&Place::Clip(3), (64, 64)), Ok(Some(_))));
         t.show(false);
         assert!(t.ready.is_empty() && !t.put(Place::Clip(1), (64, 64), picture(64)));
     }

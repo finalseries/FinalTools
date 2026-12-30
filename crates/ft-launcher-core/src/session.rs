@@ -19,7 +19,7 @@ use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 use ft_actions_core::settings::BringIn;
 
 use crate::catalog::{detail_of, CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
-use crate::files::{is_enough, wanted, FileItem, FilePath, FileRow, FileUse, FilesFound, FilesShown};
+use crate::files::{is_enough, same_path, wanted, FileItem, FilePath, FileRow, FileUse, FilesFound, FilesShown};
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
@@ -1874,17 +1874,25 @@ impl Session {
         }
         let Some(i) = self.frame_after(made) else { return self.view.selected };
         let seen = &self.late.late[i].view;
-        seen.selected.and_then(|n| self.pick_id_in(seen, n)).and_then(|id| self.find_pick(&id))
+        seen.selected.and_then(|n| self.pick_id_in(seen, n)).and_then(|id| self.find_late(&id))
     }
 
-    /// The pick that `id` is now, also where a file shows as something of 15 since, or the other way round.
+    /// The pick that `id` is now, also where a file shows as something of 15 since, or the other way round. The two may
+    /// write its path in different ways.
     fn find_late(&self, id: &PickId) -> Option<usize> {
-        let other = match id {
-            PickId::File(path) => Some(PickId::Shot(Place::File(path.0.clone()))),
-            PickId::Shot(Place::File(path)) => Some(PickId::File(FilePath(path.clone()))),
+        let path = match id {
+            PickId::File(path) => Some(&path.0),
+            PickId::Shot(Place::File(path)) => Some(path),
             _ => None,
         };
-        self.find_pick(id).or_else(|| self.find_pick(&other?))
+        let same = |path: &[u16]| {
+            self.view.picks().position(|(_, pick)| match pick {
+                Pick::File(f) => same_path(&f.path.0, path),
+                Pick::Shot(h) => matches!(&h.place, Place::File(p) if same_path(p, path)),
+                _ => false,
+            })
+        };
+        self.find_pick(id).or_else(|| same(path?))
     }
 
     /// The wheel takes the selection along, but not onto an answer about reading pictures, where Enter would give it.
@@ -1966,7 +1974,7 @@ impl Session {
             return;
         };
         // The same pick is selected now, where it still is. What showed in between showed as it was.
-        let now = self.pick_id_in(seen, to).and_then(|id| self.find_pick(&id));
+        let now = self.pick_id_in(seen, to).and_then(|id| self.find_late(&id));
         self.late.late[i].view.selected = Some(to);
         if now.is_some() && now != self.view.selected {
             self.keep_seen(self.view.clone());
@@ -2065,17 +2073,25 @@ impl Session {
             }
             _ => Notice::ShotFailed { item, failure },
         }));
-        if gone && self.shots.on {
-            // The window may show again already, with this one in it. It is no file of 14's in its place either.
-            if let (Place::File(path), true) = (&place, self.files.on) {
-                let path = FilePath(path.clone());
-                self.files.gone.push(Gone { path: path.clone(), until: None });
-                out.push(Effect::FileGone { path });
-            }
-            self.shots.gone.push(Gone { path: place.clone(), until: None });
-            self.show_late(LateKind::Shots, out);
-            out.push(Effect::ShotGone { place });
+        if gone {
+            self.is_gone(place, out);
         }
+    }
+
+    /// Leaves it out of what is of 15 and of the files, whichever it shows as. The window may show again already, with this
+    /// one in it (14's REQ-1424, 15's REQ-1521).
+    fn is_gone(&mut self, place: Place, out: &mut Vec<Effect>) {
+        let file = match &place {
+            Place::File(path) if self.files.on => Some(FilePath(path.clone())),
+            _ => None,
+        };
+        let shot = self.shots.on.then_some(place);
+        self.files.gone.extend(file.clone().map(|path| Gone { path, until: None }));
+        self.shots.gone.extend(shot.clone().map(|path| Gone { path, until: None }));
+        let as_file = file.as_ref().is_some_and(|p| self.view.files.iter().any(|f| same_path(&f.path.0, &p.0)));
+        self.show_late(if as_file { LateKind::Files } else { LateKind::Shots }, out);
+        out.extend(file.map(|path| Effect::FileGone { path }));
+        out.extend(shot.map(|place| Effect::ShotGone { place }));
     }
 
     /// Hides and opens a file, or the folder it is in.
@@ -2478,10 +2494,7 @@ impl Session {
                     let name = crate::pathkey::file_name(&path.text()).to_string();
                     out.push(Effect::Notify(Notice::FileFailed { name }));
                     if outcome == LaunchOutcome::Gone && news {
-                        // The window may show again already, with this file in it (14's REQ-1424).
-                        self.files.gone.push(Gone { path: path.clone(), until: None });
-                        self.show_late(LateKind::Files, &mut out);
-                        out.push(Effect::FileGone { path });
+                        self.is_gone(Place::File(path.0), &mut out);
                     }
                 }
                 if let Some(p) = self.pending.remove(&ticket) {
@@ -3504,12 +3517,17 @@ impl Session {
                 // note, on the typed text.
                 let found = self.shots.found.as_ref().filter(|_| self.shows_shots());
                 let mut ask = found.is_some_and(|f| f.asks_to_read()) && self.settings.shots.read == ReadPictures::Unasked;
-                let gone = |p: &Place| self.shots.gone.iter().any(|g| g.path == *p);
+                let gone = |p: &Place| {
+                    self.shots.gone.iter().any(|g| match (&g.path, p) {
+                        (Place::File(a), Place::File(b)) => same_path(a, b),
+                        (a, b) => a == b,
+                    })
+                };
                 let mut shots = found.map(|f| f.shown(|part| self.shots.all[part as usize], gone)).unwrap_or_default();
                 let mut files = match &self.files.found {
                     Some(found) if self.shows_files() => {
                         let shots = shots.iter().flat_map(|p| &p.hits);
-                        found.beside(&view.rows, shots, |p| self.files.gone.iter().any(|g| g.path == *p))
+                        found.beside(&view.rows, shots, |p| self.files.gone.iter().any(|g| same_path(&g.path.0, &p.0)))
                     }
                     _ => FilesShown::default(),
                 };
