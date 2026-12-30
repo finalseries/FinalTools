@@ -20,6 +20,8 @@
 //! **Zero sides** (REQ-217, REQ-240): a bitmap with a width or height of 0 is passed to the core's `classify`
 //! with that size, and `classify` alone decides that it is no bitmap.
 
+use std::time::Instant;
+
 use ft_clip_core::capture::{classify, sensitive, shape_amount, web_picture, within_limit, Clipboard, Shape, Skip, HTML_FORMAT};
 use ft_clip_core::content::{Alpha, Content, FilePath, FilesBody, ImageBody, PathKind, TextBody, TextShape};
 use ft_clip_core::dib::{self, DibError};
@@ -62,6 +64,8 @@ pub(crate) enum ReadResult {
 /// after the sensitive-format check let the copy through, and for a write this program made at the user's
 /// request (REQ-209), so nothing an exclusion format marks can reach the engine (REQ-210, plan 1.3).
 pub(crate) struct Captured {
+    /// When its handling began. What comes after may take a while: its owner gives the content only when asked.
+    pub(crate) began: Instant,
     pub(crate) content: Content,
     pub(crate) origin: Origin,
     pub(crate) wrote: Wrote,
@@ -86,13 +90,14 @@ pub(crate) enum Origin {
 impl Captured {
     pub(crate) fn for_user(content: Content) -> Captured {
         let process = (content.kind() == Kind::Image).then(std::process::id);
-        Captured { content, origin: Origin::FinalTools, wrote: Wrote { process, web: false } }
+        Captured { began: Instant::now(), content, origin: Origin::FinalTools, wrote: Wrote { process, web: false } }
     }
 }
 
 /// Reads the open clipboard through stages ② to ④ (REQ-214) and copies out the chosen content. Stage ① is the
 /// caller's: with recording off the clipboard is never opened.
 pub(crate) fn capture(settings: &ClipSettings) -> ReadResult {
+    let began = Instant::now();
     let live = Live::list();
     if sensitive(&live) {
         // Nothing past the format names and the four bytes of `CanIncludeInClipboardHistory` was read, and no
@@ -116,7 +121,7 @@ pub(crate) fn capture(settings: &ClipSettings) -> ReadResult {
     // Before the web content is asked for: its owner may take a while to give it, and the person goes on meanwhile.
     let front = foreground_pid();
     let wrote = if kind == Kind::Image { Wrote { process: owner_pid(), web: live.web() } } else { Wrote::default() };
-    ReadResult::Captured(Captured { content, origin: Origin::Foreground(front), wrote })
+    ReadResult::Captured(Captured { began, content, origin: Origin::Foreground(front), wrote })
 }
 
 /// Reads the open clipboard through stages ② to ④ for 03's tap alone (recording off, or a paste of files): what

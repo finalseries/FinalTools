@@ -175,6 +175,12 @@ fn is_device(name: &str) -> bool {
     matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || number("COM") || number("LPT")
 }
 
+/// The language tags from before that BCP 47 keeps and that do not have its form.
+const OLD_TAGS: [&str; 17] = [
+    "en-GB-oed", "i-ami", "i-bnn", "i-default", "i-enochian", "i-hak", "i-klingon", "i-lux", "i-mingo", "i-navajo", "i-pwn", "i-tao", "i-tay", "i-tsu", "sgn-BE-FR",
+    "sgn-BE-NL", "sgn-CH-DE",
+];
+
 /// Whether `tag` has the form of a language tag (BCP 47), such as `zh-Hans-CN`: language, script, region, variants,
 /// extensions and private use, in that order. Whether that language is installed is not asked: it may be again.
 pub fn is_language(tag: &str) -> bool {
@@ -183,7 +189,13 @@ pub fn is_language(tag: &str) -> bool {
     if tag.len() >= 85 || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return false;
     }
+    if OLD_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t)) {
+        return true;
+    }
     let mut parts = tag.split('-').peekable();
+    if tag.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("x-")) {
+        return parts.skip(1).all(|p| (1..=8).contains(&p.len()));
+    }
     let Some(language) = parts.next().filter(|p| (2..=8).contains(&p.len()) && letters(p)) else { return false };
     if language.len() < 4 {
         for _ in 0..3 {
@@ -321,10 +333,10 @@ mod tests {
         assert_eq!(before.shots, ShotSearch::default());
         assert!(taken(serde_json::json!({})) && taken(serde_json::json!({ "read": "on", "language": null })));
 
-        for good in ["zh-Hans-CN", "zh-Hant-TW", "en", "en-US", "ca-ES-valencia", "sr-Cyrl-BA", "zh-yue-HK", "es-419", "de-1996", "de-DE-u-co-phonebk", "en-x-a", "en-a-bbb-x-a-ccc"] {
+        for good in ["zh-Hans-CN", "zh-Hant-TW", "en", "en-US", "ca-ES-valencia", "sr-Cyrl-BA", "zh-yue-HK", "es-419", "de-1996", "de-DE-u-co-phonebk", "en-x-a", "en-a-bbb-x-a-ccc", "x-private", "X-a-1", "i-hak", "I-Klingon", "sgn-BE-FR", "zh-min-nan"] {
             assert!(taken(serde_json::json!({ "language": good })), "{good}");
         }
-        for bad in ["", "z", "zh-", "-CN", "zh_CN", "中文", "zh Hans", "zh-Hans-CN\n", "1a-US", "en-toolonggg", "en-x", "zh-Hans-a", "en-a-b", "en-u-x-a", "en-US-Latn", "en-a-bb-a-cc", "de-1996-1996", &["en"; 40].join("-")] {
+        for bad in ["", "z", "zh-", "-CN", "zh_CN", "中文", "zh Hans", "zh-Hans-CN\n", "1a-US", "en-toolonggg", "en-x", "x", "x-", "x-a-", "x-toolonggg", "i", "i-other", "zh-Hans-a", "en-a-b", "en-u-x-a", "en-US-Latn", "en-a-bb-a-cc", "de-1996-1996", &["en"; 40].join("-")] {
             assert_eq!(with(serde_json::json!({ "language": bad })), Err(Refused::Invalid(Field::ShotLanguage)), "{bad:?}");
         }
 

@@ -1372,7 +1372,8 @@ isolated! {
             assert!(matches!(k.copy(label, formats), UpdateOutcome::Decided(Decision::Added(_))));
             let i = item(&k, label);
             let first = i.first().unwrap();
-            assert_eq!((first.at, first.web), (k.now(), web), "{label}");
+            // When it was copied, not when its turn in the history came.
+            assert_eq!((first.at, first.web), (k.now().plus(-TURN), web), "{label}");
             assert_eq!(first.writer.as_deref(), Some(this_program().as_str()), "the test's own writer");
             assert_eq!((i.width, i.height, i.last_used), (20, 10, k.now()));
             assert!(i.shot().is_none());
