@@ -479,7 +479,7 @@ pub fn state(now: &FilesNow) -> (String, Vec<String>) {
     let stopped = |why: &str| trf!("停止：{why}", "Stopped: {why}");
     let running = match &now.health {
         _ if now.choice.range == FileRange::Unasked => return (text::UNASKED.s().to_string(), Vec::new()),
-        Health::Off => return (tr!("没有开启：没有索引，也不占用内存。", "Off: there is no index, and no memory is used.").to_string(), Vec::new()),
+        Health::Off => return (tr!("没有开启：不搜索文件，也不占用内存。以前的索引会自动删除。", "Off: files aren’t searched, and no memory is used. An index from before is deleted automatically.").to_string(), Vec::new()),
         Health::Starting => return (tr!("正在启动…", "Starting…").to_string(), Vec::new()),
         Health::Stopped(why) => {
             let why = match why {
