@@ -195,8 +195,9 @@ fn asked_of<T>(a: &App, what: impl FnOnce(&Search, &Computer) -> T) -> Option<T>
     SEARCH.with(|s| {
         let s = s.borrow();
         let s = s.as_ref()?;
-        // It is looked at only where there is a program that could search.
-        Some(what(s, s.computer.as_ref()?))
+        let computer = s.computer.as_ref()?;
+        // The program may have gone since the start.
+        crate::files::is_there().then(|| what(s, computer))
     })
 }
 
@@ -262,7 +263,9 @@ fn question_changed() {
 pub(super) fn draw(a: &App, scene: &mut Scene) {
     let Some((range, at)) = SEARCH.with(|s| s.borrow().as_ref()?.chosen) else { return };
     let at = at.elapsed().as_secs_f32();
-    if at < TELLS && !a.plugins.is_open() && scene.footer.renewal.is_none() {
+    // It may have been changed elsewhere since.
+    let holds = a.session.settings().files.range == range;
+    if at < TELLS && holds && !a.plugins.is_open() && scene.footer.renewal.is_none() {
         let says = if range == FileRange::Off { settings::files::text::TURNED_OFF } else { settings::files::text::TURNED_ON };
         scene.footer.renewal = Some(Renewal::Done { says: says.s().into(), at });
     }

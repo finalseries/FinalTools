@@ -760,10 +760,10 @@ mod tests {
             lang::with(lang, || {
                 let c = computer(32);
                 let (note, n) = (text::asks_note(&c), now(FileRange::Unasked, Health::Off));
-                let (_, offers) = (ranges(&n), tiers(&n));
-                let best = offers.iter().find(|o| !o.mark.is_empty()).unwrap();
+                let marked = |offers: Vec<Offer>| offers.into_iter().find(|o| !o.mark.is_empty()).unwrap();
+                let (range, best) = (marked(ranges(&n)), marked(tiers(&n)));
                 let most = text::mb(c.recommended().most(c.names.unwrap()));
-                assert!(best.cost.contains(&most) && note.contains(&most) && note.contains(&best.label) && note.contains(text::range(FileRange::All)), "{note}");
+                assert!(best.cost.contains(&most) && note.contains(&most) && note.contains(&best.label) && note.contains(&range.label), "{note}");
                 assert!(!text::asks_note(&unknown()).contains("MB"));
             });
         }
