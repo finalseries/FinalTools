@@ -1445,3 +1445,20 @@ behaves*? Then it is a setting.
   had such a name before is kept and shown as it is.
 - **The screenshot program** is a process of its own. It gets the language as it starts and again with each change.
 - **Not translated:** the names of apps and files, what the person wrote, Windows' own dialogs and errors, and what a plug-in says.
+
+## 18. The pages are made of rows (2026-12-31)
+
+The owner's request: the settings pages were hard to read and to use, and the page of an extension (`docs/08-plugins/native.md`),
+made two days before, was the look to follow. Every settings page is now cards of rows, `Item::Group` in
+`crates/ft-ui/src/centre/setting.rs`, made with the helpers of `crates/ft-launcher-win/src/centre/kit.rs`.
+
+- **One setting, one row.** The name and one short line on the left, the control at the end. Rows that are about one thing
+  share a card, and the card has a name when there is more than one. What is wrong stands on the row it is about, not under the card.
+- **The control says what kind of answer there is.** A switch for on and off; up to four short words side by side; a menu for
+  more; a small picture for each look (主题模式, 固定区样式); a card per answer where each needs a sentence of its own
+  (动画帧率, the range and the tier of 搜索文件). A hotkey is drawn as its keys and recorded by a click on them.
+- **恢复默认 is there only when there is something to undo**, a small button on the row. It was on every row.
+- **Nothing is swapped for grey text.** A setting that cannot be used now keeps its row and its control, off, and the card says
+  once what turns it on.
+- **What cannot be taken back stands last and in red**, with what it would remove on the same row, and still asks.
+- **A setting found by the search is brought into sight** and lit for a moment (`Scene::seek`), as its page can be longer than the window.
