@@ -12,6 +12,7 @@ pub mod search;
 pub mod session;
 mod system_names;
 pub mod settings;
+pub mod shots;
 pub mod user;
 
 pub use ft_common::{matcher, name, pathkey, reading, surface, text};

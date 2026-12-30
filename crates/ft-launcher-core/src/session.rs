@@ -19,6 +19,9 @@ use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 use ft_actions_core::settings::BringIn;
 
 use crate::catalog::{detail_of, CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
+use crate::shots::ShotItem;
+use ft_shots_core::index::Found;
+use ft_shots_core::Place;
 use crate::files::{is_enough, wanted, FileItem, FilePath, FileRow, FileUse, FilesFound, FilesShown};
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
@@ -892,6 +895,14 @@ pub enum Event {
     FilesChanged,
     /// The answer to [`Effect::FileGone`], and [`Event::FilesChanged`] in one.
     FileGoneKnown(FilePath),
+    /// Whether screenshots and recordings are looked for (15's REQ-1501).
+    ShotsOn(bool),
+    /// The answer to the [`Effect::FindShots`] with this `id`.
+    ShotsFound { id: u64, found: Found },
+    /// Others than before may be found: they are asked for again. Those found before stay until then.
+    ShotsChanged,
+    /// A choice from the menu of this one.
+    ShotMenuChosen { place: Place, item: ShotItem },
     /// A frame drew the files of `generation` ([`Session::files_unshown`]) at `at`, on the message clock.
     FilesShown { generation: u64, at: u32 },
     /// A choice from the menu of this file.
@@ -1009,6 +1020,17 @@ pub enum Effect {
     /// This file turned out to be gone, which whoever finds the files may not know yet: they look at its folder, and say
     /// [`Event::FileGoneKnown`] when they have.
     FileGone { path: FilePath },
+    /// Look for screenshots, recordings and pictures by `text`; `all` after 显示更多. The answer comes back as
+    /// [`Event::ShotsFound`]; one for an earlier text is of no use any more.
+    FindShots { id: u64, text: String, all: bool },
+    /// This one turned out to be gone.
+    ShotGone { place: Place },
+    /// Open the history window with this item selected (15's REQ-1522).
+    OpenClip { clip: u64 },
+    /// Show the menu of this one, at the selected row.
+    ShowShotMenu { place: Place, items: Vec<ShotItem> },
+    /// Do this with it. Its outcome comes back as [`Event::ActionFinished`] with this ticket.
+    UseShot { ticket: u64, place: Place, item: ShotItem },
     /// Show the menu of this file, at the selected row.
     ShowFileMenu { path: FilePath, items: Vec<FileItem> },
     /// Show the item menu of this entry, at the selected row.
@@ -2339,6 +2361,7 @@ impl Session {
             }
             Event::Command(c) => self.command(c, &mut out),
             Event::CommandHotkey { key, hotkey, at } => self.command_hotkey(now_ms, key, hotkey, at, &mut out),
+            Event::ShotsOn(_) | Event::ShotsFound { .. } | Event::ShotsChanged | Event::ShotMenuChosen { .. } => {}
         }
         out
     }
@@ -3497,6 +3520,9 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::FilesChanged
         | Event::FileGoneKnown(_)
         | Event::FilesShown { .. }
+        | Event::ShotsOn(_)
+        | Event::ShotsFound { .. }
+        | Event::ShotsChanged
         | Event::LastCopy(_) => ToConfirm::Keeps,
         // 04-preferences' C3: the app drops a command hotkey's press while a step shows; one that came here anyway is
         // the step's, which does nothing with it.
@@ -3518,6 +3544,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::NoteMenuChosen(_)
         | Event::FileMenuChosen { .. }
         | Event::WindowMenu
+        | Event::ShotMenuChosen { .. }
         | Event::WindowMenuChosen(_) => ToConfirm::Cancels { swallowed: true },
     }
 }

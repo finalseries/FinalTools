@@ -17,6 +17,7 @@ mod io;
 mod paths;
 pub mod ops;
 pub mod paste;
+mod shots;
 mod source;
 pub mod store;
 mod sys;

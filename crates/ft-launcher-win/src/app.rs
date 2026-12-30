@@ -89,6 +89,7 @@ mod gui;
 mod hgui;
 mod files;
 mod notes;
+mod shots;
 pub(crate) use notes::is_other as notes_is_other;
 pub(crate) use decor::again as pictures_again;
 mod notice;
@@ -2046,6 +2047,9 @@ fn apply(effect: Effect) {
         }
         Effect::FindFiles { id, text, limit } => files::find(id, text, limit),
         Effect::FileGone { path } => files::gone(path),
+        Effect::FindShots { id, text, all } => shots::find(id, text, all),
+        Effect::ShotGone { place } => shots::gone(place),
+        Effect::OpenClip { .. } | Effect::ShowShotMenu { .. } | Effect::UseShot { .. } => {}
         Effect::ShowFileMenu { path, items } => {
             if let Some(item) = show_menu(items, file_look, menu_point()) {
                 dispatch(Event::FileMenuChosen { path, item });

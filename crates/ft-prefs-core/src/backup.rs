@@ -8,7 +8,8 @@
 //! imported (REQ-434). Import never loosens a rule; export runs the same check over what it writes, so a value that
 //! breaks a rule is warned about before it is written (PR 1's Q2).
 //!
-//! A backup holds no clipboard history, recents, usage history, remembered position or log (REQ-433, SAFE-406).
+//! A backup holds no clipboard history, recents, usage history, remembered position or log (REQ-433, SAFE-406), and of the
+//! screenshots and recordings only 15's settings, whose paths are the folders the person added (15's SAFE-1505).
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -138,6 +139,11 @@ pub enum Item {
     Pinned { index: usize },
     /// An id in 03's list of switched-off actions, at `index`.
     ActionDisabled { index: usize },
+    /// 15's 识别语言.
+    ShotLanguage,
+    /// 15's 另外搜索的文件夹.
+    ShotFolders,
+    ShotFolder { index: usize },
     /// A member of an object in the file, by its name.
     Member(String),
 }
@@ -160,8 +166,8 @@ pub enum Why {
     Duplicate,
     /// A content action, which cannot be a target or pinned (REQ-417, REQ-425).
     ContentAction,
-    /// More than the list may hold.
-    TooMany,
+    /// More than the list may hold, which is this many.
+    TooMany(usize),
     /// 设置, which nothing switches off (SAFE-401).
     Settings,
     /// A named action, which has no aliases (REQ-425: aliases are for entries).
@@ -387,7 +393,10 @@ fn group(s: Section, json: &serde_json::Value) -> Result<Value, ImportError> {
                 Field::Actions => (Item::Section(Section::Actions), Why::Malformed),
                 Field::Accent => (Item::Accent, Why::Malformed),
                 Field::Skin => (Item::Skin, Why::Malformed),
-                Field::CommandHotkeysFull => (Item::CommandHotkeys, Why::TooMany),
+                Field::ShotLanguage => (Item::ShotLanguage, Why::Malformed),
+                Field::ShotFoldersFull => (Item::ShotFolders, Why::TooMany(groups::SHOT_FOLDERS)),
+                Field::ShotFolder { index } => (Item::ShotFolder { index }, Why::Malformed),
+                Field::CommandHotkeysFull => (Item::CommandHotkeys, Why::TooMany(crate::prefs::COMMAND_HOTKEY_CAP)),
                 Field::CommandTarget { index } => {
                     let raw = obj["data"]["command_hotkeys"][index]["target"].as_str().unwrap_or_default();
                     (Item::CommandTarget { index }, if raw.is_empty() { Why::Blank } else { Why::ContentAction })
@@ -780,6 +789,9 @@ pub mod text {
             Item::AliasEntry { entry } => trf!("第 {} 个有别名的条目", "Entry {} of the aliases", entry + 1),
             Item::Pinned { index } => trf!("固定区第 {} 项", "Pinned item {}", index + 1),
             Item::ActionDisabled { index } => trf!("「动作」设置里停用的第 {} 项", "Item {} of the turned-off actions", index + 1),
+            Item::ShotLanguage => tr!("「搜索截图与录屏」的识别语言", "The recognition language of “Screenshot Search”").to_string(),
+            Item::ShotFolders => tr!("「搜索截图与录屏」里另外搜索的文件夹", "The list of folders to search as well in “Screenshot Search”").to_string(),
+            Item::ShotFolder { index } => trf!("「搜索截图与录屏」里另外搜索的第 {} 个文件夹", "Folder {} to search as well in “Screenshot Search”", index + 1),
             Item::Member(name) => trf!("文件里的「{}」", "“{}” in the file", short(name)),
         }
     }
@@ -826,7 +838,7 @@ pub mod text {
             Why::Blank => tr!("为空", " is empty").to_string(),
             Why::Duplicate => tr!("重复", " is a duplicate").to_string(),
             Why::ContentAction => tr!("是内容动作，不能这样使用", " is a content action and can’t be used this way").to_string(),
-            Why::TooMany => trf!("超过 {} 个", " has more than {} entries", crate::prefs::COMMAND_HOTKEY_CAP),
+            Why::TooMany(most) => trf!("超过 {most} 个", " has more than {most} entries"),
             Why::Settings => tr!("是「设置」，「设置」不能停用", " is “Settings”, which can’t be turned off").to_string(),
             Why::ActionAlias => tr!("是动作，只有条目可以有别名", " is an action; only items can have aliases").to_string(),
         }
@@ -1051,6 +1063,13 @@ mod tests {
                 }),
                 invalid(Item::CustomCommand, Why::Command(CommandError::PathGivenToShell { preset: Terminal::CommandPrompt })),
             ),
+            ("a recognition language that is none", edited(|d| d["launcher"]["data"]["shots"]["language"] = "中文".into()), invalid(Item::ShotLanguage, Why::Malformed)),
+            ("a searched folder that is no full path", edited(|d| d["launcher"]["data"]["shots"]["added"] = serde_json::json!([r"C:\a", "a"])), invalid(Item::ShotFolder { index: 1 }, Why::Malformed)),
+            (
+                "too many searched folders",
+                edited(|d| d["launcher"]["data"]["shots"]["added"] = serde_json::json!(vec![r"C:\a"; groups::SHOT_FOLDERS + 1])),
+                invalid(Item::ShotFolders, Why::TooMany(groups::SHOT_FOLDERS)),
+            ),
             ("an accent", edited(|d| d["preferences"]["data"]["accent"] = serde_json::json!({"preset": "mauve"})), invalid(Item::Accent, Why::Malformed)),
             ("a theme that is no folder name", edited(|d| d["preferences"]["data"]["skin"] = serde_json::json!({"installed": "../x"})), invalid(Item::Skin, Why::Malformed)),
             ("our own exe", edited(|d| d["preferences"]["data"]["no_summon"] = serde_json::json!(["finaltools.exe"])), invalid(Item::NoSummon { index: 0 }, Why::Malformed)),
@@ -1162,6 +1181,25 @@ mod tests {
         for v in [Value::Launcher(r.launcher.clone()), Value::Clipboard(r.clipboard), Value::Actions(r.actions.clone()), Value::Preferences(r.prefs.clone())] {
             assert_eq!(groups::decode(v.group(), &v.encode()), Ok(v));
         }
+    }
+
+    /// K-469 and K-1520: the settings of the screenshot search are in a backup and come back from it, and a restore puts them
+    /// back to how they are at first. Nothing else of the screenshots is in the file.
+    #[test]
+    fn the_shot_search_is_backed_up_and_restored() {
+        use ft_launcher_core::settings::{ReadPictures, ShotSearch};
+        let shots = ShotSearch { on: false, read: ReadPictures::On, language: Some("zh-Hant-TW".into()), added: vec![r"D:\素材".into()] };
+        let b = Backup { launcher: Settings { shots: shots.clone(), ..sample().launcher }, ..sample() };
+        let text = encode(&b);
+        assert_eq!(decode(text.as_bytes()).unwrap().launcher.shots, shots);
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["launcher"]["data"]["shots"], serde_json::json!({ "on": false, "read": "on", "language": "zh-Hant-TW", "added": [r"D:\素材"] }));
+
+        let r = restore_defaults(&b.actions, &b.prefs, CTRL_ALT_K, CTRL_ALT_X);
+        assert_eq!(r.launcher.shots, ShotSearch { on: true, read: ReadPictures::Unasked, language: None, added: vec![] });
+        // A backup from before there were these settings replaces them too (REQ-434).
+        let old = edited(|d| drop(d["launcher"]["data"].as_object_mut().unwrap().remove("shots")));
+        assert_eq!(decode(old.as_bytes()).unwrap().launcher.shots, ShotSearch::default());
     }
 
     #[test]

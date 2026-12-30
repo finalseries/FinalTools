@@ -5,14 +5,20 @@
 //! metadata, a text of at most [`INLINE_TEXT_BYTES`] and a file list inline; a refresh by a copy of a file item
 //! carries the new paths with their kinds (REQ-225, REQ-226). The other records carry no content.
 //!
+//! What an image item keeps for 15-shots has a record of its own ([`Record::Facts`]) after the addition. A version from
+//! before it finds no record of a kind it knows there and passes over it, so the item stays whole; one more field in the
+//! addition would have cost it the item and its pixels.
+//!
 //! Payloads are little-endian. A payload decodes only when every byte of it is used and every tag, flag and
 //! string is valid; anything else is [`Malformed`].
+
+use std::sync::Arc;
 
 use ft_common::placement::PointPx;
 
 use crate::content::{Content, FilePath, FilesBody, PathKind, TextBody, TextShape};
 use crate::history::{Change, Op};
-use crate::model::{ContentHash, ItemId, Kind, Measure, SourceId, Time};
+use crate::model::{ContentHash, FirstCopy, ImageFacts, ItemId, Kind, Measure, Shot, ShotClass, SourceId, Time};
 use crate::search::names::{text_row, SUMMARY_UNITS};
 use crate::store::bytes::{len32, put_i32, put_i64, put_u32, put_u64, Cursor};
 
@@ -35,6 +41,8 @@ pub enum RecordKind {
     /// The lowest item id never assigned. Written by a compaction, which drops the records of removed items
     /// and with them the highest id ever used.
     Next,
+    /// What an image item keeps for 15-shots.
+    Facts,
 }
 
 impl RecordKind {
@@ -48,6 +56,7 @@ impl RecordKind {
             RecordKind::Source => 6,
             RecordKind::State => 7,
             RecordKind::Next => 8,
+            RecordKind::Facts => 9,
         }
     }
 
@@ -61,19 +70,20 @@ impl RecordKind {
             6 => RecordKind::Source,
             7 => RecordKind::State,
             8 => RecordKind::Next,
+            9 => RecordKind::Facts,
             _ => return None,
         })
     }
 
-    /// Records of this kind can hold an item's content: an addition, and a refresh that carries paths. The id
-    /// in such a header is an item id.
+    /// Records of this kind can hold what must go with the item: an addition, a refresh that carries paths, and the
+    /// facts of an image. The id in such a header is an item id.
     pub fn may_bear_content(self) -> bool {
-        matches!(self, RecordKind::Add | RecordKind::Refresh)
+        matches!(self, RecordKind::Add | RecordKind::Refresh | RecordKind::Facts)
     }
 
     /// The id in the header is an item id.
     pub fn names_item(self) -> bool {
-        matches!(self, RecordKind::Add | RecordKind::Refresh | RecordKind::Pin | RecordKind::Unpin)
+        matches!(self, RecordKind::Add | RecordKind::Refresh | RecordKind::Pin | RecordKind::Unpin | RecordKind::Facts)
     }
 }
 
@@ -190,6 +200,8 @@ pub enum Record {
     Source { id: SourceId, name: String },
     State { at: PointPx },
     Next { id: ItemId },
+    /// All the item keeps; the newest one stands.
+    Facts { id: ItemId, facts: Arc<ImageFacts> },
 }
 
 impl PartialEq for Record {
@@ -213,6 +225,7 @@ impl PartialEq for Record {
             (R::Source { id, name }, R::Source { id: i, name: n }) => (id, name) == (i, n),
             (R::State { at }, R::State { at: a }) => at == a,
             (R::Next { id }, R::Next { id: i }) => id == i,
+            (R::Facts { id, facts }, R::Facts { id: i, facts: f }) => (id, facts) == (i, f),
             _ => false,
         }
     }
@@ -245,6 +258,8 @@ impl Record {
     pub fn from_change(change: &Change, content: Option<&Content>, cause: Cause) -> Result<Record, Mismatch> {
         let removed = change.removed.clone();
         Ok(match change.op {
+            Op::Facts { id, ref facts } if removed.is_empty() => Record::Facts { id, facts: facts.clone() },
+            Op::Facts { .. } => return Err(Mismatch),
             Op::Add { id, at, source, hash, measure } => {
                 let content = content.ok_or(Mismatch)?;
                 if content.measure() != measure {
@@ -286,6 +301,7 @@ impl Record {
             Record::Pin { id, removed } => (Op::Pin { id: *id }, removed),
             Record::Unpin { id, at, removed } => (Op::Unpin { id: *id, at: *at }, removed),
             Record::Remove { ids, .. } => (Op::Remove, ids),
+            Record::Facts { id, facts } => return Some(Change { op: Op::Facts { id: *id, facts: facts.clone() }, removed: Vec::new() }),
             Record::Source { .. } | Record::State { .. } | Record::Next { .. } => return None,
         };
         Some(Change { op, removed: removed.clone() })
@@ -301,6 +317,7 @@ impl Record {
             Record::Source { .. } => RecordKind::Source,
             Record::State { .. } => RecordKind::State,
             Record::Next { .. } => RecordKind::Next,
+            Record::Facts { .. } => RecordKind::Facts,
         }
     }
 
@@ -308,7 +325,7 @@ impl Record {
     /// item id for [`Record::Next`], else 0.
     pub fn header_id(&self) -> u64 {
         match self {
-            Record::Add { id, .. } | Record::Refresh { id, .. } | Record::Pin { id, .. } | Record::Unpin { id, .. } => id.0,
+            Record::Add { id, .. } | Record::Refresh { id, .. } | Record::Pin { id, .. } | Record::Unpin { id, .. } | Record::Facts { id, .. } => id.0,
             Record::Source { id, .. } => u64::from(id.0),
             Record::Next { id } => id.0,
             Record::Remove { .. } | Record::State { .. } => 0,
@@ -318,7 +335,7 @@ impl Record {
     /// The item an item record is about.
     pub fn item(&self) -> Option<ItemId> {
         match self {
-            Record::Add { id, .. } | Record::Refresh { id, .. } | Record::Pin { id, .. } | Record::Unpin { id, .. } => Some(*id),
+            Record::Add { id, .. } | Record::Refresh { id, .. } | Record::Pin { id, .. } | Record::Unpin { id, .. } | Record::Facts { id, .. } => Some(*id),
             _ => None,
         }
     }
@@ -328,13 +345,13 @@ impl Record {
         match self {
             Record::Add { removed, .. } | Record::Refresh { removed, .. } | Record::Pin { removed, .. } | Record::Unpin { removed, .. } => removed,
             Record::Remove { ids, .. } => ids,
-            Record::Source { .. } | Record::State { .. } | Record::Next { .. } => &[],
+            Record::Source { .. } | Record::State { .. } | Record::Next { .. } | Record::Facts { .. } => &[],
         }
     }
 
-    /// The record holds the item's content: an addition, or a refresh with paths.
+    /// The record holds what must go with the item: an addition, a refresh with paths, or the facts of an image.
     pub fn bears_content(&self) -> bool {
-        matches!(self, Record::Add { .. } | Record::Refresh { paths: Some(_), .. })
+        matches!(self, Record::Add { .. } | Record::Refresh { paths: Some(_), .. } | Record::Facts { .. })
     }
 
     /// The payload bytes. `None` only when a length exceeds what the format holds.
@@ -405,6 +422,28 @@ impl Record {
                 put_i32(&mut out, at.y);
             }
             Record::Next { .. } => {}
+            Record::Facts { facts, .. } => {
+                match &facts.first {
+                    Some(first) => {
+                        out.push(1);
+                        put_i64(&mut out, first.at.0);
+                        out.push(u8::from(first.web));
+                        put_name(&mut out, first.writer.as_deref())?;
+                    }
+                    None => out.push(0),
+                }
+                match &facts.shot {
+                    Some(shot) => {
+                        out.push(match shot.class {
+                            ShotClass::Shot => 1,
+                            ShotClass::LongShot => 2,
+                        });
+                        put_i64(&mut out, shot.at.0);
+                        put_name(&mut out, shot.program.as_deref())?;
+                    }
+                    None => out.push(0),
+                }
+            }
         }
         Some(out)
     }
@@ -506,6 +545,32 @@ fn decode_in(kind: RecordKind, header_id: u64, c: &mut Cursor<'_>) -> Option<Rec
             Record::State { at: PointPx { x: c.i32()?, y: c.i32()? } }
         }
         RecordKind::Next => Record::Next { id },
+        RecordKind::Facts => {
+            let first = match c.u8()? {
+                0 => None,
+                1 => {
+                    let at = Time(c.i64()?);
+                    let web = match c.u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return None,
+                    };
+                    Some(FirstCopy { at, web, writer: get_name(c)? })
+                }
+                _ => return None,
+            };
+            let class = match c.u8()? {
+                0 => None,
+                1 => Some(ShotClass::Shot),
+                2 => Some(ShotClass::LongShot),
+                _ => return None,
+            };
+            let shot = match class {
+                Some(class) => Some(Shot { class, at: Time(c.i64()?), program: get_name(c)? }),
+                None => None,
+            };
+            Record::Facts { id, facts: Arc::new(ImageFacts { first, shot }) }
+        }
     })
 }
 
@@ -570,6 +635,19 @@ fn put_str(out: &mut Vec<u8>, s: &str) -> Option<()> {
 fn get_str(c: &mut Cursor<'_>) -> Option<String> {
     let n = c.count(1)?;
     String::from_utf8(c.take(n)?.to_vec()).ok()
+}
+
+fn put_name(out: &mut Vec<u8>, name: Option<&str>) -> Option<()> {
+    out.push(u8::from(name.is_some()));
+    name.map_or(Some(()), |n| put_str(out, n))
+}
+
+fn get_name(c: &mut Cursor<'_>) -> Option<Option<String>> {
+    match c.u8()? {
+        0 => Some(None),
+        1 => get_str(c).map(Some),
+        _ => None,
+    }
 }
 
 fn put_paths(out: &mut Vec<u8>, p: &FilesBody) -> Option<()> {
