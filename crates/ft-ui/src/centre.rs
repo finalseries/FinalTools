@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, img, point, prelude::*, px, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
+    canvas, div, img, point, prelude::*, px, relative, size, uniform_list, AnyElement, App, AsyncApp, Bounds, BoxShadow, Context, Div, DragMoveEvent, Entity, ExternalPaths, FocusHandle,
     FontWeight, Focusable, Hsla, ImageId, ImageSource, KeyDownEvent, MouseButton, Pixels, Point, ScrollHandle, ScrollStrategy, SharedString, Stateful, Subscription, TitlebarOptions,
     UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };

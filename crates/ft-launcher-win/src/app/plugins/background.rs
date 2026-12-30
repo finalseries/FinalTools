@@ -247,7 +247,12 @@ impl Plugins {
         }
         // One that waited, was left stopped or has just ended: the person starts it, and its crashes count no more.
         self.background.list.retain(|r| r.plugin.id != id);
-        self.start_background(index, gen, books, 0, false)
+        let started = self.start_background(index, gen, books, 0, false);
+        // Settings that waited for it, or say that it is over, open in this one.
+        if started.is_some() {
+            self.own_again(&id);
+        }
+        started
     }
 
     /// Plug-in `index`, which has no process, is started for its settings, open for the time `session`.
@@ -1175,6 +1180,17 @@ mod tests {
         p.close();
         seen(&mut p, |p| shown(p).is_some());
         assert!(first.is_gone(Duration::ZERO));
+        // Looked at while it waits to be started again, and then the person opens its panel, which starts it now.
+        p.background.waits = [Duration::from_secs(60); 3];
+        open(&mut p, "echo !exit");
+        seen(&mut p, |p| shown(p).is_none());
+        p.close();
+        p.close_own();
+        p.open_own("echo", false);
+        assert_eq!(p.own_now(), Some(("echo".into(), OwnNow::Coming)));
+        open(&mut p, "echo hello");
+        seen(&mut p, |p| shown(p).is_some());
+        p.close();
         p.end_plugin("echo");
         assert!(matches!(p.own_now(), Some((_, OwnNow::Gone(_)))));
         p.close_own();

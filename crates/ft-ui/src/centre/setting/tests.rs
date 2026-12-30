@@ -162,6 +162,9 @@ fn what_is_off_is_drawn_and_not_pressed(cx: &mut TestAppContext) {
     for gone in ["ft-item-1", "ft-item-3", "ft-item-7", "ft-item-8", "ft-item-10", "ft-cross-6", "ft-cross-7"] {
         assert!(cx.debug_bounds(gone).is_none(), "{gone}");
     }
+    assert_eq!(at(&mut cx, "ft-seen-6").size.width, px(FIELD_WIDTH), "its text stays in sight");
+    click(&mut cx, "ft-seen-6");
+    cx.simulate_input("typed");
     assert_eq!(host.told(), []);
 }
 
@@ -231,6 +234,21 @@ fn long_options_do_not_leave_the_card(cx: &mut TestAppContext) {
     let (first, last, link) = (at(&mut cx, "ft-option-2-0"), at(&mut cx, "ft-option-2-3"), at(&mut cx, "ft-item-10"));
     assert!(first.left() < link.left() + px(40.0) && last.right() < link.right(), "{first:?} {last:?} {link:?}");
     assert_eq!(first.size.width, last.size.width);
+}
+
+/// Options that are wider together than the card share it, and the last one is pressed as the others are.
+#[gpui::test]
+fn the_longest_options_share_the_card(cx: &mut TestAppContext) {
+    let long = "这一项的名称比别的都要长得多得多，一行放不下五个".to_string();
+    let (host, view, mut cx) = shown(cx, vec![group(vec![row(SEGMENTS, Set::Segments(vec![long; 5], Some(0))), row(LINK, Set::Link(String::new(), Level::Info))])]);
+    for wide in [1000.0, MIN_SIZE.0] {
+        cx.simulate_resize(gpui::size(px(wide), px(600.0)));
+        again(&view, &mut cx);
+        let (first, last, link) = (at(&mut cx, "ft-option-2-0"), at(&mut cx, "ft-option-2-4"), at(&mut cx, "ft-item-10"));
+        assert!(first.left() >= link.left() && last.right() <= link.right() && last.size.height == first.size.height, "{first:?} {last:?} {link:?}");
+        click(&mut cx, "ft-option-2-4");
+        assert_eq!(host.told(), [Event::Choose(SEGMENTS, 4)]);
+    }
 }
 
 /// A page below the first has a way back: its button, Alt+Left and the mouse's own.

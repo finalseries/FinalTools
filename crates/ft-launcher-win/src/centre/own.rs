@@ -2,9 +2,8 @@
 //! as groups of rows, and what the person does with them as [`PluginsAct::Set`].
 //!
 //! What the plug-in sends is the truth. A switch is shown turned at once all the same, and the next page says whether it is.
-//! While the settings open again (the page was away for a moment) the last ones show, and what is set meanwhile goes to the
-//! plug-in once it can hear it. A text is told when the person is done with it: with Enter, or by leaving its field, its
-//! page or its plug-in.
+//! While the settings open again (the page was away for a moment) the last ones show, and are set once the plug-in can hear
+//! of it. A text is told when the person is done with it: with Enter, or by leaving its field, its page or its plug-in.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -57,7 +56,6 @@ pub(super) struct Own {
     fields: HashMap<String, FieldText>,
     /// What was set and not answered.
     flips: HashMap<String, Value>,
-    waits: Vec<(String, Value)>,
     /// The button that is to be confirmed.
     asks: Option<String>,
     /// What the previews show, by their group or their row and its option.
@@ -110,11 +108,10 @@ impl Own {
                 }
                 self.here = true;
             }
-            Some(OwnNow::Coming) | None => self.here = false,
+            Some(OwnNow::Coming) | None => (self.here, self.asks) = (false, None),
             Some(OwnNow::Gone(_)) => {
                 self.here = false;
                 self.flips.clear();
-                self.waits.clear();
                 self.asks = None;
                 self.at = None;
             }
@@ -131,7 +128,15 @@ impl Own {
         if self.asks.as_ref().is_some_and(|id| !p.takes(id, &Value::Pressed)) {
             self.asks = None;
         }
-        self.fields.retain(|id, _| p.row(id).is_some());
+        // What was typed as one kind of text is not told as the other.
+        let was = self.page.take();
+        let secret = |page: &settings::Page, id: &str| page.row(id).map(|row| matches!(row.kind, Kind::Secret { .. }));
+        self.fields.retain(|id, field| {
+            if was.as_ref().and_then(|was| secret(&was.page, id)) != secret(p, id) {
+                field.show("");
+            }
+            p.row(id).is_some_and(|row| matches!(row.kind, Kind::Text { .. } | Kind::Secret { .. }))
+        });
         self.stages.clear();
         for (at, groups) in std::iter::once((None, &p.groups)).chain(p.pages.iter().map(|sub| (Some(sub.id.as_str()), &sub.groups))) {
             for (i, group) in groups.iter().enumerate() {
@@ -236,7 +241,9 @@ impl Own {
 
     fn setting(&self, row: &settings::Row, recording: bool) -> Setting {
         let id = self.number(&row.id);
-        let (mut detail, mut off) = (row.detail.clone(), row.off);
+        // What only leads on does without the plug-in.
+        let leads = matches!(row.kind, Kind::Link { .. } | Kind::Panel { .. } | Kind::Info { .. });
+        let (mut detail, mut off) = (row.detail.clone(), row.off || !self.here && !leads);
         let flipped = self.flipped(&row.id);
         let names = |options: &[Choice]| options.iter().map(|o| o.title.clone()).collect::<Vec<_>>();
         let place = |options: Vec<&str>, chosen: &str| {
@@ -289,21 +296,20 @@ impl Own {
 
     /// Sets a row to what the person said, as it is shown from now on; what the plug-in is to hear of it.
     fn set(&mut self, row: &str, value: Value) -> Option<PluginsAct> {
-        if !self.page.as_ref()?.page.takes(row, &value) {
+        if !self.here || !self.page.as_ref()?.page.takes(row, &value) {
             return None;
         }
         if value != Value::Pressed {
             self.flips.insert(row.to_string(), value.clone());
         }
-        if !self.here {
-            self.waits.push((row.to_string(), value));
-            return None;
-        }
         Some(PluginsAct::Set { id: self.of.clone(), row: row.to_string(), value })
     }
 
-    /// The text of a field the person is done with.
+    /// The text of a field the person is done with. While nobody hears it the field keeps it.
     fn commit(&mut self, row: &str) -> Option<PluginsAct> {
+        if !self.here {
+            return None;
+        }
         let secret = matches!(self.page.as_ref()?.page.row(row)?.kind, Kind::Secret { .. });
         let field = self.fields.get_mut(row)?;
         if !field.is_changed() {
@@ -321,14 +327,6 @@ impl Own {
     pub(super) fn commit_all(&mut self) -> Vec<PluginsAct> {
         let typed: Vec<String> = self.fields.iter().filter(|(_, f)| f.is_changed()).map(|(id, _)| id.clone()).collect();
         typed.iter().filter_map(|row| self.commit(row)).collect()
-    }
-
-    /// What was set before the plug-in could hear it.
-    pub(super) fn late(&mut self) -> Vec<PluginsAct> {
-        if !self.here {
-            return Vec::new();
-        }
-        std::mem::take(&mut self.waits).into_iter().filter_map(|(row, value)| self.set(&row, value)).collect()
     }
 
     /// One page back, if one below the first shows.
@@ -375,7 +373,7 @@ impl Own {
             _ => return None,
         };
         let row = self.row(id)?.clone();
-        if row.off {
+        if self.setting(&row, false).off {
             return nothing;
         }
         let option = |options: &[Choice], i: usize| options.get(i).map(|o| Value::Chosen(o.id.clone()));

@@ -314,7 +314,7 @@ impl Centre {
             }
             Set::Field { field, clears, buttons, .. } => {
                 let Item::Field { id: field, .. } = **field else { return };
-                let boxed = if row.off { None } else { self.field_box(field, false, true, look, window, cx) };
+                let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) };
                 let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
                 let cross = (*clears && !row.off).then(|| self.cross(id, look));
                 out.push(still(div()).flex_wrap().child(text(plain, None)).children(buttons).children(boxed).children(cross).into_any_element());
@@ -379,6 +379,14 @@ impl Centre {
             .into_any_element()
     }
 
+    /// A field that is not set now: what it holds, or what it says while it holds nothing.
+    fn field_seen(&self, id: Id, look: &Look, cx: &App) -> Option<Div> {
+        let field = self.fields.get(&id)?.field.read(cx);
+        let says = if field.text().is_empty() { shared(field.placeholder()) } else { field.shown().into() };
+        let d = div().debug_selector(move || format!("ft-seen-{id}")).flex_none().w(px(FIELD_WIDTH)).h(px(CONTROL)).px(px(8.0)).flex().items_center().rounded(px(FIELD_RADIUS));
+        Some(Self::shape(d, true, &look.t).text_size(px(FONT)).line_height(px(20.0)).text_color(look.t.disabled).child(div().min_w_0().truncate().child(says)))
+    }
+
     /// Takes away what a row holds.
     fn cross(&self, id: Id, look: &Look) -> AnyElement {
         let t = look.t;
@@ -401,20 +409,22 @@ impl Centre {
             .into_any_element()
     }
 
-    /// Options side by side in one trough, with a mark under the one chosen that goes to the next.
+    /// Options side by side in one trough, with a mark under the one chosen that goes to the next. All are as wide as the widest
+    /// needs, or share the card's width where that is less.
     fn segments(&mut self, id: Id, options: &[String], chosen: Option<usize>, off: bool, look: &Look) -> AnyElement {
         let t = look.t;
-        let wide = segment_wide(options);
+        let (part, wide) = (1.0 / options.len().max(1) as f32, options.len() as f32 * segment_wide(options));
         let mark = chosen.map(|at| {
             let (was, n) = self.rows.turned(id, at);
-            moving("ft-segment", id, (was as f32, at as f32, n), move |at| {
-                let mark = div().absolute().top_0().left(px(at * wide)).w(px(wide)).h(px(SEGMENT_HIGH)).rounded(px(7.0));
+            let mark = moving("ft-segment", id, (was as f32, at as f32, n), move |at| {
+                let mark = div().absolute().top_0().left(relative(at * part)).w(relative(part)).h(px(SEGMENT_HIGH)).rounded(px(7.0));
                 if t.high_contrast {
                     return mark.bg(t.selected_background);
                 }
                 let shade = vec![BoxShadow::new(px(0.0), px(1.0), t.shadow).blur_radius(px(3.0)), BoxShadow::new(px(0.0), px(0.0), gpui::black().opacity(0.07)).spread_radius(px(0.5))];
                 mark.bg(if t.dark { gpui::white().opacity(0.17) } else { gpui::white() }).when(!t.dark, |d| d.shadow(shade))
-            })
+            });
+            div().absolute().top_0().left_0().w_full().child(mark)
         });
         let made = options.iter().enumerate().map(|(i, label)| {
             let (host, on) = (self.host.clone(), chosen == Some(i));
@@ -422,30 +432,32 @@ impl Centre {
             if off { div().id(name) } else { pressable(name, look, move |_| host.event(Event::Choose(id, i))) }
                 .debug_selector(move || format!("ft-option-{id}-{i}"))
                 .relative()
-                .w(px(wide))
+                .w(relative(part))
                 .h(px(SEGMENT_HIGH))
                 .flex_none()
+                .px(px(4.0))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(7.0))
                 .border_1()
                 .border_color(gpui::transparent_black())
-                .whitespace_nowrap()
                 .text_size(px(NOTE))
                 .line_height(px(NOTE_LINE))
                 .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
                 .text_color(if on && t.high_contrast { t.selected_text } else { t.text })
-                .child(shared(label))
+                .child(div().min_w_0().truncate().child(shared(label)))
         });
         div()
-            .flex_none()
+            .w(px(wide + 4.0))
+            .min_w_0()
+            .max_w_full()
             .p(px(2.0))
             .rounded(px(9.0))
             .bg(t.blank)
             .when(t.high_contrast, |d| d.border_1().border_color(t.edge))
             .when(off, |d| d.opacity(0.5))
-            .child(div().relative().flex().flex_row().children(mark).children(made))
+            .child(div().relative().w_full().flex().flex_row().children(mark).children(made))
             .into_any_element()
     }
 

@@ -480,6 +480,7 @@ pub fn create(id: PageId, back: bool) -> bool {
     take(&mut live, now);
     LIVE.with(|l| *l.borrow_mut() = Some(live));
     settle();
+    own_at_once();
     if with_live(|l| may_connect(&l.now)).unwrap_or(false) {
         if id != PageId::PluginsInstalled {
             act(PluginsAct::Look(with_live(|l| l.of.clone().filter(|_| id == PageId::PluginPage)).flatten()));
@@ -577,7 +578,6 @@ fn settle() {
             l.places.push(place);
         }
     });
-    tell(with_live(|l| l.own.late()));
 }
 
 /// The plug-in chosen hears what its settings are set to.
@@ -601,6 +601,13 @@ pub(super) fn own_wanted() -> Option<String> {
 pub fn own_due() {
     if let Some(id) = own_wanted() {
         act(PluginsAct::Own { id: Some(id), again: false });
+    }
+}
+
+/// They open at once in a process that is there anyway: only one that has to be started waits for the person to stay.
+fn own_at_once() {
+    if with_live(|l| loaded(l).is_some_and(|p| p.running)).unwrap_or(false) {
+        own_due();
     }
 }
 
@@ -665,6 +672,7 @@ pub fn choose_installed(id: &str) {
     tell(with_live(|l| l.own.commit_all()));
     with_live(|l| choose(l, Some(id.to_string())));
     settle();
+    own_at_once();
 }
 
 /// Whether the app connects at all.
@@ -959,9 +967,9 @@ pub fn leads(event: &Event) -> Option<Way> {
             (PageId::PluginPage, Event::Click(ids::MANAGE)) => shown().map(Way::Manage),
             (PageId::PluginPage, Event::Click(ids::OPEN)) => shown().filter(|id| installed_of(&l.now, id).is_some_and(InstalledNow::opens)).map(Way::Open),
             (PageId::PluginsInstalled, Event::Click(ids::OPEN)) => loaded(l).filter(|p| p.opens()).map(|p| Way::Open(p.id.clone())),
-            (PageId::PluginsInstalled, Event::Click(id)) if l.own.opens(*id).is_some() => l.own.opens(*id).and_then(|input| Some(Way::OpenWith(loaded(l)?.id.clone(), input))),
             (PageId::PluginsInstalled, Event::Click(ids::VIEW)) => l.chosen.clone().filter(|id| l.entries.iter().any(|e| &e.id == id)).map(Way::Page),
             (PageId::PluginsInstalled, Event::Click(ids::TO_STORE)) => Some(Way::Store(String::new())),
+            (PageId::PluginsInstalled, Event::Click(id)) => l.own.opens(*id).and_then(|input| Some(Way::OpenWith(loaded(l)?.id.clone(), input))),
             _ => None,
         }
     })
@@ -2989,6 +2997,12 @@ pub(crate) mod tests {
             choose_installed("unit");
             assert_eq!(own_wanted(), None);
             assert_eq!(asked(), [PluginsAct::Own { id: None, again: false }], "nobody looks at them");
+            let mut n = current().unwrap();
+            n.installed[0].running = true;
+            set(n);
+            refresh();
+            choose_installed("echo");
+            assert_eq!(asked(), [PluginsAct::Own { id: Some("echo".into()), again: false }], "at once, where nothing has to be started");
         });
     }
 

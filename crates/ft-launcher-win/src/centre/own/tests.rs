@@ -221,19 +221,47 @@ fn what_is_wrong_stands_by_its_row() {
     assert_eq!(at.warns(), Vec::<String>::new());
 }
 
-/// While the settings open again the last ones show, and what is set then is told when it can be.
+/// While the settings open again the last ones show, and are set once the plug-in hears of it: nothing is lost with a page
+/// that is left before, and no button does what the next page asks about first.
 #[test]
-fn what_is_set_too_early_is_told_later() {
+fn nothing_is_set_before_the_plug_in_can_hear_it() {
     let mut at = At::new(page());
     at.own.follow(Some("other"), &at.now);
     assert!(at.own.items(&at.now, &with_settings(), false, None).is_empty(), "another is looked at");
     at.now.own = Some(("echo".into(), OwnNow::Coming));
     at.follow();
     assert_eq!(at.groups().len(), 4, "as they were");
-    assert_eq!((at.clicked("rings"), at.set_of("rings"), at.own.late().len()), (vec![], Set::Switch(false), 0));
+    let off = |at: &At| ["rings", "days", "room", "language", "play", "name", "clear"].map(|id| at.row(id).off);
+    assert_eq!((off(&at), at.row("account").off, at.row("editor").off), ([true; 7], false, false), "what only leads on does");
+    assert_eq!((at.clicked("rings"), at.set_of("rings"), at.clicked("clear"), at.own.sheet(None).is_none()), (vec![], Set::Switch(true), vec![], true));
     at.comes(page());
-    assert_eq!(sets(at.own.late()), [("rings".into(), Value::On(false))]);
-    assert_eq!((at.set_of("rings"), at.own.late().len()), (Set::Switch(false), 0));
+    assert_eq!((off(&at), at.clicked("rings")), ([false; 7], vec![("rings".into(), Value::On(false))]));
+    // They open anew while a text is typed and a button asks.
+    at.typed("name", "Echo 2");
+    at.own.event(&Event::Click(at.id("clear")));
+    at.now.own = Some(("echo".into(), OwnNow::Coming));
+    at.follow();
+    assert_eq!((at.own.commit_all().len(), at.own.sheet(None).is_none(), at.holds("name").0.as_str()), (0, true, "Echo 2"));
+    at.comes(page());
+    assert_eq!(sets(at.own.commit_all()), [text("name", "Echo 2")]);
+}
+
+/// What was typed in a row is not told as the secret, or the text, that the row became meanwhile.
+#[test]
+fn what_is_typed_does_not_become_another_kind_of_text() {
+    let plain = || Page::new().group(Part::new().text("key", "名称", "Echo", ""));
+    let secret = || Page::new().group(Part::new().secret("key", "密钥", false, "key-…"));
+    for (first, then, shows) in [(plain(), secret(), ""), (secret(), plain(), "Echo")] {
+        let mut at = At::new(first);
+        at.typed("key", "typed");
+        at.comes(then);
+        assert_eq!((at.own.commit_all().len(), at.holds("key").0.as_str()), (0, shows));
+    }
+    let mut at = At::new(plain());
+    at.typed("key", "typed");
+    at.comes(Page::new().group(Part::new().toggle("key", "开关", true)));
+    at.comes(plain());
+    assert_eq!((at.own.commit_all().len(), at.holds("key").0.as_str()), (0, "Echo"));
 }
 
 #[test]

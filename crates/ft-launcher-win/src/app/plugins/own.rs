@@ -120,7 +120,7 @@ impl Plugins {
         );
     }
 
-    /// The plug-in was started again after a crash: the settings the person looks at open in the new process.
+    /// The plug-in was started again, after a crash or for its panel: the settings the person looks at open in the new process.
     pub(super) fn own_again(&mut self, id: &str) {
         if self.own.as_ref().is_some_and(|o| o.id == id && o.run == 0) {
             self.own = None;
