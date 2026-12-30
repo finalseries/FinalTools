@@ -1053,8 +1053,10 @@ dependencies = [
 name = "ft-screenshot"
 version = "0.0.0"
 dependencies = [
+ "ft-clip-core",
  "ft-common",
  "ft-shot-core",
+ "ft-shots-core",
  "image",
  "windows 0.101.0",
  "windows-core 0.101.0",
@@ -1066,6 +1068,7 @@ name = "ft-shot-core"
 version = "0.0.0"
 dependencies = [
  "ft-common",
+ "ft-shots-core",
  "serde",
  "serde_json",
 ]

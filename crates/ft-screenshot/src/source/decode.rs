@@ -1,9 +1,11 @@
 //! A whole picture file to pixels. The file comes from anywhere: it is walked
 //! to its end first, because decoders fill in what a truncated file lacks
 //! (SC-EDGE-904). No colour profile is applied (SC-REQ-916).
-use ft_shot_core::source::{dib, eight_bits, scan, sniff, Error, Kind, Pixels, MAX_SIDE};
+use ft_shot_core::source::{
+    dib, eight_bits, scan, sniff, Error, Kind, Orientation, Pixels, MAX_SIDE,
+};
 use image::{
-    codecs::{gif::GifDecoder, png::PngDecoder},
+    codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
     ColorType, ImageDecoder, ImageError, Limits,
 };
 use std::io::Cursor;
@@ -145,6 +147,48 @@ fn jpeg(file: &[u8], size: (u32, u32), rgba: &mut [u8]) -> Result<(), Error> {
     decoder.decode_into(&mut rgb).map_err(failure)?;
     expand(&rgb, ColorType::Rgb8, rgba);
     Ok(())
+}
+
+/// Not among the pictures a person can choose to pin (SC-REQ-907), so `sniff`
+/// does not know it. None for any other file.
+/// https://developers.google.com/speed/webp/docs/riff_container
+pub fn webp_size(file: &[u8]) -> Option<(u32, u32)> {
+    let decoder = is_webp(file).then(|| WebPDecoder::new(Cursor::new(file)).ok())??;
+    Some(decoder.dimensions())
+}
+
+/// Whether a file that begins like this is one.
+pub fn is_webp(head: &[u8]) -> bool {
+    head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP")
+}
+
+/// Of an animation, the first frame.
+pub fn webp(file: &[u8]) -> Result<Pixels, Error> {
+    let size = file.get(4..).and_then(|f| f.first_chunk());
+    let size = u32::from_le_bytes(*size.ok_or(Error::Damaged)?) as usize;
+    if file.len() - 8 < size {
+        return Err(Error::Damaged);
+    }
+    let mut decoder = WebPDecoder::new(Cursor::new(file)).map_err(failure)?;
+    let (width, height) = decoder.dimensions();
+    let exif = decoder
+        .exif_metadata()
+        .map_err(failure)?
+        .unwrap_or_default();
+    let exif = exif.strip_prefix(b"Exif\0\0").unwrap_or(&exif);
+    let colour = decoder.color_type();
+    let mut raw = zeroed(decoder.total_bytes())?;
+    decoder.read_image(&mut raw).map_err(failure)?;
+    let mut bgra = raw;
+    if colour != ColorType::Rgba8 {
+        let mut rgba = zeroed(u64::from(width) * u64::from(height) * 4)?;
+        expand(&bgra, colour, &mut rgba);
+        bgra = rgba;
+    }
+    for pixel in bgra.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    Pixels::new(width, height, bgra, false)?.upright(Orientation::read(exif))
 }
 
 #[cfg(test)]

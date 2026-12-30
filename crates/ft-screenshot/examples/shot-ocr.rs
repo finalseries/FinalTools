@@ -131,6 +131,7 @@ impl Host {
             trigger_window: trigger.0 as u64,
             settings: Box::new(settings),
             ends: Vec::new(),
+            program: None,
         });
         start
     }

@@ -25,6 +25,7 @@ use crate::{
         text_edit::TextEdit,
     },
     capture::{self, Frozen},
+    made::Number,
     pin_window::{enumerate_displays, PinBoard},
 };
 use frame::{Focus, Frame, Outline};
@@ -35,7 +36,7 @@ use ft_shot_core::{
         DesktopRect, Direction, Effect, Hit, Input, Layout, Marks, Monitor, Point, Purpose, Region,
     },
     settings::Selection,
-    wire::State,
+    wire::{Kind, ProgramName, State, Taken},
 };
 use recognize::Recognition;
 use std::{
@@ -132,6 +133,9 @@ pub(crate) struct Overlay<F = Frozen> {
     away: Cell<bool>,
     topmost: bool,
     controller: RefCell<Capture<crate::save::Job>>,
+    number: Number,
+    /// Was in use when this began.
+    program: Option<ProgramName>,
     recovery: Cell<bool>,
     #[cfg(feature = "shot-test-actions")]
     fail_output: Cell<bool>,
@@ -181,6 +185,13 @@ fn register() -> Result<(), Notice> {
     Ok(())
 }
 
+fn shot(program: Option<ProgramName>) -> Taken {
+    Taken {
+        kind: Kind::Shot,
+        program,
+    }
+}
+
 fn changed(marks: Marks) -> Notice {
     Notice::DisplayChanged {
         discarded_marks: marks.unexported,
@@ -194,6 +205,7 @@ impl Overlay {
         settings: &Settings,
         prefs: AnnotatePrefs,
         pins: &[(HWND, DesktopRect)],
+        program: Option<ProgramName>,
     ) -> Result<Option<Rc<Self>>, Notice> {
         if !capture::input_desktop() {
             return Ok(None);
@@ -263,6 +275,7 @@ impl Overlay {
         let loupe = loupe::Loupe::new(settings, &layout)?;
         let mut overlay = Self::new(layout, purpose, frozen, primary, settings, prefs);
         overlay.loupe = loupe;
+        overlay.program = program;
         if let Some(windows) = windows {
             overlay.detect_windows(&windows)?;
         }
@@ -271,7 +284,9 @@ impl Overlay {
         {
             let clipboard = crate::image_clipboard::adapter(primary);
             let options = SaveOptions::from(settings);
-            overlay.controller = RefCell::new(Capture::new(primary, options, Some(clipboard)));
+            let owner = (primary, overlay.taken());
+            overlay.controller = RefCell::new(Capture::new(owner, options, Some(clipboard)));
+            overlay.number = crate::image_clipboard::number(primary);
         }
         overlay.trigger = trigger;
         overlay.panes = panes;
@@ -351,7 +366,13 @@ impl<F: Background> Overlay<F> {
             confirm_recognition: Cell::default(),
             render_error: Cell::default(),
             view_stale: Cell::default(),
-            controller: RefCell::new(Capture::new(primary, SaveOptions::from(settings), None)),
+            controller: RefCell::new(Capture::new(
+                (primary, shot(None)),
+                SaveOptions::from(settings),
+                None,
+            )),
+            number: Box::new(|| None),
+            program: None,
             recovery: Cell::new(false),
             toolbar: Cell::new(None),
             glass: RefCell::default(),
@@ -389,6 +410,14 @@ impl<F: Background> Overlay<F> {
             .iter()
             .find(|p| p.window.0 == fg)
             .map_or(self.primary, |p| p.window.0)
+    }
+
+    pub fn program(&self) -> Option<ProgramName> {
+        self.program.clone()
+    }
+
+    fn taken(&self) -> Taken {
+        shot(self.program())
     }
 
     /// The region to go on with as a long picture, once this has finished, and

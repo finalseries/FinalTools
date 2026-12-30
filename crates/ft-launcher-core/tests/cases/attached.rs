@@ -101,6 +101,7 @@ impl H {
                 Pick::Note(n) => n.name.clone(),
                 Pick::File(f) => f.name.clone(),
                 Pick::MoreFiles => "显示更多文件".into(),
+                Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => unreachable!("nothing of 15 is looked for here"),
                 Pick::Action(a) => a.action.display().into_owned(),
             })
             .collect()
@@ -115,6 +116,7 @@ impl H {
                 Pick::Extension(r) => r.section,
                 Pick::Note(_) => Section::Notes,
                 Pick::File(_) | Pick::MoreFiles => Section::Files,
+                Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => unreachable!("nothing of 15 is looked for here"),
                 Pick::Action(a) => a.section,
             })
             .collect()

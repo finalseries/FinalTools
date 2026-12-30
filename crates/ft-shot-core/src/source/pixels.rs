@@ -75,8 +75,9 @@ impl Pixels {
         self.bgra
     }
 
-    /// SC-EDGE-901. For the clipboard only: a transparent file stays so.
-    pub(super) fn show_if_invisible(&mut self) {
+    /// SC-EDGE-901. For what was on the clipboard only: a transparent file stays
+    /// so.
+    pub fn show_if_invisible(&mut self) {
         let (pixels, _) = self.bgra.as_chunks_mut::<4>();
         if pixels.iter().all(|p| p[3] == 0) {
             for p in pixels {

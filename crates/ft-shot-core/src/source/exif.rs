@@ -33,7 +33,7 @@ impl Orientation {
     }
 
     /// `tiff` starts at the byte order mark.
-    pub(super) fn read(tiff: &[u8]) -> Self {
+    pub fn read(tiff: &[u8]) -> Self {
         find(tiff).and_then(Self::new).unwrap_or_default()
     }
 }

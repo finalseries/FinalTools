@@ -201,6 +201,14 @@ pub(super) fn write_test_state() {
                 // Which file it is a test sees by its place: names stay out of every file the program writes.
                 Line::File(j) => out.push_str(&format!("file\tFiles\t{j}\t{}\n", u8::from(v.files[*j].is_folder))),
                 Line::MoreFiles => out.push_str("more\tFiles\n"),
+                Line::Shot(j) => {
+                    let hit = &v.shots[*j];
+                    let from = if matches!(hit.place, ft_shots_core::Place::Clip(_)) { "clip" } else { "file" };
+                    out.push_str(&format!("shot\t{:?}\t{j}\t{from}\n", hit.class));
+                }
+                Line::MoreShots(part) => out.push_str(&format!("more\t{part:?}\n")),
+                Line::ReadPictures => out.push_str("reading\n"),
+                Line::ReadAnswer(on) => out.push_str(&format!("answer\t{}\n", u8::from(*on))),
                 // 03: one line per action, the second line it shows as its target.
                 Line::Action(j) => {
                     let row = &v.actions[*j];
@@ -219,7 +227,9 @@ pub(super) fn write_test_state() {
             Pick::Entry(_) => "row",
             Pick::Note(_) => "note",
             Pick::File(_) => "file",
-            Pick::MoreFiles => "more",
+            Pick::MoreFiles | Pick::MoreShots(_) => "more",
+            Pick::Shot(_) => "shot",
+            Pick::ReadAnswer(_) => "answer",
             Pick::Action(_) | Pick::Extension(_) => "action",
         };
         out.push_str(&match v.selected.and_then(|n| Some((n, list(&v.pick(n)?)))) {

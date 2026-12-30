@@ -4,6 +4,8 @@ use std::collections::HashSet;
 use std::fmt;
 
 use ft_common::name::IndexedName;
+use ft_shots_core::index::Hit;
+use ft_shots_core::Place;
 
 use crate::catalog::{class_of, LaunchTarget, TargetClass};
 use crate::pathkey::PathKey;
@@ -96,11 +98,13 @@ pub(crate) struct FilesShown {
     /// How many were found, also those that show as entries: of the ones not given here nobody could tell.
     pub total: u64,
     pub more: bool,
+    /// How many of those that were found show above them as something of 15 (its 1.3).
+    pub as_shots: usize,
 }
 
 impl FilesFound {
-    /// Those that no entry shows already, without those that turned out to be gone.
-    pub fn beside(&self, entries: &[Row], gone: impl Fn(&FilePath) -> bool) -> FilesShown {
+    /// Those that no entry and none of `shots` shows already, without those that turned out to be gone.
+    pub fn beside<'a>(&self, entries: &[Row], shots: impl Iterator<Item = &'a Hit>, gone: impl Fn(&FilePath) -> bool) -> FilesShown {
         let mut known = HashSet::new();
         for e in entries.iter().map(|r| &r.entry) {
             known.extend(e.location.as_deref().map(PathKey::from_windows_path));
@@ -112,11 +116,45 @@ impl FilesFound {
         let shows = |f: &FileRow| String::from_utf16(&f.path.0).is_ok_and(|p| known.contains(&PathKey::from_windows_path(&p)));
         let there: Vec<&FileRow> = self.files.iter().filter(|f| !gone(&f.path)).collect();
         let total = self.total.saturating_sub((self.files.len() - there.len()) as u64);
-        let mut files: Vec<FileRow> = there.iter().filter(|f| known.is_empty() || !shows(f)).map(|f| (*f).clone()).collect();
+        let shot = Shown::of(shots);
+        let (as_shots, others): (Vec<&FileRow>, Vec<&FileRow>) = there.iter().partition(|f| shot.has(f));
+        let as_shots = as_shots.len();
+        let mut files: Vec<FileRow> = others.into_iter().filter(|f| known.is_empty() || !shows(f)).cloned().collect();
         let others = total.saturating_sub((there.len() - files.len()) as u64);
         files.truncate(if self.all { MAX_FILES } else { FEW_FILES });
         let more = !self.all && others > files.len() as u64;
-        FilesShown { files, total, more }
+        FilesShown { files, total, more, as_shots }
+    }
+}
+
+/// Whether both are the same file: as Windows compares paths where they are text, as they are elsewhere.
+pub(crate) fn same_path(a: &[u16], b: &[u16]) -> bool {
+    let key = |p: &[u16]| String::from_utf16(p).ok().map(|p| PathKey::from_windows_path(&p));
+    a == b || key(a).is_some_and(|a| Some(a) == key(b))
+}
+
+/// The paths of those of 15 that show: as they are, and as Windows compares them where they are text.
+#[derive(Default)]
+struct Shown<'a> {
+    exact: HashSet<&'a [u16]>,
+    texts: HashSet<PathKey>,
+}
+
+impl<'a> Shown<'a> {
+    fn of(shots: impl Iterator<Item = &'a Hit>) -> Shown<'a> {
+        let mut shown = Shown::default();
+        for h in shots {
+            if let Place::File(path) = &h.place {
+                shown.exact.insert(path);
+                shown.texts.extend(String::from_utf16(path).ok().map(|p| PathKey::from_windows_path(&p)));
+            }
+        }
+        shown
+    }
+
+    fn has(&self, f: &FileRow) -> bool {
+        !self.exact.is_empty()
+            && (self.exact.contains(&*f.path.0) || String::from_utf16(&f.path.0).is_ok_and(|p| self.texts.contains(&PathKey::from_windows_path(&p))))
     }
 }
 

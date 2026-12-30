@@ -366,7 +366,7 @@ fn session_takes_command_data(c: ft_prefs_core::backup::CommandData) {
 /// the question (default 取消), then replaced through the journal. The answer is the notice; an empty refusal means
 /// the user cancelled.
 fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) -> Result<String, String> {
-    use ft_launcher_core::settings::FileRange;
+    use ft_launcher_core::settings::{FileRange, ReadPictures};
     use ft_prefs_core::backup::{self, ImportError};
     use ft_prefs_core::groups::Value;
     use std::io::Read;
@@ -392,6 +392,10 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
     if launcher.files.range == FileRange::Unasked {
         // From before files were searched, or from a computer where nobody chose: the choice made here stays.
         launcher.files = with(|a| a.session.settings().files.clone()).unwrap_or_default();
+    }
+    if launcher.shots.read == ReadPictures::Unasked {
+        // The same: an old backup neither ends the recognition nor deletes the text it found (15's REQ-1530).
+        launcher.shots.read = with(|a| a.session.settings().shots.read).unwrap_or_default();
     }
     let values = vec![Value::Launcher(launcher), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
     let commands = b.commands.clone();

@@ -106,6 +106,7 @@ impl Host {
             trigger_window: unsafe { GetForegroundWindow() }.0 as u64,
             settings: Box::new(settings),
             ends: Vec::new(),
+            program: None,
         };
         let _ = unsafe { AllowSetForegroundWindow(self.child.id()) };
         let bytes = request.encode().unwrap();
