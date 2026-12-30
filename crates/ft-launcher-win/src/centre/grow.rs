@@ -2,7 +2,7 @@
 //! very rectangle the input window has, grows to its size, and on the way back shrinks to where the input window comes up. This
 //! is the arithmetic of it and the system's say in whether to move at all; the window is moved by the module above.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use windows::core::BOOL;
@@ -95,8 +95,8 @@ impl Way {
 thread_local! {
     /// The window a step is under way for, and whether that told of a frame meanwhile.
     static STEPS: Cell<Option<(HWND, bool)>> = const { Cell::new(None) };
-    /// The window of the last step, and the refresh of the screen that was for.
-    static LAST: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
+    /// The refresh of the screen each window's last step was for: the input window and the strip above it are on their way together.
+    static LAST: RefCell<Vec<(HWND, Instant)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// A window of ours is put on the next picture of its way and drawn there at once, as long as this is held. That drawing tells
@@ -113,9 +113,13 @@ pub struct Step {
 impl Step {
     pub fn of(hwnd: HWND) -> Step {
         let (now, every) = (Instant::now(), refresh(hwnd));
-        let last = LAST.with(|l| l.get()).filter(|(of, _)| *of == hwnd);
-        let due = turn(last.map(|(_, at)| at), now, every);
-        LAST.with(|l| l.set(Some((hwnd, due))));
+        let due = LAST.with_borrow_mut(|all| {
+            let due = turn(all.iter().find(|(of, _)| *of == hwnd).map(|(_, at)| *at), now, every);
+            // One from a second ago says nothing of the next.
+            all.retain(|(of, at)| *of != hwnd && *at + Duration::from_secs(1) > now);
+            all.push((hwnd, due));
+            due
+        });
         Step { due, every, before: STEPS.with(|s| s.replace(Some((hwnd, false)))) }
     }
 
@@ -197,6 +201,16 @@ mod tests {
         assert!(Step::takes(hwnd));
         std::thread::sleep(refresh(hwnd));
         assert!(step.again());
+    }
+
+    #[test]
+    fn two_windows_on_their_way_together_each_keep_to_the_screen() {
+        let (one, other) = (HWND(16 as *mut _), HWND(32 as *mut _));
+        let first = [Step::of(one).due, Step::of(other).due];
+        let then = [Step::of(one), Step::of(other)];
+        for (first, then) in first.into_iter().zip(&then) {
+            assert!(then.due >= first + then.every, "the other's step made it forget its own");
+        }
     }
 
     /// How many steps there are in a second at 144 Hz where each takes so long: the next at once, or with the next refresh.
