@@ -47,5 +47,9 @@
   folder, and `Screenshots`, `Screen Recordings` and `Captures` in it stand in for those of Windows. 保存文件夹, 录屏文件夹 and added folders count
   only when they are in it too; the settings show them all the same. When it names nothing usable there are no places at all. Files FinalTools
   saves during the run are found wherever they are. A release build does not know the variable.
-- **Two readers.** A text can take half a minute; the thumbnails have a process of their own. Each ends 20 seconds after its last work. After six
+- **Three readers.** A text can take half a minute and a row waits for its thumbnail, so each has a process of its own, and so has the
+  whole picture that somebody asked to copy: it is given up after 3 seconds. Each ends 20 seconds after its last work. After six
   failures in a row it is tried again every ten minutes.
+- **A found picture is pinned from its file**, or from the pixels the clipboard history keeps, and never by way of the clipboard. The own
+  record goes with it, so a pin of a screenshot copied again stays a screenshot. A WebP picture can be pinned from here;
+  the files a person opens in the extension stay as 11's SC-REQ-907 has them.
