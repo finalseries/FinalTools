@@ -45,7 +45,7 @@ thread_local! {
 /// What number field `f` takes.
 fn range_text(f: LimitField) -> String {
     let (least, most) = (*f.range().start(), *f.range().end());
-    trf!("可以填 {least}～{most}。", "Enter a number from {least} to {most}.")
+    trf!("{least}～{most}", "{least} to {most}")
 }
 
 fn side(f: LimitField) -> usize {
@@ -239,8 +239,8 @@ mod tests {
 
     #[test]
     fn details_name_the_store_ranges() {
-        assert_eq!(range_text(LimitField::Pinned), "可以填 1～50。");
-        assert_eq!(range_text(LimitField::Recents), "可以填 1～50。");
+        assert_eq!(range_text(LimitField::Pinned), "1～50");
+        assert_eq!(range_text(LimitField::Recents), "1～50");
     }
 
     #[test]
