@@ -1062,6 +1062,7 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::Presented(shown) => presented(shown, at),
         InputEvent::Frame => glide::step(),
+        InputEvent::Preview(_) => {}
         // 08-plugins: what the person did in the panel goes to the plug-in.
         InputEvent::Panel(e) => {
             if panel_takes(&e, panel_open) {

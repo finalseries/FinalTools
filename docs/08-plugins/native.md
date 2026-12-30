@@ -45,6 +45,7 @@ section 4 reuses.
 | `strip` | | `false` by default. `true`: shows a strip over the input window while it runs, on the same terms (2026-12-26) |
 | `hosted` | | `false` by default. `true` with `panel` `false`: its window stands in FinalTools' panel, and it is opened and closed as one (2026-12-26) |
 | `settings` | | `false` by default. `true`: its own settings are shown in 我的扩展 (section 3, 2026-12-30). A host from before it passes it over |
+| `previews` | | `false` by default. `true`: it shows the file that is selected among the results, in a window of its own beside them (section 3, 2026-12-31). A host from before it passes it over |
 
 | `account` | | Absent by default. `send`: the plug-in sends files with the person's FinalTools account (section 3, 2026-12-29). A host that does not know the value lends nothing |
 
@@ -82,10 +83,12 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 
 | Host to plug-in, new | |
 | --- | --- |
-| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, host, stays }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `host`: the number of the host's process, the only one the SDK lets come to the front with a `front`. `stays`: whether the plug-in is kept running, only for one with `may_stay`; absent from a host that keeps no such plug-in, and then the SDK sends neither `stay` nor `opened` |
+| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, host, stays }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `host`: the number of the host's process, the only one the SDK lets come to the front with a `front`. `stays`: whether the plug-in is kept running, only for one with `may_stay`; absent from a host that keeps no such plug-in, and then the SDK sends neither `stay` nor `opened` |
 | `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
 | `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
 | `theme { dark }` | The person changed the theme |
+| `preview { number, folder }` | For one with `previews`: show this file beside the results. The payload is its full path in UTF-16, low byte first, for a name need not be text. The file before is of no use any more, and one that was not handed over yet is dropped |
+| `preview_over` | Nothing is to be seen there any more: what plays is stopped and the file let go of. The window may be kept for the next |
 | `stays { on }` | For one with `may_stay`: whether it is kept running from now on. The person said so in 我的扩展, or this answers a `stay`; then it is how it is, which is as before where the choice could not be written down |
 | `removing` | The person is about to remove the plug-in, whose manifest has a `removal`. The process was started for this alone, and no panel opens. The plug-in puts up a window of its own on a thread of its own and is `done` with the message; the answer is `removal` |
 | `quit` | End now. Follows `close` when the panel was open. A plug-in still at work gets it at once and alone: nothing but `quit` comes before its `done` |
@@ -94,6 +97,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | --- | --- |
 | `ready { api }` | Answer to `hello`. Another number ends it |
 | `done` | The last host message is handled. Sent by the SDK |
+| `preview { number, window, trouble }` | The window shows something of the file with this number, or there is none and `trouble` says why. The host puts it in its place, sizes and shows it. The window may be of a program the plug-in started, as long as that is in its job. Only to a host whose `hello` said `previews` |
 | `stay { on }` | The person turned running in the background on or off in the plug-in's own window. The `stays` after it answers it and all before it: of several in a row only the last counts, and one `stays` may answer them all. A plug-in whose last window closes before that is not told to end until it has it |
 | `opened` | A window of the plug-in's is up that no `open` asked for, as after a click on its icon in the taskbar. It is not at rest until its next `close` |
 | `removal { go }` | The answer to `removing`, whenever the person gave theirs: whether the plug-in is to be removed. It is the last thing: what was to be deleted is, and the person was told what could not be. The host then sends `quit`. Passed over where nothing was asked |

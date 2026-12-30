@@ -162,6 +162,7 @@ pub use crate::centre::Travel;
 
 mod cards;
 mod fresh;
+pub mod preview;
 mod question;
 
 pub use question::{Question, LINES as QUESTION_LINES};
@@ -183,6 +184,8 @@ pub struct Scene {
     pub pin_look: PinLook,
     /// What the program asks the person, over the bar. The host leaves [`QUESTION_LINES`] result lines free for it.
     pub question: Option<Question>,
+    /// The selected file, beside the lines.
+    pub preview: Option<preview::Preview>,
     /// The bar at the bottom.
     pub footer: Footer,
     /// What plug-ins show at the end of the input row, the host's word that the box is empty and its own; not in a window too
@@ -238,6 +241,8 @@ pub struct GaugeAt {
 /// clickable is what was drawn (03's SAFE-301).
 #[derive(Clone, Debug, PartialEq)]
 pub enum InputEvent {
+    /// Something about the preview: its keys, or a button on it.
+    Preview(preview::PreviewAct),
     /// The committed text of the input box changed by the person's hand.
     TextChanged(String),
     Key { key: Key, composing: bool, held: bool },
