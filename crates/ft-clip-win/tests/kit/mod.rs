@@ -84,6 +84,9 @@ impl Drop for TempDir {
     }
 }
 
+/// How long before its turn in the history a copy was made, by [`TestClock`].
+pub const TURN: i64 = 1_234;
+
 /// A clock the test sets.
 #[derive(Clone)]
 pub struct TestClock(pub Arc<AtomicI64>);
@@ -91,6 +94,9 @@ pub struct TestClock(pub Arc<AtomicI64>);
 impl Clock for TestClock {
     fn now(&self) -> Time {
         Time(self.0.load(Ordering::SeqCst))
+    }
+    fn at(&self, _: std::time::Instant) -> Time {
+        self.now().plus(-TURN)
     }
 }
 

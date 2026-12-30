@@ -1,5 +1,8 @@
 //! The index of the history: what the rules need to know about an item, without its content.
 
+use std::fmt;
+use std::sync::Arc;
+
 /// An item's identity. Assigned once, never reused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ItemId(pub u64);
@@ -94,6 +97,58 @@ pub fn metered(width: u32, height: u32) -> u64 {
     u64::from(width) * u64::from(height) * 4
 }
 
+/// How an image was copied when its item was added (REQ-202). For 15-shots alone: no rule of this module looks at
+/// it and the history window does not show it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FirstCopy {
+    pub at: Time,
+    /// The file name of the program that put it on the clipboard; `None` when it could not be had.
+    pub writer: Option<String>,
+    /// Web content came with it.
+    pub web: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShotClass {
+    Shot,
+    LongShot,
+}
+
+/// What FinalTools' own screenshot extension said of a picture it copied (15-shots' REQ-1505).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Shot {
+    pub class: ShotClass,
+    pub at: Time,
+    /// The program that was in use.
+    pub program: Option<String>,
+}
+
+/// What an image item keeps for 15-shots. An item collected before this was kept has no `first`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ImageFacts {
+    pub first: Option<FirstCopy>,
+    pub shot: Option<Shot>,
+}
+
+// None of these prints what it holds (15-shots' SAFE-1505), while the types that hold them can be printed.
+impl fmt::Debug for FirstCopy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("FirstCopy")
+    }
+}
+
+impl fmt::Debug for Shot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Shot")
+    }
+}
+
+impl fmt::Debug for ImageFacts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ImageFacts")
+    }
+}
+
 /// One item of the history as the index holds it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -106,6 +161,8 @@ pub struct Entry {
     pub(crate) source: SourceId,
     pub(crate) hash: ContentHash,
     pub(crate) measure: Measure,
+    /// Shared, so that a copy of the index stays cheap.
+    pub(crate) facts: Option<Arc<ImageFacts>>,
 }
 
 impl Entry {
@@ -130,5 +187,9 @@ impl Entry {
     }
     pub fn measure(&self) -> Measure {
         self.measure
+    }
+    /// Only an image item has any.
+    pub fn facts(&self) -> Option<&Arc<ImageFacts>> {
+        self.facts.as_ref()
     }
 }

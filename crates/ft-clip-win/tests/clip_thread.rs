@@ -18,10 +18,10 @@ use std::time::{Duration, Instant};
 use ft_clip_core::capture::Decision;
 use ft_clip_core::content::{Alpha, Content, ImageBody, TextBody};
 use ft_clip_core::history::{Refusal, Written};
-use ft_clip_core::model::{Measure, Time};
+use ft_clip_core::model::{Measure, Shot, ShotClass, Time};
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_core::search::names::text_row;
-use ft_clip_win::engine::{attempt_at, Event, Preview, RowSummary, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, WRITE_DEADLINE_MS};
+use ft_clip_win::engine::{attempt_at, Event, ImageItem, Preview, RowSummary, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, WRITE_DEADLINE_MS};
 use ft_clip_win::{IoHooks, WriteFault};
 use kit::clip::{self, cf, Fmt};
 use kit::*;
@@ -1333,4 +1333,172 @@ fn win_208_no_use_of_the_clipboard_history_interface() {
     let top = std::fs::read_to_string(root.join("Cargo.toml")).unwrap();
     assert!(!top.contains("ApplicationModel"));
     assert!(scanned > 50, "the scan reached the sources ({scanned} files)");
+}
+
+// ---- images for 15-shots --------------------------------------------------------------------------------------
+
+/// `HTML Format` data around `fragment`.
+fn html(fragment: &str) -> Fmt {
+    Fmt::Named("HTML Format".into(), format!("Version:0.9\r\n<html><body><!--StartFragment-->{fragment}<!--EndFragment--></body></html>").into_bytes())
+}
+
+fn item(k: &Kit, label: &str) -> ImageItem {
+    let id = k.id(label);
+    k.engine().images(None).unwrap().items.into_iter().find(|i| i.id == id).unwrap_or_else(|| panic!("no image {label}"))
+}
+
+fn shot(at: i64) -> Shot {
+    Shot { class: ShotClass::Shot, at: Time(at), program: Some("程序甲".into()) }
+}
+
+fn this_program() -> String {
+    std::env::current_exe().unwrap().file_name().unwrap().to_string_lossy().into_owned()
+}
+
+isolated! {
+    /// REQ-202: an image keeps the program that owns the clipboard and whether web content came with it.
+    fn req_202_an_image_keeps_its_writer_and_the_web_flag() {
+        let mut k = Kit::new();
+        let rows = [
+            ("plain", None, false),
+            ("page", Some(html(r#"<img src="https://example.com/a.png">"#)), true),
+            ("local", Some(html(r#"<img src="file:///C:/Temp/a.png">"#)), false),
+            ("address", Some(Fmt::Named("UniformResourceLocatorW".into(), b"h\0\0\0".to_vec())), true),
+        ];
+        for (n, (label, more, web)) in rows.into_iter().enumerate() {
+            k.tick();
+            let mut formats = vec![image_v5(&picture(n as u32, 20, 10))];
+            formats.extend(more);
+            assert!(matches!(k.copy(label, formats), UpdateOutcome::Decided(Decision::Added(_))));
+            let i = item(&k, label);
+            let first = i.first().unwrap();
+            // When it was copied, not when its turn in the history came.
+            assert_eq!((first.at, first.web), (k.now().plus(-TURN), web), "{label}");
+            assert_eq!(first.writer.as_deref(), Some(this_program().as_str()), "the test's own writer");
+            assert_eq!((i.width, i.height, i.last_used), (20, 10, k.now()));
+            assert!(i.shot().is_none());
+        }
+        // A picture from a page, copied again without the page: by another write, by a take, by FinalTools.
+        let was = item(&k, "page").first().cloned();
+        k.tick();
+        k.copy_image("", &picture(1, 20, 10));
+        assert!(k.take("page").result.is_ok());
+        let WriteOutcome::Written { seq } = k.engine().copy_for_user(Content::Image(picture(1, 20, 10))) else { panic!() };
+        assert_eq!(k.update(seq), UpdateOutcome::Decided(Decision::Refreshed(k.id("page"))));
+        let now = item(&k, "page");
+        assert!(now.first().cloned() == was && now.last_used == k.now());
+        assert_eq!(now.source.as_deref(), Some("FinalTools"));
+        // And after a restart.
+        k.restart();
+        assert!(item(&k, "page").first().cloned() == was);
+    }
+
+    /// A clipboard whose owner window is gone has no writer.
+    fn req_202_no_owner_no_writer() {
+        let mut k = Kit::new();
+        let hwnd = clip::window();
+        assert!(clip::open(Some(hwnd)) && clip::put_open(&[image_v5(&picture(1, 8, 8))]));
+        // SAFETY: this thread's window, gone before the clipboard it opened can be read by anyone.
+        let seq = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd).unwrap();
+            let _ = windows::Win32::System::DataExchange::CloseClipboard();
+            clip::seq()
+        };
+        let UpdateOutcome::Decided(Decision::Added(id)) = k.update(seq) else { panic!("{:?}", k.seen) };
+        k.labels.insert(id, "I".into());
+        assert!(item(&k, "I").first().unwrap().writer.is_none());
+    }
+
+    /// 15-shots' REQ-1505: the own record finds its item whether it is said before or after the copy is handled; one
+    /// for a copy that was not collected stays with nothing.
+    fn an_own_record_finds_the_item_its_copy_became() {
+        let mut k = Kit::new();
+        let start = clip::seq();
+        k.copy_image("after", &picture(1, 8, 8));
+        let seq = clip::seq();
+        k.engine().note_shot(seq, shot(1));
+        assert!(item(&k, "after").shot() == Some(&shot(1)));
+
+        // The same formats move the number by as much again, so it is known before the copy is made.
+        let next = seq + (seq - start);
+        k.engine().note_shot(next, shot(2));
+        k.copy_image("before", &picture(2, 8, 8));
+        assert_eq!(clip::seq(), next);
+        assert!(item(&k, "before").shot() == Some(&shot(2)));
+
+        // Not collected: too large, then a text; the next image does not take the record.
+        k.settings(|s| s.image_limit = 8 * 8 * 4).unwrap();
+        assert!(matches!(k.copy_image("", &picture(3, 8, 9)), UpdateOutcome::Skipped(_)));
+        k.engine().note_shot(clip::seq(), shot(3));
+        k.copy_text("t");
+        k.engine().note_shot(clip::seq(), shot(4));
+        k.copy_image("other", &picture(4, 8, 8));
+        assert!(item(&k, "other").shot().is_none());
+        assert_eq!(k.engine().images(None).unwrap().items.len(), 3);
+
+        // Deleted before it is said.
+        let seq = clip::seq();
+        k.delete("other").unwrap();
+        k.engine().note_shot(seq, shot(5));
+        assert_eq!(k.engine().images(None).unwrap().items.len(), 2);
+        k.restart();
+        assert!(item(&k, "before").shot() == Some(&shot(2)));
+    }
+
+    /// The list says when nothing of an image changed, names the files, and follows every change of an image.
+    fn images_are_listed_again_only_after_one_changed() {
+        let mut k = Kit::new();
+        k.copy_image("I", &picture(1, 300, 20));
+        let files = k.engine().image_files(k.id("I"));
+        assert!(files.pixels.is_file() && files.thumb.is_file());
+        let mut known = k.engine().images(None).unwrap().revision;
+        k.copy_text("t");
+        k.pin("t").unwrap();
+        k.delete("t").unwrap();
+        assert!(k.engine().images(Some(known)).is_none(), "only a text came and went");
+        let mut changed = |k: &Kit, what: &str| {
+            let new = k.engine().images(Some(known)).unwrap_or_else(|| panic!("{what}"));
+            known = new.revision;
+            assert!(k.engine().images(Some(known)).is_none(), "{what}");
+            new.items.len()
+        };
+        assert!(k.take("I").result.is_ok());
+        assert_eq!(changed(&k, "a take"), 1);
+        k.pin("I").unwrap();
+        assert_eq!(changed(&k, "a pin"), 1);
+        k.unpin("I").unwrap();
+        assert_eq!(changed(&k, "an unpin"), 1);
+        k.copy_image("J", &picture(2, 8, 8));
+        assert_eq!(changed(&k, "a copy"), 2);
+        k.engine().note_shot(clip::seq(), shot(2));
+        assert_eq!(changed(&k, "an own record"), 2);
+        k.delete("I").unwrap();
+        assert_eq!(changed(&k, "a delete"), 1);
+        assert!(!files.pixels.exists() && !files.thumb.exists());
+        k.set_now(k.now().plus(91 * Time::DAY));
+        assert_eq!(changed(&k, "an expiry"), 0);
+    }
+
+    /// SAFE-1505, REQ-290: nothing of it is in what the engine prints, and it leaves the disk with the item.
+    fn names_of_programs_are_not_printed_and_go_with_the_item() {
+        let mut k = Kit::new();
+        for clear in [false, true] {
+            k.copy_image("I", &picture(1, 8, 8));
+            k.engine().note_shot(clip::seq(), shot(1));
+            let i = item(&k, "I");
+            assert!(i.shot().is_some());
+            let printed = format!("{:?} {:?}", k.snapshot(), k.seen);
+            assert!(!printed.contains(&this_program()) && !printed.contains("程序甲"), "{printed}");
+            let dir = ft_clip_win::store::clipboard_dir(k.data.path());
+            assert_eq!(text_found(&dir, "程序甲").len(), 1);
+            if clear {
+                assert_eq!(k.clear(None, false), Ok(1));
+            } else {
+                k.delete("I").unwrap();
+            }
+            // The writer is this test program, whose name is kept as a source as well: only the own record tells.
+            assert!(text_found(&dir, "程序甲").is_empty());
+            k.labels.clear();
+        }
+    }
 }
