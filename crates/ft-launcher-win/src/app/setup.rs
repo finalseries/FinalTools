@@ -529,7 +529,7 @@ fn files_lines(computer: &Computer, language: &str) -> String {
             }
         }
         let best = TIERS.iter().find(|(_, t)| *t == best).map_or("", |(name, _)| *name);
-        text + &format!("best\tall\t{best}\nnote\t{}\n", said::why(computer))
+        text + &format!("best\tall\t{best}\nnote\t{}\nlater\t{}\n", said::why(computer), said::LATER.s())
     })
 }
 
@@ -625,8 +625,8 @@ mod tests {
             let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
             assert_eq!(lines[0][..3], ["range", "all", all]);
             let of = |kind: &str, parts: usize| lines.iter().filter(|l| l[0] == kind && l.len() == parts && l.iter().all(|p| !p.is_empty())).count();
-            assert_eq!((of("range", 4), of("tier", 5), of("best", 3), of("note", 2)), (4, 9, 1, 1));
-            assert_eq!(lines.len(), 15);
+            assert_eq!((of("range", 4), of("tier", 5), of("best", 3), of("note", 2), of("later", 2)), (4, 9, 1, 1, 1));
+            assert_eq!(lines.len(), 16);
             assert!(text.contains("best\tall\tpacked\n"));
         }
     }

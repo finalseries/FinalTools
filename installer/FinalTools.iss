@@ -1498,7 +1498,8 @@ begin
   if TierBox.ItemIndex < 0 then Result := BestTier else Result := TierNames[TierBox.ItemIndex];
 end;
 
-{ What the two choices mean, each under its box, and the tiers only while something is searched. }
+{ What the two choices mean, each under its box, and the tiers only while something is searched. That it can be changed
+  later is said either way. }
 procedure SayFiles;
 var
   I: Integer;
@@ -1513,17 +1514,19 @@ begin
       RangeText.Caption := PartOf(Line, 3);
     if (PartOf(Line, 0) = 'tier') and (PartOf(Line, 1) = RangeChosen) and (PartOf(Line, 2) = TierChosen) then
       TierText.Caption := PartOf(Line, 4);
+    if (Searches and (PartOf(Line, 0) = 'note')) or (not Searches and (PartOf(Line, 0) = 'later')) then
+      FilesNote.Caption := PartOf(Line, 1);
   end;
   RangeText.AdjustHeight;
   TierHeading.Top := Below(RangeText, 16);
   TierBox.Top := Below(TierHeading, 4);
   TierText.Top := Below(TierBox, 6);
   TierText.AdjustHeight;
-  FilesNote.Top := Below(TierText, 16);
+  if Searches then FilesNote.Top := Below(TierText, 16) else FilesNote.Top := Below(RangeText, 16);
+  FilesNote.AdjustHeight;
   TierHeading.Visible := Searches;
   TierBox.Visible := Searches;
   TierText.Visible := Searches;
-  FilesNote.Visible := Searches;
 end;
 
 procedure TierBoxChosen(Sender: TObject);
@@ -1616,7 +1619,6 @@ begin
           RangeBox.Items.Add(PartOf(Line, 2));
         end;
       'best': begin BestRange := PartOf(Line, 1); BestTier := PartOf(Line, 2); end;
-      'note': begin FilesNote.Caption := PartOf(Line, 1); FilesNote.AdjustHeight; end;
     end;
   end;
   for I := 0 to GetArrayLength(RangeNames) - 1 do
