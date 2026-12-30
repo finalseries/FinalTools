@@ -342,11 +342,11 @@ pub mod text {
         let first = match c.names {
             Some(n) => {
                 let most = mb(best.most(n));
-                trf!("推荐「{range}」和「{tier}」，最多约用 {most} 内存。", "“{range}” and “{tier}” are recommended: up to about {most} of memory. ")
+                trf!("推荐「{range}」和「{tier}」，最多约用 {most} 内存。", "Recommended: “{range}” and “{tier}”, up to about {most} of memory. ")
             }
-            None => trf!("推荐「{range}」和「{tier}」，文件越多，占用的内存越多。", "“{range}” and “{tier}” are recommended: the more files, the more memory. "),
+            None => trf!("推荐「{range}」和「{tier}」，文件越多，占用的内存越多。", "Recommended: “{range}” and “{tier}”. More files take more memory. "),
         };
-        let then = tr!("开启后才扫描硬盘，文件名保存在这台电脑的索引里。以后可以在设置里更改。", "Turning it on scans the drives. File names are kept in an index on this PC. You can change it in Settings.");
+        let then = tr!("开启后才扫描硬盘，文件名保存在这台电脑的索引里。以后可以在设置里更改。", "File names are kept in an index on this PC. You can change this in Settings.");
         format!("{first}{then}")
     }
 
