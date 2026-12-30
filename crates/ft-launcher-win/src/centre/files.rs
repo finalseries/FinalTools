@@ -216,7 +216,7 @@ pub mod text {
     pub const MORE: Text = Text::new("进阶设置", "Advanced");
     pub const RECOMMENDED: Text = Text::new("推荐", "Recommended");
     pub const OFF: Text = Text::new("现在不搜索文件，内存档位和进阶设置不能修改。", "Files are not searched now, so memory use and the advanced settings can’t be changed.");
-    pub const RANGE_WHY: Text = Text::new("推荐「所有文件」：什么都找得到，系统和临时文件默认排在最后，不会挤掉常用的文件。", "“All files” is recommended: everything can be found, and system and temporary files come last by default, so they don’t push out the files you use.");
+    pub const RANGE_WHY: Text = Text::new("推荐「所有文件」：能找到的最多，系统和临时文件默认排在最后，不会挤掉常用的文件。", "“All files” is recommended: it finds the most, and system and temporary files come last by default, so they don’t push out the files you use.");
     pub const EXPAND: Text = Text::new("改选后会补上其余的文件，期间原有的结果照常可以搜索。", "After the change, the other files are added. The results there are can be searched meanwhile.");
     pub const NARROW: Text = Text::new("改选后，范围以外的结果马上消失，不需要重新扫描。", "After the change, results outside of it are gone at once, without another scan.");
     pub const OTHER: Text = Text::new("改选后，不再包含的结果马上消失，新包含的会补上，不需要从头扫描。", "After the change, results that are no longer included are gone at once and what is new is added, without scanning everything again.");
@@ -270,7 +270,7 @@ pub mod text {
     pub fn tier_note(t: Tier) -> &'static str {
         match t {
             Tier::Plain => tr!("文件名直接放在内存里，不压缩。最快，占用内存最多。适合内存充足的电脑。", "The names are in memory as they are, not compressed. Fastest, and takes the most memory. For PCs with plenty of it."),
-            Tier::Packed => tr!("文件名压缩后放在内存里。占用的内存不到「极速」的一半，速度几乎一样。搜索时不读硬盘，机械硬盘也适用。适合大多数电脑。", "The names are compressed in memory. Takes less than half the memory of “Fastest” and is almost as fast. Searching doesn’t read the drive, so it suits hard disk drives too. For most PCs."),
+            Tier::Packed => tr!("文件名压缩后放在内存里。占用的内存比「极速」少，文件多时不到一半，速度几乎一样。搜索时不读硬盘，机械硬盘也适用。适合大多数电脑。", "The names are compressed in memory. Takes less memory than “Fastest”, less than half with many files, and is almost as fast. Searching doesn’t read the drive, so it suits hard disk drives too. For most PCs."),
             Tier::Drive => tr!("只有个人文件夹的文件名放在内存里，其余放在硬盘上。占用内存最少。每次搜索都要读硬盘，结果会晚一点出现，搜索的一瞬间会临时多用一些内存，笔记本电脑可能多耗一点电。不建议机械硬盘使用，会明显变慢。适合内存小的电脑。", "Only the names in your personal folders are in memory; the rest are on the drive. Takes the least memory. Every search reads the drive, so results come a little later, a search takes some more memory for a moment, and a laptop may use a little more power. Not advised with a hard disk drive, where it is clearly slower. For PCs with little memory."),
         }
     }
@@ -280,7 +280,7 @@ pub mod text {
         match l {
             List::Added => (tr!("另外搜索的文件夹", "Folders to Search as Well"), tr!("范围没有包含、但也想搜索的文件夹。", "Folders that the range doesn’t include but that you want to search too.")),
             List::Excluded => (tr!("不搜索的文件夹", "Folders Not to Search"), tr!("这些文件夹和里面的文件不会出现在结果里，也不会记进索引。优先于其他设置。", "These folders and what is in them don’t show in the results and aren’t put in the index. This comes before every other setting.")),
-            List::Secondary => (tr!("次要位置", "Secondary Places"), tr!("系统、临时和开发工具自动生成的文件夹。选「常用文件」时跳过它们，选「所有文件」时把它们排在最后。只写名称的，任何位置的同名文件夹都算。带有缓存标记文件（CACHEDIR.TAG）的文件夹也一样处理。", "Folders of the system, for temporary files, and made by development tools. “Everyday files” skips them, “All files” puts them last. A bare name stands for every folder of that name. Folders with a cache tag file (CACHEDIR.TAG) are treated the same.")),
+            List::Secondary => (tr!("次要位置", "Secondary Places"), tr!("系统、临时和开发工具自动生成的文件夹。选「常用文件」时跳过它们（在「另外搜索的文件夹」里的除外），选「所有文件」时把它们排在最后。只写名称的，任何位置的同名文件夹都算。带有缓存标记文件（CACHEDIR.TAG）的文件夹也一样处理。", "Folders of the system, for temporary files, and made by development tools. “Everyday files” skips them, except those under “Folders to Search as Well”; “All files” puts them last. A bare name stands for every folder of that name. Folders with a cache tag file (CACHEDIR.TAG) are treated the same.")),
         }
     }
 
