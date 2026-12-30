@@ -195,9 +195,8 @@ fn drives() -> Vec<(String, Result<(), Unsearched>)> {
             REMOTE => Some((d, Err(Unsearched::Network))),
             FIXED => {
                 let top: Vec<u16> = d.encode_utf16().collect();
-                // One that is locked, for example, is not there now.
-                let ntfs = open_folder(&top).and_then(|f| volume(&f)).ok()?.1;
-                Some((d, if ntfs { Ok(()) } else { Err(Unsearched::Format) }))
+                let ntfs = open_folder(&top).and_then(|f| volume(&f)).map_err(|_| Unsearched::Closed);
+                Some((d, ntfs.and_then(|(_, ntfs)| if ntfs { Ok(()) } else { Err(Unsearched::Format) })))
             }
             _ => None,
         })

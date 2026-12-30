@@ -108,6 +108,8 @@ pub enum Unsearched {
     Removable,
     /// It is not NTFS.
     Format,
+    /// It cannot be read now: it is locked, for example.
+    Closed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

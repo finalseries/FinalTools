@@ -6,6 +6,7 @@
 
 use std::cell::RefCell;
 
+use ft_files_core::rules::same;
 use ft_files_core::tier::Tier;
 use ft_files_core::wire::{Computer, State as Reading, Unsearched};
 use ft_launcher_core::settings::{FileRange, FileSearch};
@@ -103,8 +104,12 @@ pub struct FilesHooks {
     pub look: fn(),
 }
 
-/// The choice after `edit`, `c` being what is recommended for this computer. `None` when it changes nothing.
+/// The choice after `edit`. `None` when it changes nothing: also when the search was switched off meanwhile, for then only
+/// the range can be changed (REQ-1429).
 pub fn edited(now: &FileSearch, edit: &FilesEdit, recommended: Tier) -> Option<FileSearch> {
+    if now.wanted().is_none() && !matches!(edit, FilesEdit::Range(_) | FilesEdit::Recommended) {
+        return None;
+    }
     let mut next = now.clone();
     match edit {
         FilesEdit::Range(r) => {
@@ -118,7 +123,7 @@ pub fn edited(now: &FileSearch, edit: &FilesEdit, recommended: Tier) -> Option<F
         FilesEdit::Recommended => (next.range, next.tier) = (FileRange::All, recommended),
         FilesEdit::Add(list, path) => {
             let mut all = list.of(now);
-            if all.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+            if all.iter().any(|p| same(p, path)) {
                 return None;
             }
             all.push(path.clone());
@@ -142,9 +147,24 @@ fn set(c: &mut FileSearch, list: List, all: Vec<String>) {
     }
 }
 
+/// A folder picked for `list`, as it is kept.
+pub fn picked(list: List, path: String, now: &FilesNow) -> Result<String, &'static str> {
+    if path.starts_with(r"\\") {
+        return Err(text::NETWORK.s());
+    }
+    let left_out = |c: &Computer| c.left_out.iter().any(|(d, _)| path.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(d)));
+    if list == List::Added && now.computer.as_ref().is_some_and(left_out) {
+        return Err(text::LEFT_OUT_WHY.s());
+    }
+    Ok(path)
+}
+
 /// A name or path typed for 次要位置, as it is kept.
 pub fn typed(text: &str) -> Result<String, &'static str> {
     let name = text.trim().replace('/', r"\");
+    if name.starts_with(r"\\") {
+        return Err(text::NETWORK.s());
+    }
     let name = name.trim_matches('\\');
     if name.is_empty() {
         return Err(text::NO_NAME.s());
@@ -198,6 +218,8 @@ pub mod text {
     pub const EMPTY: Text = Text::new("没有。", "None");
     pub const NO_NAME: Text = Text::new("请输入文件夹的名称或路径。", "Enter the name or path of a folder.");
     pub const BAD_NAME: Text = Text::new("文件夹的名称不能含有这些字符：: * ? \" < > |，也不能是「.」或「..」。", "The name of a folder can’t contain any of these characters: : * ? \" < > |, and it can’t be “.” or “..”.");
+    pub const NETWORK: Text = Text::new("不搜索网络上的位置。请选择这台电脑上的文件夹。", "Network locations aren’t searched. Choose a folder on this PC.");
+    pub const LEFT_OUT_WHY: Text = Text::new("这个磁盘不能搜索，原因写在本页最下面。", "This drive can’t be searched. The reason is at the bottom of this page.");
     pub const NOT_SAVED: Text = Text::new("设置未保存。", "Your change wasn’t saved.");
     pub const LEFT_OUT: Text = Text::new("没有包含的磁盘", "Drives That Are Not Searched");
     pub const NONE_LEFT_OUT: Text = Text::new("这台电脑上的磁盘都包含在内。", "All drives of this PC are included.");
@@ -250,6 +272,7 @@ pub mod text {
             Unsearched::Network => tr!("网络磁盘", "a network drive"),
             Unsearched::Removable => tr!("可移动磁盘", "a removable drive"),
             Unsearched::Format => tr!("不支持的格式", "a format that isn’t supported"),
+            Unsearched::Closed => tr!("现在不能读取，例如已锁定", "can’t be read now, for example because it is locked"),
         };
         trf!("{drive}　{why}", "{drive} — {why}")
     }
@@ -655,6 +678,10 @@ mod tests {
             assert_eq!(said(&Event::Click(id), &n), FilesSaid::Nothing, "{id}");
         }
         assert_eq!(said(&Event::Choose(ID_TIER, 0), &n), FilesSaid::Nothing);
+        // Nor when it was switched off while a folder was picked.
+        for edit in [FilesEdit::Tier(Tier::Plain), FilesEdit::Add(List::Added, r"C:\a".into()), FilesEdit::Default] {
+            assert_eq!(edited(&FileSearch { secondary: Some(vec![]), ..n.choice.clone() }, &edit, Tier::Plain), None, "{edit:?}");
+        }
         assert_eq!(said(&Event::Choose(ID_RANGE, 0), &n), FilesSaid::Edit(FilesEdit::Range(FileRange::All)));
     }
 
@@ -678,9 +705,13 @@ mod tests {
         let FilesSaid::Edit(edit) = said(&Event::Click(ids.remove), &n) else { panic!() };
         assert_eq!(edit, FilesEdit::Remove(List::Secondary, all[0].clone()));
         assert_eq!(edited(&n.choice, &FilesEdit::Default, Tier::Plain).unwrap().secondary, None);
-        for bad in ["", " \\ ", "a*b", "..", r"a\..\b", "a:b:c", r"C:\a\\b", r"C:\\a", "C://a", "*:", r"1:\a", r"字:\a"] {
+        for bad in ["", " \\ ", "a*b", "..", r"a\..\b", "a:b:c", r"C:\a\\b", r"C:\\a", "C://a", "*:", r"1:\a", r"字:\a", r"\\server\share", "//server/share"] {
             assert!(typed(bad).is_err(), "{bad:?}");
         }
+        n.choice.excluded = vec![r"C:\École".into()];
+        assert_eq!(edited(&n.choice, &FilesEdit::Add(List::Excluded, r"c:\école\".into()), Tier::Plain), None, "the same to the rules");
+        assert!(picked(List::Excluded, r"\\server\share".into(), &n).is_err() && picked(List::Added, r"d:\a".into(), &n).is_err());
+        assert!(picked(List::Excluded, r"D:\a".into(), &n).is_ok() && picked(List::Added, r"C:\a".into(), &n).is_ok());
         assert_eq!(typed(r"D:\Games\").as_deref(), Ok(r"D:\Games"));
         enter();
     }

@@ -1859,8 +1859,15 @@ fn files_event(event: &Event) {
         files::FilesSaid::Pick(list) => {
             let Some(owner) = window() else { return };
             let Some(path) = crate::dialogs::pick_folder(owner, files::text::PICK.s()) else { return };
-            if shows(PageId::Files) {
-                files_edit(hooks, FilesEdit::Add(list, path));
+            if !shows(PageId::Files) {
+                return;
+            }
+            match files::picked(list, path, &now) {
+                Ok(path) => files_edit(hooks, FilesEdit::Add(list, path)),
+                Err(why) => {
+                    files::say(Some(list), why);
+                    dirty();
+                }
             }
         }
     }

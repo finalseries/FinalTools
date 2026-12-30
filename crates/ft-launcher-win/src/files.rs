@@ -498,10 +498,19 @@ fn begin(more: &str) -> io::Result<(child::Started, child::Job)> {
     Ok((child::start(&path, line, None, Some(&job), "files-writer")?, job))
 }
 
-/// What the choices need to know of this computer. Waits for the program that says it.
+/// How long a drive that sleeps may take to answer.
+const LOOK: Duration = Duration::from_secs(30);
+
+/// What the choices need to know of this computer. Waits for the program that says it, which is short enough for the pipe.
 pub fn look() -> io::Result<Computer> {
-    let (started, _job) = begin(" look")?;
-    receive(&mut io::BufReader::new(started.incoming))
+    let (child::Started { process, incoming, outgoing }, _job) = begin(" look")?;
+    // One of another version may wait for a message instead.
+    drop(outgoing);
+    if !process.wait(Some(LOOK)) {
+        let _ = process.kill();
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    receive(&mut io::BufReader::new(incoming))
 }
 
 pub fn launch() -> Launch {

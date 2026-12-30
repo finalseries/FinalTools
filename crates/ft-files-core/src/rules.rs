@@ -80,9 +80,18 @@ pub struct Rules {
     above: HashSet<String>,
 }
 
+/// A path as the rules compare it.
+fn clean(path: &str) -> String {
+    path.trim().replace('/', r"\").trim_end_matches('\\').to_lowercase()
+}
+
+/// Whether two entries of a list are the same rule.
+pub fn same(a: &str, b: &str) -> bool {
+    clean(a) == clean(b)
+}
+
 fn tidy(paths: &[String]) -> Vec<String> {
-    let clean = |p: &String| p.trim().replace('/', r"\").trim_end_matches('\\').to_lowercase();
-    paths.iter().map(clean).filter(|p| !p.is_empty()).collect()
+    paths.iter().map(|p| clean(p)).filter(|p| !p.is_empty()).collect()
 }
 
 fn last(path: &str) -> &str {
