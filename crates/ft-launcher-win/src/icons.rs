@@ -51,8 +51,8 @@ pub struct IconRequest {
 pub struct IconReady {
     pub of: IconOf,
     pub px: u32,
-    /// Premultiplied BGRA, `px` x `px`; `None` when the system had no icon.
-    pub pixels: Option<Vec<u8>>,
+    /// The width, which is `px` or less, and as many lines of premultiplied BGRA; `None` when the system had no icon.
+    pub pixels: Option<(u32, Vec<u8>)>,
 }
 
 /// What the shell is asked for: the shortcut or file itself, or the packaged app's item.
@@ -70,7 +70,7 @@ pub fn spawn(hwnd: isize, msg: u32) -> (Sender<IconRequest>, Receiver<IconReady>
     let _ = std::thread::Builder::new().name("icons".into()).spawn(move || {
         let _apartment = Apartment::enter();
         while let Ok(r) = req_rx.recv() {
-            let pixels = guarded("icon extraction", || extract(&r.of, &r.source, r.px)).flatten();
+            let pixels = guarded("icon extraction", || extract(&r.of, &r.source, r.px)).flatten().map(|p| whole(r.px, p));
             if done_tx.send(IconReady { of: r.of, px: r.px, pixels }).is_err() {
                 break;
             }
@@ -82,6 +82,31 @@ pub fn spawn(hwnd: isize, msg: u32) -> (Sender<IconRequest>, Receiver<IconReady>
     });
     (req_tx, done_rx)
 }
+
+/// The picture as it was asked for, or what there is of it: now and then the shell hands out its smaller icon in the top left
+/// corner of an empty square, which would look small and out of place. That corner alone is drawn at the full size.
+fn whole(px: u32, bgra: Vec<u8>) -> (u32, Vec<u8>) {
+    let seen = |k: &u32| bgra[*k as usize * 4 + 3] != 0;
+    let mut edges = None;
+    for k in (0..px * px).filter(seen) {
+        let (x, y) = (k % px, k / px);
+        let (l, t, r, b) = edges.unwrap_or((x, y, x, y));
+        edges = Some((x.min(l), y.min(t), x.max(r), y.max(b)));
+    }
+    let Some((left, top, right, bottom)) = edges else { return (px, bgra) };
+    // One that is only small stands in the middle.
+    let aside = |first: u32, last: u32| px - 1 - last > first + px / 8;
+    // Which size it is: the one in whose middle it stands.
+    let off = |s: &u32| (left + right).abs_diff(s - 1) + (top + bottom).abs_diff(s - 1);
+    let corner = SMALLER.into_iter().filter(|s| *s < px && right < *s && bottom < *s).min_by_key(off);
+    match corner.filter(|_| aside(left, right) && aside(top, bottom)) {
+        Some(s) => (s, bgra.chunks(px as usize * 4).take(s as usize).flat_map(|line| &line[..s as usize * 4]).copied().collect()),
+        None => (px, bgra),
+    }
+}
+
+/// The sizes the shell has icons in, at any scale of the screen.
+const SMALLER: [u32; 3] = [16, 32, 48];
 
 /// No file has this name.
 const NO_FILE: &str = "{6b0f3c52-1d0e-4c0b-9a57-c1f2e7d84a93}";
@@ -187,6 +212,33 @@ mod tests {
             assert_eq!(of(none), IconOf::Type(String::new()), "{none}");
         }
         assert_eq!(IconOf::found("a.txt", true), IconOf::Folder);
+    }
+
+    /// A small icon in the corner is taken out of its square; one in the middle, one that fills it and none at all stay.
+    #[test]
+    fn an_icon_in_the_corner_of_its_square_is_taken_out() {
+        let square = |px: u32, (left, top, right, bottom): (u32, u32, u32, u32)| -> Vec<u8> {
+            let on = |k: u32| (left..=right).contains(&(k % px)) && (top..=bottom).contains(&(k / px));
+            (0..px * px).flat_map(|k| if on(k) { [k as u8, 1, 2, 255] } else { [0; 4] }).collect()
+        };
+        // As it was seen: a page of 32 pixels in a square of 48.
+        let page = (5, 2, 25, 29);
+        let (side, taken) = whole(48, square(48, page));
+        assert_eq!((side, taken.len()), (32, 32 * 32 * 4));
+        for y in 0..32usize {
+            for x in 0..32usize {
+                let p = &taken[(y * 32 + x) * 4..][..4];
+                let on = (5..=25).contains(&x) && (2..=29).contains(&y);
+                assert_eq!(p, if on { [(y * 48 + x) as u8, 1, 2, 255] } else { [0; 4] }, "{x}, {y}");
+            }
+        }
+        assert_eq!(whole(96, square(96, (7, 3, 38, 44))).0, 48);
+        assert_eq!(whole(96, square(96, (16, 16, 31, 31))).0, 48, "a small one in the middle of its 48, though it is inside 32 too");
+        for (px, at) in [(48, (8, 3, 39, 44)), (48, (16, 16, 31, 31)), (48, (2, 6, 44, 38)), (32, page), (48, (2, 20, 44, 27))] {
+            let all = square(px, at);
+            assert!(whole(px, all.clone()) == (px, all), "{px} {at:?}");
+        }
+        assert_eq!(whole(48, vec![0; 48 * 48 * 4]).0, 48);
     }
 
     /// Of types every Windows has. None of these files is there.
