@@ -28,12 +28,13 @@ struct Page {
     sheet: RefCell<Option<Sheet>>,
     visit: Cell<u32>,
     comes: Cell<Comes>,
+    seek: RefCell<Option<(String, u32)>>,
     told: RefCell<Vec<Event>>,
 }
 
 impl CentreHost for Page {
     fn scene(&self) -> Rc<Scene> {
-        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), search: self.search.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), sheet: self.sheet.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), ..Scene::default() })
+        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), search: self.search.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), sheet: self.sheet.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), seek: self.seek.borrow().clone(), ..Scene::default() })
     }
 
     fn event(&self, event: Event) {
@@ -79,7 +80,7 @@ fn gauge() -> Stage {
 
 fn secret() -> Set {
     let field = Item::Field { id: SECRET, label: String::new(), value: String::new(), epoch: 0, placeholder: "key-…".into(), hint: String::new(), wide: false, limit: None };
-    Set::Field { field: Box::new(field), masked: true, clears: true, buttons: Vec::new() }
+    Set::Field { field: Box::new(field), masked: true, clears: true, short: false, buttons: Vec::new() }
 }
 
 /// One of each kind.
@@ -91,7 +92,7 @@ fn each() -> Vec<Setting> {
         row(LIST, Set::Listed(words(&["甲", "乙"]), Some(0))),
         row(LOOKS, Set::Styles(vec![("一".into(), Some(gauge())), ("二".into(), None)], Some(0))),
         row(SECRET, secret()),
-        row(KEYS, Set::Hotkey { keys: words(&["Ctrl", "K"]), says: "未设置".into(), recording: false }),
+        row(KEYS, Set::Hotkey { keys: words(&["Ctrl", "K"]), says: "未设置".into(), recording: false, clears: true }),
         row(CLEAR, Set::Button { label: String::new(), danger: true, busy: false }),
         row(TEST, Set::Button { label: "检查".into(), danger: false, busy: false }),
         row(LINK, Set::Link("已填入".into(), Level::Warning)),
@@ -104,7 +105,7 @@ fn shown(cx: &mut TestAppContext, items: Vec<Item>) -> (Rc<Page>, gpui::Entity<C
         crate::theme::install(cx);
         crate::text_field::bind_keys(cx);
     });
-    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), search: Cell::default(), bar: RefCell::default(), sheet: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), told: RefCell::default() });
+    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), search: Cell::default(), bar: RefCell::default(), sheet: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), seek: RefCell::default(), told: RefCell::default() });
     let for_view = host.clone() as Rc<dyn CentreHost>;
     let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
     let view = window.root(cx).expect("the window's view");
@@ -168,6 +169,97 @@ fn what_is_off_is_drawn_and_not_pressed(cx: &mut TestAppContext) {
     click(&mut cx, "ft-seen-6");
     cx.simulate_input("typed");
     assert_eq!(host.told(), []);
+}
+
+/// The rows of a list that is off are there to be read; no press, key or drag does anything to them.
+#[gpui::test]
+fn a_list_that_is_off_is_only_read(cx: &mut TestAppContext) {
+    let list = |off: bool| {
+        let rows = ["one", "two", "three"].map(crate::centre::Row::plain).to_vec();
+        let list = Item::List { id: 61, rows, selected: Some(0), visible: 3, two_lines: false, empty: String::new(), sortable: true };
+        vec![group(vec![Setting { off, ..row(61, Set::List { list: Box::new(list), buttons: Vec::new() }) }])]
+    };
+    let (host, view, mut cx) = shown(cx, list(false));
+    let act = |cx: &mut VisualTestContext| {
+        let place = at(cx, "ft-item-61");
+        let of = |part: f32| gpui::point(place.center().x, place.top() + place.size.height * part);
+        cx.simulate_click(of(0.5), Modifiers::default());
+        cx.simulate_keystrokes("end");
+        cx.simulate_mouse_down(of(0.2), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(of(0.4), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_move(of(0.9), gpui::MouseButton::Left, Modifiers::default());
+        cx.simulate_mouse_up(of(0.9), gpui::MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    };
+    act(&mut cx);
+    let told = host.told();
+    assert!(told.contains(&Event::Select(61, 1)) && told.contains(&Event::Select(61, 2)) && told.iter().any(|e| matches!(e, Event::Dragged { id: 61, .. })), "{told:?}");
+    *host.items.borrow_mut() = list(true);
+    again(&view, &mut cx);
+    act(&mut cx);
+    assert_eq!(host.told(), []);
+}
+
+/// What is wrong with a row without a title is said under its buttons.
+#[gpui::test]
+fn buttons_without_a_title_say_what_is_wrong(cx: &mut TestAppContext) {
+    let buttons = Set::Buttons(vec![crate::centre::Button::new(71, "Add")]);
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![Setting { title: String::new(), warns: "No.".into(), ..row(70, buttons) }])]);
+    let (button, says) = (at(&mut cx, "ft-item-71"), at(&mut cx, "ft-warns-70"));
+    assert!(says.top() >= button.bottom() && says.size.height > px(0.0));
+}
+
+/// And what there is to say of them when nothing is wrong.
+#[gpui::test]
+fn buttons_without_a_title_say_what_they_are_for(cx: &mut TestAppContext) {
+    let buttons = |id| Set::Buttons(vec![crate::centre::Button::new(id, "Add")]);
+    let untitled = |id, detail: &str| Setting { title: String::new(), detail: detail.into(), ..row(id, buttons(id + 1)) };
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![untitled(70, ""), row(75, Set::Switch(true)), untitled(80, "What it adds."), row(85, Set::Switch(true))])]);
+    let mut under = |button, next| at(&mut cx, next).top() - at(&mut cx, button).bottom();
+    let (bare, told) = (under("ft-item-71", "ft-item-75"), under("ft-item-81", "ft-item-85"));
+    assert!(told > bare + px(8.0), "{told:?} {bare:?}");
+}
+
+/// The buttons of a row that is off tell nothing, whatever kind of row has them, and those of the same row turned on do.
+#[gpui::test]
+fn the_buttons_of_a_row_that_is_off_are_not_pressed(cx: &mut TestAppContext) {
+    let button = |id| vec![crate::centre::Button::new(id, "Add")];
+    let field = Item::Field { id: 74, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: false, limit: None };
+    let list = Item::List { id: 76, rows: Vec::new(), selected: None, visible: 1, two_lines: false, empty: "None".into(), sortable: false };
+    let rows = |off| {
+        let rows = [
+            row(70, Set::Buttons(button(71))),
+            row(72, Set::Field { field: Box::new(field.clone()), masked: false, clears: false, short: false, buttons: button(73) }),
+            row(75, Set::List { list: Box::new(list.clone()), buttons: button(77) }),
+        ];
+        vec![group(rows.into_iter().map(|r| Setting { off, ..r }).collect())]
+    };
+    let (host, view, mut cx) = shown(cx, rows(true));
+    let pressed = |cx: &mut VisualTestContext| {
+        for selector in ["ft-item-71", "ft-item-73", "ft-item-77"] {
+            click(cx, selector);
+        }
+        host.told()
+    };
+    assert_eq!(pressed(&mut cx), []);
+    assert!(![71, 73, 77].into_iter().any(|id| host.scene().has_button(id)), "nor from the keyboard");
+    host.items.replace(rows(false));
+    again(&view, &mut cx);
+    assert_eq!(pressed(&mut cx), [Event::Click(71), Event::Click(73), Event::Click(77)]);
+}
+
+/// A number's field is short; a long text's has the line under the name.
+#[gpui::test]
+fn a_field_is_as_wide_as_what_goes_in_it(cx: &mut TestAppContext) {
+    let field = |id: Id, short: bool, long: bool| {
+        let field = Item::Field { id, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: long, limit: None };
+        Setting { title: "Name".into(), ..row(id, Set::Field { field: Box::new(field), masked: false, clears: false, short, buttons: Vec::new() }) }
+    };
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![field(41, true, false), field(42, false, false), field(43, false, true)])]);
+    let [number, text, long] = ["ft-item-41", "ft-item-42", "ft-item-43"].map(|s| at(&mut cx, s));
+    assert_eq!((number.size.width, text.size.width), (px(SHORT_FIELD), px(FIELD_WIDTH)));
+    assert_eq!(number.right(), text.right(), "both at the row's end");
+    assert!(long.size.width > px(FIELD_WIDTH) && long.left() < text.left() && long.right() == text.right());
 }
 
 /// GPUI makes a click of Enter and of Space on what has the keyboard: the menu opens under the row, as if it was pressed there.
@@ -237,7 +329,7 @@ fn a_field_is_masked_as_its_row_says(cx: &mut TestAppContext) {
     let (host, view, mut cx) = shown(cx, vec![group(vec![row(SECRET, secret())])]);
     for on in [false, true] {
         let Set::Field { field, .. } = secret() else { panic!("no field") };
-        *host.items.borrow_mut() = vec![group(vec![row(SECRET, Set::Field { field, masked: on, clears: false, buttons: Vec::new() })])];
+        *host.items.borrow_mut() = vec![group(vec![row(SECRET, Set::Field { field, masked: on, clears: false, short: false, buttons: Vec::new() })])];
         again(&view, &mut cx);
         assert_eq!(view.update(&mut cx, |v, cx| v.fields[&SECRET].field.read(cx).is_masked()), on);
     }
@@ -380,4 +472,80 @@ fn a_knob_moves_from_where_it_was() {
     assert_eq!([rows.turned(1, 0), rows.turned(1, 0), rows.turned(1, 1), rows.turned(1, 1), rows.turned(1, 0)], [(0, 0), (0, 0), (0, 1), (0, 1), (1, 2)]);
     rows.page_turned();
     assert_eq!(rows.turned(1, 1), (1, 0));
+}
+
+#[gpui::test]
+fn the_program_s_own_kinds_of_row_tell_what_was_pressed(cx: &mut TestAppContext) {
+    let colour = |label: &str, swatch| Opt { label: label.into(), swatch };
+    let offer = |label: &str| Offer { label: label.into(), mark: "推荐".into(), cost: "约 1 MB".into(), text: "说明".into() };
+    let list = Item::List { id: 25, rows: vec![Row::plain("一"), Row::plain("二")], selected: None, visible: 3, two_lines: false, empty: String::new(), sortable: true };
+    let rows = vec![
+        row(20, Set::Popup(words(&["甲", "乙"]), Some(1))),
+        row(21, Set::Offers(vec![offer("快"), offer("慢")], Some(0))),
+        row(22, Set::Swatches(vec![colour("蓝", Some((0, 0, 255))), colour("自定义", None)], Some(0))),
+        row(23, Set::Buttons(vec![Button::new(30, "导出…"), Button::new(31, "导入…")])),
+        Setting { undo: "恢复默认".into(), ..row(24, Set::Switch(true)) },
+        row(26, Set::List { list: Box::new(list), buttons: vec![Button::new(32, "移除")] }),
+        row(27, Set::Box("许可".into(), 3)),
+    ];
+    let (host, _view, mut cx) = shown(cx, vec![group(rows)]);
+    let pressed: [(&'static str, Event); 7] = [
+        ("ft-option-21-1", Event::Choose(21, 1)),
+        ("ft-option-22-1", Event::Choose(22, 1)),
+        ("ft-item-31", Event::Click(31)),
+        ("ft-undo-24", Event::Press(24, 1)),
+        ("ft-item-24", Event::Click(24)),
+        ("ft-item-32", Event::Click(32)),
+        ("ft-item-30", Event::Click(30)),
+    ];
+    for (selector, event) in pressed {
+        click(&mut cx, selector);
+        assert_eq!(host.told(), [event], "{selector}");
+    }
+    click(&mut cx, "ft-item-20");
+    assert!(matches!(host.told()[..], [Event::Menu { id: 20, row: 0, .. }]), "the host puts up the menu");
+    let list = at(&mut cx, "ft-item-25");
+    cx.simulate_click(list.origin + gpui::point(px(30.0), px(ROW * 1.5)), Modifiers::default());
+    cx.run_until_parked();
+    assert_eq!(host.told(), [Event::Select(25, 1)]);
+}
+
+#[gpui::test]
+fn what_a_row_says_went_wrong_stands_on_it(cx: &mut TestAppContext) {
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![Setting { warns: "没有保存".into(), ..row(SWITCH, Set::Switch(false)) }, row(LINK, Set::Link(String::new(), Level::Info))])]);
+    let (says, whole) = (at(&mut cx, "ft-warns-1"), at(&mut cx, "ft-item-1"));
+    assert!(whole.contains(&says.origin) && says.bottom() <= whole.bottom());
+}
+
+#[gpui::test]
+fn the_row_looked_for_is_brought_into_sight_once(cx: &mut TestAppContext) {
+    let rows = |n: Id| (0..60).map(|i| row(n + i, Set::Switch(false))).collect::<Vec<_>>();
+    let (host, view, mut cx) = shown(cx, vec![group(rows(100))]);
+    assert!(cx.debug_bounds("ft-sought").is_none());
+    host.seek.replace(Some(("第 155 行".into(), 1)));
+    again(&view, &mut cx);
+    again(&view, &mut cx);
+    let there = at(&mut cx, "ft-sought");
+    assert!(there.top() >= px(0.0) && there.bottom() <= px(1200.0), "{there:?}");
+    view.update(&mut cx, |v, _| v.scroll.set_offset(gpui::point(px(0.0), px(0.0))));
+    again(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |v, _| v.scroll.offset().y), px(0.0), "the person scrolls away from it as they like");
+    host.seek.replace(Some(("第 155 行".into(), 2)));
+    again(&view, &mut cx);
+    assert!(view.read_with(&cx, |v, _| v.scroll.offset().y) < px(0.0), "looked for again");
+}
+
+/// The row looked for may come after the page that has it, as what is read from the disk does.
+#[gpui::test]
+fn a_row_that_comes_later_is_brought_into_sight_too(cx: &mut TestAppContext) {
+    let rows = |to: Id| vec![group((100..to).map(|i| row(i, Set::Switch(false))).collect::<Vec<_>>())];
+    let (host, view, mut cx) = shown(cx, rows(140));
+    host.seek.replace(Some(("第 155 行".into(), 1)));
+    again(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |v, _| v.scroll.offset().y), px(0.0));
+    host.items.replace(rows(160));
+    again(&view, &mut cx);
+    again(&view, &mut cx);
+    let there = at(&mut cx, "ft-sought");
+    assert!(there.top() >= px(0.0) && there.bottom() <= px(1200.0), "{there:?}");
 }

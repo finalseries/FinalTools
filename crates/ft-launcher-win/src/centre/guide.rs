@@ -8,10 +8,11 @@
 
 use ft_common::lang::Text;
 use ft_common::{tr, trf};
+use ft_plugin_core::protocol::Level;
 use ft_prefs_core::table::{Status, Why};
 
 use super::hotkeys::{self, HotkeysNow, ID_TAKE_BACK};
-use super::kit::{self, Event, Id, Item};
+use super::kit::{self, Event, Group, Id, Item, Says, Set, Setting};
 use super::plugins::{self, PluginsAct, PluginsNow};
 use super::screenshot::{self, View};
 use super::PageId;
@@ -23,6 +24,7 @@ const ID_SUMMON: Id = 8500;
 const ID_CAPTURE: Id = 8501;
 const ID_DEFAULT: Id = 8502;
 const ID_STORE: Id = 8503;
+const ID_LEFT: Id = 8504;
 const ID_PLUGIN: Id = 8510;
 
 /// The plug-ins offered here and in the installer, which names them the same: the store's id, the name, what it does.
@@ -49,42 +51,42 @@ pub mod text {
     use ft_common::trf;
 
     pub const TITLE: Text = Text::new("快速设置", "Quick Setup");
-    pub const NOTE: Text = Text::new("常用的几项是否设好，都在这里。每一项都可以不设；状态会自动更新。", "Check that the essentials are set up. You can leave any of them for later, and their status updates automatically.");
-    pub const DEFAULT: Text = Text::new("Windows 默认截图程序", "Default screenshot app in Windows");
+    pub const NOTE: Text = Text::new("每一项都可以不设；状态会自动更新。", "You can leave any of them for later. Their status updates automatically.");
+    pub const LAUNCHER: Text = Text::new("输入窗", "Launcher");
+    pub const SCREENSHOT: Text = Text::new("截图", "Screenshots");
+    pub const DEFAULT: Text = Text::new("Windows 默认截图程序", "Default screenshot app");
     pub const PLUGINS: Text = Text::new("推荐扩展", "Recommended extensions");
-    pub const CHANGE: Text = Text::new("更改快捷键…", "Change Shortcut…");
     pub const CHOOSE: Text = Text::new("在 Windows 设置中选择…", "Choose in Windows Settings…");
     pub const STORE: Text = Text::new("打开扩展商店", "Open Extension Store");
-    pub const DEFAULT_YES: Text = Text::new("已设好：FinalTools。", "FinalTools is the default.");
-    pub const DEFAULT_NO: Text = Text::new("未设置：现在由其他程序截图。设好后，系统的截图按键和按钮会打开 FinalTools。", "Another app is the default. If you choose FinalTools, the Windows screenshot keys and buttons open it.");
+    pub const DEFAULT_NO: Text = Text::new("现在由其他程序截图。设好后，系统的截图按键和按钮会打开 FinalTools。", "Another app is the default. If you choose FinalTools, the Windows screenshot keys and buttons open it.");
     pub const NOT_REGISTERED: Text = Text::new("这份 FinalTools 不是用安装程序安装的，Windows 的列表里没有它。", "This copy of FinalTools wasn’t installed with the installer, so it isn’t in the Windows list.");
     pub const SHOT_OFF: Text = Text::new("截图与贴图已停用，启用后才有截图快捷键。", "Screenshots & Pins is turned off. Turn it on to use the screenshot shortcut.");
-    pub const NO_CAPTURE: Text = Text::new("未设置：现在没有截图快捷键。", "No screenshot shortcut is set.");
-    pub const ALL_SET: Text = Text::new("全部设好了。", "Everything is set up.");
-    pub fn set(hotkey: &str) -> String {
-        trf!("已设好：{hotkey}。", "Set up: {hotkey}.")
-    }
+    pub const OFF: Text = Text::new("已停用", "Off");
+    pub const NOT_SET: Text = Text::new("未设置", "Not set");
+    pub const BROKEN: Text = Text::new("不可用", "Not working");
+    pub const ALL_SET: Text = Text::new("全部设好了", "Everything is set up");
     pub fn open(n: usize) -> String {
-        trf!(zh: ("还有 {n} 项可以设置。"), en: ("{} left to set up.", ft_common::lang::count(n, "item", "items")))
+        trf!(zh: ("还有 {n} 项可以设置"), en: ("{} left to set up", ft_common::lang::count(n, "item", "items")))
     }
 }
 
-/// How one thing stands, and the line that says it.
+/// How one thing stands: what is at its row's end, and what is said of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum State {
-    Set(String),
+    Set(String, String),
     /// Not set, which is as good a choice.
-    Open(String),
+    Open(&'static str, &'static str),
     /// Set, and it does not work.
     Broken(String),
 }
 
 impl State {
-    fn item(&self) -> Item {
+    /// A row that leads to where it is set.
+    fn row(&self, id: Id, title: &str) -> Setting {
         match self {
-            State::Set(t) => kit::text(t),
-            State::Open(t) => kit::note(t),
-            State::Broken(t) => kit::warn(t),
+            State::Set(value, detail) => kit::row(id, title, kit::link(value)).detail(detail),
+            State::Open(value, detail) => kit::row(id, title, kit::link(value)).detail(detail),
+            State::Broken(why) => kit::row(id, title, Set::Link(text::BROKEN.to_string(), Level::Error)).warns(why),
         }
     }
 }
@@ -92,23 +94,26 @@ impl State {
 fn summon(now: &HotkeysNow) -> State {
     let name = crate::hotkeys::text(now.summon.stored);
     match now.summon.status {
-        Status::Registered(_) | Status::Yielded => State::Set(text::set(&name)),
-        Status::Unavailable(_) if now.taking => State::Set(hotkeys::text::taken_back(&name)),
+        Status::Registered(_) | Status::Yielded => State::Set(name, String::new()),
+        Status::Unavailable(_) if now.taking => {
+            let said = hotkeys::text::taken_back(&name);
+            State::Set(name, said)
+        }
         Status::Unavailable(why) => State::Broken(hotkeys::text::unavailable(&name, why)),
     }
 }
 
 fn capture(view: &View) -> State {
     if !view.enabled {
-        return State::Open(text::SHOT_OFF.into());
+        return State::Open(text::OFF.s(), text::SHOT_OFF.s());
     }
     if let Some(why) = &view.suspended {
         return State::Broken(why.clone());
     }
     match view.rows[0] {
-        None => State::Open(text::NO_CAPTURE.into()),
+        None => State::Open(text::NOT_SET.s(), ""),
         Some(row) => match row.status {
-            Status::Registered(_) | Status::Yielded => State::Set(text::set(&view.names[0])),
+            Status::Registered(_) | Status::Yielded => State::Set(view.names[0].clone(), String::new()),
             Status::Unavailable(Why::Taken) if snip::frees(row.stored, view.standing) => State::Broken(screenshot::held_by_system(&view.names[0])),
             Status::Unavailable(why) => State::Broken(hotkeys::text::unavailable(&view.names[0], why)),
         },
@@ -117,10 +122,19 @@ fn capture(view: &View) -> State {
 
 fn default(view: &View) -> State {
     match (view.standing.chosen, view.standing.registered) {
-        (true, _) => State::Set(text::DEFAULT_YES.into()),
-        (false, true) => State::Open(text::DEFAULT_NO.into()),
-        (false, false) => State::Open(text::NOT_REGISTERED.into()),
+        (true, _) => State::Set("FinalTools".to_string(), String::new()),
+        (false, true) => State::Open(text::NOT_SET.s(), text::DEFAULT_NO.s()),
+        (false, false) => State::Open(text::NOT_SET.s(), text::NOT_REGISTERED.s()),
     }
+}
+
+/// Set, it leads to the Windows page as the others lead to theirs; until then a button says that it is there.
+fn default_row(state: &State) -> Setting {
+    let row = match state {
+        State::Open(_, why) => kit::row(ID_DEFAULT, text::DEFAULT.s(), kit::act(text::CHOOSE.s())).detail(why),
+        _ => state.row(ID_DEFAULT, text::DEFAULT.s()),
+    };
+    row.warns(if screenshot::default_failed() { screenshot::default_text::FAILED.s() } else { "" })
 }
 
 pub fn plugin_name(id: &str) -> &str {
@@ -162,56 +176,54 @@ pub fn said(event: &Event) -> GuideSaid {
     }
 }
 
-/// `said` is why 抢回 could not be switched.
-pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&PluginsNow>, said: Option<&str>, out: &mut Vec<Item>) {
-    out.push(kit::note(text::NOTE.s()));
-    let first = out.len();
+pub fn items(now: Option<&HotkeysNow>, view: Option<&View>, plugins: Option<&PluginsNow>, out: &mut Vec<Item>) {
     let mut open = 0;
-    let mut state = |s: State, out: &mut Vec<Item>| {
-        open += usize::from(!matches!(s, State::Set(_)));
-        out.push(s.item());
+    let mut state = |s: State| {
+        open += usize::from(!matches!(s, State::Set(..)));
+        s
     };
+    let mut groups = Vec::new();
     if let Some(now) = now {
-        out.push(kit::heading(hotkeys::text::SUMMON.s()));
-        state(summon(now), out);
+        let mut rows = vec![state(summon(now)).row(ID_SUMMON, hotkeys::text::SUMMON.s())];
         if now.take_back || matches!(now.summon.status, Status::Unavailable(Why::Taken | Why::Lost)) {
-            out.push(kit::switch(ID_TAKE_BACK, hotkeys::text::TAKE_BACK.s(), now.take_back));
-            out.push(kit::warn(said.unwrap_or(if now.take_back && now.failed { hotkeys::text::TAKE_BACK_FAILED.s() } else { "" })));
+            let failed = if now.take_back && now.failed { hotkeys::text::TAKE_BACK_FAILED.s() } else { "" };
+            let why = hotkeys::refused(ID_TAKE_BACK).unwrap_or_else(|| failed.to_string());
+            rows.push(kit::row(ID_TAKE_BACK, hotkeys::text::TAKE_BACK.s(), Set::Switch(now.take_back)).detail(hotkeys::text::TAKE_BACK_NOTE.s()).warns(&why));
         }
-        out.push(kit::buttons([kit::button(ID_SUMMON, text::CHANGE.s())]));
+        groups.push(kit::group(text::LAUNCHER.s(), rows));
     }
     if let Some(view) = view {
-        out.push(kit::heading(screenshot::label(0)));
-        state(capture(view), out);
-        out.push(kit::buttons([kit::button(ID_CAPTURE, text::CHANGE.s())]));
-        out.push(kit::heading(text::DEFAULT.s()));
-        state(default(view), out);
-        if screenshot::default_failed() {
-            out.push(kit::warn(screenshot::default_text::FAILED.s()));
-        } else if view.standing.registered && !view.standing.chosen {
-            out.push(kit::note(screenshot::default_text::HOW.s()));
-        }
-        out.push(kit::buttons([kit::button(ID_DEFAULT, text::CHOOSE.s())]));
+        let rows = [state(capture(view)).row(ID_CAPTURE, screenshot::label(0)), default_row(&state(default(view)))];
+        let how = if view.standing.registered && !view.standing.chosen { screenshot::default_text::HOW.s() } else { "" };
+        groups.push(kit::noted(kit::group(text::SCREENSHOT.s(), rows), how));
     }
     if let Some(now) = plugins {
-        out.push(kit::heading(text::PLUGINS.s()));
-        for (i, (id, name, what)) in PLUGINS.iter().enumerate() {
-            out.push(kit::text(&trf!("{name}：{what}。", "{name}: {what}.")));
-            let (label, can) = if has(now, id) {
-                (ft_plugin_store::text::INSTALLED_MARK.s(), false)
-            } else if now.wanted.iter().any(|w| w == id) || now.getting(id).is_some() {
-                (tr!("正在安装…", "Installing…"), false)
-            } else {
-                (ft_plugin_store::text::INSTALL.s(), now.store_allowed && now.offline.is_none())
-            };
-            out.push(kit::buttons([kit::button_if(ID_PLUGIN + i as Id, label, can)]));
-        }
-        let line = now.line();
-        let why = if !now.store_allowed { ft_plugin_store::text::STORE_OFF.s() } else { now.offline.as_deref().unwrap_or(&line) };
-        out.push(kit::note(why));
-        out.push(kit::buttons([kit::button(ID_STORE, text::STORE.s())]));
+        groups.push(offered(now));
     }
-    out.insert(first, kit::text(&if open == 0 { text::ALL_SET.to_string() } else { text::open(open) }));
+    let left = if open == 0 { text::ALL_SET.to_string() } else { text::open(open) };
+    groups.insert(0, kit::group("", [kit::row(ID_LEFT, &left, kit::info("")).detail(text::NOTE.s())]));
+    out.extend(groups.into_iter().map(Item::Group));
+}
+
+/// The plug-ins, and once for all of them why none can be installed.
+fn offered(now: &PluginsNow) -> Group {
+    let why = if now.store_allowed { now.offline.as_deref() } else { Some(ft_plugin_store::text::STORE_OFF.s()) };
+    let rows = PLUGINS.iter().enumerate().map(|(i, (id, name, what))| {
+        let set = if has(now, id) {
+            kit::info(ft_plugin_store::text::INSTALLED_MARK.s())
+        } else if now.wanted.iter().any(|w| w == id) || now.getting(id).is_some() {
+            Set::Button { label: tr!("正在安装…", "Installing…").to_string(), danger: false, busy: true }
+        } else {
+            kit::act(ft_plugin_store::text::INSTALL.s())
+        };
+        let can = why.is_none() || !matches!(set, Set::Button { busy: false, .. });
+        kit::row(ID_PLUGIN + i as Id, name.s(), set).detail(&trf!("{what}。", "{what}.")).enabled(can)
+    });
+    let mut group = kit::group(text::PLUGINS.s(), rows);
+    group.rows.push(kit::row(ID_STORE, text::STORE.s(), kit::link("")));
+    let failed = !now.alerts.is_empty() || now.outcomes.iter().any(|o| !o.ok);
+    let line = why.map_or_else(|| now.line(), str::to_string);
+    if why.is_some() || failed { Group { warns: line, ..group } } else { kit::noted(group, &line) }
 }
 
 #[cfg(test)]
@@ -247,26 +259,69 @@ mod tests {
 
     fn shown(now: &HotkeysNow, view: &View) -> Vec<Item> {
         let mut out = Vec::new();
-        items(Some(now), Some(view), None, None, &mut out);
+        items(Some(now), Some(view), None, &mut out);
         out
+    }
+
+    fn row_of(out: &[Item], id: Id) -> Option<Setting> {
+        out.iter().filter_map(|i| if let Item::Group(g) = i { Some(&g.rows) } else { None }).flatten().find(|r| r.id == id).cloned()
     }
 
     #[test]
     fn the_page_counts_what_is_not_set_and_says_how_each_stands() {
         let all = shown(&hot(held(), false), &view(true, Some(held())));
-        assert_eq!(all[1], kit::text(text::ALL_SET.s()));
-        assert!(all.contains(&kit::text(text::DEFAULT_YES.s())) && all.contains(&kit::text("已设好：Ctrl+1。")));
-        assert!(!all.iter().any(|i| matches!(i, Item::Switch { .. })), "nothing to take back");
+        let link = |value: &str| kit::link(value);
+        assert_eq!(row_of(&all, ID_LEFT).unwrap().title, text::ALL_SET.s());
+        assert_eq!(row_of(&all, ID_SUMMON).unwrap().set, link(&crate::hotkeys::text(Hotkey::DEFAULT)));
+        assert_eq!(row_of(&all, ID_CAPTURE).unwrap().set, link("Ctrl+1"));
+        assert_eq!(row_of(&all, ID_DEFAULT).unwrap().set, link("FinalTools"));
+        assert_eq!(row_of(&all, ID_TAKE_BACK), None, "nothing to take back");
 
         let none = shown(&hot(Status::Unavailable(Why::Taken), false), &view(false, None));
-        assert_eq!(none[1], kit::text(&text::open(3)));
-        assert!(none.iter().any(|i| matches!(i, Item::Switch { id: ID_TAKE_BACK, on: false, .. })));
-        assert!(none.contains(&kit::note(text::DEFAULT_NO.s())) && none.contains(&kit::note(text::NO_CAPTURE.s())));
+        assert_eq!(row_of(&none, ID_LEFT).unwrap().title, text::open(3));
+        assert_eq!(row_of(&none, ID_TAKE_BACK).unwrap().set, Set::Switch(false));
+        let summon_row = row_of(&none, ID_SUMMON).unwrap();
+        assert_eq!(summon_row.set, Set::Link(text::BROKEN.to_string(), Level::Error));
+        assert!(!summon_row.warns.is_empty(), "never by the colour alone");
+        assert_eq!(row_of(&none, ID_CAPTURE).unwrap().set, link(text::NOT_SET.s()));
+        let default_row = row_of(&none, ID_DEFAULT).unwrap();
+        assert_eq!((default_row.detail.as_str(), default_row.set), (text::DEFAULT_NO.s(), kit::act(text::CHOOSE.s())));
 
         // Taken back counts as set.
-        assert!(matches!(summon(&hot(Status::Unavailable(Why::Taken), true)), State::Set(_)));
+        assert!(matches!(summon(&hot(Status::Unavailable(Why::Taken), true)), State::Set(..)));
         assert!(matches!(capture(&view(true, Some(Status::Unavailable(Why::Taken)))), State::Broken(_)));
-        assert!(matches!(capture(&View { enabled: false, ..view(true, None) }), State::Open(_)));
+        assert!(matches!(capture(&View { enabled: false, ..view(true, None) }), State::Open(..)));
+    }
+
+    #[test]
+    fn a_refused_switch_says_so_on_its_row_here_too() {
+        hotkeys::refuse(Some((ID_TAKE_BACK, "x".into())));
+        let out = shown(&hot(Status::Unavailable(Why::Taken), false), &view(true, None));
+        hotkeys::refuse(None);
+        assert_eq!(row_of(&out, ID_TAKE_BACK).unwrap().warns, "x");
+    }
+
+    /// Each is there to install, on its way or there; why none can be is said once, for all of them.
+    #[test]
+    fn a_plugin_shows_how_far_it_is_and_why_none_comes_is_said_once() {
+        use plugins::tests::{installed_now, now};
+        let page = |now: &PluginsNow| {
+            let mut out = Vec::new();
+            items(None, None, Some(now), &mut out);
+            let Some(Item::Group(last)) = out.pop() else { panic!("no group") };
+            last
+        };
+        let some = PluginsNow { installed: vec![installed_now("volume", "1.0.0")], wanted: vec!["display".into()], ..now() };
+        let group = page(&some);
+        assert_eq!(group.rows[0].set, kit::info(ft_plugin_store::text::INSTALLED_MARK.s()));
+        assert!(matches!(group.rows[1].set, Set::Button { busy: true, .. }));
+        assert!(group.rows[2].set == kit::act(ft_plugin_store::text::INSTALL.s()) && !group.rows[2].off);
+        assert!(group.warns.is_empty());
+
+        let group = page(&PluginsNow { store_allowed: false, ..some });
+        assert_eq!(group.warns, ft_plugin_store::text::STORE_OFF.s());
+        assert_eq!(group.rows.iter().map(|r| r.off).collect::<Vec<_>>(), [false, false, true, true, true, false], "the store itself can be opened");
+        assert!(group.rows.iter().all(|r| r.warns.is_empty()));
     }
 
     #[test]
