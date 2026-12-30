@@ -124,6 +124,9 @@ impl Drop for Scratch {
 /// Compiles the test variant for `version` into `out`; returns the installer's path.
 fn compile(scratch: &Scratch, version: &str, exe: &Path, out: &Path) -> PathBuf {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    // Only that it comes and goes with the others is looked at.
+    let files = scratch.dir.join("the file search");
+    std::fs::write(&files, version).unwrap();
     run(
         "ISCC",
         Command::new(iscc()).args([
@@ -131,6 +134,7 @@ fn compile(scratch: &Scratch, version: &str, exe: &Path, out: &Path) -> PathBuf 
             &format!("/DTestRunKey={}", scratch.key.relative),
             &format!("/DAppVersion={version}"),
             &format!("/DExePath={}", exe.display()),
+            &format!("/DFilesPath={}", files.display()),
             &format!("/O{}", out.display()),
             "/Qp",
             &root.join("installer").join("FinalTools.iss").display().to_string(),
@@ -220,6 +224,8 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     let size = std::fs::metadata(exe).unwrap().len();
     assert_eq!(std::fs::metadata(app.join("finaltools.exe")).unwrap().len(), size, "the same file");
     assert!(app.join("LICENSE-APACHE").is_file() && app.join("NOTICE").is_file(), "the licence and the notice");
+    let files = || std::fs::read_to_string(app.join("ft-files.exe")).ok();
+    assert_eq!(files().as_deref(), Some(version), "the program that searches files");
     assert!(reg(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\FinalToolsTest_is1"]).is_none(), "no uninstall entry");
 
     // The choices for the next start: a first silent install has the default plug-ins, and pins.
@@ -234,8 +240,9 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     std::fs::write(app.join("LICENSE-MIT"), b"from an older version").unwrap();
     install(&setup_next, &app, &tmp.join("setup-upgrade.log"));
     assert_eq!(std::fs::metadata(app.join("finaltools.exe")).unwrap().len(), size, "the launcher replaced in place");
+    assert_eq!(files(), Some(next.clone()));
     let after = names(&app);
-    assert_eq!(after, ["LICENSE-APACHE", "NOTICE", "finaltools.exe", "stale.txt", "unins000.dat", "unins000.exe"], "one uninstall log, nothing doubled");
+    assert_eq!(after, ["LICENSE-APACHE", "NOTICE", "finaltools.exe", "ft-files.exe", "stale.txt", "unins000.dat", "unins000.exe"], "one uninstall log, nothing doubled");
 
     // What an earlier install left there is not a silent update's; one run by the installer's own window, as here, is
     // given what the person chose, and says how far it is.
@@ -243,8 +250,9 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     install(&setup_next, &app, &tmp.join("setup-again.log"));
     assert_eq!(chosen().as_deref(), Some(&["plugin\timagegen".to_string()][..]), "a silent update touches no choice");
     // Hotkeys of an install after which FinalTools was not started yet stay as the plug-ins are replaced.
-    std::fs::write(&choices, "plugin\timagegen\r\nstarts\t2\r\nsummon\t196640\r\ncapture\t393281\r\ntake_back\r\n").unwrap();
-    let hotkeys = ["summon\t196640", "capture\t393281", "take_back"];
+    std::fs::write(&choices, "plugin\timagegen\r\nstarts\t2\r\nfiles\tusual\tdrive\r\nsummon\t196640\r\ncapture\t393281\r\ntake_back\r\n").unwrap();
+    // And what of the files is to be searched.
+    let hotkeys = ["summon\t196640", "capture\t393281", "take_back", "files\tusual\tdrive"];
     // So does a language, whatever that silent run speaks itself.
     let waiting = format!("{}language\ten\r\n", std::fs::read_to_string(&choices).unwrap());
     install_with(&setup_next, &app, &tmp.join("setup-language.log"), &["/PLUGINS=tinyimg", "/LANG=zh_cn"]);
@@ -346,18 +354,20 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     assert!(scratch.key.value().is_some_and(|v| v.contains("elsewhere")), "the foreign Run value is kept");
     assert_eq!(names(&data), ["backup.json", "launcher"], "the data root is untouched");
     assert!(data.join("launcher").join("settings.json").is_file());
-    assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-APACHE").exists() && !app.join("NOTICE").exists(), "the installed files are gone");
+    assert!(!app.join("unins000.exe").exists() && !app.join("LICENSE-APACHE").exists() && !app.join("NOTICE").exists() && files().is_none(), "the installed files are gone");
     assert!(app.join("stale.txt").is_file(), "a file the installer did not put there stays");
     assert!(startup_set.is_file(), "no entry of this copy was removed, so the mark stays");
     std::fs::remove_dir_all(&app).unwrap();
 
     // The own entry goes, the data stays: the mark goes too, so a later install switches 开机启动 on again.
-    install(&setup, &app, &tmp.join("setup-startup.log"));
-    scratch.key.set(&format!("\"{}\" --autostart", app.join("finaltools.exe").display()));
-    uninstall(&app, &tmp.join("unins-startup.log"), &[]);
+    // In a folder with a Chinese name, as of a person whose Windows name is one: the entry's path is read in characters.
+    let named = app.with_file_name("应用 程序");
+    install(&setup, &named, &tmp.join("setup-startup.log"));
+    scratch.key.set(&format!("\"{}\" --autostart", named.join("finaltools.exe").display()));
+    uninstall(&named, &tmp.join("unins-startup.log"), &[]);
     assert!(scratch.key.value().is_none() && !startup_set.exists(), "the entry and its mark are removed");
     assert!(data.join("launcher").join("settings.json").is_file(), "the data stays");
-    let _ = std::fs::remove_dir_all(&app);
+    let _ = std::fs::remove_dir_all(&named);
 
     // Uninstall 2: a Run value that starts the installed copy (the path spelt in another case) is removed, and
     // /DELETEDATA=1 removes exactly the owned folder: the user's file beside it and the root stay.

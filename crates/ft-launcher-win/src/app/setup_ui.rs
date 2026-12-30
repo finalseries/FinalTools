@@ -16,7 +16,8 @@
 //! ```
 //!
 //! The files themselves are put in place by that same installer, run silently as an update runs it; it tells how far
-//! it is in a file of its own ([`Told`]), in the language the person has here. Then the combinations are looked at, which FinalTools, closed by then, no
+//! it is in a file of its own ([`Told`]), in the language the person has here. Then a first install asks what of the files
+//! is to be searched (14's REQ-1408), with what suits this computer chosen, and the combinations are looked at, which FinalTools, closed by then, no
 //! longer holds, and what was chosen is written for its next start ([`super::setup`]).
 //!
 //! Exit code 0: the person is done here, whatever they chose. Any other: the window could not be shown, and Setup shows
@@ -26,10 +27,14 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver};
 use std::time::Duration;
 
 use ft_common::lang::{self, Lang};
 use ft_common::summon::Hotkey;
+use ft_files_core::tier::Tier;
+use ft_files_core::wire::Computer;
+use ft_launcher_core::settings::FileRange;
 use ft_prefs_core::groups::{Group, Value};
 use ft_prefs_core::palette::{Look, Palette, Shade};
 use ft_prefs_core::prefs::{Prefs, UiLanguage};
@@ -44,7 +49,9 @@ use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetProcessDpiAwarenessContext, 
 use windows::Win32::UI::WindowsAndMessaging::{PostQuitMessage, SetForegroundWindow, SetWindowPos, SetWindowTextW, ShowWindow, ShowWindowAsync, SWP_NOZORDER, SWP_SHOWWINDOW, SW_HIDE};
 
 use super::setup::{self, Choices, Keys};
+use super::setup_texts as said;
 use crate::base64::{decode, decoded_len};
+use crate::centre::files::{self, RANGES};
 use crate::centre::general;
 use crate::centre::guide::{CHOSEN, PLUGINS};
 use crate::snip::{self, Standing};
@@ -261,6 +268,7 @@ enum Step {
     Welcome,
     Installing,
     Failed(String),
+    Files,
     Keys,
     Done,
 }
@@ -286,6 +294,52 @@ enum Do {
 /// The languages, by their own names as on the settings' page.
 const LANGUAGES: [(Lang, &str); 2] = [(Lang::Zh, general::text::CHINESE), (Lang::En, general::text::ENGLISH)];
 
+/// 搜索文件, asked at a first install.
+struct AskFiles {
+    range: FileRange,
+    /// The one the person chose; the recommended one while they leave it.
+    tier: Option<Tier>,
+    /// Nothing until it was looked at, which takes a moment.
+    computer: Option<Computer>,
+    /// The person went on from there. Whoever closes the window instead has chosen nothing, and FinalTools asks.
+    taken: bool,
+}
+
+impl AskFiles {
+    fn tier(&self) -> Tier {
+        self.tier.unwrap_or_else(|| self.computer.as_ref().map_or_else(|| files::unknown().recommended(), Computer::recommended))
+    }
+
+    fn cards(&self) -> Vec<Card> {
+        let nothing = files::unknown();
+        let computer = self.computer.as_ref().unwrap_or(&nothing);
+        let range = Card {
+            title: files::text::RANGE.s().into(),
+            text: said::range_note(self.range).into(),
+            options: RANGES.map(said::range).to_vec(),
+            chosen: RANGES.iter().position(|r| *r == self.range).unwrap_or(0),
+            ..Card::default()
+        };
+        let best = self.computer.as_ref().map(Computer::recommended);
+        let tier = Card {
+            title: files::text::TIER.s().into(),
+            text: said::tier_note(self.tier(), self.range, computer),
+            options: Tier::ALL.map(|t| said::tier(t, best == Some(t))).to_vec(),
+            chosen: Tier::ALL.iter().position(|t| *t == self.tier()).unwrap_or(0),
+            ..Card::default()
+        };
+        if self.range == FileRange::Off { vec![range] } else { vec![range, tier] }
+    }
+
+    fn note(&self) -> String {
+        match &self.computer {
+            _ if self.range == FileRange::Off => said::LATER.s().into(),
+            None => files::text::LOOKING.s().into(),
+            Some(c) => said::why(c),
+        }
+    }
+}
+
 struct State {
     request: Request,
     /// The language in use, and the one the window came up in.
@@ -297,6 +351,8 @@ struct State {
     step: Step,
     plugins: [Plugin; PLUGINS.len()],
     told: Told,
+    /// `None` where it is not asked.
+    files: Option<AskFiles>,
     keys: Keys,
     summon: Row,
     capture: Row,
@@ -340,8 +396,12 @@ impl State {
             };
             Plugin { here, on: here || on }
         });
+        let updating = request.app.join("finaltools.exe").is_file();
+        // Whoever updates is asked by FinalTools itself (14's REQ-1409).
+        let asks = !updating && setup::asks_files(&request.data);
         State {
-            updating: request.app.join("finaltools.exe").is_file(),
+            updating,
+            files: asks.then_some(AskFiles { range: FileRange::All, tier: None, computer: None, taken: false }),
             request,
             language,
             language_was: language,
@@ -390,7 +450,8 @@ impl State {
         let changed = |row: &Row| row.changed().filter(|_| !self.clash());
         // Whoever left the language alone, or came back to it, changes no setting.
         let language = if self.language == self.language_was { self.keys.waits.language } else { Some(UiLanguage::always(self.language)) };
-        Choices { language, summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, pins: self.keys.waits.pins || self.first(), plugins: self.wanted(), starts: 0 }
+        let files = self.files.as_ref().filter(|f| f.taken).map(|f| (f.range, f.tier())).or(self.keys.waits.files);
+        Choices { language, summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, files, pins: self.keys.waits.pins || self.first(), plugins: self.wanted(), starts: 0 }
     }
 
     /// The two rows as they stand: `wanted` chosen, and nothing offered that something else of FinalTools has.
@@ -412,7 +473,8 @@ impl State {
     fn saved(&mut self, result: Result<(), String>) {
         match result {
             Ok(()) => (self.step, self.not_saved) = (Step::Done, None),
-            Err(why) => self.not_saved = Some(why),
+            // It is said there.
+            Err(why) => (self.step, self.not_saved) = (Step::Keys, Some(why)),
         }
     }
 
@@ -425,7 +487,9 @@ impl State {
         }
         self.keys = keys(&self.request.data);
         self.start_over();
-        self.step = Step::Keys;
+        let there = self.told.app.as_ref().is_some_and(|app| app.join(crate::files::PROGRAM).is_file());
+        self.files = self.files.take().filter(|_| there);
+        self.step = if self.files.is_some() { Step::Files } else { Step::Keys };
     }
 
     fn look(&mut self, standing: Standing, free: impl Fn(Hotkey) -> bool) {
@@ -461,6 +525,21 @@ impl State {
             (Step::Welcome, Event::Button(_) | Event::Close) => Do::End(false),
             (Step::Installing, _) => Do::Nothing,
             (Step::Failed(_), Event::Button(_) | Event::Close) => Do::End(self.told.closed),
+            (Step::Files, Event::Choose(card, option)) => {
+                if let Some(f) = &mut self.files {
+                    match card {
+                        0 => f.range = RANGES.get(option).copied().unwrap_or(f.range),
+                        _ => f.tier = Tier::ALL.get(option).copied().or(f.tier),
+                    }
+                }
+                Do::Nothing
+            }
+            (Step::Files, Event::Button(_)) => {
+                self.files.iter_mut().for_each(|f| f.taken = true);
+                self.step = Step::Keys;
+                Do::Look
+            }
+            (Step::Files, Event::Close) => Do::SaveAndEnd(self.told.closed),
             (Step::Keys, Event::Choose(card, option)) => {
                 if card == 0 { &mut self.summon } else { &mut self.capture }.choose(option);
                 Do::Look
@@ -472,6 +551,7 @@ impl State {
             (Step::Keys, Event::Control(2)) => Do::OpenSettings,
             (Step::Keys, Event::Button(0)) if self.not_saved.take().is_some() => {
                 self.start_over();
+                self.files.iter_mut().for_each(|f| f.taken = false);
                 // Only what an earlier write left is still to come.
                 for (p, (id, ..)) in self.plugins.iter_mut().zip(PLUGINS) {
                     p.on = p.here || self.keys.waits.plugins.iter().any(|w| w == id);
@@ -508,6 +588,10 @@ impl State {
         if self.updating {
             steps[1] = text::UPDATE.to_string();
         }
+        let more = usize::from(self.files.is_some());
+        if self.files.is_some() {
+            steps.insert(2, files::text::TITLE.to_string());
+        }
         let base = Scene { version: text::version(&self.request.version), steps, closes: self.step != Step::Installing, ..Scene::default() };
         let words = |list: &[&str]| list.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         match &self.step {
@@ -541,6 +625,10 @@ impl State {
                 Scene { at: 1, heading: if self.updating { text::UPDATING } else { text::INSTALLING }.into(), progress: Some((percent, says.into())), ..base }
             }
             Step::Failed(why) => Scene { at: 1, heading: text::FAILED.into(), text: why.clone(), buttons: words(&[text::CLOSE.s(), text::RETRY.s()]), ..base },
+            Step::Files => {
+                let Some(f) = &self.files else { return base };
+                Scene { at: 2, heading: files::text::TITLE.into(), text: said::ABOUT.into(), cards: f.cards(), note: f.note(), buttons: words(&[text::NEXT.s()]), ..base }
+            }
             Step::Keys => {
                 let taking = self.take_back || self.keys.take_back;
                 // Offered while it helps, and for as long as it is on.
@@ -566,7 +654,7 @@ impl State {
                     None => (text::KEYS_NOTE.s().into(), words(&[text::NEXT.s()])),
                     Some(why) => (text::not_saved(why), words(&[text::SKIP.s(), text::RETRY.s()])),
                 };
-                Scene { at: 2, heading: text::KEYS.into(), text: text::KEYS_TEXT.into(), cards, note, buttons, ..base }
+                Scene { at: 2 + more, heading: text::KEYS.into(), text: text::KEYS_TEXT.into(), cards, note, buttons, ..base }
             }
             Step::Done => {
                 // The one FinalTools will have: of two that are the same nothing was written.
@@ -578,7 +666,7 @@ impl State {
                     Some(why) => (text::not_opened(why), text::RETRY),
                 };
                 let buttons = if self.request.no_start { words(&[text::CLOSE.s()]) } else { words(&[text::CLOSE.s(), open.s()]) };
-                Scene { at: 3, heading: text::DONE.into(), text: text::DONE_TEXT.into(), keys, note, buttons, ..base }
+                Scene { at: 3 + more, heading: text::DONE.into(), text: text::DONE_TEXT.into(), keys, note, buttons, ..base }
             }
         }
     }
@@ -597,6 +685,8 @@ fn is_free(hk: Hotkey) -> bool {
 struct Host {
     state: RefCell<State>,
     child: RefCell<Option<Child>>,
+    /// Where what the computer has comes from, while that is awaited.
+    looking: RefCell<Option<Receiver<Computer>>>,
     window: RefCell<Option<SetupHandle>>,
     /// Beside this program's own copy, in Setup's temporary folder.
     told: PathBuf,
@@ -684,9 +774,30 @@ impl Host {
         if let Some(code) = ended {
             *self.child.borrow_mut() = None;
             state.ended(code, &self.log, setup::keys);
+            let app = state.told.app.clone().filter(|_| state.step == Step::Files);
             drop(state);
+            if let Some(app) = app {
+                self.look_at_computer(app);
+            }
             self.look();
         }
+    }
+
+    /// On a thread of its own: a drive that sleeps holds nothing up.
+    fn look_at_computer(&self, app: PathBuf) {
+        let (told, looking) = channel();
+        let instead = told.clone();
+        let looks = std::thread::Builder::new().name("files-look".into()).spawn(move || told.send(setup::look(&app)));
+        if looks.is_err() {
+            let _ = instead.send(files::unknown());
+        }
+        *self.looking.borrow_mut() = Some(looking);
+    }
+
+    fn hear_of_computer(&self) {
+        let Some(computer) = self.looking.borrow().as_ref().and_then(|l| l.try_recv().ok()) else { return };
+        *self.looking.borrow_mut() = None;
+        self.state.borrow_mut().files.iter_mut().for_each(|f| f.computer = Some(computer.clone()));
     }
 
     fn look(&self) {
@@ -789,6 +900,7 @@ pub fn setup_ui(request: &Path) -> i32 {
     let host = Rc::new(Host {
         state: RefCell::new(state),
         child: RefCell::default(),
+        looking: RefCell::default(),
         window: RefCell::default(),
         told: request.with_file_name("told.txt"),
         log: std::env::temp_dir().join("FinalTools-Setup.log"),
@@ -833,6 +945,7 @@ pub fn setup_ui(request: &Path) -> i32 {
                     continue;
                 }
                 for_run.watch();
+                for_run.hear_of_computer();
                 if tick.is_multiple_of(LOOK_TICKS) {
                     for_run.look();
                     cx.update(|cx| for_run.colours(cx));
@@ -877,6 +990,71 @@ mod tests {
         s.ended(Some(0), Path::new(LOG), |_| keys);
         assert_eq!(s.step, Step::Keys);
         s
+    }
+
+    /// A first install of a copy with the program that searches: the folder to remove, and the window at that step.
+    fn asking(name: &str) -> (PathBuf, State) {
+        let app = std::env::temp_dir().join(format!("ft-setup-files-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(app.join(crate::files::PROGRAM), "").unwrap();
+        let mut s = state(false);
+        s.event(Event::Button(1));
+        s.told.app = Some(app.clone());
+        s.ended(Some(0), Path::new(LOG), |_| Keys { summon: Some(SUMMONS[0]), ..Keys::default() });
+        (app, s)
+    }
+
+    #[test]
+    fn a_first_install_asks_what_of_the_files_is_searched() {
+        let (app, mut s) = asking("asked");
+        assert_eq!((s.step.clone(), s.scene().at, s.scene().steps.len()), (Step::Files, 2, 5));
+        assert!(s.scene().note == files::text::LOOKING && s.scene().cards[1].options == Tier::ALL.map(files::text::tier), "none is recommended yet");
+        assert_eq!(s.choices().files, None, "nothing is chosen before the person goes on");
+        let computer = Computer { memory: 32 << 30, names: Some(1_000_000), hard_disk: false, searched: Vec::new(), left_out: Vec::new() };
+        s.files.as_mut().unwrap().computer = Some(computer.clone());
+        let shown = s.scene();
+        assert_eq!((shown.cards[0].chosen, shown.cards[1].chosen), (0, 0));
+        assert_eq!((shown.cards[1].options[0].as_str(), shown.note), ("极速（推荐）", said::why(&computer)));
+
+        // Left alone, it is what is recommended.
+        assert_eq!(s.event(Event::Button(0)), Do::Look);
+        assert_eq!((s.step.clone(), s.scene().at), (Step::Keys, 3));
+        assert_eq!(s.choices().files, Some((FileRange::All, Tier::Plain)));
+        // What could not be written and is given up is not chosen.
+        s.saved(Err("磁盘已满。".into()));
+        s.event(Event::Button(0));
+        assert_eq!((s.step.clone(), s.scene().at, s.choices().files), (Step::Done, 4, None));
+
+        let (_, mut s) = asking("asked");
+        s.event(Event::Choose(0, 2));
+        s.event(Event::Choose(1, 2));
+        s.files.as_mut().unwrap().computer = Some(computer);
+        assert_eq!(s.scene().cards[1].chosen, 2, "their own stays as the computer is known");
+        s.event(Event::Button(0));
+        assert_eq!(s.choices().files, Some((FileRange::Personal, Tier::Drive)));
+
+        let (_, mut s) = asking("asked");
+        s.event(Event::Choose(0, 3));
+        assert_eq!((s.scene().cards.len(), s.scene().note), (1, said::LATER.to_string()));
+        s.event(Event::Button(0));
+        assert_eq!(s.choices().files.map(|f| f.0), Some(FileRange::Off));
+        let _ = std::fs::remove_dir_all(app);
+    }
+
+    #[test]
+    fn the_window_closed_at_the_files_has_chosen_nothing_of_them() {
+        let (app, mut s) = asking("closed");
+        assert_eq!(s.event(Event::Close), Do::SaveAndEnd(false));
+        assert_eq!(s.choices().files, None);
+        s.saved(Err("磁盘已满。".into()));
+        assert!(s.step == Step::Keys && s.scene().note.contains("磁盘已满。"));
+
+        // An update leaves it to FinalTools, and so does a copy without the program.
+        std::fs::write(app.join("finaltools.exe"), "").unwrap();
+        let over = State::new(Request { app: app.clone(), ..state(false).request }, UiLanguage::Chinese);
+        assert!(over.updating && over.files.is_none() && over.scene().steps.len() == 4);
+        assert_eq!(installed(state(false)).step, Step::Keys);
+        let _ = std::fs::remove_dir_all(app);
     }
 
     #[test]
@@ -1176,6 +1354,10 @@ mod tests {
         for word in ["summon", "capture", "capture_default", "take_back", "other", "next_summon", "next_capture", "next_take_back"] {
             assert!(iss.contains(&format!("'{word}'")), "{word}");
         }
-        assert!(iss.contains("--setup-ui") && iss.contains("{param:TOLD|}"));
+        // And what --setup-files says.
+        for word in ["range", "tier", "best", "note", "files"] {
+            assert!(iss.contains(&format!("'{word}'")), "{word}");
+        }
+        assert!(iss.contains("--setup-ui") && iss.contains("{param:TOLD|}") && iss.contains("--setup-files"));
     }
 }

@@ -489,8 +489,11 @@ pub fn secondary() -> Vec<String> {
 }
 
 /// `ft-files.exe` in the folder of this program.
+/// The program's name, beside FinalTools' own.
+pub const PROGRAM: &str = "ft-files.exe";
+
 fn program() -> io::Result<PathBuf> {
-    Ok(std::env::current_exe()?.with_file_name("ft-files.exe"))
+    Ok(std::env::current_exe()?.with_file_name(PROGRAM))
 }
 
 /// Whether this copy of FinalTools has it.
@@ -498,14 +501,13 @@ pub fn is_there() -> bool {
     program().is_ok_and(|p| p.is_file())
 }
 
-/// Starts it, with `more` after its path. The job ends it with this program, even when that is ended from outside.
-fn begin(more: &str) -> io::Result<(child::Started, child::Job)> {
+/// Starts `path`, with `more` after it. The job ends it with this program, even when that is ended from outside.
+fn begin(path: &Path, more: &str) -> io::Result<(child::Started, child::Job)> {
     use std::os::windows::ffi::OsStrExt;
-    let path = program()?;
     let quote = [u16::from(b'"')];
     let line = quote.into_iter().chain(path.as_os_str().encode_wide()).chain(quote).chain(more.encode_utf16()).chain([0]).collect();
     let job = child::Job::new()?;
-    Ok((child::start(&path, line, None, Some(&job), "files-writer")?, job))
+    Ok((child::start(path, line, None, Some(&job), "files-writer")?, job))
 }
 
 /// How long a drive that sleeps may take to answer.
@@ -513,10 +515,15 @@ const LOOK: Duration = Duration::from_secs(30);
 
 /// What the choices need to know of this computer. Waits for the program that says it, which is short enough for the pipe.
 pub fn look() -> io::Result<Computer> {
-    let (child::Started { process, incoming, outgoing }, _job) = begin(" look")?;
+    look_with(&program()?, LOOK)
+}
+
+/// The same, from `path` and within `time`.
+pub fn look_with(path: &Path, time: Duration) -> io::Result<Computer> {
+    let (child::Started { process, incoming, outgoing }, _job) = begin(path, " look")?;
     // One of another version may wait for a message instead.
     drop(outgoing);
-    if !process.wait(Some(LOOK)) {
+    if !process.wait(Some(time)) {
         let _ = process.kill();
         return Err(io::ErrorKind::TimedOut.into());
     }
@@ -525,7 +532,7 @@ pub fn look() -> io::Result<Computer> {
 
 pub fn launch() -> Launch {
     Box::new(|hear| {
-        let (child::Started { process, incoming, outgoing }, job) = begin("")?;
+        let (child::Started { process, incoming, outgoing }, job) = begin(&program()?, "")?;
         let mut from = io::BufReader::new(incoming);
         std::thread::Builder::new().name("files-reader".into()).spawn(move || while receive(&mut from).is_ok_and(|m| hear.say(m)) {})?;
         Ok(Box::new(Held { process, outgoing: Some(outgoing), _job: job }) as Box<dyn Program>)

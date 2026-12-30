@@ -10,8 +10,8 @@ first version `0.1.0`, the owner alone publishes. `specs/` is unchanged by this 
 |---|---|---|
 | Version | `Cargo.toml` `[package] version` | The one source. `build.rs` writes it into the launcher's `VS_VERSIONINFO` resource (file and product version `a.b.c.0`, strings in a zh-CN Unicode table, no `FileDescription`: 02 names a copy's program by that string and "FinalTools" is its label for the launcher's own writes, so the file name stays the source of an ordinary copy made from the launcher's window); 关于 shows `CARGO_PKG_VERSION`; the release script passes it to the installer as `/DAppVersion` and names the files after it. |
 | Installer script | `installer/FinalTools.iss` | Inno Setup 7; `PrivilegesRequired=lowest`, `{userpf}\FinalTools` = `%LOCALAPPDATA%\Programs\FinalTools`, x64 Setup, English and Simplified Chinese (`Default.isl` and the official `ChineseSimplified.isl`, both bundled with Inno Setup; see The language below), Start-menu shortcut, uninstall entry under HKCU. |
-| Release steps | `scripts/release.ps1` | Clean tree; the tag `v<version>` points at HEAD and names HEAD on `finalseries/FinalTools` too (`git ls-remote`, the peeled tag; `-SkipTagCheck` for a local dry run, refused with `-Publish`); offline locked release build, the executable taken from cargo's own artifact report (`--message-format=json`), so another target folder cannot hand over a stale file; the C runtime is linked in (`+crt-static`, set by the script for these two builds) and the script stops if either program still needs `VCRUNTIME140.dll` or its like, which a new Windows does not have and the installer does not bring; the non-desktop tests; the version read back from both executables; ISCC; `SHA256SUMS.txt`. Publishes only with `-Publish -Notes <file>`, which the owner runs; the `gh` command names `-R finalseries/FinalTools`. |
-| Program folder | `%LOCALAPPDATA%\Programs\FinalTools` | `finaltools.exe`, `LICENSE-APACHE`, `NOTICE`, `unins000.exe`/`.dat`. |
+| Release steps | `scripts/release.ps1` | Clean tree; the tag `v<version>` points at HEAD and names HEAD on `finalseries/FinalTools` too (`git ls-remote`, the peeled tag; `-SkipTagCheck` for a local dry run, refused with `-Publish`); offline locked release build, the executable taken from cargo's own artifact report (`--message-format=json`), so another target folder cannot hand over a stale file; the C runtime is linked in (`+crt-static`, set by the script for these three builds) and the script stops if any of them still needs `VCRUNTIME140.dll` or its like, which a new Windows does not have and the installer does not bring; the non-desktop tests; the version read back from all three executables; `ft-screenshot.exe` and `ft-files.exe` import nothing that sends input or reaches a network; ISCC; `SHA256SUMS.txt`. Publishes only with `-Publish -Notes <file>`, which the owner runs; the `gh` command names `-R finalseries/FinalTools`. |
+| Program folder | `%LOCALAPPDATA%\Programs\FinalTools` | `finaltools.exe`, `ft-screenshot.exe`, `ft-files.exe` (14-files), `LICENSE-APACHE`, `NOTICE`, `unins000.exe`/`.dat`. |
 | User data | `%LOCALAPPDATA%\FinalTools\launcher` | Unchanged: `storage::default_data_dir` does not depend on where the exe is, so an installed copy and an earlier loose copy share it. |
 
 ## What a person sees (2026-12-23)
@@ -23,6 +23,7 @@ and Windows' screenshot program that shows how each stands and forces nothing.
 |---|---|
 | 欢迎 | 简体中文 or English, by the heading. 音量, 显示器亮度, LocalSend 互传 and TinyImg, on at the first install, and AI 生图, off. A plug-in that is there already is shown and not offered; at a later install nothing is on that the person left out or removed since |
 | 安装 | How far it is; nothing ends the window meanwhile. A failure says why, with 重试 |
+| 搜索文件 | At a first install only (14's REQ-1408): what of the files is searched and in which memory tier, with what suits this computer chosen, what each means, the memory it takes and that it can be changed later. 下一步 without a change takes the recommended ones; the window closed here has chosen nothing, and FinalTools asks at its next start |
 | 快捷键与截图 | The summon and the capture's combination, each with a few others to change to; whether each is free (taken for a moment with `RegisterHotKey` and given back) and whether FinalTools is Windows' screenshot program, looked at again every second. 抢回 is offered while another program holds the summon. Alt+Shift+S, which the system holds while another program is its screenshot program, says that choosing FinalTools below frees it (`snip::frees`; the settings pages say it too). A combination something else of FinalTools has, the clipboard history's among them, is not offered, since FinalTools is closed and it would look free; one chosen for both is said to be the same and not written |
 | 完成 | The combination FinalTools will have, 打开 FinalTools. It comes once the choices are written; if they cannot be, the step before says why, with 重试 and 跳过 |
 
@@ -37,9 +38,13 @@ How it works:
 2. That window runs the same Setup again with `/VERYSILENT`, the path every update takes and `tests/installer.rs` runs,
    with `/PLUGINS=` for what was chosen and `/TOLD=<file>` for a file Setup appends to: `percent`, `closed`, `failed`,
    `app`. The log is `%TEMP%\FinalTools-Setup.log`.
-3. The hotkeys come after the files: a FinalTools that ran is closed by then and no longer holds them.
+3. 搜索文件 comes after the files, because `ft-files.exe look` says what the computer has: its memory, its drives and about how many
+   files. That is asked on a thread of its own and takes less than a second; until it is there, or if a drive that sleeps keeps it
+   for 3 seconds, the step can be used all the same, without the numbers and with 快 chosen. An update never asks, by hand or not:
+   FinalTools itself does (REQ-1409), once. The hotkeys come after the files too: a FinalTools that ran is closed by then and no longer holds them.
 4. What was chosen is written to `<data>\launcher\setup-choices.txt`; FinalTools takes it over at its next start
-   (`app/setup.rs`), the hotkeys before the first registration, the plug-ins through the store. A hotkey goes from the
+   (`app/setup.rs`), the hotkeys before the first registration, the plug-ins through the store. `files\t<range>\t<tier>` is taken
+   only while nothing was chosen in FinalTools itself; a silent run writes none and keeps one that waits. A hotkey goes from the
    file once its setting is on disk, a plug-in once it is there. What waits there from an earlier install is chosen
    again at the next one; hotkeys that could not be read stay as they are, but for those the person chooses anew.
    快速设置 has the same things later (`docs/04-preferences`, section 15).
@@ -50,7 +55,8 @@ How it works:
 
 The colours are the system's mode, or the person's own at an update. Inno Setup's own pages have the same steps and are
 shown instead, always dark, when the window cannot be drawn, while a screen reader runs (GPUI's controls are not named
-to one here) and with `/CLASSIC=1`. A silent first install chooses the four that are on, one after an earlier install only what of its choice still waits, a
+to one here) and with `/CLASSIC=1`. What their page 搜索文件 shows comes from the installed program (`--setup-files <file> <language>`), so
+the names, the recommendation and the numbers are the same everywhere (REQ-1433). A silent first install chooses the four that are on, one after an earlier install only what of its choice still waits, a
 silent update leaves the choices alone, and
 `/PLUGINS=<id>,<id>` or `/PLUGINS=` says otherwise in either: it replaces the plug-ins of the file and leaves its hotkeys.
 A silent run whose choices cannot be written ends with exit code 10 and says `failed` before `app` in `/TOLD=`: the files
@@ -140,7 +146,7 @@ In an install a person sees, `/PLUGINS=` says which are checked at first, and `/
   run alone, the data root beside the install folder), twice: this version and the next patch. It installs into
   `%TEMP%\ft-installer-test-<pid>\app`, checks the files and that no uninstall entry exists; upgrades in place with the
   next version (same folder, one uninstall log, a stray file untouched); checks the choices a first install, an update and
-  `/PLUGINS=` leave, a language that waits among them, what `/TOLD=` is told and in which language, and the exit code when they cannot be written; then uninstalls: a foreign Run
+  `/PLUGINS=` leave, a language and a file search that wait among them, what `/TOLD=` is told and in which language, and the exit code when they cannot be written; then uninstalls: a foreign Run
   value and the whole data root are kept; the own Run value is removed and `/DELETEDATA=1` removes `launcher` while
   the user's file beside it and the root stay; with only `launcher` under the root, the root goes too; and once with a program in the launcher's place that says a plug-in is to stay: nothing is gone. The folder and
   the key are removed at the end, after a failing run too (`HKCU\Software\FinalTools` only when nothing else is under
