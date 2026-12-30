@@ -13,6 +13,7 @@ mod overlay;
 pub mod pin_window;
 mod platform;
 mod protocol;
+mod reader;
 mod record;
 mod result_window;
 pub mod save;
@@ -53,6 +54,9 @@ thread_local! {
 }
 
 fn main() {
+    if reader::requested() {
+        reader::run();
+    }
     #[cfg(not(feature = "shot-test-actions"))]
     if source::reader::requested() {
         return source::reader::run();

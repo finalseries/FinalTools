@@ -4,7 +4,7 @@
 mod annotate;
 mod bar;
 mod controls;
-mod encode;
+pub(crate) mod encode;
 mod files;
 mod grab;
 mod hear;

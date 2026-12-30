@@ -12,10 +12,11 @@ description = "Private Windows screenshot helper for FinalTools."
 shot-test-actions = ["ft-shot-core/shot-test-actions"]
 
 [dependencies]
+ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-shot-core = { path = "../ft-shot-core", version = "0.0.0" }
 ft-shots-core = { path = "../ft-shots-core", version = "0.0.0" }
-image = { version = "0.25.9", default-features = false, features = ["gif", "jpeg", "png"] }
+image = { version = "0.25.9", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 windows-core = "0.101"
 zune-jpeg = "0.5"
 
@@ -35,6 +36,7 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_MediaFoundation",
     "Win32_Storage_FileSystem",
