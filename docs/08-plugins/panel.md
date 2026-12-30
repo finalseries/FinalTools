@@ -63,7 +63,7 @@ recorded as the frame is laid out (the headless tests click components by id thr
 **The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
 plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
 not of the plug-in's: 扩展设置 (its page in 我的扩展), 应用连接 (its row in 服务, for one that works with a service), 固定到输入窗 or 取消固定,
-设置, and 关闭扩展. At its right end stand the panel's `actions`; where it has none, 返回 `Esc`, but not where the plug-in's own window has
+设置, and 关闭扩展. At its right end stand the panel's `actions`, the one that has the key `esc` last; where it has none, 返回 `Esc`, but not where the plug-in's own window has
 that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
@@ -126,7 +126,7 @@ The focus is GPUI's own. The input box, the enabled buttons, sliders, choices, s
 in the tree's order, each control with a focus handle the panel keeps by its id. The input window takes every key
 first (as it did before) and, while a panel is open:
 
-- **Esc** goes to the host wherever the focus is; the host closes the panel.
+- **Esc** goes to the host wherever the focus is; the host closes the panel, or does the action whose shortcut is `esc` (`design.md`, section 4).
 - **Tab** and **Shift+Tab** move through the box and the controls round and round.
 - **Down** and **Up** do the same from the box, a button, a slider or a text field; inside a list they move the selected row
   (and stop at the ends).

@@ -47,10 +47,10 @@ fn items(tree: &Tree, id: &str) -> Option<Vec<Item>> {
             let item = |o: &RowButton| Item { id: o.id.clone(), label: o.label.clone(), keys: String::new(), enabled: true, danger: false, chosen: o.id == *chosen };
             Some(options.iter().map(item).collect())
         }
-        Kind::Actions { actions } if actions.len() > 1 => {
+        Kind::Actions { actions } if tree.listed_actions().is_some_and(|(_, all)| all.len() > 1) => {
             let keys = |i: usize, keys: &str| if i == 0 && keys.is_empty() { FIRST_KEYS.into() } else { shown_keys(keys) };
             let item = |(i, a): (usize, &ui::Action)| Item { id: a.id.clone(), label: a.label.clone(), keys: keys(i, &a.shortcut), enabled: a.enabled, danger: a.danger, chosen: false };
-            Some(actions.iter().enumerate().map(item).collect())
+            Some(actions.iter().filter(|a| a.shortcut != ui::ESC).enumerate().map(item).collect())
         }
         _ => None,
     }

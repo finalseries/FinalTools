@@ -3333,6 +3333,14 @@ impl Plugins {
         Outcome::default()
     }
 
+    /// What Esc does in the open panel in place of closing it: the action that has the key. None where there is none that is enabled, while the
+    /// person is asked something in the panel's place, and once the plug-in stopped, which could do nothing.
+    pub fn on_esc(&self) -> Option<PanelEvent> {
+        let open = self.open.as_ref().filter(|o| o.asking.is_none() && o.calls.is_some())?;
+        let (id, action) = open.tree.as_ref()?.esc_action()?;
+        Some(PanelEvent::Component(pui::Event::Acted { id: id.into(), action: action.id.clone() }))
+    }
+
     /// The person closes the panel (Esc, Backspace on the empty box, the ×, Alt+F4): the session's generation ends at
     /// once (nothing queued for it is carried out), a plug-in at work is stopped at once, and an idle one is told
     /// `Close` and stopped if it is not done in [`CLOSE_GRACE`] (at once when the grace's thread cannot start). What the
@@ -5062,6 +5070,28 @@ mod panel_tests {
         assert!(!p.is_open());
         let took = threads_end(&p, Duration::from_secs(5));
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// Esc does the action that has it while that is enabled and the plug-in runs, and closes the panel otherwise.
+    #[test]
+    fn esc_does_the_action_that_has_it() {
+        let bar = |enabled| node("do", Kind::Actions { actions: vec![pui::Action { id: "out".into(), label: "x".into(), shortcut: pui::ESC.into(), enabled, danger: false }] });
+        let mut h = scripted(Box::new(move |m, _| match m {
+            Got::Event(pui::Event::Acted { .. }) => Ok(vec![ui(bar(false))]),
+            _ => Ok(vec![ui(bar(true))]),
+        }));
+        assert_eq!(h.p.on_esc(), None, "no panel");
+        assert!(h.p.open_row(0, "p").is_some());
+        assert_eq!(h.p.on_esc(), None, "no tree yet");
+        h.p.settle();
+        assert!(!super::super::scene::esc_closes(h.p.panel_scene().as_ref()));
+        let out = pui::Event::Acted { id: "do".into(), action: "out".into() };
+        let does = h.p.on_esc();
+        assert_eq!(does, Some(PanelEvent::Component(out.clone())));
+        h.p.panel_event(does.unwrap());
+        h.p.settle();
+        assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Event(out)));
+        assert_eq!((h.p.on_esc(), super::super::scene::esc_closes(h.p.panel_scene().as_ref())), (None, true), "outermost");
     }
 
     /// #61, Stop: an idle plug-in is told `Close`; one that does not finish its `Close` is stopped after the grace,

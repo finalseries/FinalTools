@@ -130,9 +130,9 @@ fn plugin_footer(a: &App) -> Footer {
     Footer { plugin, back: esc_closes(a.plugins.panel_scene().as_ref()), ..Footer::default() }
 }
 
-/// Esc closes the open plug-in, and is not its own window's.
+/// Esc closes the open plug-in, and is neither its own window's nor for one of its actions.
 pub(super) fn esc_closes(panel: Option<&ft_ui::plugin_panel::PanelScene>) -> bool {
-    !panel.is_some_and(|s| matches!(s.tree.root.kind, ft_plugin_core::ui::Kind::Window { back, keys, .. } if back || keys))
+    !panel.is_some_and(|s| matches!(s.tree.root.kind, ft_plugin_core::ui::Kind::Window { back, keys, .. } if back || keys) || s.tree.esc_action().is_some())
 }
 
 /// What Enter does with the selected line, and whether it has a menu.

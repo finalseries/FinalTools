@@ -300,7 +300,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `toggle` | `label`, `on` (default off), `check` (default off: a box with a tick instead of a switch), `enabled` (default on) | `switched { id, on }`: what it is to be |
 | `text_area` | `value`, `placeholder`, `lines` (1 to 16 in sight, default 4) | `changed { id, value }` on each edit; `submitted { id, value }` on Ctrl+Enter, on a panel without `actions` |
 | `document` | `text` (up to 32,768 characters), formatted as below | `link_clicked { id, link }`: the address |
-| `actions` | `actions: [{ id, label, shortcut, enabled, danger }]` (1 to 24; `shortcut` empty or as below, `enabled` default on, `danger` default off) | `acted { id, action }` |
+| `actions` | `actions: [{ id, label, shortcut, enabled, danger }]` (1 to 24; `shortcut` empty or as below, `esc` for one, `enabled` default on, `danger` default off) | `acted { id, action }` |
 | `dials` | `dials: [{ id, icon?, rings, title, subtitle, value, unit, level, label, note, lines, buttons, foot, pale }]` (1 to 5): cards about things of which a part is left (below) | `row_button { list, row, button }` for a button, the dial as the row |
 | `rings` | `title`, `value`, `note` (in the middle, one line each), `slices: [{ id, within, share, label, value, hue, rest }]` (up to 600, in up to 6 rings), `chosen` (a slice's id, or empty), `back`, `busy` (both default off), `list` (the id of a `list`, or empty): what one thing is made of, and those parts again (below) | `slice_clicked { id, slice }`; `clicked { id }` for the middle, with `back` |
 | `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
@@ -434,7 +434,11 @@ anywhere and Enter from the input box. When there are more, all of them are in a
 opens; one alone is its button and has no menu. So a person who knows one plug-in
 knows where to look in the next. A `shortcut` is `ctrl+` or `ctrl+shift+` and a lower-case letter or a digit, and does its
 action wherever the focus is; the keys that edit a text (Ctrl+A, C, X, V, Z, Y, Ctrl+Shift+Z), Ctrl+K and Ctrl+M
-are refused, and so is one shortcut for two actions. `danger` is for an action that takes something away for good.
+are refused, and so is one shortcut for two actions. One action may have `esc`: while it is enabled Esc does it, as any other `acted`, in
+place of closing the panel, and it stands on the bar with that key where 返回 would be. So a panel that goes into things leads out of them one step at a time;
+at the outermost the plug-in leaves the action out or disables it, and Esc closes the panel as ever. It is never the first action, wherever it is
+in the list, and not in the menu. A menu or a list that is open, an input method, a confirm step and a window's own `back` have the key before it; ×, Alt+F4 and Backspace in the
+empty box still close the panel, and Esc does once the plug-in stopped. Only to a host whose `hello` said `rings` (`takes_rings()`): one from before it refuses the tree. `danger` is for an action that takes something away for good.
 
 **A document's text** is written with a few marks, most of them Markdown's; it is not Markdown, and there is no HTML in it.
 - A line that starts with `# `, `## ` or `### ` is a heading, with `- ` an item, with `1. ` (any number) a numbered item, with

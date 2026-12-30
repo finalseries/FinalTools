@@ -46,3 +46,4 @@
 {"id":"o","kind":"column","children":[{"id":"l","kind":"list","rows":[{"id":"b","title":"x"}]},{"id":"a","kind":"rings","title":"x","value":"1 GB","note":"y","slices":[{"id":"b","share":600000,"label":"x","value":"1","hue":3},{"id":"c","within":0,"share":600000,"label":"x"},{"id":"r","share":400000,"label":"z","rest":true}],"chosen":"b","back":true,"busy":true,"list":"l"}]}
 {"event":{"kind":"slice_clicked","id":"a","slice":"b"}}
 {"id":"a","kind":"rings","title":"x","value":"1 GB","note":"y","slices":[{"id":"b","share":600000,"label":"x","value":"1","hue":3},{"id":"c","within":0,"share":600000,"label":"x"},{"id":"r","share":400000,"label":"z","rest":true}],"chosen":"b","back":true,"busy":true}
+{"id":"a","kind":"actions","actions":[{"id":"b","label":"x","shortcut":"ctrl+d"},{"id":"c","label":"x","shortcut":"esc"}]}

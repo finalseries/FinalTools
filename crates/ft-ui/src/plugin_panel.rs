@@ -201,7 +201,7 @@ pub enum PanelEvent {
 /// The height the tree asks for under the input row, in logical units, without knowing how any text wraps: the
 /// host sizes the window by it (up to the placement's limit) and the panel scrolls for the rest.
 pub fn wanted_height(scene: &PanelScene) -> f32 {
-    let actions = scene.tree.actions().map_or(0, |(_, all)| all.len());
+    let actions = scene.tree.listed_actions().map_or(0, |(_, all)| all.len());
     let least = if actions > 1 || has_select(&scene.tree.root) { MENU_ROOM } else { 0.0 };
     panel_height(scene, list_rows(scene)).max(least).max(if staying(&scene.tree.root).is_some() { scene.least } else { 0.0 })
 }

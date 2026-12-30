@@ -828,7 +828,7 @@ impl InputWindow {
                 if !held && !matches!(event.keystroke.key.as_str(), "up" | "down" | "home" | "end") {
                     self.spent = Some(event.keystroke.key.clone());
                 }
-                if in_box && event.keystroke.key == "enter" && !held && tree.actions().is_some_and(|(_, all)| all[0].enabled) {
+                if in_box && event.keystroke.key == "enter" && !held && tree.listed_actions().is_some_and(|(_, all)| all[0].enabled) {
                     // The first action took the text as `entered` would have been told it.
                     self.entered = true;
                     self.select_entered(&tree, cx);
@@ -1285,7 +1285,7 @@ impl Render for InputWindow {
                 if self.panel.sync(p, &self.host, window, cx) {
                     window.focus(&self.field.focus_handle(cx), cx);
                 }
-                *self.shared.first.borrow_mut() = p.tree.actions().and_then(|(id, all)| Some((id.to_string(), all.first()?.id.clone())));
+                *self.shared.first.borrow_mut() = p.tree.listed_actions().map(|(id, all)| (id.to_string(), all[0].id.clone()));
                 let before = self.panel_tree.replace(p.tree.clone());
                 if before.is_none_or(|t| first_slider(&t.root).is_none()) {
                     self.select_entered(&p.tree, cx);
@@ -5026,6 +5026,44 @@ mod tests {
         assert!(line > 0.0);
         assert!(down("pagedown") > line + 21.0);
         assert_eq!(down("pageup pageup up"), 0.0);
+    }
+
+    /// The action for Esc stands on the bar with that key, after the others, and is neither what Enter does nor in the menu. The key itself
+    /// goes to the host, which does it; an open menu has it first. One that is off leaves the bar and the key as they are without it.
+    #[gpui::test]
+    fn the_action_for_esc_is_on_the_bar_with_its_key(cx: &mut TestAppContext) {
+        let of = |enabled| action("out", pui::ESC, enabled);
+        let tree = |actions| column(vec![node("do", Kind::Actions { actions })]);
+        let host = PanelHost::open(tree(vec![of(true), action("send", "", true), action("copy", "ctrl+d", true)]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let place = |cx: &TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id));
+        let acted = |id: &str| PanelEvent::Component(pui::Event::Acted { id: "do".into(), action: id.into() });
+        let (send, menu, out) = (place(cx, "do/send").unwrap(), place(cx, "do/menu").unwrap(), place(cx, "do/out").unwrap());
+        assert!(send.right() < menu.left() && menu.right() < out.left(), "{send:?} {menu:?} {out:?}");
+        host.told();
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(out.center(), Modifiers::none());
+        assert_eq!(host.told(), [acted("out")]);
+        cx.simulate_keystrokes(window, "ctrl-enter");
+        assert_eq!(host.told(), [acted("send")]);
+        cx.simulate_keystrokes(window, "ctrl-k");
+        assert_eq!(view.read_with(cx, |v, _| (v.panel.menu_of().map(String::from), v.panel.menu_at().map(String::from))), (Some("do".into()), Some("send".into())));
+        let escapes = || host.events.borrow().iter().filter(|e| matches!(e, InputEvent::Key { key: Key::Escape, .. })).count();
+        let before = escapes();
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!((view.read_with(cx, |v, _| v.panel.menu_of().is_none()), escapes() - before), (true, 0), "the menu's");
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!(escapes() - before, 1);
+        // Alone it is no action for Enter, and has no menu.
+        let host = PanelHost::open(tree(vec![of(true)]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let place = |cx: &TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id));
+        assert!(place(cx, "do/menu").is_none() && place(cx, "do/out").is_some());
+        host.told();
+        cx.simulate_keystrokes(window, "ctrl-k ctrl-enter");
+        assert!(!host.told().contains(&acted("out")));
+        let host = PanelHost::open(tree(vec![of(false)]));
+        let (_shared, view, _) = panel_window(cx, host);
+        assert_eq!(view.read_with(cx, |v, _| v.panel.drawn("do/out")), None);
     }
 
     /// The actions are in the bar at the bottom wherever they are in the tree, and leave no gap there.
