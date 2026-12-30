@@ -1,5 +1,6 @@
 //! The least a window needs to be a plug-in's panel (`docs/08-plugins/panel.md`, section 5): top-level, without a frame, on
-//! top, and never active, also when it is pressed. FinalTools places it, shows it and hides it.
+//! top, and never active, also when it is pressed. FinalTools places it, shows it and hides it. The same window is what a preview
+//! beside the results is shown in, also as one of a program the plug-in started ([`alone`], [`of_a_child`]).
 
 use std::ffi::c_void;
 use std::sync::{mpsc, OnceLock};
@@ -59,9 +60,36 @@ unsafe extern "system" fn procedure(window: Handle, message: u32, w: usize, l: i
     unsafe { DefWindowProcW(window, message, w, l) }
 }
 
+/// What the program is started with to be nothing but such a window: this, and after how many milliseconds it goes (0: it stays).
+pub const ALONE: &str = "--window";
+
+/// Such a window in a program of its own, which the plug-in starts: its handle is the line it prints.
+pub fn alone(goes_after: u64) -> ! {
+    if let Some(window) = open() {
+        println!("{window}");
+    }
+    let forever = std::time::Duration::from_secs(3_600);
+    std::thread::sleep(if goes_after == 0 { forever } else { std::time::Duration::from_millis(goes_after) });
+    std::process::exit(0)
+}
+
+/// Starts that program. The window it has; the program ends with the plug-in.
+pub fn of_a_child(goes_after: u64) -> Option<u64> {
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(std::env::current_exe().ok()?).args([ALONE, &goes_after.to_string()]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+    let mut line = String::new();
+    BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
+    line.trim().parse().ok()
+}
+
 /// Makes the window, hidden, on a thread of its own that sees to it as long as the process lives. Its handle.
 pub fn make(host: Remote) -> Option<u64> {
     let _ = HOST.set(host);
+    open()
+}
+
+fn open() -> Option<u64> {
     let (to, from) = mpsc::channel();
     std::thread::spawn(move || {
         const PER_MONITOR_V2: isize = -4;

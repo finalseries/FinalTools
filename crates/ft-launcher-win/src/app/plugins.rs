@@ -167,6 +167,10 @@ pub trait Running: Send {
     fn theme(&mut self, _dark: bool) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
+    /// This file is to be seen beside the results; none: nothing is any more.
+    fn preview(&mut self, _file: Option<preview::File>) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
     /// Whether it is kept running from now on, for one that may be.
     fn stays(&mut self, _on: bool) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
@@ -217,6 +221,10 @@ pub trait Running: Send {
     fn file(&self, id: FileId) -> Option<Dropped>;
     /// The window, if it is one of the plug-in's own that can stand in the panel.
     fn own(&self, _window: u64) -> Option<Hosted> {
+        None
+    }
+    /// The window, if it is one of the plug-in's own or of a program it started.
+    fn preview_window(&self, _window: u64) -> Option<Hosted> {
         None
     }
 }
@@ -1024,8 +1032,8 @@ pub fn move_selection(arrow: Arrow, selected: Option<usize>, rows: usize, picks:
     }
 }
 
-/// Whether `call` need not be handed on, since what waits behind it says all it says: a text before a text, and a slider's
-/// number before a newer one of the same slider with nothing but numbers between them.
+/// Whether `call` need not be handed on, since what waits behind it says all it says: a text before a text, a file to be seen
+/// before another or none, and a slider's number before a newer one of the same slider with nothing but numbers between them.
 fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
     fn slider(call: &Call) -> Option<&str> {
         match call {
@@ -1036,6 +1044,7 @@ fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
     match (call, slider(call)) {
         (Call::Input(_), _) => matches!(waiting.front(), Some(Call::Input(_))),
         (Call::Shown, _) => waiting.iter().any(|c| matches!(c, Call::Shown)),
+        (Call::Preview(_) | Call::PreviewOver, _) => waiting.iter().any(|c| matches!(c, Call::Preview(_) | Call::PreviewOver)),
         (_, Some(id)) => waiting.iter().map_while(slider).any(|newer| newer == id),
         _ => false,
     }
@@ -1269,6 +1278,10 @@ enum Call {
     Shown,
     /// The person did this on its strip.
     Strip(Act),
+    /// This file is to be seen beside the results, with a panel open or not ([`preview`]).
+    Preview(preview::File),
+    /// None is any more.
+    PreviewOver,
     /// How one of the person's services stands may have changed.
     Services,
     /// How the person's account stands for this plug-in now.
@@ -1503,6 +1516,8 @@ enum Back {
     Stay { run: u64, on: bool, asked: u64 },
     /// The wait before process `run`'s plug-in is started again is over.
     Due { run: u64 },
+    /// Something about the preview is to be looked at.
+    Preview(preview::Moment),
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
     Scanned { scan: u64, runtime: Box<dyn Runtime>, icons: HashMap<String, Option<Picture>> },
 }
@@ -1533,6 +1548,8 @@ struct Status {
     edited: AtomicBool,
     /// The page of those from now on.
     own: own::Sent,
+    /// The preview beside the results.
+    preview: preview::Shared,
     /// How many calls it was sent.
     sent: AtomicU64,
     /// How many of them it was done with when it last had nothing to do, and one; 0 while it is at work.
@@ -1541,7 +1558,11 @@ struct Status {
 
 impl Status {
     fn stays(&self) -> bool {
-        self.stays.load(Ordering::Acquire) || self.is_edited()
+        self.stays.load(Ordering::Acquire) || self.is_edited() || self.is_previewing()
+    }
+
+    fn is_previewing(&self) -> bool {
+        self.preview.wanted.load(Ordering::Acquire)
     }
 
     fn is_edited(&self) -> bool {
@@ -1750,6 +1771,9 @@ impl PluginLoop {
                 }),
             };
             if block || got.is_ok() {
+                if idle {
+                    self.status.preview.begins();
+                }
                 self.status.done.store(0, Ordering::Release);
             }
             match got {
@@ -1790,12 +1814,15 @@ impl PluginLoop {
         // held goes. A plug-in that goes on still hears what is not the panel's, and one with windows of its own what was
         // typed as it was chosen.
         let hears = self.goes_on() && no_panels(&call) || self.status.alone && matches!(call, Call::Input(_));
-        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. } | Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose) && !hears;
+        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. } | Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Preview(_) | Call::PreviewOver) && !hears;
         if of_the_panel && !self.is_live() {
             return Turn::Did;
         }
         let app = matches!(call, Call::Services | Call::Open { .. }).then(|| self.service()).flatten();
         let Some(running) = self.running.as_mut() else { return self.finish() };
+        // One that is still starting is handed nothing.
+        self.status.preview.ready.store(true, Ordering::Release);
+        self.status.preview.begins();
         // An answer's count is let go as soon as the plug-in's host took it, before what it asks for in return is
         // counted.
         let mut taken: Option<Held> = None;
@@ -1847,6 +1874,11 @@ impl PluginLoop {
             }
             Call::Shown => running.shown(),
             Call::Strip(act) => running.strip(act),
+            Call::Preview(file) => {
+                self.status.preview.handed.store(file.number, Ordering::Release);
+                running.preview(Some(file))
+            }
+            Call::PreviewOver => running.preview(None),
             Call::Services => app.map_or(Ok(Vec::new()), |app| running.app(app)),
             Call::Open { gen, books } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
@@ -1989,6 +2021,12 @@ impl PluginLoop {
                 Shown { plugin: self.id.to_string(), picture, images, tint, strip: Arc::from(strip), came }
             });
             if self.status.strip.lock().unwrap_or_else(PoisonError::into_inner).replace(shown).is_none() {
+                (self.wake)();
+            }
+        }
+        let newest = actions.extract_if(.., |a| matches!(a, Action::Preview { .. })).last();
+        if let Some(Action::Preview { number, window, trouble }) = newest.filter(|_| self.status.run != 0 && !self.closing) {
+            if self.status.preview.say(number, preview::said(running, &self.id, window, trouble)) {
                 (self.wake)();
             }
         }
@@ -2589,6 +2627,8 @@ pub struct Outcome {
     pub rows_changed: bool,
     /// The settings that 我的扩展 shows of a plug-in changed ([`own`]).
     pub own_changed: bool,
+    /// So did what [`Plugins::preview_shows`] gives.
+    pub preview_changed: bool,
     /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_app`]).
     pub connect: bool,
     /// This window of the plug-in's was pressed: the input window is to come to the front, if that is what is seen in it then.
@@ -2598,7 +2638,7 @@ pub struct Outcome {
 impl Outcome {
     /// What both did.
     fn and(self, o: Outcome) -> Outcome {
-        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, own_changed: self.own_changed || o.own_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
+        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, own_changed: self.own_changed || o.own_changed, preview_changed: self.preview_changed || o.preview_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
     }
 }
 
@@ -2632,6 +2672,8 @@ pub struct Plugins {
     own: Option<own::Own>,
     /// They are over, or started again: the pages do not know yet.
     own_news: bool,
+    /// The file to be seen beside the results, and the process that shows it.
+    preview: preview::Preview,
     /// How many times any were opened.
     sessions: u32,
     dark: bool,
@@ -2713,6 +2755,7 @@ impl Plugins {
             background: background::Background::default(),
             own: None,
             own_news: false,
+            preview: preview::Preview::default(),
             sessions: 0,
             dark: false,
             open: None,
@@ -3036,8 +3079,8 @@ impl Plugins {
             log(&format!("plugin {id}: being changed by the store; not opened until the plug-ins are read again"));
             return false;
         }
-        // One with settings of its own has a single process for them and its panel.
-        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || plugin.settings || !plugin.opens_panel());
+        // One with settings of its own, or that shows files, has a single process for those and its panel.
+        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || plugin.settings || plugin.previews || !plugin.opens_panel());
         self.gens += 1;
         let gen = self.gens;
         // Before this panel's plug-in reads its record: a save of an earlier one is on disk by then or not done.
@@ -3383,6 +3426,9 @@ impl Plugins {
                 return;
             }
             self.background.forget(open.run);
+            if open.run != 0 {
+                self.reset_preview(&id);
+            }
         }
         self.stop_after(&id, open.stop, grace);
     }
@@ -3539,6 +3585,9 @@ impl Plugins {
         if self.take_own() | std::mem::take(&mut self.own_news) {
             (any, outcome.own_changed) = (true, true);
         }
+        if self.take_preview() {
+            (any, outcome.preview_changed) = (true, true);
+        }
         if outcome.closed {
             self.end_idle();
             self.tend();
@@ -3562,7 +3611,15 @@ impl Plugins {
                 self.said(run, &text);
                 Outcome::default()
             }
-            Back::Over { run, fault } => self.over(run, fault),
+            Back::Over { run, fault } => {
+                let outcome = self.over(run, fault);
+                self.follow_preview();
+                outcome
+            }
+            Back::Preview(moment) => {
+                self.preview_moment(moment);
+                Outcome::default()
+            }
             Back::Stay { run, on, asked } => {
                 self.background.asked(run, on, asked);
                 Outcome::default()

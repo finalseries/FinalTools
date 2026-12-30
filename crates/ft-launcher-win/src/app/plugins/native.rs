@@ -16,7 +16,8 @@ use ft_plugin_core::ui::Event;
 use ft_plugin_host::{Action, Dropped, End, Ender, Host, Launch, Limits, Record, Step};
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-use super::{Hosted, Running, Wake};
+use super::{preview, Hosted, Running, Wake};
+use crate::app::hosted;
 
 /// Why a plug-in stopped.
 #[derive(Clone, Debug, PartialEq)]
@@ -263,6 +264,14 @@ impl Running for Native {
         self.host.strip(act);
         self.more()
     }
+    /// It does not come forward for that: the person types on.
+    fn preview(&mut self, file: Option<preview::File>) -> Result<Vec<Action>, Fault> {
+        match file {
+            Some(f) => self.host.preview(f.number, f.folder, f.path),
+            None => self.host.preview_over(),
+        }
+        self.more()
+    }
     fn app(&mut self, app: AppState) -> Result<Vec<Action>, Fault> {
         self.host.app(app);
         self.more()
@@ -333,5 +342,9 @@ impl Running for Native {
     }
     fn own(&self, window: u64) -> Option<Hosted> {
         Hosted::of(window, self.host.pid())
+    }
+    fn preview_window(&self, window: u64) -> Option<Hosted> {
+        let process = hosted::owner(window);
+        Hosted::of(window, process).filter(|_| self.host.has_process(process))
     }
 }
