@@ -644,3 +644,8 @@ Phase 7 completes the rest of the notes the spec asks for.
 - **A picture's pixels damaged at the same length (CI-05).** Change one byte of `blobs\<id>.px` and keep the file's
   length, for example the byte 100 bytes before its end with its bit `0x20` flipped. The checksum over the pixels
   then fails. The tests damage the file while the history window is hidden.
+- **What a picture keeps for 15-shots.** The program that put it on the clipboard, whether web content came with it, the
+  time of its first copy, and what the screenshot extension said of its own copy are one record of `history.log`, after
+  the record that adds the item. A later copy of the same picture does not change the first three. A version from before
+  this record does not know it and passes over it: every item stays whole. When that version compacts the log, the
+  record is gone for good, and the picture is then like one collected before.

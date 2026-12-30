@@ -13,19 +13,23 @@
 //! `BI_RGB` or `BI_BITFIELDS` bitmap with a V4 or V5 header whose alpha mask is not 0. Every other picture read
 //! through the handle (a V3 header, a 40-byte header, a `CF_BITMAP` a program put) is fully opaque.
 //!
+//! **An image's writer** (REQ-202): the process of the clipboard's owner, and whether web content came with the picture:
+//! an address (`UniformResourceLocatorW`), or HTML that does not name the picture as a file of this computer
+//! ([`web_picture`]). The HTML is looked at in place and never copied out.
+//!
 //! **Zero sides** (REQ-217, REQ-240): a bitmap with a width or height of 0 is passed to the core's `classify`
 //! with that size, and `classify` alone decides that it is no bitmap.
 
-use ft_clip_core::capture::{classify, sensitive, shape_amount, within_limit, Clipboard, Shape, Skip};
+use ft_clip_core::capture::{classify, sensitive, shape_amount, web_picture, within_limit, Clipboard, Shape, Skip, HTML_FORMAT};
 use ft_clip_core::content::{Alpha, Content, FilePath, FilesBody, ImageBody, PathKind, TextBody, TextShape};
 use ft_clip_core::dib::{self, DibError};
 use ft_clip_core::model::{metered, Kind, SourceId};
 use ft_clip_core::settings::ClipSettings;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP, HGDIOBJ,
 };
-use windows::Win32::System::DataExchange::{EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW};
+use windows::Win32::System::DataExchange::{EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
@@ -43,6 +47,9 @@ pub(crate) mod cf {
 /// The registered format the shell reads a file list's drop effect from (REQ-281: a take always says "copy").
 pub(crate) const PREFERRED_DROP_EFFECT: &str = "Preferred DropEffect";
 
+/// The registered name of the Unicode `CFSTR_INETURL`, the address of what was copied.
+const WEB_ADDRESS: &str = "UniformResourceLocatorW";
+
 /// What one read decided.
 pub(crate) enum ReadResult {
     /// Not collected at ② to ④, or not readable (REQ-204).
@@ -57,6 +64,15 @@ pub(crate) enum ReadResult {
 pub(crate) struct Captured {
     pub(crate) content: Content,
     pub(crate) origin: Origin,
+    pub(crate) wrote: Wrote,
+}
+
+/// Who put an image on the clipboard, and whether web content came with it (REQ-202). Of the other kinds nothing is
+/// looked up.
+#[derive(Default)]
+pub(crate) struct Wrote {
+    pub(crate) process: Option<u32>,
+    pub(crate) web: bool,
 }
 
 /// Where a captured copy came from.
@@ -69,7 +85,8 @@ pub(crate) enum Origin {
 
 impl Captured {
     pub(crate) fn for_user(content: Content) -> Captured {
-        Captured { content, origin: Origin::FinalTools }
+        let process = (content.kind() == Kind::Image).then(std::process::id);
+        Captured { content, origin: Origin::FinalTools, wrote: Wrote { process, web: false } }
     }
 }
 
@@ -96,7 +113,8 @@ pub(crate) fn capture(settings: &ClipSettings) -> ReadResult {
     if !within_limit(kind, content.measure().amount(), settings) {
         return ReadResult::Skipped(Skip::TooLarge);
     }
-    ReadResult::Captured(Captured { content, origin: Origin::Foreground(foreground_pid()) })
+    let wrote = if kind == Kind::Image { Wrote { process: owner_pid(), web: live.web() } } else { Wrote::default() };
+    ReadResult::Captured(Captured { content, origin: Origin::Foreground(foreground_pid()), wrote })
 }
 
 /// Reads the open clipboard through stages ② to ④ for 03's tap alone (recording off, or a paste of files): what
@@ -124,16 +142,24 @@ pub(crate) fn capture_for_tap(settings: &ClipSettings) -> Option<Content> {
 
 /// The process of the window in the foreground, if any.
 fn foreground_pid() -> Option<u32> {
-    // SAFETY: plain queries; a null window is checked before it is used.
-    unsafe {
-        let w = GetForegroundWindow();
-        if w.is_invalid() {
-            return None;
-        }
-        let mut pid = 0u32;
-        GetWindowThreadProcessId(w, Some(&mut pid));
-        (pid != 0).then_some(pid)
+    // SAFETY: a plain query.
+    process_of(unsafe { GetForegroundWindow() })
+}
+
+/// The process whose window owns the clipboard. There is none when that window is gone or never was.
+fn owner_pid() -> Option<u32> {
+    // SAFETY: a plain query.
+    process_of(unsafe { GetClipboardOwner() }.ok()?)
+}
+
+fn process_of(w: HWND) -> Option<u32> {
+    if w.is_invalid() {
+        return None;
     }
+    let mut pid = 0u32;
+    // SAFETY: a plain query; a window that is gone meanwhile leaves `pid` 0.
+    unsafe { GetWindowThreadProcessId(w, Some(&mut pid)) };
+    (pid != 0).then_some(pid)
 }
 
 /// How the standard bitmap on the clipboard can be read.
@@ -204,6 +230,17 @@ impl Live {
             Some(TextShape::of(l.units_to_nul()))
         });
         (Shape { file_paths: self.file_count(), bitmap, text }, picture)
+    }
+
+    /// Whether the picture came with web content.
+    fn web(&self) -> bool {
+        if self.id_of(WEB_ADDRESS).is_some() {
+            return true;
+        }
+        let Some(html) = self.id_of(HTML_FORMAT) else { return false };
+        // SAFETY: a clipboard block while the clipboard is open.
+        let html = self.handle(html).and_then(|h| unsafe { Locked::new(h) });
+        html.is_none_or(|l| web_picture(l.bytes()))
     }
 
     fn file_count(&self) -> u32 {
