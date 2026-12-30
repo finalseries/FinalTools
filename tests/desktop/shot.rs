@@ -670,7 +670,9 @@ fn screenshot_page_registration_and_lifecycle() {
     invoke(&app, DISABLE);
     assert!(wait_until(TWO, || shot(&app, 503) == 0 && shot(&app, PID) == 0));
     let disabled = page();
-    assert!(disabled.contains("扩展已停用") && !disabled.contains("settings_hotkey_8000"));
+    assert!(disabled.contains("启用后才能更改下面的设置。") && disabled.contains("settings_hotkey_8000"));
+    // The rows stay and take nothing.
+    assert_eq!(app.command(WM_TEST_FORM, 8010 | (2 << 16)), 1);
     assert_eq!(read_to_string(&file).unwrap(), saved);
     invoke(&app, ENABLE);
     assert!(wait_until(TWO, || shot(&app, 503) == 1));
