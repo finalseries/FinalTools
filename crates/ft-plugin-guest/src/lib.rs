@@ -6,9 +6,11 @@
 //! In a test there is no FinalTools. [`deliver`] hands a message over and [`sent`] gives what came back.
 
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use ft_plugin_core::protocol::{FileId, FromPlugin, Gauge, Level, RequestId, ToPlugin};
+use ft_plugin_core::protocol::{FileId, FromPlugin, Gauge, Level, RecordOutcome, RequestId, ToPlugin};
+use ft_plugin_core::settings::{Page, Trouble, Value};
 use ft_plugin_core::strip::{Act, Strip};
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::wire;
@@ -48,6 +50,26 @@ pub trait Plugin: Default {
         host.removal(true);
     }
 
+    /// The plug-in's settings as they are now, for 我的扩展. Asked for when the person opens them and after each
+    /// [`Plugin::changed`]. For a plug-in whose manifest says `settings`.
+    fn settings(&mut self, _host: &mut Host) -> Page {
+        Page::new()
+    }
+
+    /// The person set row `id`. What it changes is kept, and in use, when this returns: the page is asked for again then. An
+    /// error is what they are told under that row, in a sentence that says what to do. What takes long is a thread's: the row
+    /// says that it is busy, and [`Remote::settings`] when it no longer is.
+    fn changed(&mut self, _id: &str, _value: Value, _host: &mut Host) -> Result<(), String> {
+        Ok(())
+    }
+
+    /// The person opens the settings: before [`Plugin::settings`], with what FinalTools keeps for the plug-in, as an `Open` has it
+    /// (`record` and the bytes). A process started for the settings alone knows nothing before this.
+    fn settings_open(&mut self, _record: Option<RecordOutcome>, _bytes: &[u8], _host: &mut Host) {}
+
+    /// The person looks at the settings no more.
+    fn settings_closed(&mut self, _host: &mut Host) {}
+
     /// The process ends when this returns, and soon in any case.
     fn quit(&mut self, _host: &mut Host) {}
 }
@@ -76,9 +98,17 @@ impl Deref for Host {
 }
 
 /// The way back to the host: every method that sends, sends one frame.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Remote {
     way: Way,
+    /// Which time the settings are open, and one: 0 while they are not.
+    settings: Arc<AtomicU64>,
+}
+
+impl Default for Remote {
+    fn default() -> Remote {
+        Remote { way: Way::default(), settings: SETTINGS.with(Arc::clone) }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +197,24 @@ impl Remote {
         return self.link().is_none_or(|l| l.takes_six());
         #[cfg(not(windows))]
         true
+    }
+
+    /// Whether this FinalTools shows the plug-in's settings in 我的扩展 ([`Plugin::settings`]). One from before it does not: there
+    /// they belong in the panel, and here they do not.
+    pub fn takes_settings(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_settings());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// The settings as they are now, whole, from a thread that did what took long or saw something change. Passed over while
+    /// the person does not look at them.
+    pub fn settings(&self, mut page: Page) {
+        let Some(session) = self.settings.load(Ordering::Acquire).checked_sub(1).and_then(|s| u32::try_from(s).ok()) else { return };
+        let pictures = std::mem::take(&mut page.pictures);
+        page.images = pictures.iter().map(|p| p.len() as u32).collect();
+        self.send(&FromPlugin::Settings { session, page: Box::new(page) }, &pictures.concat());
     }
 
     /// Image indices refer to this slice, in order.
@@ -283,9 +331,33 @@ impl Remote {
     }
 }
 
+/// One message to the plug-in: the settings' by their own hooks, and any other as it is.
+fn hand<P: Plugin>(plugin: &mut P, message: ToPlugin, payload: &[u8], host: &mut Host) {
+    let trouble = match message {
+        ToPlugin::SettingsOpen { session, record } => {
+            host.remote.settings.store(u64::from(session) + 1, Ordering::Release);
+            plugin.settings_open(record, payload, host);
+            None
+        }
+        ToPlugin::Set { id, value, .. } => plugin.changed(&id, value, host).err().map(|text| Trouble { row: id, text }),
+        ToPlugin::SettingsClose { .. } => {
+            host.remote.settings.store(0, Ordering::Release);
+            return plugin.settings_closed(host);
+        }
+        message => return plugin.handle(message, payload, host),
+    };
+    let mut page = plugin.settings(host);
+    // The row may be gone with what was done.
+    if let Some(trouble) = trouble.filter(|t| page.row(&t.row).is_some()) {
+        page.trouble = Some(trouble);
+    }
+    host.settings(page);
+}
+
 thread_local! {
     /// The frames sent in the test that runs on this thread.
     static OUTBOX: Arc<Outbox> = Arc::default();
+    static SETTINGS: Arc<AtomicU64> = Arc::default();
 }
 
 /// In a test: the frames sent since the last call, decoded, in order; those of a thread of the plug-in's too, as far as
@@ -301,7 +373,7 @@ pub fn sent() -> Vec<(FromPlugin, Vec<u8>)> {
 
 /// In a test: one message to a plug-in, as the host would deliver it; the answers are in [`sent`].
 pub fn deliver<P: Plugin>(plugin: &mut P, message: ToPlugin, payload: &[u8]) {
-    plugin.handle(message, payload, &mut Host::default());
+    hand(plugin, message, payload, &mut Host::default());
 }
 
 #[cfg(test)]

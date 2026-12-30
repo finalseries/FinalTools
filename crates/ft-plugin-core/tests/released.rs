@@ -66,3 +66,31 @@ fn every_component_and_event_has_a_line() {
         }
     }
 }
+
+const SETTINGS: &str = include_str!("released-settings.jsonl");
+
+/// The rows of a page of settings and what is set in them, on the same terms.
+#[test]
+fn every_row_of_the_settings_is_still_read_and_written_as_it_was() {
+    use ft_plugin_core::settings::{Group, Kind, Page, Row, Value as Set};
+    for line in SETTINGS.lines() {
+        let was: Value = serde_json::from_str(line).unwrap();
+        let now = if let Some(value) = was.get("value").filter(|_| was.get("kind").is_none()) {
+            let value: Set = serde_json::from_value(value.clone()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            serde_json::json!({ "value": value })
+        } else {
+            let row: Row = serde_json::from_value(was.clone()).unwrap_or_else(|e| panic!("{line}: {e}"));
+            assert_ne!(row.kind, Kind::Unknown, "{line}");
+            let page = Page { images: vec![1], ..Page::new() }.group(Group { rows: vec![row.clone()], ..Group::new() }).page("p", "P", vec![]);
+            assert_eq!(page.check(1), Ok(()), "{line}");
+            serde_json::to_value(row).unwrap()
+        };
+        assert!(holds(&now, &was), "{line}\nis now\n{now}");
+    }
+    let source = include_str!("../src/settings.rs").replace("\r\n", "\n");
+    let body = source.split_once("pub enum Kind {").unwrap().1.split_once("\n}").unwrap().0;
+    let names = body.lines().filter_map(|l| l.strip_prefix("    ")).filter(|l| l.starts_with(|c: char| c.is_ascii_uppercase())).filter_map(|l| l.split([' ', ',']).next());
+    for name in names.filter(|n| *n != "Unknown") {
+        assert!(SETTINGS.contains(&format!(r#""kind":"{}""#, name.to_ascii_lowercase())), "{name} has no line in released-settings.jsonl");
+    }
+}

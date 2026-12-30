@@ -484,7 +484,7 @@ mod tests {
         let feature = ["Win32_System_", "Registry"].concat();
         let feature_allowed = [manifest.clone(), root.join("crates/ft-launcher-win/Cargo.toml"), root.join("crates/ft-actions-win/Cargo.toml")];
         // Each inclusion as it stands today: the file (relative, `/` separators) and the literal it names.
-        let includes_allowed: [(&str, &str); 29] = [
+        let includes_allowed: [(&str, &str); 31] = [
             ("crates/ft-clip-core/tests/common/mod.rs", "../../../../specs/02-clipboard.md"),
             ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/02-clipboard.md"),
             ("crates/ft-clip-core/tests/support/mod.rs", "../../../../specs/01-launcher.md"),
@@ -515,6 +515,8 @@ mod tests {
             ("crates/ft-plugin-core/src/manifest.rs", "../../../installer/FinalTools.iss"),
             ("crates/ft-plugin-core/tests/released.rs", "released.jsonl"),
             ("crates/ft-plugin-core/tests/released.rs", "../src/ui.rs"),
+            ("crates/ft-plugin-core/tests/released.rs", "released-settings.jsonl"),
+            ("crates/ft-plugin-core/tests/released.rs", "../src/settings.rs"),
         ];
         // Each inclusion by a computed path allowed for one file, as a whole expression in the scan's stripped
         // lower-case form: 04-preferences' generated notices (D13). Built by concatenation, as the needles are.

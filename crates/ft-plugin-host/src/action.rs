@@ -1,9 +1,11 @@
 //! What passes between the host and the program around it.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ft_plugin_core::protocol::{FileId, Gauge, Header, Level, Method, PictureId, RequestId};
+use ft_plugin_core::settings::Page;
 use ft_plugin_core::strip::Strip;
 use ft_plugin_core::ui::Tree;
 use ft_plugin_core::url::Url;
@@ -57,6 +59,9 @@ pub enum Action {
     /// Show this over the input window with the bytes of its picture, in place of the one before, or nothing. With a panel open or
     /// not.
     Strip(Option<(Box<Strip>, Vec<u8>)>),
+    /// Show these settings with the bytes of their pictures, in place of those before: with a panel open or not, while the
+    /// person looks at them ([`crate::Host::open_settings`]).
+    Settings { session: u32, page: Arc<Page>, pictures: Arc<[u8]> },
     /// The panel, a window of the plug-in's own, was pressed behind another program: the input window comes to the front.
     Front,
     /// What came of [`crate::Host::removing`]: whether the plug-in is to be removed. Once.
