@@ -1,7 +1,8 @@
-//! The 快捷键 page (REQ-414, REQ-415, REQ-416): the summon and history hotkeys, each a recording field, 恢复默认 and a
-//! reason line. The page records; the app's table registers, saves and releases. The command hotkeys have a page of
-//! their own ([`super::command_hotkeys`]).
+//! The 快捷键 page (REQ-414, REQ-415, REQ-416, REQ-440, REQ-441): the summon and history hotkeys, each a row that records
+//! and says why it was not taken, and what brings the input window up besides. The page records; the app's table registers,
+//! saves and releases. The command hotkeys have a page of their own ([`super::command_hotkeys`]).
 
+use std::cell::RefCell;
 
 use ft_common::trf;
 use ft_common::summon::Hotkey;
@@ -12,7 +13,7 @@ use ft_prefs_core::table::{Refusal, Row, SaveRefused, Slot, Status, Why};
 
 use super::command_hotkeys;
 use super::general::text::{FILE_CHANGED, NOT_SAVED};
-use super::kit::{self, Event, Id, Item};
+use super::kit::{self, Event, Id, Item, Says, Set, Setting};
 
 pub const ID_SUMMON: Id = 162;
 pub const ID_SUMMON_DEFAULT: Id = 163;
@@ -51,7 +52,29 @@ pub enum HotkeysSwitch {
     FullscreenWinTap(FullscreenWinTap),
 }
 
+thread_local! {
+    /// Why the last of these was not switched, with its row.
+    static REFUSED: RefCell<Option<(Id, String)>> = const { RefCell::new(None) };
+}
+
+/// What row `id` says of a switch that was refused.
+pub fn refused(id: Id) -> Option<String> {
+    REFUSED.with(|r| r.borrow().as_ref().filter(|(of, _)| *of == id).map(|(_, why)| why.clone()))
+}
+
+pub fn refuse(why: Option<(Id, String)>) {
+    REFUSED.with(|r| *r.borrow_mut() = why);
+}
+
 impl HotkeysSwitch {
+    pub fn row(self) -> Id {
+        match self {
+            HotkeysSwitch::TakeBack(_) => ID_TAKE_BACK,
+            HotkeysSwitch::WinTap(_) => ID_WIN_TAP,
+            HotkeysSwitch::FullscreenWinTap(_) => ID_FULLSCREEN_WIN_TAP,
+        }
+    }
+
     /// `prefs` with it changed. The full-screen choice stays as it is unless `prefs` has both of its switches on (REQ-441): one may
     /// have gone off after the page was drawn.
     pub fn on(self, prefs: &Prefs) -> Prefs {
@@ -152,22 +175,31 @@ pub mod text {
     use ft_common::lang::Text;
     use ft_common::trf;
 
-    pub const HINT: Text = Text::new("点击快捷键栏或按 Enter 开始录制，按下组合键后松开即录入；按 Esc 取消。", "To record a shortcut, click a shortcut field or press Enter, then press the keys and release them. To cancel, press Esc.");
+    /// On a row that records.
+    pub const HINT: Text = Text::new("按下组合键后松开即录入；按 Esc 取消。", "Press the keys, then release them. To cancel, press Esc.");
+    pub const LAUNCHER: Text = Text::new("呼出输入窗", "Open the launcher");
+    pub const CHANGE: Text = Text::new("点击后按下新的组合键即可更改。", "To change it, click here, then press the new shortcut.");
+    pub const CLIPBOARD: Text = Text::new("剪贴板历史", "Clipboard history");
+    /// The history's row under [`CLIPBOARD`]; elsewhere it is [`HISTORY`].
+    pub const HISTORY_ROW: Text = Text::new("历史快捷键", "History shortcut");
+    pub const OTHERS: Text = Text::new("其他快捷键", "Other shortcuts");
     pub const SUMMON: Text = Text::new("呼出快捷键", "Launcher shortcut");
     pub const HISTORY: Text = Text::new("剪贴板历史快捷键", "Clipboard history shortcut");
-    pub const COMMANDS: Text = Text::new("给应用、文件和动作绑定的快捷键在管理中心。", "To set shortcuts for apps, files, and actions, open the Management Center.");
-    pub const TO_COMMANDS: Text = Text::new("应用与动作", "Apps & Actions");
+    pub const COMMANDS: Text = Text::new("应用、文件和动作的快捷键", "Shortcuts for apps, files, and actions");
     pub const DEFAULT: Text = Text::new("恢复默认", "Restore Default");
-    pub const TAKE_BACK: Text = Text::new("被其他程序占用时抢回呼出快捷键", "Give FinalTools priority for the launcher shortcut");
-    pub const TAKE_BACK_NOTE: Text = Text::new("开启后，即使其他程序也在用这个快捷键，FinalTools 也会先收到它。开启期间会使用系统的键盘钩子，只比对这一个组合，不记录任何按键。前台是以管理员身份运行的程序时可能无效。", "When this is on, FinalTools responds to this shortcut even if another app uses it too. It uses a Windows keyboard hook that only looks for this combination and doesn’t record any keys. It may not work when an app running as administrator is in front.");
+    pub const TAKE_BACK: Text = Text::new("被其他程序占用时抢回", "Priority over other apps");
+    pub const TAKE_BACK_NOTE: Text = Text::new("其他程序也在用呼出快捷键时，由 FinalTools 先收到。前台是以管理员身份运行的程序时可能不起作用。", "FinalTools gets the launcher shortcut first, even if another app uses it too. It may not work when an app running as administrator is in front.");
     pub const TAKE_BACK_FAILED: Text = Text::new("无法启用抢回功能，呼出快捷键仍按原来的方式工作。", "This couldn’t be turned on. The launcher shortcut still works as before.");
     pub const WIN_TAP: Text = Text::new("单按 Win 键呼出", "Press Win alone to open the launcher");
-    pub const WIN_TAP_NOTE: Text = Text::new("开启后，单按一下 Win 键就呼出输入窗，不再打开开始菜单；Win+E 等组合照旧，上面的快捷键也照常可用。开始菜单仍可从任务栏的开始按钮打开。前台是以管理员身份运行的程序时可能无效，Win 键照常打开开始菜单。开启期间会使用系统的键盘钩子，只判断是不是单按 Win 键，不记录任何按键。", "When this is on, pressing and releasing Win alone opens the launcher instead of the Start menu. Combinations such as Win+E and the shortcut above still work, and you can open the Start menu from the taskbar. When an app running as administrator is in front, this may not work, and Win opens the Start menu as usual. FinalTools uses a Windows keyboard hook that only detects whether Win was pressed alone and doesn’t record any keys.");
+    pub const WIN_TAP_NOTE: Text = Text::new("不再打开开始菜单，它仍可从任务栏的开始按钮打开。Win+E 等组合照旧。前台是以管理员身份运行的程序时可能不起作用。", "Win no longer opens the Start menu, but you can still open it from the taskbar. Combinations such as Win+E still work. It may not work when an app running as administrator is in front.");
     pub const WIN_TAP_FAILED: Text = Text::new("无法启用，Win 键仍打开开始菜单。", "This couldn’t be turned on. Win still opens the Start menu.");
-    pub const FULLSCREEN_WIN_TAP: Text = Text::new("全屏时单按 Win 键", "Pressing Win alone in full screen");
+    pub const FULLSCREEN_WIN_TAP: Text = Text::new("全屏时单按 Win 键", "Win key in full screen");
     /// In the order of [`super::FULLSCREEN_WIN_TAPS`].
-    pub const FULLSCREEN_WIN_TAPS: [Text; 2] = [Text::new("打开开始菜单", "Opens the Start menu"), Text::new("不起作用", "Does nothing")];
-    pub const FULLSCREEN_WIN_TAP_NOTE: Text = Text::new("前台是全屏程序时，全屏免打扰不让 Win 键呼出输入窗，这里决定那时怎样。「单按 Win 键呼出」和「全屏免打扰」都开启时才能修改。全屏程序以管理员身份运行时，选「不起作用」也可能打开开始菜单。", "When a full-screen app is in front, “Do Not Disturb in full screen” prevents Win from opening the launcher. Choose what Win does instead. This is available only when both “Press Win alone to open the launcher” and “Do Not Disturb in full screen” are on. If the full-screen app is running as administrator, Win may open the Start menu even if you choose “Does nothing”.");
+    pub const FULLSCREEN_WIN_TAPS: [Text; 2] = [Text::new("打开开始菜单", "Open Start menu"), Text::new("不起作用", "Do nothing")];
+    pub const FULLSCREEN_WIN_TAP_NOTE: Text = Text::new("前台是全屏程序、全屏免打扰不让输入窗出现时，Win 键怎样。", "What Win does when Do Not Disturb keeps the launcher closed.");
+    /// The two that use the hook, and what it sees (REQ-440, REQ-441).
+    pub const HOOK_NOTE: Text = Text::new("「被其他程序占用时抢回」或「单按 Win 键呼出」开启时，以及录制快捷键时，会使用系统的键盘钩子。它只比对呼出快捷键和单按 Win 键，不记录、不保存任何按键。", "FinalTools uses a Windows keyboard hook while “Priority over other apps” or “Press Win alone to open the launcher” is on, and while you record a shortcut. It only looks for the launcher shortcut and Win pressed alone, and doesn’t record or save any keys.");
+    pub const FULLSCREEN_WIN_TAP_OFF: Text = Text::new("「全屏时单按 Win 键」要在「单按 Win 键呼出」和免打扰页的「全屏免打扰」都开启时才能修改。", "To change “Win key in full screen”, turn on both “Press Win alone to open the launcher” and, on the Do Not Disturb page, “Do Not Disturb in full screen”.");
     /// REQ-414: the summon's field, with Win alone pressed.
     pub const WIN_ALONE: Text = Text::new("只按了 Win 键，它不能录制为快捷键。想单按 Win 键呼出，请开启下面的「单按 Win 键呼出」。", "Win can’t be recorded as a shortcut by itself. To open the launcher with Win, turn on “Press Win alone to open the launcher” below.");
     /// The summon's line while another program holds it and the hook takes it back.
@@ -330,48 +362,43 @@ pub fn said(event: &Event) -> HotkeysSaid {
     match event {
         Event::Click(ID_SUMMON) => HotkeysSaid::Arm(Slot::Summon),
         Event::Click(ID_HISTORY) => HotkeysSaid::Arm(Slot::History),
-        Event::Click(ID_SUMMON_DEFAULT) => HotkeysSaid::Default(Slot::Summon),
+        Event::Press(ID_SUMMON, 1) | Event::Click(ID_SUMMON_DEFAULT) => HotkeysSaid::Default(Slot::Summon),
         Event::Click(ID_TAKE_BACK) => HotkeysSaid::TakeBack,
         Event::Click(ID_WIN_TAP) => HotkeysSaid::WinTap,
         Event::Choose(ID_FULLSCREEN_WIN_TAP, at) => FULLSCREEN_WIN_TAPS.get(*at).map_or(HotkeysSaid::Nothing, |to| HotkeysSaid::FullscreenWinTap(*to)),
         Event::Click(ID_COMMANDS) => HotkeysSaid::ToCommands,
-        Event::Click(ID_HISTORY_DEFAULT) => HotkeysSaid::Default(Slot::History),
+        Event::Press(ID_HISTORY, 1) | Event::Click(ID_HISTORY_DEFAULT) => HotkeysSaid::Default(Slot::History),
         _ => HotkeysSaid::Nothing,
     }
 }
 
-/// The page as `now`, with the recording prompt in `recording`'s field and `said` on its slot's line.
+/// The page as `now`, with the recording prompt in `recording`'s row and `said` on its slot's.
 pub fn items(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str)>, out: &mut Vec<Item>) {
-    out.push(kit::note(text::HINT.s()));
-    for (slot, field, default) in [(Slot::Summon, ID_SUMMON, ID_SUMMON_DEFAULT), (Slot::History, ID_HISTORY, ID_HISTORY_DEFAULT)] {
+    let slot = |slot: Slot, id: Id, title: &str| -> Setting {
         let row = now.row(slot);
         let name = crate::hotkeys::text(row.stored);
         let said = said.filter(|(s, _)| *s == slot).map(|(_, t)| t);
         let records = recording == Some(slot);
-        out.push(Item::Hotkey { id: field, label: text::label(slot), text: field_part(row, records, &name), recording: records });
-        out.push(kit::buttons([kit::button(default, text::DEFAULT.s())]));
-        let taken = matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
-        let taken_back = slot == Slot::Summon && now.taking && said.is_none() && taken;
-        out.push(if taken_back { kit::note(&text::taken_back(&name)) } else { kit::warn(&line_for(row, said, &name)) });
-        if slot == Slot::Summon {
-            out.push(kit::switch(ID_TAKE_BACK, text::TAKE_BACK.s(), now.take_back));
-            out.push(kit::note(text::TAKE_BACK_NOTE.s()));
-            if now.take_back && now.failed {
-                out.push(kit::warn(text::TAKE_BACK_FAILED.s()));
-            }
-            out.push(kit::switch(ID_WIN_TAP, text::WIN_TAP.s(), now.win_tap));
-            out.push(kit::note(text::WIN_TAP_NOTE.s()));
-            if now.win_tap && now.failed {
-                out.push(kit::warn(text::WIN_TAP_FAILED.s()));
-            }
-            let chosen = FULLSCREEN_WIN_TAPS.iter().position(|t| *t == now.fullscreen_win_tap);
-            out.push(kit::choice_if(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP.s(), &text::FULLSCREEN_WIN_TAPS.map(|t| t.s()), chosen, now.asks_fullscreen_win_tap()));
-            out.push(kit::note(text::FULLSCREEN_WIN_TAP_NOTE.s()));
-        }
-    }
-    out.push(Item::Gap);
-    out.push(kit::note(text::COMMANDS.s()));
-    out.push(kit::buttons([kit::button(ID_COMMANDS, text::TO_COMMANDS.s())]));
+        let taken_back = slot == Slot::Summon && now.taking && said.is_none() && matches!(row.status, Status::Unavailable(Why::Taken | Why::Lost));
+        let (back, line) = if taken_back { (text::taken_back(&name), String::new()) } else { (String::new(), line_for(row, said, &name)) };
+        let detail = if records { text::HINT.s() } else if taken_back { &back } else { text::CHANGE.s() };
+        kit::row(id, title, kit::keys(&name, text::RECORDING.s(), records, false)).detail(detail).warns(&line).undo_if(row.stored != default_of(slot), text::DEFAULT.s())
+    };
+    let warns = |id: Id, failed: bool, why: &str| refused(id).unwrap_or_else(|| if failed { why.to_string() } else { String::new() });
+    let chosen = FULLSCREEN_WIN_TAPS.iter().position(|t| *t == now.fullscreen_win_tap);
+    let launcher = [
+        slot(Slot::Summon, ID_SUMMON, text::SUMMON.s()),
+        kit::row(ID_TAKE_BACK, text::TAKE_BACK.s(), Set::Switch(now.take_back)).detail(text::TAKE_BACK_NOTE.s()).warns(&warns(ID_TAKE_BACK, now.take_back && now.failed, text::TAKE_BACK_FAILED.s())),
+        kit::row(ID_WIN_TAP, text::WIN_TAP.s(), Set::Switch(now.win_tap)).detail(text::WIN_TAP_NOTE.s()).warns(&warns(ID_WIN_TAP, now.win_tap && now.failed, text::WIN_TAP_FAILED.s())),
+        kit::row(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP.s(), kit::pick(&text::FULLSCREEN_WIN_TAPS.map(|t| t.s()), chosen))
+            .detail(text::FULLSCREEN_WIN_TAP_NOTE.s())
+            .warns(&warns(ID_FULLSCREEN_WIN_TAP, false, ""))
+            .enabled(now.asks_fullscreen_win_tap()),
+    ];
+    let note = if now.asks_fullscreen_win_tap() { text::HOOK_NOTE.to_string() } else { format!("{}\n{}", text::FULLSCREEN_WIN_TAP_OFF, text::HOOK_NOTE) };
+    out.push(Item::Group(kit::noted(kit::group(text::LAUNCHER.s(), launcher), &note)));
+    out.push(Item::Group(kit::group(text::CLIPBOARD.s(), [slot(Slot::History, ID_HISTORY, text::HISTORY_ROW.s())])));
+    out.push(Item::Group(kit::group(text::OTHERS.s(), [kit::row(ID_COMMANDS, text::COMMANDS.s(), kit::link(super::PageId::Commands.title()))])));
 }
 
 #[cfg(test)]
@@ -392,7 +419,7 @@ mod tests {
     /// Section 15's page texts, verbatim.
     #[test]
     fn the_page_texts_are_section_15s() {
-        assert_eq!(text::HINT, "点击快捷键栏或按 Enter 开始录制，按下组合键后松开即录入；按 Esc 取消。");
+        assert_eq!(text::HINT, "按下组合键后松开即录入；按 Esc 取消。");
         assert_eq!((text::SUMMON.s(), text::HISTORY.s(), text::DEFAULT.s()), ("呼出快捷键", "剪贴板历史快捷键", "恢复默认"));
         assert_eq!(text::RECORDING, "请按下新的快捷键…");
         assert_eq!(text::same_as("Ctrl+Alt+K", Slot::Summon), "Ctrl+Alt+K 已被呼出快捷键占用。");
@@ -490,7 +517,7 @@ mod tests {
         let page = |take_back, taking, failed, said: Option<(Slot, &str)>| {
             let mut out = Vec::new();
             items(&HotkeysNow { take_back, taking, failed, ..HotkeysNow::plain(unavailable(Why::Taken), held()) }, None, said, &mut out);
-            out
+            kit::plain(out)
         };
         let name = crate::hotkeys::text(K);
         let taken = kit::warn(&text::unavailable(&name, Why::Taken));
@@ -540,7 +567,7 @@ mod tests {
         let page = |now: HotkeysNow| {
             let mut out = Vec::new();
             items(&now, None, None, &mut out);
-            out
+            kit::plain(out)
         };
         for (win_tap, fullscreen_dnd, failed) in [(false, false, false), (false, true, true), (true, false, false), (true, true, true)] {
             for (at, to) in FULLSCREEN_WIN_TAPS.into_iter().enumerate() {
@@ -549,11 +576,59 @@ mod tests {
                 assert!(out.contains(&kit::choice_if(ID_FULLSCREEN_WIN_TAP, text::FULLSCREEN_WIN_TAP.s(), &text::FULLSCREEN_WIN_TAPS.map(|t| t.s()), Some(at), win_tap && fullscreen_dnd)));
                 assert_eq!(out.contains(&kit::warn(text::WIN_TAP_FAILED.s())), win_tap && failed);
                 assert!(!out.contains(&kit::warn(text::TAKE_BACK_FAILED.s())), "the other switch is off");
+                let says = out.iter().any(|i| matches!(i, Item::Text { text, .. } if text.contains(text::FULLSCREEN_WIN_TAP_OFF.s())));
+                assert_eq!(says, !(win_tap && fullscreen_dnd), "what turns it on is said while it is off");
                 assert_eq!(said(&Event::Choose(ID_FULLSCREEN_WIN_TAP, at)), HotkeysSaid::FullscreenWinTap(to));
             }
         }
         assert_eq!(said(&Event::Click(ID_WIN_TAP)), HotkeysSaid::WinTap);
         assert_eq!(said(&Event::Choose(ID_FULLSCREEN_WIN_TAP, 2)), HotkeysSaid::Nothing);
+    }
+
+    fn rows(now: &HotkeysNow, recording: Option<Slot>, said: Option<(Slot, &str)>) -> Vec<Setting> {
+        let mut out = Vec::new();
+        items(now, recording, said, &mut out);
+        out.into_iter().flat_map(|i| if let Item::Group(g) = i { g.rows } else { panic!("{i:?}") }).collect()
+    }
+
+    /// REQ-415: 恢复默认 on each row while it has another combination, and no way to have none.
+    #[test]
+    fn a_hotkey_can_be_put_back_and_never_taken_away() {
+        for (slot, id, old) in [(Slot::Summon, ID_SUMMON, ID_SUMMON_DEFAULT), (Slot::History, ID_HISTORY, ID_HISTORY_DEFAULT)] {
+            let row = |stored| {
+                let row = Row { stored, ..held() };
+                rows(&HotkeysNow::plain(row, row), None, None).into_iter().find(|r| r.id == id).expect("the row")
+            };
+            assert_eq!(row(K).undo, text::DEFAULT.s());
+            assert_eq!(row(default_of(slot)).undo, "");
+            assert!(matches!(row(K).set, Set::Hotkey { clears: false, .. }));
+            assert_eq!((said(&Event::Press(id, 1)), said(&Event::Click(old))), (HotkeysSaid::Default(slot), HotkeysSaid::Default(slot)));
+            assert_eq!(said(&Event::Press(id, 0)), HotkeysSaid::Nothing);
+        }
+    }
+
+    /// REQ-414: only the row that records says so, how it ends, and what was wrong with the last attempt.
+    #[test]
+    fn the_row_that_records_says_how() {
+        let shown = rows(&HotkeysNow::plain(held(), held()), Some(Slot::History), Some((Slot::History, "x")));
+        let row = |id| shown.iter().find(|r| r.id == id).expect("the row");
+        assert!(matches!(&row(ID_HISTORY).set, Set::Hotkey { says, recording: true, .. } if *says == text::RECORDING.s()));
+        assert_eq!((row(ID_HISTORY).detail.as_str(), row(ID_HISTORY).warns.as_str()), (text::HINT.s(), "x"));
+        assert!(matches!(row(ID_SUMMON).set, Set::Hotkey { recording: false, .. }));
+        assert_eq!((row(ID_SUMMON).detail.as_str(), row(ID_SUMMON).warns.as_str()), (text::CHANGE.s(), ""));
+    }
+
+    /// REQ-405: a switch that was refused says so on its own row.
+    #[test]
+    fn a_refused_switch_says_so_on_its_row() {
+        let now = HotkeysNow::plain(held(), held());
+        for switch in [HotkeysSwitch::TakeBack(true), HotkeysSwitch::WinTap(true), HotkeysSwitch::FullscreenWinTap(FullscreenWinTap::Nothing)] {
+            refuse(Some((switch.row(), NOT_SAVED.to_string())));
+            let said: Vec<Id> = rows(&now, None, None).into_iter().filter(|r| r.warns == NOT_SAVED.s()).map(|r| r.id).collect();
+            assert_eq!(said, [switch.row()]);
+        }
+        refuse(None);
+        assert!(rows(&now, None, None).iter().all(|r| r.warns.is_empty()));
     }
 
     /// Each switch changes its own setting alone.

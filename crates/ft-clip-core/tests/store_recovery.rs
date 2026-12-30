@@ -11,11 +11,12 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use common::{picture, FakeClip, MINUTE, T0};
 use ft_clip_core::content::{Content, Lexical, PathKind, TextBody};
 use ft_clip_core::history::{Change, Clear, History, Store, StoreFailed};
-use ft_clip_core::model::{Entry, ItemId, Time};
+use ft_clip_core::model::{Entry, ImageFacts, ItemId, Shot, ShotClass, Time};
 use ft_clip_core::settings::ClipSettings;
 use ft_clip_core::store::blob::{image_from_file, text_from_blob, BlobKind, BlobName, Listed};
 use ft_clip_core::store::compact::{compact, CompactError};
-use ft_clip_core::store::frame::{LogHead, Sync};
+use ft_clip_core::store::crc::crc32;
+use ft_clip_core::store::frame::{LogHead, Sync, HEADER_LEN};
 use ft_clip_core::store::ledger::{change_steps, record_frame, Kill, Ledger, Step, Where};
 use ft_clip_core::store::load::{compaction_due, load, record_at, Loaded};
 use ft_clip_core::store::record::{Cause, Record};
@@ -1062,4 +1063,234 @@ fn req_220_text_blob_round_trip() {
     bad[3] ^= 0x40;
     assert!(text_from_blob(&bad, units.len() as u32, hash).is_none());
     assert!(text_from_blob(&bytes[1..], units.len() as u32, hash).is_none());
+}
+
+// ---- what an image keeps for 15-shots -------------------------------------------------------------------------
+
+const WRITER: &str = "Writer-of-I.exe";
+const PROGRAM: &str = "程序甲";
+
+fn web_image(m: &mut Sim) {
+    m.copy("I", &FakeClip::new().image(picture(7, 16, 16)).wrote(Some(WRITER), true));
+}
+
+fn shot_of(m: &mut Sim, label: &str, program: &str) {
+    if let Some(id) = m.known(label) {
+        let shot = Shot { class: ShotClass::LongShot, at: T0, program: Some(program.into()) };
+        let _ = m.h.note_shot(id, shot, m.now, &mut m.e);
+    }
+}
+
+/// The facts the log holds of an item.
+fn facts(loaded: &Loaded, id: ItemId) -> Option<ImageFacts> {
+    let mut h = loaded.history(unlimited());
+    let v = h.at(Time(i64::MIN), &mut Untouched);
+    v.entry(id).and_then(|e| e.facts()).map(|f| (**f).clone())
+}
+
+fn names_gone(d: &Disk) -> bool {
+    !d.holds_text(WRITER) && !d.holds_text(PROGRAM)
+}
+
+// The image is whole before its facts are kept: a crash between the two leaves an image that has none.
+#[test]
+fn image_facts_are_kept_after_the_image() {
+    let s = ClipSettings::default();
+    let setup = |m: &mut Sim| m.text("A");
+    let rows = [
+        row(2, &[], &["A"], 0, 1),
+        row(3, &[], &["I", "A"], 0, 0),
+        torn(3, 1, &[], &["I", "A"], 0),
+        torn(3, HEADER_LEN, &[], &["I", "A"], 0),
+        torn(3, HEADER_LEN + 9, &[], &["I", "A"], 0),
+        row(4, &[], &["I", "A"], 0, 0),
+    ];
+    table(s, setup, web_image, &["write", "rename", "append", "append"], &rows);
+}
+
+// A newer record takes the place of the one before, which leaves the disk; interrupted anywhere, one of them stands.
+#[test]
+fn newer_image_facts_replace_the_older() {
+    let s = ClipSettings::default();
+    let setup = |m: &mut Sim| {
+        web_image(m);
+        shot_of(m, "I", PROGRAM);
+    };
+    let op = |m: &mut Sim| shot_of(m, "I", "other");
+    let rows = [row(0, &[], &["I"], 0, 0), torn(0, 40, &[], &["I"], 0), row(1, &[], &["I"], 1, 0), row(2, &[], &["I"], 1, 0), row(3, &[], &["I"], 0, 0)];
+    table(s, setup, op, &["append", "zero", "overwrite"], &rows);
+    for (after, program) in [(0, PROGRAM), (1, "other"), (2, "other"), (3, "other")] {
+        let mut m = Sim::new(s);
+        setup(&mut m);
+        m.e.x.crash = Some(Crash { after: m.e.x.done + after, cut: None });
+        op(&mut m);
+        recover(&mut m.e.disk, None);
+        let f = facts(&m.e.disk.load(), m.id("I")).unwrap();
+        assert_eq!(f.shot.unwrap().program.as_deref(), Some(program), "after {after}");
+        assert_eq!(f.first.unwrap().writer.as_deref(), Some(WRITER), "after {after}");
+        assert_eq!(m.e.disk.holds_text(PROGRAM), after == 0);
+    }
+}
+
+// REQ-290, REQ-294, REQ-234: the facts go from the disk with their item, also when the removal is interrupted.
+#[test]
+fn image_facts_go_with_the_item() {
+    let s = ClipSettings::default();
+    let setup = |m: &mut Sim| {
+        m.text("A");
+        web_image(m);
+        shot_of(m, "I", PROGRAM);
+    };
+    let steps = ["append", "zero", "zero", "overwrite", "overwrite", "delete", "delete"];
+    let rows: Vec<Row> = (1..=steps.len()).map(|n| row(n, &[], &["A"], usize::from(n < 6), 0)).collect();
+    table(s, setup, |m| m.delete("I"), &steps, &rows);
+
+    type Removal = fn(&mut Sim);
+    let removals: [(&str, Removal); 3] = [
+        ("delete", |m| m.delete("I")),
+        ("clear", |m| m.clear()),
+        ("expiry", |m| {
+            m.now = m.now.plus(91 * Time::DAY);
+            m.look();
+        }),
+    ];
+    for (what, op) in removals {
+        for after in 1..=9 {
+            let mut m = Sim::new(s);
+            setup(&mut m);
+            assert!(m.e.disk.holds_text(WRITER) && m.e.disk.holds_text(PROGRAM));
+            m.e.x.crash = Some(Crash { after: m.e.x.done + after, cut: None });
+            op(&mut m);
+            let mut d = m.e.disk.clone();
+            recover(&mut d, None);
+            assert!(names_gone(&d), "{what}, after {after}");
+            assert!(facts(&d.load(), m.id("I")).is_none());
+        }
+        // Without a crash nothing waits for the next start.
+        let mut m = Sim::new(s);
+        setup(&mut m);
+        op(&mut m);
+        assert!(names_gone(&m.e.disk), "{what}");
+        assert_eq!(zones(&m.e.disk.load(), &m.labels).1, strings(if what == "delete" { &["A"] } else { &[] }));
+    }
+}
+
+// REQ-207: a restart and a compaction keep the facts; an image that has none still has none.
+#[test]
+fn image_facts_survive_a_restart_and_a_compaction() {
+    let mut m = Sim::new(ClipSettings::default());
+    m.image("O", 1);
+    web_image(&mut m);
+    m.copy("P", &FakeClip::new().image(picture(9, 16, 16)).wrote(None, false));
+    shot_of(&mut m, "P", PROGRAM);
+    m.pin("P");
+    let ids = [m.id("O"), m.id("I"), m.id("P")];
+    let before = m.e.disk.load();
+    assert!(before.kills.is_empty());
+    let kept = ids.map(|id| facts(&before, id));
+    let v = m.h.at(m.now, &mut Untouched);
+    assert!(kept == ids.map(|id| v.entry(id).unwrap().facts().map(|f| (**f).clone())));
+    assert!(kept[0].is_none() && kept[1].as_ref().unwrap().first.as_ref().unwrap().web && kept[2].as_ref().unwrap().shot.is_some());
+
+    let mut d = m.e.disk.clone();
+    d.log = compact(&d.log, &d.listing(), Sync::new([1, 2, 3, 4, 5, 6, 7, 8]).unwrap()).unwrap();
+    let after = d.load();
+    assert!(after.kills.is_empty());
+    assert_eq!(zones(&after, &m.labels), zones(&before, &m.labels));
+    assert!(kept == ids.map(|id| facts(&after, id)));
+    assert_eq!(after.ledger.live_bytes(), before.ledger.live_bytes());
+}
+
+// REQ-247: damaged facts cost the image nothing but them, and leave the disk at the next start.
+#[test]
+fn damaged_image_facts_cost_only_themselves() {
+    let mut m = Sim::new(ClipSettings::default());
+    m.text("A");
+    web_image(&mut m);
+    m.text("B");
+    let id = m.id("I");
+    let span = m.e.disk.load().ledger.get(id).unwrap().facts.unwrap();
+    let payload = span.at as usize + HEADER_LEN;
+    let mut torn = m.e.disk.clone();
+    torn.log[payload + 2] ^= 1;
+    // A record that holds its checksum and says nothing this version knows.
+    let mut odd = m.e.disk.clone();
+    odd.log[payload] = 7;
+    let end = payload + span.header.len as usize;
+    let sum = crc32(&odd.log[payload..end]).to_le_bytes();
+    odd.log[end..end + 4].copy_from_slice(&sum);
+    for mut d in [torn, odd] {
+        let l = d.load();
+        assert_eq!((l.damage.torn + l.damage.malformed, l.damage.dropped), (1, 0));
+        assert_eq!(zones(&l, &m.labels).1, strings(&["B", "I", "A"]));
+        assert!(facts(&l, id).is_none());
+        assert!(l.sweep.is_empty(), "the pixels stay");
+        recover(&mut d, None);
+        assert!(names_gone(&d));
+        assert_eq!(zones(&d.load(), &m.labels).1, strings(&["B", "I", "A"]));
+    }
+}
+
+/// The log as a version finds it that does not know the kind of the facts: theirs is a kind nobody knows.
+fn with_unknown_kind(d: &Disk) -> Disk {
+    let mut d = d.clone();
+    let l = d.load();
+    for id in l.ledger.ids() {
+        if let Some(span) = l.ledger.get(id).unwrap().facts {
+            let at = span.at as usize;
+            d.log[at + 8] = 0xEE;
+            let sum = crc32(&d.log[at + 8..at + 24]).to_le_bytes();
+            d.log[at + 24..at + 28].copy_from_slice(&sum);
+        }
+    }
+    d
+}
+
+// A version that does not know the kind of the facts keeps every item, and its compaction leaves the facts out.
+#[test]
+fn a_version_that_does_not_know_image_facts_loses_no_item() {
+    let mut m = Sim::new(ClipSettings::default());
+    m.text("A");
+    web_image(&mut m);
+    m.pin("A");
+    m.text("B");
+    m.copy("J", &FakeClip::new().image(picture(9, 16, 16)).wrote(Some("j.exe"), false));
+    let want = zones(&m.e.disk.load(), &m.labels);
+    let old = with_unknown_kind(&m.e.disk);
+    let l = old.load();
+    assert_eq!(zones(&l, &m.labels), want);
+    assert!(l.kills.is_empty() && l.sweep.is_empty() && l.unavailable.is_empty());
+    assert_eq!((l.damage.torn, l.damage.malformed, l.damage.dropped), (0, 0, 0));
+    assert_eq!(l.next_id, m.e.disk.load().next_id);
+    let c = compact(&old.log, &old.listing(), Sync::new([1, 2, 3, 4, 5, 6, 7, 8]).unwrap()).unwrap();
+    let c = load(&c, &old.listing()).unwrap();
+    assert_eq!(zones(&c, &m.labels), want);
+    assert!(facts(&c, m.id("I")).is_none());
+}
+
+// Such a version removes an item and leaves its facts: the next start of this one takes them off the disk, also when
+// the removal is no longer in the log.
+#[test]
+fn facts_left_without_their_item_are_removed_at_start() {
+    let mut m = Sim::new(ClipSettings::default());
+    web_image(&mut m);
+    shot_of(&mut m, "I", PROGRAM);
+    let l = m.e.disk.load();
+    let span = l.ledger.get(m.id("I")).unwrap().facts.unwrap();
+    let left = m.e.disk.log[span.at as usize..(span.at + span.frame_len()) as usize].to_vec();
+    m.delete("I");
+    m.text("B");
+    let sync = m.e.sync;
+    let mut named = m.e.disk.clone();
+    named.log.extend_from_slice(&left);
+    let mut alone = Disk { log: LogHead { sync }.encode().to_vec(), ..Disk::default() };
+    alone.log.extend_from_slice(&left);
+    for mut d in [named, alone] {
+        assert!(d.holds_text(WRITER) && d.holds_text(PROGRAM));
+        assert_eq!(d.load().kills.len(), 1);
+        recover(&mut d, None);
+        assert!(names_gone(&d));
+        assert!(d.load().kills.is_empty());
+        assert!(d.load().next_id > m.id("I"), "its id is not used again");
+    }
 }

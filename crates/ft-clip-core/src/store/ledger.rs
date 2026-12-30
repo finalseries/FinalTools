@@ -11,8 +11,8 @@
 //!   any header changes.
 //!
 //! After an append the [`Ledger`] tells which kills the record calls for: one per id of its intent, and for a
-//! refresh with paths, the previous refresh with paths. Kills are executed one at a time in the order they are
-//! returned. That order matters: a kill zeroes the record that holds it, and with it any intent the record
+//! refresh with paths or the facts of an image, the previous one. Kills are executed one at a time in the order
+//! they are returned. That order matters: a kill zeroes the record that holds it, and with it any intent the record
 //! carries, so every id that record named must already be processed; first in, first out guarantees it.
 
 use std::borrow::Cow;
@@ -132,6 +132,8 @@ pub struct Located {
     pub add: Span,
     /// Its newest refresh with paths, when it has one; the addition holds the paths until then.
     pub paths: Option<Span>,
+    /// Its newest [`Record::Facts`], when it has one.
+    pub facts: Option<Span>,
     /// Where its content lies.
     pub body: Where,
 }
@@ -197,11 +199,11 @@ impl Ledger {
         self.items.keys().copied()
     }
 
-    /// The bytes a compaction would keep of the items' records: each item's addition and newest refresh with
-    /// paths. The log's length minus this, less the few bytes of source and state records, is what a
+    /// The bytes a compaction would keep of the items' records: each item's addition, newest refresh with paths and
+    /// newest facts. The log's length minus this, less the few bytes of source and state records, is what a
     /// compaction gives back.
     pub fn live_bytes(&self) -> u64 {
-        self.items.values().map(|l| l.add.frame_len() + l.paths.map_or(0, |p| p.frame_len())).sum()
+        self.items.values().flat_map(|l| [Some(l.add), l.paths, l.facts]).flatten().map(|s| s.frame_len()).sum()
     }
 
     /// REQ-298: what the current history occupies on disk, each item's content-bearing records
@@ -215,7 +217,7 @@ impl Ledger {
     }
 
     /// Notes a record appended whole at `at` and returns the kills it calls for, in the order to run them:
-    /// one per id of its intent, then the refresh with paths it supersedes.
+    /// one per id of its intent, then the refresh with paths or the facts it supersedes.
     /// `frame_len` is the length of the appended bytes.
     pub fn appended(&mut self, at: u64, frame_len: u64, record: &Record) -> Vec<Kill> {
         let len = frame_len.saturating_sub((HEADER_LEN + TRAILER_LEN) as u64) as u32;
@@ -228,11 +230,16 @@ impl Ledger {
         let mut superseded = None;
         match record {
             Record::Add { id, body, measure, .. } => {
-                self.items.insert(*id, Located { add: span, paths: None, body: Where::of(body, *measure) });
+                self.items.insert(*id, Located { add: span, paths: None, facts: None, body: Where::of(body, *measure) });
             }
             Record::Refresh { id, paths: Some(_), .. } => {
                 if let Some(l) = self.items.get_mut(id) {
                     superseded = l.paths.replace(span);
+                }
+            }
+            Record::Facts { id, .. } => {
+                if let Some(l) = self.items.get_mut(id) {
+                    superseded = l.facts.replace(span);
                 }
             }
             _ => {}
@@ -249,6 +256,7 @@ impl Ledger {
         let l = self.items.remove(&id)?;
         let mut records = vec![l.add];
         records.extend(l.paths);
+        records.extend(l.facts);
         let blobs = l.body.blobs().iter().map(|k| BlobName::new(id, *k).file_name()).collect();
         Some(Kill { id, records, blobs })
     }

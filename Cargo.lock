@@ -940,6 +940,7 @@ dependencies = [
  "ft-actions-core",
  "ft-common",
  "ft-files-core",
+ "ft-shots-core",
  "serde",
  "serde_json",
  "unicode-general-category",
@@ -963,6 +964,7 @@ dependencies = [
  "ft-plugin-store",
  "ft-prefs-core",
  "ft-shot-core",
+ "ft-shots-core",
  "ft-ui",
  "ft-update-core",
  "ft-update-win",
@@ -1061,6 +1063,15 @@ dependencies = [
 
 [[package]]
 name = "ft-shot-core"
+version = "0.0.0"
+dependencies = [
+ "ft-common",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "ft-shots-core"
 version = "0.0.0"
 dependencies = [
  "ft-common",
