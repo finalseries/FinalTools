@@ -15,8 +15,8 @@ use crate::util::log;
 pub struct Kept {
     file: PathBuf,
     pub records: Records,
-    /// The file is there and could not be read yet, so it is not to be replaced before.
-    unread: bool,
+    /// The file is there and could not be read yet, so it is not to be replaced before. [`Kept::save`] tries again.
+    pub unread: bool,
     /// Something is not on the drive yet.
     pub unsaved: bool,
 }
@@ -142,7 +142,7 @@ mod tests {
     use std::os::windows::fs::OpenOptionsExt;
 
     fn own(n: u128) -> Own {
-        let file = OwnFile { id: FileId { volume: 1, file: n }, path: vec![67], size: 3, digest: None, gone: None };
+        let file = OwnFile { id: FileId { volume: 1, file: n }, path: vec![67], size: 3, modified: None, digest: None, gone: None };
         Own { class: Class::Shot, at: 5, program: None, length_ms: None, file: Some(file) }
     }
 

@@ -11,8 +11,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use ft_shots_core::{FileId, Time};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME, ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND,
-    HANDLE, WIN32_ERROR,
+    ERROR_DIRECTORY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, HANDLE, WIN32_ERROR,
 };
 use windows::Win32::Security::Cryptography::{
     BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash, BCryptHashData, BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE,
@@ -169,11 +168,6 @@ pub fn is_missing(e: &io::Error) -> bool {
     code.is_some_and(|c| missing.contains(&WIN32_ERROR(c as u32)))
 }
 
-/// Whether the computer or the folder it shares cannot be reached.
-fn is_unreachable(e: &io::Error) -> bool {
-    e.raw_os_error().is_some_and(|c| [ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME].contains(&WIN32_ERROR(c as u32)))
-}
-
 fn open(path: &[u16], access: u32, flags: u32) -> io::Result<File> {
     let flags = FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_NO_RECALL.0 | flags;
     OpenOptions::new().access_mode(access | SYNCHRONIZE.0).share_mode(EVERYONE).custom_flags(flags).open(long(path))
@@ -224,7 +218,7 @@ pub fn stat(path: &[u16]) -> io::Result<(Entry, FileId)> {
 
 fn of_open(f: &File, path: &[u16]) -> io::Result<(Entry, FileId)> {
     // Without the drive, which not every one has a letter for. The name may have been asked for in another case.
-    let name = path_of(f, VOLUME_NAME_NONE.0).map(|p| split(&p).1.to_vec()).filter(|n| !n.is_empty());
+    let name = path_of(f, VOLUME_NAME_NONE.0).ok().map(|p| split(&p).1.to_vec()).filter(|n| !n.is_empty());
     let mut entry = Entry::of(name.unwrap_or_else(|| split(path).1.to_vec()), &f.metadata()?);
     if entry.has(FILE_ATTRIBUTE_REPARSE_POINT.0) {
         let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
@@ -244,17 +238,18 @@ fn leads_away(tag: u32) -> bool {
     tag & 0x2000_0000 != 0
 }
 
-fn path_of(f: &File, kind: u32) -> Option<Vec<u16>> {
+/// Where an open file is. No error here is one of [`is_missing`]: it is there, whatever Windows cannot say of its path.
+fn path_of(f: &File, kind: u32) -> io::Result<Vec<u16>> {
     let mut path = vec![0u16; 1024];
     loop {
         // SAFETY: the handle is open and the call writes at most as many characters as the slice has.
         // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
         let len = unsafe { GetFinalPathNameByHandleW(handle(f), &mut path, GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | kind)) } as usize;
         match len {
-            0 => return None,
+            0 => return Err(io::Error::other(io::Error::last_os_error())),
             len if len < path.len() => {
                 path.truncate(len);
-                return Some(path);
+                return Ok(path);
             }
             len => path.resize(len + 1, 0),
         }
@@ -286,7 +281,7 @@ pub fn find(near: &[u16], id: FileId) -> io::Result<(Vec<u16>, Entry)> {
         let new = OpenFileById(handle(&root), &what, FILE_READ_ATTRIBUTES.0 | SYNCHRONIZE.0, share, None, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)?;
         File::from_raw_handle(new.0)
     };
-    let path = path_of(&f, 0).ok_or_else(missing)?;
+    let path = path_of(&f, 0)?;
     let unc = wide(r"\\?\UNC\");
     let path = match path.strip_prefix(&unc[..]) {
         Some(rest) => [&[SEPARATOR, SEPARATOR], rest].concat(),
@@ -341,7 +336,7 @@ pub fn is_removable(folder: &File) -> bool {
 
 /// The drive, whatever letter or folder leads to it. Those of other computers have none.
 fn device_of(f: &File) -> Option<Vec<u16>> {
-    let mut path = path_of(f, VOLUME_NAME_GUID.0)?;
+    let mut path = path_of(f, VOLUME_NAME_GUID.0).ok()?;
     let end = path.iter().position(|c| *c == u16::from(b'}'))?;
     path.truncate(end + 1);
     Some(path)
@@ -365,7 +360,7 @@ pub fn is_reachable(path: &[u16]) -> bool {
     match open(path, FILE_READ_ATTRIBUTES.0, 0) {
         Ok(_) => true,
         // There is somebody who says so.
-        Err(e) => is_missing(&e) && !is_unreachable(&e) && root(path).is_ok(),
+        Err(e) => is_missing(&e) && root(path).is_ok(),
     }
 }
 
@@ -590,6 +585,14 @@ pub(super) mod tests {
             assert!(stat(&away).is_err_and(|e| is_missing(&e)));
             assert!(find(&away, id).is_err_and(|e| !is_missing(&e)), "its drive is not there");
         }
+    }
+
+    /// What is open is there, also when Windows has no path for it.
+    #[test]
+    fn a_path_that_is_not_known_is_not_a_missing_file() {
+        // It has none, and the code for that is also said of files that are not there.
+        let nothing = File::open("NUL").unwrap();
+        assert!(path_of(&nothing, 0).is_err_and(|e| !is_missing(&e)));
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub struct OwnFile {
     /// Where it was last.
     pub path: Vec<u16>,
     pub size: u64,
+    /// When its content was last changed, as far as it is known here. `digest` is of that content.
+    pub modified: Option<Time>,
     /// SHA-256 of the content, once it was worked out: finds the file on another drive.
     pub digest: Option<[u8; 32]>,
     /// Since when it is known to be gone.
@@ -54,6 +56,8 @@ struct Line {
     file: u128,
     path: Path,
     size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    modified: Option<Time>,
     /// In hexadecimal digits.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     digest: Option<String>,
@@ -80,6 +84,7 @@ impl Line {
             file: file.id.file,
             path: String::from_utf16(&file.path).map_or_else(|_| Path::Units(file.path.clone()), Path::Text),
             size: file.size,
+            modified: file.modified,
             digest: file.digest.map(|d| {
                 d.iter().fold(String::new(), |mut s, b| {
                     let _ = write!(s, "{b:02x}");
@@ -100,7 +105,7 @@ impl Line {
             Path::Units(u) => u,
         };
         let id = FileId { volume: self.volume, file: self.file };
-        let file = Some(OwnFile { id, path, size: self.size, digest, gone: self.gone });
+        let file = Some(OwnFile { id, path, size: self.size, modified: self.modified, digest, gone: self.gone });
         Some(Own { class: self.class, at: self.at, program: self.program, length_ms: self.length, file })
     }
 }
@@ -232,6 +237,7 @@ mod tests {
             id: FileId { volume: 7, file: n },
             path: path.encode_utf16().collect(),
             size: 100 + (n as u64 & 0xFFFF),
+            modified: None,
             digest: None,
             gone: None,
         };
@@ -247,7 +253,7 @@ mod tests {
         let mut odd = own(3, "");
         odd.class = Class::LongShot;
         let f = odd.file.as_mut().unwrap();
-        (f.path, f.digest, f.gone) = (vec![0x43, 0xD800, 0x41], Some([0xAB; 32]), Some(5));
+        (f.path, f.modified, f.digest, f.gone) = (vec![0x43, 0xD800, 0x41], Some(-7), Some([0xAB; 32]), Some(5));
         r.put(odd);
         r
     }
@@ -321,6 +327,10 @@ mod tests {
         let later = format!("{HEAD}\n{:08x} {body}\n", sum(body.as_bytes()));
         let (back, damaged) = Records::decode(later.as_bytes());
         assert!(!damaged && back.all().count() == 1);
+        // And one of before there was a time in it.
+        let body = r#"{"class":"shot","at":5,"volume":7,"file":1,"path":"C:\\a.png","size":3}"#;
+        let (back, damaged) = Records::decode(format!("{HEAD}\n{:08x} {body}\n", sum(body.as_bytes())).as_bytes());
+        assert!(!damaged && back.all().all(|o| o.file.as_ref().is_some_and(|f| f.modified.is_none())) && back.all().count() == 1);
     }
 
     #[test]

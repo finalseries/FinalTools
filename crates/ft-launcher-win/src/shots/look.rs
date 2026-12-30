@@ -102,35 +102,7 @@ impl Looker {
         let watcher = Watcher::new(move |e| drop(heard.send(Ask::Heard(e))))?;
         let (folder, again) = (folder.to_path_buf(), asks.clone());
         let thread = std::thread::Builder::new().name("shots-files".into()).spawn(move || {
-            let mut l = Looks {
-                kept: Kept::open(&folder),
-                save: None,
-                tidy: Instant::now(),
-                known,
-                removable,
-                tell: Box::new(tell),
-                asks: again,
-                watcher,
-                wanted: Wanted::default(),
-                of: 0,
-                numbers: 0,
-                sites: Vec::new(),
-                resite: false,
-                dirs: BTreeMap::new(),
-                todo: VecDeque::new(),
-                due: HashMap::new(),
-                makes: Vec::new(),
-                checks: VecDeque::new(),
-                start: Start::Done,
-                clips: Vec::new(),
-                recording: false,
-                jobs: VecDeque::new(),
-                hashing: None,
-                changes: Vec::new(),
-                came: Vec::new(),
-                buf: Vec::new(),
-            };
-            l.run(&rx);
+            Looks::new(&folder, known, removable, Box::new(tell), again, watcher).run(&rx);
         })?;
         Ok(Looker { asks, thread: Some(thread) })
     }
@@ -193,6 +165,7 @@ struct File {
     /// Of the name, whatever its case.
     key: u64,
     name: Box<[u16]>,
+    id: FileId,
     /// Of all that would make it another one.
     stamp: u64,
     size: u64,
@@ -222,6 +195,7 @@ struct Job {
     path: Path16,
     id: FileId,
     size: u64,
+    modified: Time,
     /// To see whether it is one of the lost ones; otherwise to know it once it is lost.
     is_lost: bool,
 }
@@ -279,6 +253,8 @@ const SELDOM: Duration = Duration::from_secs(60);
 const RAREST: Duration = Duration::from_secs(600);
 /// The records are written this long after a change nobody waits for.
 const SAVED: Duration = Duration::from_secs(20);
+/// Records that could not be read are missed in the results: they are tried again sooner, once.
+const UNREAD: Duration = Duration::from_secs(2);
 const DAY: Duration = Duration::from_secs(24 * 3600);
 /// So much of a file is read at once: nothing else is done meanwhile.
 const PART: u64 = 4 << 20;
@@ -343,6 +319,37 @@ fn key(name: &[u16]) -> u64 {
 }
 
 impl Looks {
+    fn new(folder: &Path, known: Known, removable: fn(&std::fs::File) -> bool, tell: Box<dyn Fn(Said) + Send>, asks: Sender<Ask>, watcher: Watcher) -> Looks {
+        Looks {
+            kept: Kept::open(folder),
+            save: None,
+            tidy: Instant::now(),
+            known,
+            removable,
+            tell,
+            asks,
+            watcher,
+            wanted: Wanted::default(),
+            of: 0,
+            numbers: 0,
+            sites: Vec::new(),
+            resite: false,
+            dirs: BTreeMap::new(),
+            todo: VecDeque::new(),
+            due: HashMap::new(),
+            makes: Vec::new(),
+            checks: VecDeque::new(),
+            start: Start::Done,
+            clips: Vec::new(),
+            recording: false,
+            jobs: VecDeque::new(),
+            hashing: None,
+            changes: Vec::new(),
+            came: Vec::new(),
+            buf: Vec::new(),
+        }
+    }
+
     fn run(&mut self, asks: &Receiver<Ask>) {
         loop {
             let ask = if self.is_busy() {
@@ -414,6 +421,9 @@ impl Looks {
             if self.kept.records.tidy(now()) || self.kept.unsaved {
                 self.changed(t);
             }
+            if self.kept.unread {
+                self.save.get_or_insert(t + UNREAD);
+            }
         }
         if self.save.is_some_and(|at| at <= t) {
             self.save();
@@ -482,9 +492,16 @@ impl Looks {
 
     fn save(&mut self) {
         self.save = None;
+        let unread = self.kept.unread;
         if let Err(e) = self.kept.save() {
-            log(&format!("shots: the records could not be saved ({:?}); tried again", e.kind()));
+            log(&format!("shots: the records could not be {} ({:?}); tried again", if self.kept.unread { "read" } else { "saved" }, e.kind()));
             self.save = Some(Instant::now() + SAVED);
+        }
+        if unread && !self.kept.unread {
+            // What was looked at without them is looked at again. Folders that are not watched are read soon anyway.
+            self.tidy = Instant::now();
+            self.todo.extend(self.sites.iter().filter(|s| s.state == At::Watched).map(|s| (s.path.clone(), false)));
+            self.start = Start::Folders;
         }
     }
 
@@ -650,14 +667,18 @@ impl Looks {
                     return false;
                 }
                 self.numbers += 1;
-                let watched = self.watcher.watch(self.numbers, folder, For::Folders);
+                if !self.watcher.watch(self.numbers, folder, For::Folders) {
+                    return false;
+                }
                 let s = &mut self.sites[i];
                 s.watch = self.numbers;
-                // It may have come before it was watched for.
-                s.state = match watched && disk::stat(at).is_err() {
-                    true => At::Above(fold(name)),
-                    false if watched => At::Later(Instant::now() + YIELDS),
-                    false => return false,
+                s.state = if disk::stat(at).is_err() {
+                    At::Above(fold(name))
+                } else {
+                    // It came before it was watched for, or it is no folder, which may stay so.
+                    self.watcher.leave(s.watch);
+                    s.tries += 1;
+                    At::Later(Instant::now() + (YIELDS * (1 << (s.tries - 1).min(9))).min(SELDOM))
                 };
                 return true;
             }
@@ -745,13 +766,17 @@ impl Looks {
         for path in gone {
             self.is_gone(&path);
         }
-        let known = self.dirs.range(folded.clone()..).map(|d| d.0).take_while(|d| d.starts_with(&folded));
-        let left: Vec<Path16> = known.filter(|d| split(d).0 == folded && !folders.contains(*d) && is_under(d, &folded)).cloned().collect();
+        // Only folders with a picture or film right in them are known, so the one in this folder may not be.
+        let first = |d: &[u16]| {
+            let from = folded.len() + usize::from(folded.last() != Some(&u16::from(b'\\')));
+            d[from..].iter().position(|c| *c == u16::from(b'\\')).map_or(d.len(), |n| from + n)
+        };
+        // Another place may be in this one without being searched through it, as behind a link.
+        let of_other = |d: &[u16]| self.sites.iter().any(|s| is_under(&s.fold, &folded) && (s.fold == d || s.deep && is_under(d, &s.fold)));
+        let known = self.dirs.range(folded.clone()..).map(|d| d.0).take_while(|d| d.starts_with(&folded)).filter(|d| is_under(d, &folded));
+        let left: Vec<Path16> = known.filter(|d| !folders.contains(&d[..first(d)]) && !of_other(d)).cloned().collect();
         for d in left {
-            // Another place may be in this one without being searched through it, as behind a link.
-            if !self.sites.iter().any(|s| s.fold == d) {
-                self.leave(&d, true);
-            }
+            self.leave(&d, false);
         }
     }
 
@@ -813,16 +838,21 @@ impl Looks {
         let (key, stamp) = (key(&e.name), hash((id, e.size, e.modified, e.is_away(), &e.name, of_own, folder)));
         let near = !film && !e.is_away() && matches!(folder, Folder::WindowsShots | Folder::Captures | Folder::Saved) && self.is_near(at);
         let folded = fold(dir);
-        let was = self.dirs.get(&folded).and_then(|d| d.files.binary_search_by_key(&key, |f| f.key).ok().map(|i| &d.files[i]));
+        let was = self.known_at(&path);
         if was.is_some_and(|w| w.stamp == stamp && (w.sized || !near)) && !force {
             return;
         }
+        let (is_new, other) = (was.is_none(), was.map(|w| w.id).filter(|w| *w != id));
+        if let Some(other) = other {
+            // It took the place of another one, which may be elsewhere now.
+            self.checks.push_back(other);
+        }
         let downloaded = !film && own.is_none() && !e.is_away() && disk::is_downloaded(&path);
-        if was.is_none() && !film && own.is_none() && !downloaded && now() - e.created < 10_000 {
+        if is_new && !film && own.is_none() && !downloaded && now() - e.created < 10_000 {
             self.look_at(path.clone(), Instant::now() + MARKED, true);
         }
         let size = if near { disk::head(&path).ok().and_then(|h| Picture::sent_size(&h)) } else { None };
-        let file = File { key, name: e.name.as_slice().into(), stamp, size: e.size, at, film, sized: near };
+        let file = File { key, name: e.name.as_slice().into(), id, stamp, size: e.size, at, film, sized: near };
         let d = self.dirs.entry(folded).or_insert_with(|| Dir { path: dir.to_vec(), files: Vec::new() });
         match d.files.binary_search_by_key(&key, |f| f.key) {
             Ok(i) => {
@@ -856,6 +886,13 @@ impl Looks {
             text: TextKey::File { id, size: e.size, modified: e.modified },
         })));
         self.go_on();
+    }
+
+    /// The file that was last seen with this path.
+    fn known_at(&self, path: &[u16]) -> Option<&File> {
+        let (dir, name) = split(path);
+        let files = &self.dirs.get(&fold(dir))?.files;
+        files.binary_search_by_key(&key(name), |f| f.key).ok().map(|i| &files[i])
     }
 
     /// A folder with many files is told in parts.
@@ -926,12 +963,12 @@ impl Looks {
             }
             return;
         };
-        self.kept.put(Own { file: Some(OwnFile { id, path: path.clone(), size: e.size, digest: None, gone: None }), ..own });
+        self.kept.put(Own { file: Some(OwnFile { id, path: path.clone(), size: e.size, modified: Some(e.modified), digest: None, gone: None }), ..own });
         self.save();
         if self.wanted.on {
             let dir = split(&path).0;
             self.saw(dir, self.roles_of(&fold(dir)), e, id, true);
-            self.job(Job { path, id, size: 0, is_lost: false });
+            self.job(Job { path, id, size: 0, modified: 0, is_lost: false });
             self.resite = true;
         }
     }
@@ -940,21 +977,26 @@ impl Looks {
     fn own_of(&mut self, path: &[u16], id: FileId, e: &Entry) -> Option<Own> {
         let Some(own) = self.kept.records.of(id) else {
             if !e.is_away() && self.kept.records.lost(e.size).iter().any(|o| o.file.as_ref().is_some_and(|f| f.digest.is_some())) {
-                self.job(Job { path: path.to_vec(), id, size: e.size, is_lost: true });
+                self.job(Job { path: path.to_vec(), id, size: e.size, modified: e.modified, is_lost: true });
             }
             return None;
         };
         let own = own.clone();
         let file = own.file.as_ref()?;
-        if file.path != path || file.size != e.size || file.gone.is_some() {
-            if file.path != path {
+        let elsewhere = fold(&file.path) != fold(path);
+        // One file may have two paths, by a hard link for example. The first one stays, or they would take turns forever.
+        let first = if elsewhere { disk::stat(&file.path).ok().filter(|(_, i)| *i == id) } else { None };
+        let (path, e) = first.as_ref().map_or((path, e), |(e, _)| (&file.path[..], e));
+        let is_same = (file.size, file.modified) == (e.size, Some(e.modified));
+        if file.path != path || !is_same || file.gone.is_some() {
+            if elsewhere && first.is_none() {
                 self.look_at(file.path.clone(), Instant::now(), false);
                 self.resite = true;
             }
-            let digest = file.digest.filter(|_| file.size == e.size);
-            let file = OwnFile { id, path: path.to_vec(), size: e.size, digest, gone: None };
+            let digest = file.digest.filter(|_| is_same);
+            let file = OwnFile { id, path: path.to_vec(), size: e.size, modified: Some(e.modified), digest, gone: None };
             if digest.is_none() && !e.is_away() {
-                self.job(Job { path: path.to_vec(), id, size: e.size, is_lost: false });
+                self.job(Job { path: path.to_vec(), id, size: e.size, modified: e.modified, is_lost: false });
             }
             self.kept.put(Own { file: Some(file), ..own.clone() });
             self.changed(Instant::now());
@@ -984,7 +1026,10 @@ impl Looks {
                 self.kept.unsaved = true;
                 self.changed(Instant::now());
                 self.resite = true;
-                self.forget(&file.path);
+                if self.known_at(&file.path).is_some_and(|f| f.id == id) {
+                    // Otherwise another one has its place.
+                    self.forget(&file.path);
+                }
                 if file.digest.is_some() {
                     // It may be on another drive already, where it came as a new file.
                     let same = self.dirs.values().flat_map(|d| d.files.iter().filter(|f| f.size == file.size).map(|f| join(&d.path, &f.name)));
@@ -1008,13 +1053,10 @@ impl Looks {
 
     /// Once the places were read: the records whose files were not there, and those whose content is not known yet.
     fn check_all(&mut self) {
-        let here = |f: &OwnFile| {
-            let (dir, name) = split(&f.path);
-            self.dirs.get(&fold(dir)).is_some_and(|d| d.files.binary_search_by_key(&key(name), |f| f.key).is_ok())
-        };
+        let here = |f: &OwnFile| self.known_at(&f.path).is_some_and(|k| k.id == f.id);
         let files = || self.kept.records.all().filter_map(|o| o.file.as_ref()).filter(|f| f.gone.is_none());
         let away: Vec<FileId> = files().filter(|f| !here(f)).map(|f| f.id).collect();
-        let jobs: Vec<Job> = files().filter(|f| f.digest.is_none()).map(|f| Job { path: f.path.clone(), id: f.id, size: f.size, is_lost: false }).collect();
+        let jobs: Vec<Job> = files().filter(|f| f.digest.is_none()).map(|f| Job { path: f.path.clone(), id: f.id, size: f.size, modified: 0, is_lost: false }).collect();
         self.checks.extend(away);
         jobs.into_iter().for_each(|j| self.job(j));
         self.resite = true;
@@ -1033,7 +1075,7 @@ impl Looks {
             let mut job = self.jobs.pop_front()?;
             // As large as it is now. What was fetched for it, a cloud has to give (REQ-1524).
             let (e, _) = disk::stat(&job.path).ok().filter(|(e, id)| *id == job.id && !e.is_away())?;
-            job.size = e.size;
+            (job.size, job.modified) = (e.size, e.modified);
             Some((job, 0, Sha256::new().ok()?))
         }) else {
             return;
@@ -1050,19 +1092,19 @@ impl Looks {
             return;
         }
         let Ok(digest) = sha.finish() else { return };
-        let same = disk::stat(&job.path).is_ok_and(|(e, id)| (id, e.size) == (job.id, from));
+        let same = disk::stat(&job.path).is_ok_and(|(e, id)| (id, e.size, e.modified) == (job.id, from, job.modified));
         if !same {
             return;
         }
         let own = if job.is_lost {
             let lost = self.kept.records.lost(job.size);
             let own = lost.into_iter().find(|o| o.file.as_ref().is_some_and(|f| f.digest == Some(digest)));
-            own.map(|o| Own { file: Some(OwnFile { id: job.id, path: job.path.clone(), size: job.size, digest: Some(digest), gone: None }), ..o.clone() })
+            own.map(|o| Own { file: Some(OwnFile { id: job.id, path: job.path.clone(), size: job.size, modified: Some(job.modified), digest: Some(digest), gone: None }), ..o.clone() })
         } else {
             let own = self.kept.records.of(job.id).cloned();
             own.map(|mut o| {
                 if let Some(f) = o.file.as_mut().filter(|f| f.size == job.size) {
-                    f.digest = Some(digest);
+                    (f.modified, f.digest) = (Some(job.modified), Some(digest));
                 }
                 o
             })
@@ -1099,6 +1141,20 @@ mod tests {
 
     fn moves(from: PathBuf, to: PathBuf) {
         retried(|| std::fs::rename(&from, &to));
+    }
+
+    /// By their paths in the folder of the test.
+    fn note(t: &Temp, found: &mut HashMap<String, Facts>, changes: Vec<Change>) {
+        let short = |p: &[u16]| String::from_utf16_lossy(&p[w(&t.0).len() + 1..]);
+        for c in changes {
+            match c {
+                Change::Put(f) => {
+                    let Place::File(p) = &f.place else { panic!() };
+                    found.insert(short(p), *f);
+                }
+                Change::Gone(p) => drop(found.remove(&short(&p))),
+            }
+        }
     }
 
     struct Bench {
@@ -1161,25 +1217,11 @@ mod tests {
 
         fn take(&mut self, s: Said) {
             match s {
-                Said::Files(of, changes) if of == self.of => {
-                    for c in changes {
-                        match c {
-                            Change::Put(f) => {
-                                let Place::File(p) = &f.place else { panic!() };
-                                self.found.insert(self.short(p), *f);
-                            }
-                            Change::Gone(p) => drop(self.found.remove(&self.short(&p))),
-                        }
-                    }
-                }
+                Said::Files(of, changes) if of == self.of => note(&self.t, &mut self.found, changes),
                 Said::Files(..) => {}
                 Said::Whole(of) => self.whole = Some(of),
                 Said::Volume(v, there) => self.volumes.push((v, there)),
             }
-        }
-
-        fn short(&self, p: &[u16]) -> String {
-            String::from_utf16_lossy(&p[w(&self.t.0).len() + 1..])
         }
 
         fn until(&mut self, what: &str, is: impl Fn(&Bench) -> bool) {
@@ -1218,6 +1260,67 @@ mod tests {
         fn made(&self, name: &str, class: Class) {
             let own = Own { class, at: 1_000, program: Some("Chrome".into()), length_ms: None, file: None };
             self.looker.ask(Ask::Made(own, w(&self.write(name))));
+        }
+    }
+
+    /// Without the thread: one step after the other, as the test wants them. What the watched folders tell is left in `heard`.
+    struct Steps {
+        l: Looks,
+        heard: Receiver<Ask>,
+        said: Receiver<Said>,
+        found: HashMap<String, Facts>,
+    }
+
+    impl Steps {
+        fn new(t: &Temp, places: &[(&str, Role)]) -> Steps {
+            let ((tell, said), (asks, heard)) = (channel(), channel());
+            let places: Vec<_> = places.iter().map(|(p, r)| (w(&t.at(p)), *r)).collect();
+            let hears = asks.clone();
+            let watcher = Watcher::new(move |e| drop(hears.send(Ask::Heard(e)))).unwrap();
+            let mut l = Looks::new(&t.at("data"), Box::new(move || places.clone()), |_| false, Box::new(move |s| drop(tell.send(s))), asks, watcher);
+            l.follow(Wanted { on: true, ..Wanted::default() }, 1);
+            let mut s = Steps { l, heard, said, found: HashMap::new() };
+            s.rest(t);
+            s
+        }
+
+        /// Until there is nothing to do now.
+        fn rest(&mut self, t: &Temp) {
+            let mut steps = 0;
+            while self.l.is_busy() || self.l.due.values().any(|d| d.at <= Instant::now()) {
+                self.l.step(Instant::now());
+                steps += 1;
+                assert!(steps < 1_000, "it never rests");
+            }
+            self.l.flush();
+            for s in self.said.try_iter() {
+                if let Said::Files(_, changes) = s {
+                    note(t, &mut self.found, changes);
+                }
+            }
+        }
+
+        fn made(&mut self, t: &Temp, name: &str) {
+            let own = Own { class: Class::Shot, at: 1_000, program: None, length_ms: None, file: None };
+            self.l.take(Ask::Made(own, w(&t.at(name))));
+            self.rest(t);
+        }
+
+        fn look(&mut self, t: &Temp, name: &str) {
+            self.l.take(Ask::Look(w(&t.at(name))));
+            self.rest(t);
+        }
+
+        fn own(&self, name: &str) -> bool {
+            self.found[name].own.is_some()
+        }
+
+        /// The file of the only record.
+        fn record(&self) -> OwnFile {
+            let mut all = self.l.kept.records.all();
+            let only = all.next().and_then(|o| o.file.clone()).unwrap();
+            assert!(all.next().is_none());
+            only
         }
     }
 
@@ -1453,5 +1556,124 @@ mod tests {
         b.until("all", |b| b.found.len() == 7);
         retried(|| std::fs::remove_dir_all(b.t.at("elsewhere")));
         b.has_not(r"elsewhere\own.png");
+    }
+
+    #[test]
+    fn two_paths_of_one_file_take_no_turns() {
+        let t = Bench::folders("two-paths", &[]);
+        let mut s = Steps::new(&t, &[("saved", Role::Saved), ("added", Role::Added)]);
+        std::fs::write(t.at(SHOT), "x").unwrap();
+        s.look(&t, SHOT);
+        // The folder is written in another case than that of the place.
+        s.made(&t, &SHOT.replace("saved", "SAVED"));
+        s.look(&t, SHOT);
+        assert!(s.record().path == w(&t.at(SHOT)));
+        std::fs::hard_link(t.at(SHOT), t.at(r"added\b.png")).unwrap();
+        s.look(&t, r"added\b.png");
+        assert!(s.own(SHOT) && s.own(r"added\b.png"));
+        assert!(s.record().path == w(&t.at(SHOT)), "the first one stays");
+        std::fs::remove_file(t.at(SHOT)).unwrap();
+        s.look(&t, SHOT);
+        assert!(s.record().path == w(&t.at(r"added\b.png")) && s.record().gone.is_none());
+        assert!(s.found.len() == 1 && s.own(r"added\b.png"));
+    }
+
+    #[test]
+    fn a_folder_without_a_picture_of_its_own_goes_with_those_in_it() {
+        let t = Bench::folders("no-own-picture", &[]);
+        for folder in [r"added\a\b", r"added\c\d", r"saved\in\e"] {
+            std::fs::create_dir_all(t.at(folder)).unwrap();
+            std::fs::write(t.at(folder).join("p.png"), "x").unwrap();
+        }
+        let mut s = Steps::new(&t, &[("added", Role::Added), ("saved", Role::Saved), (r"saved\in", Role::Added)]);
+        assert_eq!(s.found.len(), 3);
+        retried(|| std::fs::remove_dir_all(t.at(r"added\a")));
+        // As after more changes than Windows could tell of.
+        for folder in ["added", "saved"] {
+            s.l.todo.push_back((w(&t.at(folder)), false));
+        }
+        s.rest(&t);
+        let mut left: Vec<_> = s.found.keys().map(String::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(left, [r"added\c\d\p.png", r"saved\in\e\p.png"]);
+    }
+
+    #[test]
+    fn other_content_of_the_same_length_is_summed_up_again() {
+        let t = Bench::folders("same-length", &[]);
+        let mut s = Steps::new(&t, &[("saved", Role::Saved)]);
+        std::fs::write(t.at(SHOT), "one").unwrap();
+        s.made(&t, SHOT);
+        let first = s.record();
+        std::fs::write(t.at(SHOT), "two").unwrap();
+        let later = std::time::SystemTime::now() + Duration::from_secs(5);
+        std::fs::File::options().write(true).open(t.at(SHOT)).unwrap().set_modified(later).unwrap();
+        s.look(&t, SHOT);
+        let second = s.record();
+        assert!(first.digest.is_some() && second.digest.is_some() && first.digest != second.digest);
+        assert!(first.size == second.size && first.modified < second.modified);
+    }
+
+    #[test]
+    fn another_file_in_its_place_does_not_hide_where_it_went() {
+        let t = Bench::folders("in-its-place", &[]);
+        let places = [("saved", Role::Saved)];
+        let mut s = Steps::new(&t, &places);
+        std::fs::write(t.at(SHOT), "one").unwrap();
+        s.made(&t, SHOT);
+        s.l.save();
+        drop(s);
+        // While nobody looks.
+        moves(t.at(SHOT), t.at(r"elsewhere\a.png"));
+        std::fs::write(t.at(SHOT), "another").unwrap();
+        let mut s = Steps::new(&t, &places);
+        assert!(s.own(r"elsewhere\a.png") && !s.own(SHOT));
+        // While somebody does, and the first one is gone for good.
+        moves(t.at(r"elsewhere\a.png"), t.at(SHOT));
+        s.look(&t, SHOT);
+        assert!(s.own(SHOT) && s.record().path == w(&t.at(SHOT)));
+        std::fs::write(t.at(r"elsewhere\new.png"), "a third").unwrap();
+        moves(t.at(r"elsewhere\new.png"), t.at(SHOT));
+        s.look(&t, SHOT);
+        assert!(s.record().gone.is_some());
+        assert!(s.found.len() == 1 && !s.own(SHOT), "the other one is still found");
+    }
+
+    #[test]
+    fn records_that_were_locked_are_used_once_they_can_be_read() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = Bench::folders("locked", &[]);
+        let places = [("saved", Role::Saved)];
+        let mut s = Steps::new(&t, &places);
+        std::fs::write(t.at(SHOT), "one").unwrap();
+        s.made(&t, SHOT);
+        s.l.save();
+        drop(s);
+        let lock = std::fs::File::options().read(true).share_mode(0).open(t.at(r"data\records")).unwrap();
+        let mut s = Steps::new(&t, &places);
+        assert!(!s.own(SHOT));
+        drop(lock);
+        // Nothing else happens meanwhile.
+        s.l.step(Instant::now() + UNREAD);
+        s.rest(&t);
+        assert!(s.own(SHOT));
+    }
+
+    /// Whatever has the name of a place and is no folder: the folder over it is not watched once more at each try.
+    #[test]
+    fn a_folder_over_a_place_is_let_go_of() {
+        let t = Temp::new("let-go");
+        std::fs::write(t.at("place"), "x").unwrap();
+        let mut s = Steps::new(&t, &[("place", Role::Shots)]);
+        assert!(matches!(s.l.sites[0].state, At::Later(_)));
+        std::fs::create_dir(t.at("other")).unwrap();
+        assert!(s.heard.recv_timeout(Duration::from_millis(500)).is_err(), "it is still watched");
+        // It is tried again, and is a folder then.
+        std::fs::remove_file(t.at("place")).unwrap();
+        std::fs::create_dir(t.at("place")).unwrap();
+        std::fs::write(t.at(r"place\a.png"), "x").unwrap();
+        s.l.step(Instant::now() + SELDOM);
+        s.rest(&t);
+        assert!(s.found.contains_key(r"place\a.png"));
     }
 }
