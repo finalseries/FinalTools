@@ -1698,7 +1698,7 @@ fn a_failed_copy_keeps_the_selection_and_the_toolbar_for_another_try() {
         let counter = calls.clone();
         let options = SaveOptions::from(&settings());
         o.controller.replace(Capture::new(
-            HWND::default(),
+            (HWND::default(), o.taken()),
             options,
             Some(Box::new(move |dib| {
                 counter.set(counter.get() + 1);
@@ -2372,4 +2372,29 @@ fn glass_is_painted_over_the_picture_and_follows_it() {
     // The whole area belongs to the bar, and nothing beyond it.
     let area = bar.area();
     assert_eq!(shown([200; 4], area.left.max(1) - 1, 1), [100; 3]);
+}
+
+/// 15's REQ-1505.
+#[test]
+fn a_copy_is_told_with_the_program_of_its_own_capture() {
+    use ft_shot_core::wire::{FromHelper, Made, Out};
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut o = ready();
+    o.program = Some(ProgramName("Browser".into()));
+    assert!(o.copied(Some(&Notice::Copied)).is_none());
+    o.number = Box::new(|| Some(9));
+    assert!(o.copied(None).is_none());
+    let Some(FromHelper::Made(Made {
+        kind: Kind::Shot,
+        program,
+        length_ms: None,
+        out: Out::Copied(9),
+        ..
+    })) = o.copied(Some(&Notice::Copied))
+    else {
+        panic!("not told")
+    };
+    assert_eq!(program, o.program());
 }

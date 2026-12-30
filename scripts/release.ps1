@@ -373,7 +373,7 @@ if (-not $SkipTests) {
   Invoke-Checked "launcher binary tests" { cargo test --offline --locked -p finaltools --bin finaltools }
   Invoke-Checked "screenshot tests" { cargo test --offline --locked -p ft-shot-core -p ft-screenshot }
   Invoke-Checked "file search tests" { cargo test --offline --locked -p ft-files-core -p ft-files }
-  Invoke-Checked "pure crate tests" { cargo test --offline --locked -p ft-common -p ft-launcher-core -p ft-clip-core -p ft-actions-core -p ft-prefs-core -p ft-update-core -p ft-plugin-core -p ft-plugin-store }
+  Invoke-Checked "pure crate tests" { cargo test --offline --locked -p ft-common -p ft-launcher-core -p ft-shots-core -p ft-clip-core -p ft-actions-core -p ft-prefs-core -p ft-update-core -p ft-plugin-core -p ft-plugin-store }
 }
 
 # 6. Check the exact files handed to the installer.

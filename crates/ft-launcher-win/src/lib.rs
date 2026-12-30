@@ -28,6 +28,7 @@ pub mod paste_slot;
 pub mod picker;
 pub mod monitors;
 mod sealed;
+pub mod shots;
 pub mod snip;
 pub mod sources;
 pub mod startup;

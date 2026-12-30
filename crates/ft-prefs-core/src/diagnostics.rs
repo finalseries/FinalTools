@@ -55,6 +55,16 @@ pub struct NoteCounts {
     pub trashed: usize,
 }
 
+/// What 15 finds: how many of each kind, and of how many the text is known. Nothing else of them (15's SAFE-1505).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShotCounts {
+    pub shots: u64,
+    pub films: u64,
+    /// The other images.
+    pub pictures: u64,
+    pub read: u64,
+}
+
 /// How many of each kind of data the program holds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Counts {
@@ -73,11 +83,13 @@ pub struct Counts {
     pub clipboard: Option<ClipCounts>,
     /// `None` while they are not read yet.
     pub notes: Option<NoteCounts>,
+    /// `None` while they are not searched.
+    pub shots: Option<ShotCounts>,
 }
 
 impl Counts {
     /// The counts of the data as the program holds it.
-    pub fn of(user: &UserData, prefs: &Prefs, actions: &ActionSettings, clipboard: Option<ClipCounts>, notes: Option<NoteCounts>) -> Counts {
+    pub fn of(user: &UserData, prefs: &Prefs, actions: &ActionSettings, clipboard: Option<ClipCounts>, notes: Option<NoteCounts>, shots: Option<ShotCounts>) -> Counts {
         Counts {
             user_items: user.user_items.len(),
             aliases: user.aliases.values().map(Vec::len).sum(),
@@ -92,6 +104,7 @@ impl Counts {
             engines_enabled: actions.engines.iter().filter(|e| e.enabled).count(),
             clipboard,
             notes,
+            shots,
         }
     }
 }
@@ -111,6 +124,15 @@ fn clip_counts(k: ClipCounts) -> String {
     trf!(
         zh: ("共 {} 条（文本 {}、图片 {}、文件 {}），置顶 {} 条", k.total, k.text, k.image, k.files, k.pinned),
         en: ("{} in total ({} text, {}, {}), {} pinned", k.total, k.text, count(k.image, "image", "images"), count(k.files, "file", "files"), k.pinned)
+    )
+}
+
+/// 截图与录屏的搜索's counts, as the diagnostics and the 数据 page say them.
+fn shot_counts(k: Option<ShotCounts>) -> String {
+    let Some(k) = k else { return tr!("没有开启", "Off").to_string() };
+    trf!(
+        zh: ("截图 {} 张，录屏 {} 部，其他图片 {} 张，已识别 {} 张", k.shots, k.films, k.pictures, k.read),
+        en: ("{}, {}, {}, text recognized in {}", count(k.shots, "screenshot", "screenshots"), count(k.films, "recording", "recordings"), count(k.pictures, "other image", "other images"), k.read)
     )
 }
 
@@ -157,6 +179,7 @@ pub fn text(f: &Facts) -> String {
         Some(n) => out.push_str(&trf!("  笔记：{} 条，最近删除 {} 条\n", "  Notes: {}, recently deleted: {}\n", n.kept, n.trashed)),
         None => out.push_str(tr!("  笔记：还没有读完\n", "  Notes: still loading\n")),
     }
+    out.push_str(&trf!("  截图与录屏的搜索：{}\n", "  Screenshot search: {}\n", shot_counts(c.shots)));
     out.push_str(&trf!("详细日志：{}\n", "Detailed log: {}\n", if f.verbose_log { tr!("开", "on") } else { tr!("关", "off") }));
     out
 }
@@ -171,7 +194,7 @@ pub mod readout {
     use ft_common::lang::count;
     use ft_common::{tr, trf};
 
-    use super::{ClipCounts, Counts, NoteCounts};
+    use super::{ClipCounts, Counts, NoteCounts, ShotCounts};
     use crate::clipfields::readout_size;
 
     /// 设置，以及应用与动作的数据: what the settings files and the rest of `userdata.json` hold, and their size.
@@ -227,6 +250,12 @@ pub mod readout {
         trf!(zh: ("{names} 个文件和文件夹；磁盘占用 {}", readout_size(bytes)), en: ("{}; {} on disk", count(names, "file or folder", "files and folders"), readout_size(bytes)))
     }
 
+    /// 截图与录屏的搜索: what is found, and the space the records and the recognized text take. Records are kept while it is off,
+    /// too (15's REQ-1501).
+    pub fn shots(n: Option<ShotCounts>, bytes: u64) -> String {
+        trf!("{}；磁盘占用 {}", "{}; {} on disk", super::shot_counts(n), readout_size(bytes))
+    }
+
     /// 日志: the files there are and their size together (REQ-431); in normal operation at most two of about 1 MB
     /// each (REQ-437).
     pub fn log(files: usize, bytes: u64) -> String {
@@ -251,6 +280,18 @@ mod tests {
         assert_eq!(readout::notes(n(0, 0), None), "0 条；正在计算占用空间");
         assert_eq!(readout::notes(n(12, 0), Some(1536)), "12 条；磁盘占用 1.5 KB");
         assert_eq!(readout::notes(n(12, 3), Some(0)), "12 条，最近删除 3 条；磁盘占用 0 B");
+    }
+
+    #[test]
+    fn the_shots_readout_says_what_is_found_and_what_it_takes() {
+        use ft_common::lang::{with, Lang};
+        let n = ShotCounts { shots: 182, films: 1, pictures: 27, read: 40 };
+        assert_eq!(readout::shots(Some(n), 1536), "截图 182 张，录屏 1 部，其他图片 27 张，已识别 40 张；磁盘占用 1.5 KB");
+        assert_eq!(readout::shots(None, 100), "没有开启；磁盘占用 100 B");
+        with(Lang::En, || {
+            assert_eq!(readout::shots(Some(n), 0), "182 screenshots, 1 recording, 27 other images, text recognized in 40; 0 B on disk");
+            assert_eq!(readout::shots(None, 0), "Off; 0 B on disk");
+        });
     }
 
     use ft_actions_core::search::Engine;
@@ -283,7 +324,7 @@ mod tests {
                 Monitor { width: 2560, height: 1440, dpi: 144, primary: true },
                 Monitor { width: 1920, height: 1080, dpi: 96, primary: false },
             ],
-            counts: Counts::of(&user, &prefs, &actions, clip, Some(NoteCounts { kept: 7, trashed: 2 })),
+            counts: Counts::of(&user, &prefs, &actions, clip, Some(NoteCounts { kept: 7, trashed: 2 }), Some(ShotCounts { shots: 5, films: 3, pictures: 4, read: 6 })),
             verbose_log: false,
         }
     }
@@ -301,7 +342,7 @@ mod tests {
     #[test]
     fn the_readouts_say_counts_and_sizes() {
         let (user, prefs, actions) = fixture();
-        let c = Counts::of(&user, &prefs, &actions, None, None);
+        let c = Counts::of(&user, &prefs, &actions, None, None, None);
         let s = readout::settings(&c, 3 * 1024 + 512);
         assert!(s.contains("自添条目 1 项") && s.contains("别名 2 个") && s.ends_with("约 3.5 KB"), "{s}");
         assert_eq!(readout::usage(&c, 100), "最近区 1 项，学习记录 1 条；约 100 B");
@@ -343,6 +384,7 @@ mod tests {
         assert!(t.contains("搜索引擎：4（启用 1）\n"), "{t}");
         assert!(t.contains("剪贴板历史：共 10 条（文本 8、图片 1、文件 1），置顶 2 条\n"), "{t}");
         assert!(t.contains("笔记：7 条，最近删除 2 条\n"), "{t}");
+        assert!(t.contains("截图与录屏的搜索：截图 5 张，录屏 3 部，其他图片 4 张，已识别 6 张\n"), "{t}");
         assert!(t.ends_with("详细日志：关\n"), "{t}");
     }
 }

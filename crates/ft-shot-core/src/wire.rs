@@ -14,9 +14,10 @@ use crate::{
     settings::{valid_folder, Format, SaveMode, Settings},
 };
 use ft_common::{lang::Lang, summon::Hotkey};
+use ft_shots_core::wire::Source;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 19;
+pub const VERSION: u32 = 20;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -51,6 +52,80 @@ impl TryFrom<String> for SaveFolder {
             Err("invalid save directory")
         }
     }
+}
+
+/// The name of a program, as the clipboard history shows it. Never print it
+/// (15's SAFE-1505).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct ProgramName(pub String);
+
+impl std::fmt::Debug for ProgramName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ProgramName(..)")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Shot,
+    LongShot,
+    Film,
+}
+
+/// A picture of the screen, and the program that was in use for it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Taken {
+    pub kind: Kind,
+    pub program: Option<ProgramName>,
+}
+
+/// Where a picture is. Never print it (SC-SAFE-15).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Picture(pub Source);
+
+impl std::fmt::Debug for Picture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self.0 {
+            Source::File { .. } => "File(..)",
+            Source::Pixels { .. } => "Pixels(..)",
+        })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Out {
+    /// The full path of the file, as Windows has it in UTF-16.
+    Saved(Vec<u16>),
+    /// The sequence number of the clipboard right after the copy.
+    Copied(u32),
+}
+
+impl std::fmt::Debug for Out {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Saved(_) => f.write_str("Saved(..)"),
+            Self::Copied(number) => write!(f, "Copied({number})"),
+        }
+    }
+}
+
+/// What the helper made of the screen and gave out (15's REQ-1505).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Made {
+    pub kind: Kind,
+    /// Milliseconds since the Unix epoch.
+    pub at: i64,
+    /// From the Run that it came of.
+    pub program: Option<ProgramName>,
+    /// Of a film.
+    pub length_ms: Option<u32>,
+    pub out: Out,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +217,18 @@ pub enum ToHelper {
         /// The shortcuts that run 錄屏, and so end it as well. They are not to
         /// be in the film (SC-REQ-1135).
         ends: Vec<Hotkey>,
+        /// The program that was in use, if it is known.
+        program: Option<ProgramName>,
+    },
+    /// Pins a picture that the host has found, without a dialog (15's REQ-1523).
+    PinPicture {
+        picture: Picture,
+        trigger_window: u64,
+        /// "新贴图保持在最上层"
+        topmost: bool,
+        /// None if it is not known to be a screenshot of ours. Then nothing is
+        /// told of a copy of the pin.
+        taken: Option<Taken>,
     },
     AnnotatePrefs(AnnotatePrefs),
     /// The stored settings for recognitions. Sent after Ready and at every
@@ -229,6 +316,9 @@ pub enum FromHelper {
         folder: SaveFolder,
         file_name: FileName,
     },
+    /// Beside the notice of a copy and Saved, which are for every picture. This
+    /// is only for those of the screen.
+    Made(Made),
     /// None if the system could not be asked.
     Languages {
         list: Option<Languages>,

@@ -7,12 +7,14 @@ use super::{
     grab::{Look, Screen},
     hear::{known, Ear},
 };
+use crate::made;
 use ft_shot_core::{
     notice::{Notice, SaveError},
     record::{
         nv12, pcm, sample_time, Clock, Ended, FilmName, Frame, Pace, Piece, Track, HEARD, LATE,
         LEAST_FREE, SECOND,
     },
+    wire::{FromHelper, Taken},
 };
 use std::{
     path::{Path, PathBuf},
@@ -125,6 +127,10 @@ pub struct Plan {
     pub hardware: bool,
     /// The sources of the sound. None for a film without a sound track.
     pub ears: Vec<Ear>,
+    pub taken: Taken,
+    /// Hears of the film from the thread of the job, for the end of the program
+    /// waits for nothing else.
+    pub tell: Box<dyn Fn(FromHelper) + Send>,
 }
 
 /// The one recording there can be, for [`leave`].
@@ -164,6 +170,11 @@ impl Job {
                 // after the last object it made.
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let stage = run(&plan, screen(), &waiting, &mine);
+                if let Stage::Saved { file, .. } = &stage {
+                    let length = lock(&mine.view).film / (SECOND / 1000);
+                    let length = u32::try_from(length).unwrap_or(u32::MAX);
+                    (plan.tell)(made::saved(&plan.taken, file, Some(length)));
+                }
                 mine.show(|view| view.stage = stage);
             })
             .map_err(|_| Notice::OutOfMemory)?;
@@ -417,6 +428,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     shared.show(|view| view.stage = Stage::Saving);
     let least = SECOND / u64::from(plan.film.rate.per_second());
     let lasts = clock.film(now()).saturating_sub(since).max(least);
+    shared.show(|view| view.film = since + lasts);
     let last = match broken {
         Some(e) => Err(e),
         None => writer.write(&pixels, since, lasts).and_then(|()| {

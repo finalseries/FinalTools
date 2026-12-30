@@ -60,6 +60,7 @@ pub mod ids {
     // 11's REQ-1138.
     pub const EXPORT_NOTES: Id = 1430;
     pub const FILES: Id = 1431;
+    pub const SHOTS: Id = 1432;
     // 关于
     pub const VERSION: Id = 1501;
     pub const LICENCE: Id = 1502;
@@ -142,7 +143,7 @@ pub mod text {
     pub const IMPORT_NOTE: Text = Text::new("用备份替换现在的全部设置和自定义内容，不是合并。", "Replaces all current settings and customizations. It doesn’t merge them.");
     pub const RESTORE: Text = Text::new("恢复默认设置", "Restore default settings");
     pub const RESTORE_NOTE: Text = Text::new("设置回到默认，自定义内容保留。", "Settings go back to their defaults. Customizations are kept.");
-    pub const BACKUP_NOTE: Text = Text::new("自定义内容是自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎和不呼出名单。备份不包含剪贴板历史、使用历史、笔记、文件搜索的索引、日志，以及外观主题的图片。", "Customizations are items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, and the Do-Not-Summon List. A backup doesn’t include clipboard history, usage history, notes, the file search index, logs, or the images of a theme.");
+    pub const BACKUP_NOTE: Text = Text::new("自定义内容是自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎和不呼出名单。备份不包含剪贴板历史、使用历史、笔记、文件搜索的索引、截图与录屏的记录、图里认出的文字、日志，以及外观主题的图片。", "Customizations are items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, and the Do-Not-Summon List. A backup doesn’t include clipboard history, usage history, notes, the file search index, what is noted of screenshots and recordings, the text recognized in images, logs, or the images of a theme.");
     pub const VERSION: Text = Text::new("版本", "Version");
     pub const LICENCE: Text = Text::new("许可证", "License");
     pub const CHECK_DO: Text = Text::new("检查", "Check");
@@ -199,6 +200,8 @@ pub struct DataNow {
     pub files: Option<String>,
     /// An export of notes runs; `None` while they are being read, when none can begin.
     pub exporting_notes: Option<bool>,
+    /// The search of screenshots and recordings; none where it could not start, and has no page.
+    pub shots: Option<String>,
     pub log: String,
     pub verbose: bool,
 }
@@ -931,6 +934,10 @@ fn command(id: Id, did: Did) -> bool {
                     super::switch_to(PageId::Files);
                     return true;
                 }
+                ids::SHOTS => {
+                    super::switch_to(PageId::Shots);
+                    return true;
+                }
                 _ => return false,
             };
             // REQ-431: the readouts again after each act, the command data among them.
@@ -1091,6 +1098,7 @@ impl Live {
             Some(self.row(ids::CLEAR_CLIPBOARD, text::CLIPBOARD.s(), &d.clipboard, clear())),
             Some(self.row(ids::EXPORT_NOTES, text::NOTES.s(), &notes, export).enabled(d.exporting_notes.is_some())),
             d.files.as_ref().map(|files| self.row(ids::FILES, text::FILES.s(), files, kit::link(""))),
+            d.shots.as_ref().map(|shots| self.row(ids::SHOTS, super::shots::text::TITLE.s(), shots, kit::link(""))),
             Some(self.row(ids::SETTINGS_DATA, text::SETTINGS_DATA.s(), &d.settings, kit::info(""))),
             Some(self.row(ids::CLEAR_LOG, text::LOG.s(), &d.log, clear())),
             Some(self.row(ids::VERBOSE, text::VERBOSE.s(), text::VERBOSE_NOTE.s(), Set::Switch(d.verbose))),
@@ -1321,6 +1329,7 @@ mod tests {
         });
         assert!(create(PageId::Data));
         assert_eq!((row_of(ids::OPEN_DIR).detail, row_of(ids::FILES).detail), (r"C:\data".into(), "九个".into()));
+        assert!(!groups_shown().iter().flat_map(|g| &g.rows).any(|r| r.id == ids::SHOTS), "it could not start: there is no page to go to");
         assert!(event(&Event::Click(ids::CLEAR_USAGE)));
         assert_eq!((row_of(ids::CLEAR_USAGE).detail.as_str(), row_of(ids::CLEAR_USAGE).warns.as_str()), ("三项\n清空了", ""));
         assert!(event(&Event::Click(ids::CLEAR_LOG)));

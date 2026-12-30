@@ -38,6 +38,7 @@ fn test_actions_require_the_acceptance_feature() {
             trigger_window: 0,
             settings: Box::new(settings()),
             ends: Vec::new(),
+            program: None,
         })
         .unwrap();
         run["action"] = name.into();
@@ -60,6 +61,7 @@ fn length_limits_apply_in_both_directions() {
         trigger_window: 9,
         settings: Box::new(settings()),
         ends: Vec::new(),
+        program: None,
     };
     let room = MAX_JSON + 4 - run.encode().unwrap().len();
     if let ToHelper::Run { settings, .. } = &mut run {
@@ -151,6 +153,7 @@ fn runs_own_their_settings_snapshots() {
         trigger_window: 3,
         settings: Box::new(current.clone()),
         ends: Vec::new(),
+        program: None,
     };
     current.quality = 3;
     let ToHelper::Run { settings, .. } = ToHelper::decode(&first.encode().unwrap()).unwrap() else {
@@ -169,6 +172,7 @@ fn reject_invalid_settings_on_the_wire() {
         trigger_window: 1,
         settings: Box::new(snapshot),
         ends: Vec::new(),
+        program: None,
     };
     assert_eq!(run.encode(), Err(Error::InvalidMessage));
     let bytes = frame(&serde_json::to_vec(&run).unwrap());
@@ -280,4 +284,68 @@ fn a_failed_pin_names_its_reason_and_nothing_else() {
     ] {
         assert_eq!(FromHelper::decode(&frame(body)), Err(Error::InvalidMessage));
     }
+}
+
+/// 15's REQ-1505, SAFE-1505.
+#[test]
+fn what_was_made_comes_through_whole_and_is_never_printed() {
+    let program = Some(ProgramName("Secret 程式".into()));
+    // Half of a pair, which a name of Windows can have.
+    let file: Vec<u16> = r"C:\私人\Secret".encode_utf16().chain([0xd800]).collect();
+    for (kind, length_ms, out) in [
+        (Kind::Shot, None, Out::Saved(file.clone())),
+        (Kind::LongShot, None, Out::Copied(u32::MAX)),
+        (Kind::Film, Some(10_000), Out::Saved(vec![b'a' as u16; 32_767])),
+    ] {
+        let made = FromHelper::Made(Made {
+            kind,
+            at: 1_798_675_200_123,
+            program: program.clone(),
+            length_ms,
+            out,
+        });
+        assert_eq!(FromHelper::decode(&made.encode().unwrap()).as_ref(), Ok(&made));
+        let printed = format!("{made:?}");
+        assert!(!printed.contains("Secret") && !printed.contains("97"), "{printed}");
+    }
+    let mut run = ToHelper::Run {
+        action: Action::Capture,
+        trigger_window: 1,
+        settings: Box::new(settings()),
+        ends: Vec::new(),
+        program,
+    };
+    assert_eq!(ToHelper::decode(&run.encode().unwrap()).as_ref(), Ok(&run));
+    assert!(!format!("{run:?}").contains("Secret"));
+    if let ToHelper::Run { program, .. } = &mut run {
+        *program = None;
+    }
+    assert_eq!(ToHelper::decode(&run.encode().unwrap()), Ok(run));
+    let more = br#"{"type":"made","kind":"shot","at":1,"program":null,"length_ms":null,"out":{"copied":1},"text":"a"}"#;
+    assert_eq!(FromHelper::decode(&frame(more)), Err(Error::InvalidMessage));
+}
+
+#[test]
+fn a_helper_of_the_version_before_is_a_mismatch() {
+    assert_eq!(handshake(VERSION - 1), FromHelper::Mismatch {});
+}
+
+/// 15's REQ-1523.
+#[test]
+fn a_given_picture_comes_through_with_its_path_and_is_never_printed() {
+    use ft_shots_core::wire::Source;
+    let path: Vec<u16> = r"C:\私人\Secret".encode_utf16().chain([0xd800]).collect();
+    let taken = Taken { kind: Kind::Shot, program: Some(ProgramName("Secret".into())) };
+    for (source, taken) in [
+        (Source::File { path: path.clone() }, None),
+        (Source::Pixels { path }, Some(taken)),
+        (Source::File { path: vec![0xffff; 32_767] }, None),
+    ] {
+        let pin = ToHelper::PinPicture { picture: Picture(source), trigger_window: 3, topmost: true, taken };
+        assert_eq!(ToHelper::decode(&pin.encode().unwrap()).as_ref(), Ok(&pin));
+        let printed = format!("{pin:?}");
+        assert!(!printed.contains("Secret") && !printed.contains("65535"), "{printed}");
+    }
+    let other = br#"{"type":"pin_picture","picture":{"type":"web","path":[1]},"trigger_window":0,"topmost":true,"taken":null}"#;
+    assert_eq!(ToHelper::decode(&frame(other)), Err(Error::InvalidMessage));
 }

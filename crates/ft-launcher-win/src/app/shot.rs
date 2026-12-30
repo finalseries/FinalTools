@@ -6,7 +6,7 @@ use ft_shot_core::{
     notice::{HostNotice, Notice},
     ocr::Languages,
     watch::{Choice, Effect, Event, EventSource, Monitor, Status},
-    wire::{body_len, Action, Error, FromHelper, SaveOptions, ToHelper},
+    wire::{self, body_len, Action, Error, FromHelper, ProgramName, SaveOptions, ToHelper},
 };
 use ft_win_common::child::{self, Writer};
 use std::{
@@ -60,6 +60,8 @@ enum Command {
         run: Option<ToHelper>,
     },
     Run(ToHelper),
+    /// The process in use, for the run that comes next. Its name is in its file, which is not for the UI to read.
+    InUse(u32),
     Control(Event),
     #[cfg(feature = "shot-test-actions")]
     CrashOnStart(bool),
@@ -72,6 +74,7 @@ enum Reply {
     Pins(u32, u32),
     Dispatched(u64, bool),
     Notice(HostNotice),
+    Made(wire::Made),
     Languages(Option<Languages>),
     /// Changed in a result window.
     Recognition(ft_shot_core::ocr::Recognition),
@@ -167,7 +170,7 @@ impl Input {
     }
 }
 
-/// Every press asks for a pin of its own (SC-EDGE-913). A repeat of any other
+/// Every press asks for a pin of its own (SC-EDGE-913), as does every picture. A repeat of any other
 /// action before the helper has answered is dropped.
 fn counts_each(run: &ToHelper) -> bool {
     matches!(
@@ -175,7 +178,7 @@ fn counts_each(run: &ToHelper) -> bool {
         ToHelper::Run {
             action: Action::PinClipboard,
             ..
-        }
+        } | ToHelper::PinPicture { .. }
     )
 }
 
@@ -198,6 +201,7 @@ struct Supervisor<C> {
     input: Input,
     pending: Vec<ToHelper>,
     awaiting_state: Vec<Action>,
+    program: Option<ProgramName>,
     options: Options,
     reply: Box<dyn Fn(Reply)>,
     log: fn(&'static str),
@@ -213,6 +217,7 @@ impl<C: Child> Supervisor<C> {
             input: Input::default(),
             pending: Vec::new(),
             awaiting_state: Vec::new(),
+            program: None,
             options: Options::default(),
             reply: Box::new(reply),
             log,
@@ -248,12 +253,17 @@ impl<C: Child> Supervisor<C> {
             self.handle(now, Event::Exited, None);
         }
         match command {
+            Some(Command::InUse(process)) => {
+                self.program = ft_clip_win::engine::source_of_process(process).map(ProgramName);
+            }
             Some(Command::Launcher { ticket, run }) => {
+                let run = run.map(|run| self.named(run));
                 let event = run.as_ref().map_or(Event::EndPlugin, invocation);
                 let accepted = self.handle(now, event, run);
                 (self.reply)(Reply::Dispatched(ticket, accepted));
             }
             Some(Command::Run(run)) => {
+                let run = self.named(run);
                 self.handle(now, invocation(&run), Some(run));
             }
             Some(Command::Control(event)) => {
@@ -291,6 +301,13 @@ impl<C: Child> Supervisor<C> {
         }
     }
 
+    fn named(&mut self, mut run: ToHelper) -> ToHelper {
+        if let ToHelper::Run { program, .. } = &mut run {
+            *program = self.program.take();
+        }
+        run
+    }
+
     #[cfg(feature = "shot-test-actions")]
     fn snapshot(&self, state: ft_shot_core::wire::State) {
         if let Some(child) = &self.child {
@@ -308,6 +325,14 @@ impl<C: Child> Supervisor<C> {
             Event::Exited | Event::Message(Ok(FromHelper::State(_)))
         ) {
             self.awaiting_state.clear();
+        }
+        // Text in pictures is not read meanwhile (15's REQ-1528).
+        match &event {
+            Event::Message(Ok(FromHelper::State(s))) => {
+                crate::shots::capturing(s.overlay, s.recording)
+            }
+            Event::Exited => crate::shots::capturing(false, false),
+            _ => {}
         }
         let effects = self.monitor.handle(now, event);
         if exited {
@@ -394,6 +419,7 @@ impl<C: Child> Supervisor<C> {
                 Effect::RecordSwitches(switches) => (self.reply)(Reply::RecordSwitches(switches)),
                 Effect::Sounds(sounds) => (self.reply)(Reply::Sounds(sounds)),
                 Effect::Notify(notice) => (self.reply)(Reply::Notice(notice)),
+                Effect::Made(made) => (self.reply)(Reply::Made(made)),
                 Effect::Confirm {
                     source,
                     hung,
@@ -661,6 +687,8 @@ fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
 }
 
 pub(super) fn update_save_options(settings: &ft_shot_core::settings::Settings) {
+    // The folders among them are searched.
+    super::shots::follow_soon();
     MAIL.with(|m| {
         if let Some(mail) = m.borrow().as_ref() {
             *mail.save_options.lock().unwrap() = Some(settings.into());
@@ -690,17 +718,81 @@ fn submit(command: Command) -> bool {
     })
 }
 
+/// The program in use for the next run (15's REQ-1505): that of the window in front, or of the one before it when that is
+/// FinalTools' own input window. A pin in front hides which one it is.
+fn tell_in_use(window: u64) {
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    let front = HWND(window as *mut _);
+    let window = if crate::dialogs::counts_as_ours(front) {
+        super::with(|a| a.surface.origin()).flatten().unwrap_or_default()
+    } else {
+        front
+    };
+    let mut process = 0;
+    // SAFETY: a plain query. It leaves the 0 for a window that is gone.
+    unsafe { GetWindowThreadProcessId(window, Some(&mut process)) };
+    submit(Command::InUse(if is_shot_process(process) { 0 } else { process }));
+}
+
 pub(super) fn invoke(
     action: ft_shot_core::wire::Action,
     trigger_window: u64,
     settings: ft_shot_core::settings::Settings,
 ) {
+    tell_in_use(trigger_window);
     submit(Command::Run(ToHelper::Run {
         action,
         trigger_window,
         settings: Box::new(settings),
         ends: super::with(launcher::ends).unwrap_or_default(),
+        program: None,
     }));
+}
+
+/// Pins a picture that is already known (15's REQ-1523). `own` is the record of it, if it is a screenshot of ours, and `window`
+/// the one in front at the summon. False if nothing comes of it; the extension tells itself of a picture it cannot use.
+pub(crate) fn pin(source: ft_shots_core::wire::Source, own: Option<&ft_shots_core::record::Own>, window: u64) -> bool {
+    if !launcher::status().actions_and_hotkeys() {
+        return false;
+    }
+    let Some(topmost) = super::with(|a| a.screenshot.values.topmost) else { return false };
+    submit(Command::Run(ToHelper::PinPicture {
+        picture: wire::Picture(source),
+        trigger_window: window,
+        topmost,
+        taken: own.and_then(taken),
+    }))
+}
+
+fn taken(own: &ft_shots_core::record::Own) -> Option<wire::Taken> {
+    use ft_shots_core::Class;
+    let kind = match own.class {
+        Class::Shot => wire::Kind::Shot,
+        Class::LongShot => wire::Kind::LongShot,
+        Class::Film | Class::Picture => return None,
+    };
+    Some(wire::Taken { kind, program: own.program.clone().map(ProgramName) })
+}
+
+impl From<wire::Made> for super::shots::Made {
+    fn from(made: wire::Made) -> Self {
+        use super::shots::Out;
+        use ft_shots_core::Class;
+        Self {
+            class: match made.kind {
+                wire::Kind::Shot => Class::Shot,
+                wire::Kind::LongShot => Class::LongShot,
+                wire::Kind::Film => Class::Film,
+            },
+            at: made.at,
+            program: made.program.map(|name| name.0),
+            length_ms: made.length_ms,
+            out: match made.out {
+                wire::Out::Saved(file) => Out::Saved(file),
+                wire::Out::Copied(seq) => Out::Copied { seq },
+            },
+        }
+    }
 }
 
 /// The answer arrives as a reply, also when the helper cannot be started.
@@ -729,6 +821,7 @@ pub(super) fn on_reply() {
                 crate::centre::screenshot::ask_languages();
             }
             Reply::Pins(all, hidden) => launcher::pins_changed((all, hidden)),
+            Reply::Made(made) => super::shots::made(made.into()),
             Reply::Languages(list) => crate::centre::screenshot::answer_languages(list),
             Reply::Recognition(prefs) => super::shot_settings::from_result(prefs),
             Reply::RecordSwitches(switches) => super::shot_settings::from_bar(switches),
@@ -842,6 +935,7 @@ pub(super) fn test_action(id: usize, value: isize) -> isize {
                 trigger_window,
                 settings: Box::new(settings),
                 ends: Vec::new(),
+                program: None,
             })
         }
     };
@@ -1002,6 +1096,7 @@ mod tests {
                 installed: &|_| false,
             })),
             ends: Vec::new(),
+            program: None,
         }
     }
 
@@ -1055,6 +1150,52 @@ mod tests {
             language: tag.map(str::to_owned),
             ..Default::default()
         }
+    }
+
+    /// 15's REQ-1505.
+    #[test]
+    fn what_was_made_reaches_the_records_as_it_was_told() {
+        use crate::app::shots::{Made, Out};
+        use ft_shots_core::Class;
+        let file: Vec<u16> = r"C:\圖\a.png".encode_utf16().chain([0xd800]).collect();
+        let (mut s, replies) = host();
+        s.ready(0);
+        for (kind, class, length_ms, out) in [
+            (wire::Kind::Shot, Class::Shot, None, wire::Out::Copied(7)),
+            (wire::Kind::LongShot, Class::LongShot, None, wire::Out::Saved(file.clone())),
+            (wire::Kind::Film, Class::Film, Some(9_800), wire::Out::Saved(file.clone())),
+        ] {
+            let name = Some("Browser".to_owned());
+            let copied = matches!(out, wire::Out::Copied(_));
+            s.peer().say(FromHelper::Made(wire::Made { kind, at: 5, program: name.clone().map(ProgramName), length_ms, out }));
+            s.step(1, None);
+            let Ok(Reply::Made(told)) = replies.try_recv() else { panic!("not passed on") };
+            let made = Made::from(told);
+            assert_eq!((made.class, made.at, made.program, made.length_ms), (class, 5, name, length_ms));
+            match made.out {
+                Out::Copied { seq } => assert!(copied && seq == 7),
+                Out::Saved(path) => assert!(!copied && path == file),
+            }
+        }
+    }
+
+    #[test]
+    fn a_run_has_the_name_of_the_program_that_was_in_use_for_it() {
+        let (mut s, _replies) = host();
+        s.ready(0);
+        s.peer().say(FromHelper::State(State::default()));
+        let me = std::process::id();
+        let name = ft_clip_win::engine::source_of_process(me).map(ProgramName);
+        assert!(name.is_some());
+        s.step(1, Some(Command::InUse(me)));
+        s.step(2, Some(Command::Run(run(2))));
+        let ToHelper::Run { program, .. } = s.peer().recv() else { panic!("no run") };
+        assert_eq!(program, name);
+        // The next one has its own, or none.
+        s.peer().say(FromHelper::State(State::default()));
+        s.step(3, Some(Command::InUse(0)));
+        s.step(4, Some(Command::Launcher { ticket: 1, run: Some(run(3)) }));
+        assert_eq!(s.peer().recv(), run(3));
     }
 
     /// SC-REQ-1102.
@@ -1364,6 +1505,34 @@ mod tests {
             assert_eq!(s.peer().recv(), clipboard(i));
         }
         assert!(replies.try_recv().is_err());
+    }
+
+    /// 15's REQ-1523.
+    #[test]
+    fn every_given_picture_reaches_the_helper_with_what_it_is() {
+        use ft_shots_core::{record::Own, wire::Source, Class};
+        let own = |class| Own { class, at: 5, program: Some("Browser".into()), length_ms: None, file: None };
+        let of = |kind| Some(wire::Taken { kind, program: Some(ProgramName("Browser".into())) });
+        assert_eq!(taken(&own(Class::Shot)), of(wire::Kind::Shot));
+        assert_eq!(taken(&own(Class::LongShot)), of(wire::Kind::LongShot));
+        assert_eq!((taken(&own(Class::Film)), taken(&own(Class::Picture))), (None, None));
+        let pin = |n: u16| ToHelper::PinPicture {
+            picture: wire::Picture(Source::File { path: vec![n, 0xd800] }),
+            trigger_window: 9,
+            topmost: false,
+            taken: of(wire::Kind::Shot),
+        };
+        let (mut s, _replies) = host();
+        for n in 1..=2 {
+            s.step(n.into(), Some(Command::Run(pin(n))));
+        }
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(3, None);
+        s.step(4, Some(Command::Run(pin(3))));
+        for n in 1..=3 {
+            assert_eq!(s.peer().recv(), pin(n));
+        }
     }
 
     #[test]

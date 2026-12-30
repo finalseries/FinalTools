@@ -2,7 +2,7 @@
 mod disk;
 mod picker;
 
-use crate::platform::report;
+use crate::{made, platform::report};
 use ft_screenshot::output::{
     capture::SaveJob,
     dialog::{Action, Destination, Saved},
@@ -11,10 +11,11 @@ use ft_screenshot::output::{
 use ft_shot_core::{
     notice::SaveError,
     output::LocalTime,
-    wire::{FromHelper, SaveFolder, SaveOptions},
+    wire::{FromHelper, SaveFolder, SaveOptions, Taken},
 };
 use std::{
     collections::HashMap,
+    path::Path,
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver, Sender},
@@ -98,6 +99,8 @@ impl Source {
 
 pub struct Request<P = Arc<[u8]>> {
     pub source: Source,
+    /// None if the picture is not of the screen.
+    pub taken: Option<Taken>,
     pub action: Action,
     pub width: u32,
     pub height: u32,
@@ -128,11 +131,11 @@ impl Drop for Job {
 }
 
 impl SaveJob for Job {
-    type Owner = HWND;
+    type Owner = (HWND, Taken);
     type Pixels = Vec<u8>;
 
     fn launch(
-        owner: &HWND,
+        (owner, taken): &Self::Owner,
         options: SaveOptions,
         action: Action,
         rect: ft_shot_core::region::DesktopRect,
@@ -140,6 +143,7 @@ impl SaveJob for Job {
     ) -> std::io::Result<Self> {
         Request {
             source: Source::Capture(options),
+            taken: Some(taken.clone()),
             action,
             width: rect.right.abs_diff(rect.left),
             height: rect.bottom.abs_diff(rect.top),
@@ -151,6 +155,15 @@ impl SaveJob for Job {
     fn poll(&self) -> Result<Result<(), Error>, mpsc::TryRecvError> {
         self.try_finish()
     }
+}
+
+fn said(saved: &Saved, taken: Option<&Taken>) -> impl Iterator<Item = FromHelper> {
+    let Saved { folder, file_name } = saved.clone();
+    let made = taken.map(|taken| {
+        let file = Path::new(folder.path()).join(file_name.as_str());
+        made::saved(taken, &file, None)
+    });
+    std::iter::once(FromHelper::Saved { folder, file_name }).chain(made)
 }
 
 impl<P: AsRef<[u8]> + Send + 'static> Request<P> {
@@ -180,12 +193,10 @@ impl<P: AsRef<[u8]> + Send + 'static> Request<P> {
         std::thread::Builder::new()
             .name("shot-save".into())
             .spawn(move || {
+                let taken = self.taken.clone();
                 let result = self.run(HWND(owner as *mut _), time, worker, &report);
                 match &result {
-                    Ok(Saved { folder, file_name }) => report(FromHelper::Saved {
-                        folder: folder.clone(),
-                        file_name: file_name.clone(),
-                    }),
+                    Ok(saved) => said(saved, taken.as_ref()).for_each(report),
                     Err(error) => {
                         if let Some(notice) = error.notice() {
                             report(FromHelper::Notice(notice));
@@ -258,6 +269,75 @@ mod tests {
             Source::Pin.options(None),
             Err(Error::Failed(SaveError::Write))
         );
+    }
+
+    /// 15's REQ-1505, by the settings and by the dialog.
+    #[test]
+    fn a_saved_picture_of_the_screen_is_told_with_its_whole_path() {
+        use ft_screenshot::output::dialog::Choice;
+        use ft_shot_core::wire::{Kind, Out, ProgramName};
+        use std::os::windows::ffi::OsStrExt;
+        struct Folder(std::path::PathBuf);
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let leaf = format!("ft-said-{}", std::process::id());
+        let path = std::env::temp_dir().join(leaf);
+        std::fs::create_dir(&path).unwrap();
+        // Only now, because it deletes what is there.
+        let folder = Folder(path);
+        let taken = Taken {
+            kind: Kind::Shot,
+            program: Some(ProgramName("Browser".into())),
+        };
+        let time = LocalTime {
+            year: 2026,
+            month: 12,
+            day: 31,
+            hour: 1,
+            minute: 2,
+            second: 3,
+        };
+        let image = || Image {
+            width: 1,
+            height: 1,
+            bgra: &[1, 2, 3, 255],
+        };
+        let mut seen = 0;
+        for save_mode in [SaveMode::Automatic, SaveMode::Ask] {
+            let options = SaveOptions {
+                save_mode,
+                folder: folder.0.to_str().unwrap().into(),
+                ..options(85)
+            };
+            let pick = |_: &ft_screenshot::output::dialog::Prompt<'_>| {
+                Ok(Some(Choice {
+                    path: folder.0.join("選的.png"),
+                    format: Format::Png,
+                }))
+            };
+            let dest =
+                Destination::choose(&options, None, Action::Save, time, || None, pick).unwrap();
+            let cancel = Cancellation::default();
+            let saved = dest.write(image(), &cancel, &disk::System).unwrap();
+            let told: Vec<_> = said(&saved, Some(&taken)).collect();
+            let [FromHelper::Saved { .. }, FromHelper::Made(made)] = &told[..] else {
+                panic!("{told:?}")
+            };
+            assert_eq!((made.kind, &made.program), (Kind::Shot, &taken.program));
+            assert!(made.at > 0 && made.length_ms.is_none());
+            let files = std::fs::read_dir(&folder.0).unwrap();
+            let files: Vec<_> = files.map(|e| e.unwrap().path()).collect();
+            seen += 1;
+            assert_eq!(files.len(), seen);
+            let is = |file: &std::path::PathBuf| {
+                made.out == Out::Saved(file.as_os_str().encode_wide().collect())
+            };
+            assert_eq!(files.iter().filter(|file| is(file)).count(), 1);
+            assert_eq!(said(&saved, None).count(), 1);
+        }
     }
 
     #[test]

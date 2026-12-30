@@ -1,5 +1,6 @@
 //! The image copy (SC-REQ-301–303): one packed bitmap and no other format.
 //! Acceptance builds leave this module out, so they cannot write a real copy.
+use crate::made::Number;
 use ft_screenshot::output::{
     capture::Clipboard as Commit,
     copy::{Attempt, DibV5},
@@ -16,6 +17,16 @@ use windows::{
 // https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-setclipboarddata
 pub fn adapter(owner: HWND) -> Commit {
     Box::new(move |dib| write(&mut System(owner), dib))
+}
+
+/// For the copies of [`adapter`] with this owner.
+// https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-getclipboardowner
+pub fn number(owner: HWND) -> Number {
+    Box::new(move || unsafe {
+        let number = GetClipboardSequenceNumber();
+        // Read after the number, or it could be that of another program's copy.
+        (number != 0 && GetClipboardOwner() == Ok(owner)).then_some(number)
+    })
 }
 
 /// The Windows calls, so that tests can fail each one without a clipboard.
