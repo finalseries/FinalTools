@@ -617,7 +617,7 @@ pub fn open(
         is_resizable: true,
         is_minimizable: true,
         window_min_size: Some(size(MIN_SIZE)),
-        ..Default::default()
+        ..crate::pace::options()
     };
     let opening = cx.open_window(options, move |window, cx| {
         window.on_window_should_close(cx, |_, _| false);

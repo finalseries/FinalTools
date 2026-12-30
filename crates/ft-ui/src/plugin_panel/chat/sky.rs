@@ -32,8 +32,8 @@ const HOME: [(f32, f32, f32); 4] = [(0.22, 0.12, 470.0), (0.84, 0.2, 430.0), (0.
 /// How much of a light's colour is there in its middle.
 const STRONG: f32 = 0.78;
 /// Between two pictures: while only the lights drift, and while the light runs.
-const DRIFTS: Duration = Duration::from_millis(66);
-const RUNS: Duration = Duration::from_millis(33);
+const DRIFTS: Duration = Duration::from_millis(33);
+const RUNS: Duration = Duration::from_millis(16);
 /// The lights come to rest when nobody has done anything for so long, and take this long for it.
 const RESTS: f32 = 45.0;
 const SETTLES: f32 = 4.0;

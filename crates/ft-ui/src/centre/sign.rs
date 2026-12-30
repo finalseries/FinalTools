@@ -7,8 +7,9 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{anchored, canvas, Anchor, Animation, AnimationExt, AnyView, LineCap, LineJoin, PathBuilder, PathStyle, StrokeOptions};
+use gpui::{anchored, canvas, Anchor, AnyView, LineCap, LineJoin, PathBuilder, PathStyle, StrokeOptions};
 
+use crate::pace::{Move, Moves};
 use super::*;
 
 /// What a button does, drawn.
@@ -100,7 +101,7 @@ impl Sign {
         let lines = match self {
             Sign::Get => vec![vec![(8.0, 2.4), (8.0, 10.6)], vec![(4.6, 7.4), (8.0, 10.8), (11.4, 7.4)], vec![(3.4, 13.8), (12.6, 13.8)]],
             Sign::Renew => [0.0, 180.0].into_iter().flat_map(arrow_round).collect(),
-            Sign::Busy => return div().size(px(side)).with_animation("ft-sign-busy", Animation::new(TURN).repeat().with_max_fps(60.0), move |d, gone| d.child(ring(gone))).into_any_element(),
+            Sign::Busy => return div().size(px(side)).moves("ft-sign-busy", Move::again(TURN), move |d, gone| d.child(ring(gone))).into_any_element(),
         };
         canvas(|_, _, _| (), move |bounds, _, window, _| {
             let colour = window.text_style().color;
@@ -136,7 +137,7 @@ impl Render for Tip {
             .text_color(t.text)
             .whitespace_nowrap()
             .child(self.label.clone())
-            .with_animation("ft-tip", Animation::new(COMES).with_easing(gpui::ease_out_quint()), |d, gone| d.opacity(gone));
+            .moves("ft-tip", Move::once(COMES).eased(), |d, gone| d.opacity(gone));
         anchored().anchor(Anchor::BottomCenter).attach(self.button.get(), Anchor::TopCenter).offset(point(px(0.0), px(-OVER))).snap_to_window_with_margin(px(ASIDE)).child(label)
     }
 }

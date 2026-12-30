@@ -6,12 +6,12 @@
 //! system's switch for animations it is there at once.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ft_plugin_core::blocks::Layout;
 use ft_plugin_core::protocol::Level;
 use ft_plugin_core::settings::Place;
-use gpui::{ease_out_quint, linear_color_stop, linear_gradient, Animation, AnimationExt, Canvas, NavigationDirection, ObjectFit, Task};
+use gpui::{linear_color_stop, linear_gradient, Canvas, NavigationDirection, ObjectFit};
 
 use super::roster::{keycaps, menu_at};
 use super::*;
@@ -19,6 +19,7 @@ use crate::blocks::{self, Local};
 use crate::gauge::{self, Gauge};
 use crate::input_window::PLACEHOLDER;
 use crate::moving::Moving;
+use crate::pace::{Again, Move, Moves};
 use crate::slide::Slides;
 
 /// A row's height, the space beside its texts, and how far its light under the pointer stays from the card's edge.
@@ -154,8 +155,8 @@ pub(super) struct Rows {
     /// What the stages keep of their strips.
     local: Local,
     slides: Slides,
-    /// When the next frame of what moves is due.
-    due: Option<(Instant, Task<()>)>,
+    /// The next frame of what moves.
+    again: Again,
 }
 
 impl Rows {
@@ -215,7 +216,7 @@ fn moving(name: &'static str, id: Id, (was, is, n): (f32, f32, usize), made: imp
         return made(is).into_any_element();
     }
     let name = SharedString::from(format!("{name}-{id}-{n}"));
-    div().with_animation(name, Animation::new(MOVES).with_easing(ease_out_quint()), move |d, k| d.child(made(was + (is - was) * k))).into_any_element()
+    div().moves(name, Move::once(MOVES).eased(), move |d, k| d.child(made(was + (is - was) * k))).into_any_element()
 }
 
 impl Centre {
@@ -549,25 +550,10 @@ impl Centre {
         let this = cx.weak_entity();
         let look = move |bounds: Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
             if window.is_window_active() && bounds.intersects(&window.content_mask().bounds) {
-                let _ = this.update(cx, |this, cx| this.play_on(after, cx));
+                let _ = this.update(cx, |this, cx| this.rows.again.after(after, window, cx));
             }
         };
         canvas(|_, _, _| (), look).absolute().inset_0().size_full()
-    }
-
-    fn play_on(&mut self, after: Duration, cx: &mut Context<Self>) {
-        let at = cx.background_executor().now() + after;
-        if self.rows.due.as_ref().is_some_and(|due| due.0 <= at) {
-            return;
-        }
-        let timer = cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(after).await;
-            let _ = this.update(cx, |this, cx| {
-                this.rows.due = None;
-                cx.notify();
-            });
-        });
-        self.rows.due = Some((at, timer));
     }
 
     fn view(&mut self, view: &View, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -694,7 +680,7 @@ impl Centre {
             Comes::Left => -FROM,
         };
         let all = div().relative().flex_none().w_full().flex().flex_col().gap(px(10.0)).children(parts);
-        vec![all.with_animation(("ft-comes", page as usize), Animation::new(COMES).with_easing(ease_out_quint()), move |d, k| d.left(px(from * (1.0 - k))).opacity(k)).into_any_element()]
+        vec![all.moves(("ft-comes", page as usize), Move::once(COMES).eased(), move |d, k| d.left(px(from * (1.0 - k))).opacity(k)).into_any_element()]
     }
 
     /// Back by the keyboard or by the mouse's own button for it.

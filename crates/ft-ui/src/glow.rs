@@ -59,7 +59,7 @@ impl Scene {
 /// screen's own pace, which costs a fast screen's a fifth of a processor core.
 pub(crate) fn pace(glow: Option<Glow>, still: bool) -> Option<Duration> {
     let step = glow.filter(|_| !still)?.step;
-    Some(Duration::from_millis(if step <= 1 { 66 } else { 33 }))
+    Some(Duration::from_millis(if step <= 1 { 33 } else { 16 }))
 }
 
 /// The colour of words about it, or the system's under high contrast.
@@ -97,7 +97,7 @@ const HALO_MORE: f32 = 1.0;
 
 /// As [`pace`], for a halo.
 pub(crate) fn halo_pace(halo: Option<Level>, still: bool) -> Option<Duration> {
-    halo.filter(|_| !still).map(|_| Duration::from_millis(66))
+    halo.filter(|_| !still).map(|_| Duration::from_millis(33))
 }
 
 /// The colour of words that go with a halo.

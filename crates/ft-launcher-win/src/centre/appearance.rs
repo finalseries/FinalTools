@@ -1,5 +1,5 @@
 //! The 外观 page (04-preferences' REQ-412, REQ-413, REQ-443 to REQ-447): 主题模式, 外观主题 with what 我的图片 is made of,
-//! 主题色 with its eight presets and 自定义, the 自定义颜色 field with 选择颜色…, the lines under them, and 固定区样式. As the 常规 page, it holds no value of its own: what it
+//! 主题色 with its eight presets and 自定义, the 自定义颜色 field with 选择颜色…, the lines under them, 固定区样式 and 动画帧率. As the 常规 page, it holds no value of its own: what it
 //! shows comes from the app through [`AppearanceHooks`], and an edit goes back through them.
 
 use std::cell::{Cell, RefCell};
@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use ft_launcher_core::settings::PinLook;
 use ft_plugin_core::theme::Corner;
 use ft_prefs_core::palette::{colour_refusal_text, parse_colour_text, AccentUse, BadColour};
-use ft_prefs_core::prefs::{Accent, Preset, ThemeMode};
+use ft_prefs_core::prefs::{Accent, FrameRate, Preset, ThemeMode};
 use ft_prefs_core::skin::{Ground, SkinChoice};
 
 use super::kit::{self, Event, FieldText, Id, Item, Opt};
@@ -28,6 +28,8 @@ pub const ID_CHARACTER: Id = 150;
 pub const ID_NO_CHARACTER: Id = 151;
 pub const ID_CORNER: Id = 152;
 pub const ID_SHOW_CHARACTER: Id = 153;
+pub const ID_FRAMES: Id = 154;
+pub const ID_MEASURE: Id = 155;
 
 /// 外观主题 as the page has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,6 +111,7 @@ pub struct AppearanceNow {
     /// The accent the person chose, if they did.
     pub chosen: Option<Accent>,
     pub pins: PinLook,
+    pub frames: FrameRate,
     pub look: Look,
     pub own: OwnNow,
     /// 显示人物, as it is stored.
@@ -120,12 +123,13 @@ pub struct AppearanceNow {
 }
 
 /// The stored part of what the page shows: the theme mode and the accent chosen, which the colour field's typed edit is about,
-/// the pinned area's look, 外观主题 and 显示人物. An edit is applied against the values it was made on (R13, S5).
+/// the pinned area's look, 动画帧率, 外观主题 and 显示人物. An edit is applied against the values it was made on (R13, S5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stored {
     pub theme: ThemeMode,
     pub accent: Option<Accent>,
     pub pins: PinLook,
+    pub frames: FrameRate,
     pub look: Look,
     pub character: bool,
 }
@@ -134,7 +138,7 @@ impl AppearanceNow {
     /// R13: what the preferences store, the only part a stale check compares. `ground` and `high_contrast` follow
     /// the system and never make an edit stale.
     pub fn stored(&self) -> Stored {
-        Stored { theme: self.theme, accent: self.chosen, pins: self.pins, look: self.look, character: self.character }
+        Stored { theme: self.theme, accent: self.chosen, pins: self.pins, frames: self.frames, look: self.look, character: self.character }
     }
 
     /// The accent in force and what is drawn for it on [`Self::ground`].
@@ -148,6 +152,7 @@ pub enum AppearanceEdit {
     Theme(ThemeMode),
     Accent(Accent),
     Pins(PinLook),
+    Frames(FrameRate),
     Look(Look),
     /// 显示人物.
     Character(bool),
@@ -315,6 +320,7 @@ pub fn choose(
         AppearanceEdit::Theme(t) => t == base.theme,
         AppearanceEdit::Accent(a) => Some(a) == base.accent,
         AppearanceEdit::Pins(p) => p == base.pins,
+        AppearanceEdit::Frames(f) => f == base.frames,
         AppearanceEdit::Look(l) => l == base.look,
         AppearanceEdit::Character(on) => on == base.character,
     };
@@ -381,6 +387,15 @@ pub mod text {
         Text::new("没有底色，最近使用的条目分成两栏。", "No background, with recent items in two columns."),
         Text::new("选中的图标放大，名称显示在它下面。", "The selected icon is larger, with its name below."),
     ];
+    pub const FRAMES: Text = Text::new("动画帧率", "Animation frame rate");
+    /// In the order of `FrameRate::ALL`.
+    pub const FRAME_ROWS: [Text; 3] = [Text::new("省电", "Save power"), Text::new("平衡", "Balanced"), Text::new("极致", "Smoothest")];
+    pub const MEASURE: Text = Text::new("测量", "Measure");
+    pub const COST_NOTE: Text = Text::new("动画播放时本程序占整台电脑的比例，每次测量会有浮动，显卡更明显。有些电脑读不到显卡占用，就只显示 CPU。动画停下后不再消耗。", "This app’s share of the whole PC while an animation plays. Results vary each time, GPU use most of all. Some PCs don’t report GPU use, so only CPU is shown. Nothing is used once the animation stops.");
+    pub const FRAMES_NOTE: Text = Text::new(
+        "省电：每秒约 30 张画面，适合笔记本用电池时。\n平衡：每秒约 60 张画面，流畅和耗电都适中。\n极致：屏幕每刷新一次就换一张画面，最流畅，也最耗电。\n实际帧率由屏幕决定，点「测量」可以看到。打字不受影响。Windows 开启节能模式时最多约 30 帧。",
+        "Save power: about 30 images a second. Good for a laptop on battery.\nBalanced: about 60 images a second.\nSmoothest: a new image every time the display refreshes. Uses the most power.\nThe actual rate depends on your display. Choose Measure to see it. Typing isn’t affected. When energy saver is on in Windows, the limit is about 30 fps.",
+    );
     pub const HIGH_CONTRAST: Text = Text::new("系统已开启高对比度，主题模式、外观主题与主题色暂不生效；关闭高对比度后恢复。", "High contrast is turned on in Windows, so the theme, appearance theme, and accent color aren’t in use. They return when you turn off high contrast.");
 
     pub fn preset_label(p: ft_prefs_core::prefs::Preset) -> &'static str {
@@ -475,6 +490,8 @@ pub enum AppearanceSaid {
     /// A picture of 我的图片 is to be chosen from the files.
     PickPicture(Picture),
     Picture(PictureAsk),
+    /// 测量 of what 动画帧率 costs.
+    Measure,
 }
 
 #[derive(Default)]
@@ -510,6 +527,11 @@ pub fn said(event: &Event, now: &AppearanceNow) -> AppearanceSaid {
             Some(l) if *l != now.pins => AppearanceSaid::Edit(AppearanceEdit::Pins(*l)),
             _ => AppearanceSaid::Nothing,
         },
+        Event::Choose(ID_FRAMES, r) => match FrameRate::ALL.get(*r) {
+            Some(f) if *f != now.frames => AppearanceSaid::Edit(AppearanceEdit::Frames(*f)),
+            _ => AppearanceSaid::Nothing,
+        },
+        Event::Click(ID_MEASURE) if !super::cost::is_under_way() => AppearanceSaid::Measure,
         Event::Choose(ID_LOOK, r) => match LOOKS.get(*r) {
             None | Some(Look::Installed) => AppearanceSaid::Nothing,
             Some(l) if *l == now.look => AppearanceSaid::Nothing,
@@ -628,6 +650,13 @@ pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rg
     let look = pins_row(now.pins);
     out.push(kit::choice(ID_PINS, text::PINS.s(), &text::PIN_ROWS.map(|t| t.s()), Some(look)));
     out.push(kit::note(text::PIN_NOTES[look].s()));
+    out.push(kit::choice(ID_FRAMES, text::FRAMES.s(), &text::FRAME_ROWS.map(|t| t.s()), FrameRate::ALL.iter().position(|f| *f == now.frames)));
+    out.push(kit::note(text::FRAMES_NOTE.s()));
+    // The ring of the busy button is what moves while it is measured.
+    let sign = super::cost::is_under_way().then_some(ft_ui::centre::Sign::Busy);
+    out.push(Item::Text { text: super::cost::says(), tone: kit::Tone::Text });
+    out.push(kit::buttons([kit::Button { sign, ..kit::button(ID_MEASURE, text::MEASURE.s()) }]));
+    out.push(kit::note(text::COST_NOTE.s()));
 }
 
 #[cfg(test)]
@@ -636,11 +665,11 @@ mod tests {
     use ft_prefs_core::palette::Shade;
 
     fn now(theme: ThemeMode, accent: Accent, shade: Shade, high_contrast: bool) -> AppearanceNow {
-        AppearanceNow { theme, accent, chosen: Some(accent), pins: PinLook::Tray, look: Look::Default, own: OwnNow::default(), character: true, has_character: false, ground: Ground::plain(shade), high_contrast }
+        AppearanceNow { theme, accent, chosen: Some(accent), pins: PinLook::Tray, frames: FrameRate::Screen, look: Look::Default, own: OwnNow::default(), character: true, has_character: false, ground: Ground::plain(shade), high_contrast }
     }
 
     fn stored(theme: ThemeMode, accent: Option<Accent>) -> Stored {
-        Stored { theme, accent, pins: PinLook::Tray, look: Look::Default, character: true }
+        Stored { theme, accent, pins: PinLook::Tray, frames: FrameRate::Screen, look: Look::Default, character: true }
     }
 
     const BLUE: Accent = Accent::Preset(Preset::Blue);
@@ -661,6 +690,19 @@ mod tests {
         assert_eq!(CUSTOM_UNITS as usize, "#RRGGBB".encode_utf16().count());
         assert_eq!(said(&Event::Cut(ID_CUSTOM), &shown), AppearanceSaid::Cut);
         assert_eq!(said(&Event::Cut(ID_PICK), &shown), AppearanceSaid::Nothing, "another field's cut is not this one's");
+    }
+
+    #[test]
+    fn the_frame_rate_is_chosen_and_only_another_one_is_an_edit() {
+        let mut shown = now(ThemeMode::System, BLUE, Shade::Light, false);
+        assert_eq!(said(&Event::Choose(ID_FRAMES, 2), &shown), AppearanceSaid::Nothing);
+        assert_eq!(said(&Event::Choose(ID_FRAMES, 0), &shown), AppearanceSaid::Edit(AppearanceEdit::Frames(FrameRate::Thirty)));
+        let base = shown.stored();
+        shown.frames = FrameRate::Thirty;
+        assert_eq!(after_drain(base, &shown), AfterDrain::Conflict, "changed in the file meanwhile");
+        let mut page = Vec::new();
+        items(&shown, None, &mut page);
+        assert!(page.iter().any(|i| matches!(i, Item::Choice { id: ID_FRAMES, selected: Some(0), .. })));
     }
 
     /// R13: a change of the system's shade or of high contrast alone leaves the stored values: retry.

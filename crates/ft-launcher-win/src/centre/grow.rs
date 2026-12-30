@@ -2,10 +2,14 @@
 //! very rectangle the input window has, grows to its size, and on the way back shrinks to where the input window comes up. This
 //! is the arithmetic of it and the system's say in whether to move at all; the window is moved by the module above.
 
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use windows::core::BOOL;
-use windows::Win32::Foundation::RECT;
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
 
 /// How long the window takes to grow, and to shrink: leaving is the shorter, since the person is done with it.
@@ -90,6 +94,89 @@ impl Way {
     }
 }
 
+thread_local! {
+    /// The window a step is under way for, and whether that told of a frame meanwhile.
+    static STEPS: Cell<Option<(HWND, bool)>> = const { Cell::new(None) };
+    /// The refresh of the screen each window's last step was for: the input window and the strip above it are on their way together.
+    static LAST: RefCell<Vec<(HWND, Instant)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// A window of ours is put on the next picture of its way and drawn there at once, as long as this is held. That drawing tells
+/// of the frame before it, which is no refresh of the screen: a step for each of those made the next at once, and more pictures than
+/// the screen shows. The frame that is drawn is told of with the screen's next refresh. A step that takes most of the time between
+/// two may miss that and wait for the one after it, so [`Step::again`] says to go on at once where the next is due by then.
+pub struct Step {
+    /// The refresh this step is for, and the time between two.
+    due: Instant,
+    every: Duration,
+    before: Option<(HWND, bool)>,
+}
+
+impl Step {
+    pub fn of(hwnd: HWND) -> Step {
+        let (now, every) = (Instant::now(), refresh(hwnd));
+        let due = LAST.with_borrow_mut(|all| {
+            let due = turn(all.iter().find(|(of, _)| *of == hwnd).map(|(_, at)| *at), now, every);
+            // One from a second ago says nothing of the next.
+            all.retain(|(of, at)| *of != hwnd && *at + Duration::from_secs(1) > now);
+            all.push((hwnd, due));
+            due
+        });
+        Step { due, every, before: STEPS.with(|s| s.replace(Some((hwnd, false)))) }
+    }
+
+    /// Whether a frame that window tells of is its step's own, and not to be followed by another here.
+    pub fn takes(hwnd: HWND) -> bool {
+        let is = STEPS.with(|s| s.get()).is_some_and(|(of, _)| of == hwnd);
+        if is {
+            STEPS.with(|s| s.set(Some((hwnd, true))));
+        }
+        is
+    }
+
+    /// The step is done: whether the next is to follow at once.
+    pub fn again(self) -> bool {
+        let told = STEPS.with(|s| s.get()).is_some_and(|(_, told)| told);
+        told && follows(self.due, Instant::now(), self.every)
+    }
+}
+
+impl Drop for Step {
+    fn drop(&mut self) {
+        STEPS.with(|s| s.set(self.before));
+    }
+}
+
+/// The refresh a step that begins `now` is for: the one after the last step's, or this moment where that is past.
+fn turn(last: Option<Instant>, now: Instant, every: Duration) -> Instant {
+    last.map_or(now, |last| (last + every).max(now))
+}
+
+/// Whether the step after the one for `due` is to begin `now`: never more than half a refresh ahead of the screen, so that
+/// there are no more steps than refreshes.
+fn follows(due: Instant, now: Instant, every: Duration) -> bool {
+    now >= due + every / 2
+}
+
+/// How long a picture stays on the screen the window is on. The window's own device context would tell of the main screen's rate
+/// wherever the window is, so the screen itself is asked.
+fn refresh(hwnd: HWND) -> Duration {
+    let mut screen = MONITORINFOEXW::default();
+    screen.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: documented queries into locals of the sizes they name; the name is read only where the first has filled it in.
+    let read = unsafe {
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), std::ptr::from_mut(&mut screen).cast()).as_bool()
+            && EnumDisplaySettingsW(PCWSTR(screen.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
+    };
+    stays(if read { mode.dmDisplayFrequency } else { 0 })
+}
+
+/// How long a picture stays at so many a second. 0 and 1 stand for the hardware's own, which is not said.
+fn stays(hertz: u32) -> Duration {
+    Duration::from_secs(1) / if hertz > 1 { hertz } else { 60 }
+}
+
 /// Whether the system animates what is inside windows: the person's own switch, 动画效果 in Windows' settings.
 pub fn wanted() -> bool {
     let mut on = BOOL::from(true);
@@ -101,6 +188,70 @@ pub fn wanted() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_is_of_its_own_window_and_ends_with_it() {
+        let (one, other) = (HWND(16 as *mut _), HWND(32 as *mut _));
+        let outer = Step::of(one);
+        assert!(Step::takes(one) && !Step::takes(other));
+        drop(Step::of(other));
+        assert!(Step::takes(one) && !Step::takes(other));
+        drop(outer);
+        assert!(!Step::takes(one));
+    }
+
+    #[test]
+    fn a_step_follows_at_once_only_where_a_refresh_was_missed() {
+        let hwnd = HWND(16 as *mut _);
+        assert!(!Step::of(hwnd).again(), "nothing was told");
+        let hwnd = HWND(32 as *mut _);
+        let step = Step::of(hwnd);
+        assert!(Step::takes(hwnd));
+        std::thread::sleep(refresh(hwnd));
+        assert!(step.again());
+    }
+
+    #[test]
+    fn a_screen_that_does_not_say_its_rate_is_taken_for_60() {
+        assert_eq!([0, 1, 60].map(stays), [Duration::from_secs(1) / 60; 3]);
+        assert_eq!(stays(144), Duration::from_secs(1) / 144);
+    }
+
+    #[test]
+    fn two_windows_on_their_way_together_each_keep_to_the_screen() {
+        let (one, other) = (HWND(16 as *mut _), HWND(32 as *mut _));
+        let first = [Step::of(one).due, Step::of(other).due];
+        let then = [Step::of(one), Step::of(other)];
+        for (first, then) in first.into_iter().zip(&then) {
+            assert!(then.due >= first + then.every, "the other's step made it forget its own");
+        }
+    }
+
+    /// How many steps there are in a second at 144 Hz where each takes so long: the next at once, or with the next refresh.
+    fn steps(took: Duration) -> u32 {
+        let (began, every) = (Instant::now(), Duration::from_secs(1) / 144);
+        let (mut now, mut last, mut count) = (began, None, 0);
+        while now < began + Duration::from_secs(1) {
+            let due = turn(last, now, every);
+            (last, count) = (Some(due), count + 1);
+            now += took;
+            if !follows(due, now, every) {
+                let gone = (now - began).as_nanos() / every.as_nanos() + 1;
+                now = began + every * gone as u32;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn there_are_as_many_steps_as_refreshes_or_as_there_is_time_for() {
+        let of = |tenths: u64| steps(Duration::from_micros(tenths * 100));
+        for tenths in [5, 20, 34, 40, 49, 60, 69] {
+            assert!((138..=148).contains(&of(tenths)), "{tenths}: {}", of(tenths));
+        }
+        assert!((123..=127).contains(&of(80)), "{}", of(80));
+        assert!((82..=86).contains(&of(120)), "{}", of(120));
+    }
 
     const SMALL: RECT = RECT { left: 140, top: 100, right: 780, bottom: 156 };
     const LARGE: RECT = RECT { left: 0, top: 100, right: 920, bottom: 760 };

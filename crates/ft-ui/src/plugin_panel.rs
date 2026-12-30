@@ -1243,7 +1243,7 @@ impl Panel {
         self.beside = shown;
         let body = talk.or(ticket).unwrap_or_else(|| self.columns(main, beside, scene, host, &look, window, cx, &mut animate));
         if animate {
-            window.request_animation_frame();
+            crate::pace::frame(window);
         }
         let holds = (!self.slides.is_empty()).then(|| self.holds(host, cx));
         let notice = scene.notice.as_ref().map(|n| {

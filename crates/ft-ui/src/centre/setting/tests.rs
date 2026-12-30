@@ -269,9 +269,10 @@ fn what_moves_is_drawn_again_while_it_is_in_sight(cx: &mut TestAppContext) {
     for stage in [around, Stage { place: Place::Plain, view: View::Moving(own) }] {
         let with = Item::Group(Group { stage: Some(stage), rows: (0..60).map(|i| row(LINK + i, Set::Link(String::new(), Level::Info))).collect(), ..Group::default() });
         let (_host, view, mut cx) = shown(cx, vec![with]);
-        let due = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.rows.due.is_some());
+        let due = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.rows.again.waits());
         let later = |cx: &mut VisualTestContext| {
-            cx.executor().advance_clock(Duration::from_millis(120));
+            std::thread::sleep(Duration::from_millis(120));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
             cx.run_until_parked();
         };
         assert!(due(&mut cx));
