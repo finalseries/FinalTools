@@ -516,10 +516,11 @@ fn only_one_program_uses_the_folder() {
 #[test]
 fn says_what_the_choices_need_to_know() {
     let began = Instant::now();
-    let c = ft_files::win::look();
+    let c = ft_files::win::look().unwrap();
     assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
     assert!(c.memory >= 1 << 30, "{c:?}");
-    let drives = ft_files::win::fixed_drives();
-    assert_eq!(c.names.is_some_and(|n| n > 0), !drives.is_empty(), "{c:?}");
-    assert!(c.left_out.iter().all(|(d, _)| !drives.contains(d)), "{c:?}");
+    assert_eq!(c.searched, ft_files::win::fixed_drives());
+    // A drive may not say it.
+    assert!(c.names.is_none_or(|n| (n > 0) != c.searched.is_empty()), "{c:?}");
+    assert!(c.left_out.iter().all(|(d, _)| !c.searched.contains(d)), "{c:?}");
 }

@@ -179,7 +179,7 @@ pub fn volume(f: &File) -> io::Result<(u64, bool)> {
 }
 
 /// The drives with a letter, `C:` for example, and why one is not searched. A disc drive is none of them.
-fn drives() -> Vec<(String, Result<(), Unsearched>)> {
+fn drives() -> io::Result<Vec<(String, Result<(), Unsearched>)>> {
     // The numbers `GetDriveTypeW` gives.
     // https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getdrivetypew
     const REMOVABLE: u32 = 2;
@@ -188,9 +188,12 @@ fn drives() -> Vec<(String, Result<(), Unsearched>)> {
     const DISC: u32 = 5;
     // SAFETY: neither call has more than a constant or a string that outlives it.
     let all = unsafe { GetLogicalDrives() };
+    if all == 0 {
+        return Err(io::Error::last_os_error());
+    }
     let there = (0..26u8).filter(|n| all >> n & 1 == 1).map(|n| format!("{}:", (b'A' + n) as char));
     let kind = |d: &String| unsafe { GetDriveTypeW(&HSTRING::from(format!(r"{d}\"))) };
-    there
+    let known = there
         .filter_map(|d| match kind(&d) {
             REMOVABLE => Some((d, Err(Unsearched::Removable))),
             REMOTE => Some((d, Err(Unsearched::Network))),
@@ -202,24 +205,26 @@ fn drives() -> Vec<(String, Result<(), Unsearched>)> {
             DISC => None,
             _ => Some((d, Err(Unsearched::Other))),
         })
-        .collect()
+        .collect();
+    Ok(known)
 }
 
 /// Those that are searched.
 pub fn fixed_drives() -> Vec<String> {
-    drives().into_iter().filter(|d| d.1.is_ok()).map(|d| d.0).collect()
+    drives().unwrap_or_default().into_iter().filter(|d| d.1.is_ok()).map(|d| d.0).collect()
 }
 
 /// What the choices need to know of the computer. Nothing is read from a drive for it.
-pub fn look() -> Computer {
-    let (searched, left_out): (Vec<_>, Vec<_>) = drives().into_iter().partition(|d| d.1.is_ok());
+pub fn look() -> io::Result<Computer> {
+    let (searched, left_out): (Vec<_>, Vec<_>) = drives()?.into_iter().partition(|d| d.1.is_ok());
     let records = searched.iter().map(|d| records(&d.0)).sum::<Option<u64>>();
-    Computer {
+    Ok(Computer {
         memory: installed(),
         names: records.map(names_from_records),
         hard_disk: searched.iter().any(|d| hard_disk(&d.0)),
+        searched: searched.into_iter().map(|d| d.0).collect(),
         left_out: left_out.into_iter().filter_map(|(d, why)| Some((d, why.err()?))).collect(),
-    }
+    })
 }
 
 /// The memory built in, or what Windows can use of it when the computer does not say.

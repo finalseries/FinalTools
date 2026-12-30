@@ -91,7 +91,9 @@ pub struct Computer {
     pub names: Option<u64>,
     /// One of the drives that are searched is a hard disk.
     pub hard_disk: bool,
-    /// Drives that are not searched.
+    /// `C:` and the other drives that are searched.
+    pub searched: Vec<String>,
+    /// Drives that are not.
     pub left_out: Vec<(String, Unsearched)>,
 }
 

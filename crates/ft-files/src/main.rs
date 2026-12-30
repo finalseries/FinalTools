@@ -12,7 +12,7 @@ fn main() {
     // A thread that is gone would leave the search half alive: FinalTools starts the program again.
     std::panic::set_hook(Box::new(|_| std::process::exit(3)));
     if std::env::args_os().nth(1).is_some_and(|a| a == "look") {
-        std::process::exit(send(&mut io::stdout(), &ft_files::win::look()).is_err().into());
+        std::process::exit(ft_files::win::look().and_then(|c| send(&mut io::stdout(), &c)).is_err().into());
     }
     std::process::exit(match run(io::stdin().lock(), io::stdout()) {
         Ok(()) => 0,

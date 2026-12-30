@@ -152,11 +152,17 @@ pub fn picked(list: List, path: String, now: &FilesNow) -> Result<String, &'stat
     if path.starts_with(r"\\") {
         return Err(text::NETWORK.s());
     }
-    let left_out = |c: &Computer| c.left_out.iter().any(|(d, _)| path.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(d)));
-    if list == List::Added && now.computer.as_ref().is_some_and(left_out) {
-        return Err(text::LEFT_OUT_WHY.s());
+    let on = |d: &String| path.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(d));
+    match list {
+        List::Added if !now.computer.as_ref().is_some_and(|c| c.searched.iter().any(on)) => Err(text::NOT_SEARCHED.s()),
+        List::Secondary if is_drive(&path) => Err(text::WHOLE_DRIVE.s()),
+        _ => Ok(path),
     }
-    Ok(path)
+}
+
+/// Whether it is a whole drive: `D:` or `D:\`.
+fn is_drive(path: &str) -> bool {
+    path.trim_end_matches('\\').ends_with(':')
 }
 
 /// A name or path typed for 次要位置, as it is kept.
@@ -177,6 +183,10 @@ pub fn typed(text: &str) -> Result<String, &'static str> {
     let bad = |c: char| c.is_control() || r#":*?"<>|"#.contains(c);
     if rest.contains(bad) || rest.split('\\').any(|p| !rest.is_empty() && matches!(p.trim(), "" | "." | "..")) {
         return Err(text::BAD_NAME.s());
+    }
+    // It would be skipped in 常用文件 with everything on it: that is what the other list is for.
+    if is_drive(name) {
+        return Err(text::WHOLE_DRIVE.s());
     }
     Ok(name.to_string())
 }
@@ -220,7 +230,9 @@ pub mod text {
     pub const NO_NAME: Text = Text::new("请输入文件夹的名称或路径。", "Enter the name or path of a folder.");
     pub const BAD_NAME: Text = Text::new("文件夹的名称不能含有这些字符：: * ? \" < > |，也不能是「.」或「..」。", "The name of a folder can’t contain any of these characters: : * ? \" < > |, and it can’t be “.” or “..”.");
     pub const NETWORK: Text = Text::new("不搜索网络上的位置。请选择这台电脑上的文件夹。", "Network locations aren’t searched. Choose a folder on this PC.");
-    pub const LEFT_OUT_WHY: Text = Text::new("这个磁盘不能搜索，原因写在本页最下面。", "This drive can’t be searched. The reason is at the bottom of this page.");
+    pub const NOT_SEARCHED: Text = Text::new("这个磁盘不能搜索。能搜索的是这台电脑内置的 NTFS 磁盘。", "This drive can’t be searched. The built-in NTFS drives of this PC can.");
+    pub const WHOLE_DRIVE: Text = Text::new("整个磁盘不能当作次要位置。不想搜索它，请加到「不搜索的文件夹」。", "A whole drive can’t be a secondary place. If you don’t want it searched, add it to “Folders Not to Search”.");
+    pub const UNKNOWN: Text = Text::new("没能检测这台电脑的磁盘。重新打开这一页会再检测一次。", "The drives of this PC couldn’t be checked. Open this page again to check once more.");
     pub const NOT_SAVED: Text = Text::new("设置未保存。", "Your change wasn’t saved.");
     pub const LEFT_OUT: Text = Text::new("没有包含的磁盘", "Drives That Are Not Searched");
     pub const NONE_LEFT_OUT: Text = Text::new("这台电脑上的磁盘都包含在内。", "All drives of this PC are included.");
@@ -342,7 +354,7 @@ pub fn words() -> Vec<&'static str> {
 
 /// What to show when the computer could not be looked at.
 pub fn unknown() -> Computer {
-    Computer { memory: 0, names: None, hard_disk: false, left_out: Vec::new() }
+    Computer { memory: 0, names: None, hard_disk: false, searched: Vec::new(), left_out: Vec::new() }
 }
 
 #[derive(Default)]
@@ -411,7 +423,7 @@ fn can_choose(now: &FilesNow) -> bool {
 
 /// Whether a folder can be searched is known once the computer has been looked at.
 fn can_add(list: List, now: &FilesNow) -> bool {
-    list != List::Added || now.computer.is_some()
+    list != List::Added || now.computer.as_ref().is_some_and(|c| !c.searched.is_empty())
 }
 
 fn on_list(event: &Event, now: &FilesNow, on: bool) -> FilesSaid {
@@ -588,9 +600,11 @@ pub fn items(now: &FilesNow, out: &mut Vec<Item>) {
             }
             out.push(kit::warn(&s.said[list as usize]));
         }
-        if let Some(c) = now.computer.as_ref().filter(|c| **c != unknown()) {
+        if let Some(c) = &now.computer {
             out.extend([Item::Gap, kit::text(text::LEFT_OUT.s())]);
-            if c.left_out.is_empty() {
+            if *c == unknown() {
+                out.push(kit::note(text::UNKNOWN.s()));
+            } else if c.left_out.is_empty() {
                 out.push(kit::note(text::NONE_LEFT_OUT.s()));
             }
             out.extend(c.left_out.iter().map(|(drive, why): &(String, Unsearched)| kit::note(&text::unsearched(drive, *why))));
@@ -607,7 +621,7 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn computer(gb: u64) -> Computer {
-        Computer { memory: gb * GB, names: Some(16_000_000), hard_disk: false, left_out: vec![("D:".into(), Unsearched::Format)] }
+        Computer { memory: gb * GB, names: Some(16_000_000), hard_disk: false, searched: vec!["C:".into()], left_out: vec![("D:".into(), Unsearched::Format)] }
     }
 
     fn now(range: FileRange, health: Health) -> FilesNow {
@@ -702,8 +716,11 @@ mod tests {
         let mut n = now(FileRange::All, running(5));
         let ids = List::Secondary.ids();
         assert_eq!(said(&Event::Click(List::Excluded.ids().add), &n), FilesSaid::Pick(List::Excluded));
-        let not_looked = FilesNow { computer: None, ..n.clone() };
-        assert_eq!(said(&Event::Click(List::Added.ids().add), &not_looked), FilesSaid::Nothing);
+        for computer in [None, Some(unknown())] {
+            let n = FilesNow { computer, ..n.clone() };
+            assert_eq!(said(&Event::Click(List::Added.ids().add), &n), FilesSaid::Nothing);
+            assert_eq!(format!("{:?}", page(&n)).contains(text::UNKNOWN.s()), n.computer.is_some());
+        }
         said(&Event::Typed(ids.name, " build/out/ ".into()), &n);
         let FilesSaid::Edit(edit) = said(&Event::Enter(ids.name), &n) else { panic!() };
         assert_eq!(edit, FilesEdit::Add(List::Secondary, r"build\out".into()));
@@ -719,13 +736,15 @@ mod tests {
         let FilesSaid::Edit(edit) = said(&Event::Click(ids.remove), &n) else { panic!() };
         assert_eq!(edit, FilesEdit::Remove(List::Secondary, all[0].clone()));
         assert_eq!(edited(&n.choice, &FilesEdit::Default, Tier::Plain).unwrap().secondary, None);
-        for bad in ["", " \\ ", "a*b", "..", r"a\..\b", "a:b:c", r"C:\a\\b", r"C:\\a", "C://a", "*:", r"1:\a", r"字:\a", r"\\server\share", "//server/share"] {
+        for bad in ["", " \\ ", "a*b", "..", r"a\..\b", "a:b:c", r"C:\a\\b", r"C:\\a", "C://a", "*:", r"1:\a", r"字:\a", r"\\server\share", "//server/share", "D:", r"D:\"] {
             assert!(typed(bad).is_err(), "{bad:?}");
         }
         n.choice.excluded = vec![r"C:\École".into()];
         assert_eq!(edited(&n.choice, &FilesEdit::Add(List::Excluded, r"c:\école\".into()), Tier::Plain), None, "the same to the rules");
         assert!(picked(List::Excluded, r"\\server\share".into(), &n).is_err() && picked(List::Added, r"d:\a".into(), &n).is_err());
-        assert!(picked(List::Excluded, r"D:\a".into(), &n).is_ok() && picked(List::Added, r"C:\a".into(), &n).is_ok());
+        assert!(picked(List::Added, r"E:\a".into(), &n).is_err() && picked(List::Secondary, r"C:\".into(), &n).is_err());
+        assert!(picked(List::Excluded, r"D:\a".into(), &n).is_ok() && picked(List::Added, r"c:\a".into(), &n).is_ok());
+        assert!(picked(List::Excluded, r"D:\".into(), &n).is_ok() && picked(List::Secondary, r"C:\a".into(), &n).is_ok());
         assert_eq!(typed(r"D:\Games\").as_deref(), Ok(r"D:\Games"));
         enter();
     }

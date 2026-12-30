@@ -228,7 +228,7 @@ of programs. The types are asked for again when the installed programs change.
 beside FinalTools.
 
 - **What it knows of the computer** comes from `ft-files.exe look`, which prints one message (`wire::Computer`) and ends:
-  the memory built in, whether a searched drive is a hard disk, the drives that are left out, and how many names there are
+  the memory built in, the drives that are searched and those that are left out, whether one is a hard disk, and how many names there are
   at most. That last number is the size of NTFS's own table, which any account may ask for through a folder of the
   drive; one record has up to 1.6 names on the computer it was measured on. It takes 0.05 seconds and is asked for each
   time the page is opened, on a thread of its own, because a drive that sleeps answers late. Until the first answer
