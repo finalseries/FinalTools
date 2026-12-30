@@ -131,14 +131,19 @@ impl Own {
         if self.asks.as_ref().is_some_and(|id| !p.takes(id, &Value::Pressed) || was.as_ref().and_then(|was| question(&was.page, id)) != question(p, id)) {
             self.asks = None;
         }
-        // What was typed as one kind of text is not told as the other.
-        let secret = |page: &settings::Page, id: &str| page.row(id).map(|row| matches!(row.kind, Kind::Secret { .. }));
-        self.fields.retain(|id, field| {
-            if was.as_ref().and_then(|was| secret(&was.page, id)) != secret(p, id) {
+        // What was typed as one kind of text is not told as the other. The field of a row that is gone goes on counting: the
+        // window may still have it when the row comes back.
+        let secret = |page: &settings::Page, id: &str| page.row(id).and_then(|row| match row.kind {
+            Kind::Text { .. } => Some(false),
+            Kind::Secret { .. } => Some(true),
+            _ => None,
+        });
+        for (id, field) in &mut self.fields {
+            let is = secret(p, id);
+            if is.is_none() || was.as_ref().and_then(|was| secret(&was.page, id)) != is {
                 field.show("");
             }
-            p.row(id).is_some_and(|row| matches!(row.kind, Kind::Text { .. } | Kind::Secret { .. }))
-        });
+        }
         self.stages.clear();
         for (at, groups) in std::iter::once((None, &p.groups)).chain(p.pages.iter().map(|sub| (Some(sub.id.as_str()), &sub.groups))) {
             for (i, group) in groups.iter().enumerate() {

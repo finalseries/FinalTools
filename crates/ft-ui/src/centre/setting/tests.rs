@@ -23,6 +23,7 @@ const LEAD: Id = 98;
 struct Page {
     items: RefCell<Vec<Item>>,
     title: Cell<&'static str>,
+    search: Cell<&'static str>,
     bar: RefCell<Option<Bar>>,
     sheet: RefCell<Option<Sheet>>,
     visit: Cell<u32>,
@@ -32,7 +33,7 @@ struct Page {
 
 impl CentreHost for Page {
     fn scene(&self) -> Rc<Scene> {
-        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), sheet: self.sheet.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), ..Scene::default() })
+        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), search: self.search.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), sheet: self.sheet.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), ..Scene::default() })
     }
 
     fn event(&self, event: Event) {
@@ -103,7 +104,7 @@ fn shown(cx: &mut TestAppContext, items: Vec<Item>) -> (Rc<Page>, gpui::Entity<C
         crate::theme::install(cx);
         crate::text_field::bind_keys(cx);
     });
-    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), bar: RefCell::default(), sheet: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), told: RefCell::default() });
+    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), search: Cell::default(), bar: RefCell::default(), sheet: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), told: RefCell::default() });
     let for_view = host.clone() as Rc<dyn CentreHost>;
     let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
     let view = window.root(cx).expect("the window's view");
@@ -211,6 +212,23 @@ fn a_secret_shows_no_letter_of_itself(cx: &mut TestAppContext) {
     cx.simulate_click(point(cross.left() - px(60.0), cross.center().y), Modifiers::default());
     cx.simulate_input("key-1");
     assert_eq!(host.told().last(), Some(&Event::Typed(SECRET, "key-1".into())));
+}
+
+/// The row that led to another page is gone with the keyboard on it: Esc still leads back, and Tab on.
+#[gpui::test]
+fn the_keyboard_is_not_lost_with_the_row_that_had_it(cx: &mut TestAppContext) {
+    let (host, view, mut cx) = shown(cx, vec![group(vec![row(LINK, Set::Link(String::new(), Level::Info))])]);
+    host.search.set("搜索");
+    again(&view, &mut cx);
+    click(&mut cx, "ft-item-10");
+    *host.items.borrow_mut() = vec![group(vec![row(SWITCH, Set::Switch(true))])];
+    host.visit.set(2);
+    again(&view, &mut cx);
+    host.told();
+    cx.simulate_keystrokes("escape");
+    assert_eq!(host.told(), [Event::Leave]);
+    cx.simulate_keystrokes("tab");
+    assert!(cx.update(|window, cx| window.focused(cx)).is_some_and(|f| view.update(&mut cx, |v, _| v.nowhere != f)));
 }
 
 /// A row that becomes a secret, or is one no more, has a field that shows as much.

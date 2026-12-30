@@ -590,6 +590,8 @@ pub struct Centre {
     typed: u32,
     /// The keyboard's place on a page with nothing else for it.
     ground: FocusHandle,
+    /// Has the keyboard while nothing else does: the keys that lead on or out go on working.
+    nowhere: FocusHandle,
     /// The same of a [`Roster`], the keyboard's place on its rows, and whether the page shows in its place.
     roster_scroll: ScrollHandle,
     roster_shown: Option<usize>,
@@ -620,6 +622,7 @@ pub struct Centre {
     backdrop: Backdrop,
     /// The window's activation watched: a drag ends when it goes.
     _activation: Subscription,
+    _astray: Subscription,
 }
 
 /// The host's hold on the window. Main thread only.
@@ -945,6 +948,12 @@ impl Centre {
                 this.cancel_drag(window, cx);
             }
         });
+        // What had the keyboard is gone or off, such as the row that led to another page: without one that has it no key comes
+        // to anything, not even Esc or Tab.
+        let astray = cx.on_focus_lost(window, |this, window, cx| {
+            let to = if this.under_sheet.is_some() { this.sheet_focus.clone() } else { this.nowhere.clone() };
+            window.focus(&to, cx);
+        });
         Centre {
             host,
             page: u32::MAX,
@@ -958,6 +967,7 @@ impl Centre {
             left: Vec::new(),
             typed: 0,
             ground: cx.focus_handle(),
+            nowhere: cx.focus_handle(),
             roster_scroll: ScrollHandle::new(),
             roster_shown: None,
             roster_focus: button_focus(cx),
@@ -977,6 +987,7 @@ impl Centre {
             drag: None,
             backdrop: Backdrop::default(),
             _activation: activation,
+            _astray: astray,
         }
     }
 
@@ -2157,6 +2168,7 @@ impl Render for Centre {
                     cx.stop_propagation();
                 }
             }))
+            .child(div().absolute().size_0().track_focus(&self.nowhere))
             .child(scenery::ground(&t, |d| d.centre.as_ref(), Around { row: bar::HEIGHT, foot: 0.0, tallest: 0.0, by: scenery::CHARACTER_BY_CENTRE }, cx))
             .child(top)
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(

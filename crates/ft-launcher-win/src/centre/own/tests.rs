@@ -254,19 +254,27 @@ fn nothing_is_set_before_the_plug_in_can_hear_it() {
 /// What was typed in a row is not told as the secret, or the text, that the row became meanwhile.
 #[test]
 fn what_is_typed_does_not_become_another_kind_of_text() {
-    let plain = || Page::new().group(Part::new().text("key", "名称", "Echo", ""));
-    let secret = || Page::new().group(Part::new().secret("key", "密钥", false, "key-…"));
+    let plain: fn() -> Page = || Page::new().group(Part::new().text("key", "名称", "Echo", ""));
+    let secret: fn() -> Page = || Page::new().group(Part::new().secret("key", "密钥", false, "key-…"));
     for (first, then, shows) in [(plain(), secret(), ""), (secret(), plain(), "Echo")] {
         let mut at = At::new(first);
         at.typed("key", "typed");
         at.comes(then);
         assert_eq!((at.own.commit_all().len(), at.holds("key").0.as_str()), (0, shows));
     }
-    let mut at = At::new(plain());
-    at.typed("key", "typed");
-    at.comes(Page::new().group(Part::new().toggle("key", "开关", true)));
-    at.comes(plain());
-    assert_eq!((at.own.commit_all().len(), at.holds("key").0.as_str()), (0, "Echo"));
+    // Gone for a while, or no text: the window, which may have kept the field, is told to show it anew.
+    let epoch = |at: &At| if let Set::Field { field, .. } = at.set_of("key") { if let Item::Field { epoch, .. } = *field { epoch } else { 0 } } else { 0 };
+    for (kind, shows) in [(plain, "Echo"), (secret, "")] {
+        for without in [Page::new().group(Part::new().toggle("key", "开关", true)), Page::new().group(Part::new().toggle("other", "开关", true))] {
+            let mut at = At::new(kind());
+            at.typed("key", "typed");
+            let before = epoch(&at);
+            at.comes(without);
+            at.comes(kind());
+            assert_eq!((at.own.commit_all().len(), at.holds("key").0.as_str()), (0, shows));
+            assert_ne!(epoch(&at), before);
+        }
+    }
 }
 
 #[test]
