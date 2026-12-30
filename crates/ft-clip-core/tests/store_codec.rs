@@ -4,7 +4,7 @@
 
 use ft_clip_core::content::{Alpha, Content, FilePath, FilesBody, ImageBody, PathKind, TextBody, TextShape};
 use ft_clip_core::history::{Change, Op};
-use ft_clip_core::model::{metered, ContentHash, ItemId, Measure, SourceId, Time};
+use ft_clip_core::model::{metered, ContentHash, FirstCopy, ImageFacts, ItemId, Measure, Shot, ShotClass, SourceId, Time};
 use ft_clip_core::settings::{ClipSettings, PIN_LIMIT};
 use ft_clip_core::store::blob::{
     image_from_file, pixel_file, pixel_file_len, text_blob, text_from_blob, thumb_size, BlobKind, BlobName, PixelCheck, PixelHead,
@@ -114,6 +114,14 @@ fn largest() -> ClipSettings {
     }
 }
 
+type Name = Option<&'static str>;
+
+fn facts(id: ItemId, first: Option<(Time, Name, bool)>, shot: Option<(ShotClass, Time, Name)>) -> Record {
+    let first = first.map(|(at, writer, web)| FirstCopy { at, writer: writer.map(str::to_string), web });
+    let shot = shot.map(|(class, at, program)| Shot { class, at, program: program.map(str::to_string) });
+    Record::Facts { id, facts: std::sync::Arc::new(ImageFacts { first, shot }) }
+}
+
 // REQ-207: every record kind round trips, generated, with the extreme values of every field.
 #[test]
 fn req_207_every_record_kind_round_trips() {
@@ -139,6 +147,10 @@ fn req_207_every_record_kind_round_trips() {
             Record::Source { id: SourceId(rng.next() as u32), name: String::from_utf16_lossy(&units) },
             Record::State { at: PointPx { x: rng.next() as i32, y: [i32::MIN, i32::MAX, 0][round % 3] } },
             Record::Next { id },
+            Record::Facts { id, facts: Default::default() },
+            facts(id, Some((at, None, round % 2 == 0)), None),
+            facts(id, Some((at, Some("编辑器.exe"), true)), Some((ShotClass::LongShot, at, None))),
+            facts(id, None, Some((ShotClass::Shot, at, Some("")))),
         ];
         for r in &records {
             same(r);
@@ -311,6 +323,7 @@ fn sample_log() -> (Vec<u8>, Vec<(usize, usize, Liveness)>) {
         Record::Add { id: ItemId(1), at: Time(10), source: SourceId(1), hash: ContentHash(11), measure: text_measure(&units), body: Body::Text(TextBody::new(units.clone())), removed: vec![] },
         Record::Add { id: ItemId(2), at: Time(20), source: SourceId(1), hash: ContentHash(12), measure: files_measure(&paths), body: Body::Paths(paths.clone()), removed: vec![] },
         Record::Add { id: ItemId(3), at: Time(30), source: SourceId(0), hash: ContentHash(13), measure: Measure::Image { width: 3, height: 2 }, body: Body::ImageBlob, removed: vec![] },
+        facts(ItemId(3), Some((Time(30), Some("a.exe"), false)), None),
         Record::Refresh { id: ItemId(2), at: Time(40), source: Some(SourceId(1)), paths: Some(paths), removed: vec![] },
         Record::Pin { id: ItemId(1), removed: vec![] },
         Record::Add { id: ItemId(4), at: Time(50), source: SourceId(1), hash: ContentHash(14), measure: Measure::Text { utf8_bytes: 9000 }, body: Body::TextBlob { units: 9000, summary: None }, removed: vec![ItemId(3)] },
@@ -319,6 +332,8 @@ fn sample_log() -> (Vec<u8>, Vec<(usize, usize, Liveness)>) {
         Record::Remove { cause: Cause::Delete, ids: vec![ItemId(4)] },
         Record::State { at: PointPx { x: -5, y: 7 } },
         Record::Next { id: ItemId(5) },
+        Record::Add { id: ItemId(5), at: Time(80), source: SourceId(0), hash: ContentHash(15), measure: Measure::Image { width: 3, height: 2 }, body: Body::ImageBlob, removed: vec![] },
+        facts(ItemId(5), Some((Time(80), Some("a.exe"), true)), Some((ShotClass::Shot, Time(79), Some("b")))),
     ];
     let mut log = LogHead { sync: s }.encode().to_vec();
     let mut ledger = Ledger::new();
@@ -340,13 +355,13 @@ fn sample_log() -> (Vec<u8>, Vec<(usize, usize, Liveness)>) {
             }
         }
     }
-    // Items 3 and 4 were killed by the intents.
+    // Items 3 and 4 were killed by the intents, 3 with its facts.
     for sp in spans.iter_mut() {
         if Header::decode(&log[sp.0..], s).unwrap().state == Liveness::Dead {
             sp.2 = Liveness::Dead;
         }
     }
-    assert_eq!(spans.iter().filter(|s| s.2 == Liveness::Dead).count(), 2);
+    assert_eq!(spans.iter().filter(|s| s.2 == Liveness::Dead).count(), 3);
     (log, spans)
 }
 
@@ -425,7 +440,7 @@ fn req_247_every_flipped_bit_is_detected_or_harmless() {
 #[test]
 fn req_247_hostile_bytes_never_panic() {
     let mut rng = Rng(12345);
-    let kinds = [RecordKind::Add, RecordKind::Refresh, RecordKind::Pin, RecordKind::Unpin, RecordKind::Remove, RecordKind::Source, RecordKind::State, RecordKind::Next];
+    let kinds = [RecordKind::Add, RecordKind::Refresh, RecordKind::Pin, RecordKind::Unpin, RecordKind::Remove, RecordKind::Source, RecordKind::State, RecordKind::Next, RecordKind::Facts];
     for _ in 0..20_000 {
         let n = rng.below(64) as usize;
         let mut payload = rng.bytes(n);
@@ -495,6 +510,10 @@ fn malformed_payloads_are_refused() {
     assert!(Record::decode(RecordKind::Source, 1 << 32, &[0, 0, 0, 0]).is_err(), "a source id past 32 bits");
     assert!(Record::decode(RecordKind::Refresh, 1, &[0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0]).is_err(), "a flag of 2");
     assert!(Record::decode(RecordKind::Remove, 0, &[1, 0, 0, 0, 0]).is_ok());
+    assert!(Record::decode(RecordKind::Facts, 1, &[0, 0]).is_ok());
+    assert!(Record::decode(RecordKind::Facts, 1, &[0, 3]).is_err(), "an unknown class");
+    assert!(Record::decode(RecordKind::Facts, 1, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0]).is_err(), "a web flag of 2");
+    assert!(Record::decode(RecordKind::Facts, 1, &[0, 0, 0]).is_err(), "a byte too many");
 }
 
 // Plan 1.3: the file head survives damage to one copy; with both copies damaged, or an empty file, the log is
@@ -603,6 +622,9 @@ fn checksum_and_layout_are_pinned() {
     let pin = record_frame(sync(), &Record::Pin { id: ItemId(5), removed: vec![ItemId(7)] }).unwrap();
     assert_eq!(pin.len(), HEADER_LEN + 12 + TRAILER_LEN);
     assert_eq!(hex(&pin), "f71c9a035ed268b4034c000005000000000000000c00000096e508980100000007000000000000001983b5ea");
+    let kept = facts(ItemId(5), Some((Time(1), Some("a.exe"), true)), Some((ShotClass::LongShot, Time(2), None)));
+    assert_eq!(hex(&kept.payload().unwrap()), "010100000000000000010105000000612e65786502020000000000000000");
+    assert_eq!(record_frame(sync(), &kept).unwrap()[8], 9, "its kind");
     let px = PixelHead { id: ItemId(5), width: 3, height: 2, pixels: 0xDEAD_BEEF }.encode(BlobKind::Pixels);
     assert_eq!(hex(&px), "465450580100000005000000000000000300000002000000efbeadde2f999670");
 }
