@@ -173,8 +173,8 @@ pub(super) fn use_it(ticket: u64, place: Place, item: ShotItem) {
             work(ticket, move |run| {
                 let Some((source, own)) = origin.get(run.deadline) else { return Outcome::Failed(Failure::Refused) };
                 let (Source::File { path } | Source::Pixels { path }) = &source;
-                if is_gone(path) {
-                    return Outcome::Failed(Failure::Missing);
+                if let Err(why) = is_there(path) {
+                    return Outcome::Failed(why);
                 }
                 let _ = found.set((source, own));
                 Outcome::Done
@@ -214,15 +214,18 @@ fn opened(path: Vec<u16>, how: FileUse) -> Outcome {
     }
 }
 
-/// Whether Windows says that there is no such file. One it cannot ask about may be there.
-fn is_gone(path: &[u16]) -> bool {
+/// Whether there is such a file. One that Windows cannot tell of now may be there, but is of no use.
+fn is_there(path: &[u16]) -> Result<(), Failure> {
     use std::os::windows::ffi::OsStringExt;
-    let path = PathBuf::from(std::ffi::OsString::from_wide(path));
-    path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    match PathBuf::from(std::ffi::OsString::from_wide(path)).metadata() {
+        Ok(m) if m.is_file() => Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Failure::Refused),
+        _ => Err(Failure::Missing),
+    }
 }
 
 fn unread(path: &[u16]) -> Outcome {
-    Outcome::Failed(if is_gone(path) { Failure::Missing } else { Failure::Refused })
+    Outcome::Failed(is_there(path).err().unwrap_or(Failure::Refused))
 }
 
 #[cfg(test)]
@@ -260,9 +263,13 @@ mod tests {
     fn only_a_file_that_is_not_there_is_gone() {
         let wide = |p: &std::path::Path| p.to_str().unwrap().encode_utf16().collect::<Vec<u16>>();
         let here = std::env::current_exe().unwrap();
-        assert!(!is_gone(&wide(&here)) && is_gone(&wide(&here.with_extension("gone"))) && is_gone(&wide(&here.with_extension("gone").join("a.png"))));
-        // Windows cannot be asked about these: a name it does not take.
-        assert!(!is_gone(&wide(&here.with_file_name("a|b?.png"))));
+        assert_eq!(is_there(&wide(&here)), Ok(()));
+        // A folder may have taken its place.
+        for gone in [here.with_extension("gone"), here.with_extension("gone").join("a.png"), here.parent().unwrap().into()] {
+            assert_eq!(is_there(&wide(&gone)), Err(Failure::Missing));
+        }
+        // Windows does not take this name, so it cannot tell.
+        assert_eq!(is_there(&wide(&here.with_file_name("a|b?.png"))), Err(Failure::Refused));
     }
 
     #[test]

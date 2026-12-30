@@ -71,6 +71,8 @@ pub enum News {
     Now(ShotsNow),
     /// `None` when none can be made.
     Thumb { place: Place, width: u32, height: u32, picture: Option<Picture> },
+    /// There were too many to make this one. It may be asked for again.
+    Unmade { place: Place, width: u32, height: u32 },
 }
 
 /// What this thread asks of the rest of the world.
@@ -329,11 +331,9 @@ impl Worker {
             Order::HistoryChanged => self.history(false, now),
             Order::Thumb { place, width, height } => {
                 if self.is_on() {
-                    self.thumbs.retain(|t| t.0 != place);
-                    self.thumbs.push((place, width, height));
-                    if self.thumbs.len() > THUMBS {
-                        self.thumbs.remove(0);
-                    }
+                    self.wants_thumb(place, width, height);
+                } else {
+                    (self.world.tell)(News::Unmade { place, width, height });
                 }
             }
             Order::Whole(path, to) => self.copy(path, to, now),
@@ -451,7 +451,8 @@ impl Worker {
                             if self.whole && !facts.film && facts.at > now_ms() - NEW {
                                 self.is_fresh(facts.text);
                             }
-                            if self.index.text_key(&facts.place).is_some_and(|was| was != facts.text) {
+                            // One that is new may have the place of one that went a moment ago.
+                            if self.index.text_key(&facts.place).map_or(self.whole, |was| was != facts.text) {
                                 (self.world.tell)(News::Other(facts.place.clone()));
                             }
                             self.index.put(*facts);
@@ -871,13 +872,27 @@ impl Worker {
 
     // ---- thumbnails
 
+    /// The last one asked for is made first.
+    fn wants_thumb(&mut self, place: Place, width: u32, height: u32) {
+        let one = (place, width, height);
+        self.thumbs.retain(|t| *t != one);
+        self.thumbs.push(one);
+        if self.thumbs.len() > THUMBS {
+            let (place, width, height) = self.thumbs.remove(0);
+            (self.world.tell)(News::Unmade { place, width, height });
+        }
+    }
+
     fn draw(&mut self, now: Instant) {
         while !self.thumbs_line.is_busy() && !self.thumbs_line.is_paused(now) {
             let Some((place, width, height)) = self.thumbs.pop() else { return };
             let source = match &place {
                 Place::File(path) => Source::File { path: path.clone() },
                 Place::Clip(id) => {
-                    let Some(clips) = &self.clips else { continue };
+                    let Some(clips) = &self.clips else {
+                        (self.world.tell)(News::Unmade { place, width, height });
+                        continue;
+                    };
                     if let Some(picture) = clips.thumbnail(*id) {
                         (self.world.tell)(News::Thumb { place, width, height, picture: Some(picture) });
                         continue;
@@ -901,9 +916,7 @@ impl Worker {
         let now = self.index.text_key(&place);
         if now.is_some() && now != key {
             // Another picture is there now, and this may be of the one before.
-            if !self.thumbs.iter().any(|t| t.0 == place) {
-                self.thumbs.push((place, width, height));
-            }
+            self.wants_thumb(place, width, height);
             return;
         }
         (self.world.tell)(News::Thumb { place, width, height, picture });
@@ -1714,6 +1727,40 @@ mod tests {
         b.w.take(ask(Place::File(path(1))), b.t);
         b.take(Order::Shown(false));
         assert!(b.w.thumbs.is_empty());
+    }
+
+    /// Whoever asks for one hears of it, or the row would never have one.
+    #[test]
+    fn every_thumbnail_asked_for_is_answered() {
+        let mut b = Bench::new();
+        let _texts = b.with_languages();
+        b.follow(|s| s.read = ReadPictures::Unasked);
+        b.whole(vec![shot(1, 1)]);
+        let ask = |n, width| Order::Thumb { place: Place::File(path(n)), width, height: 64 };
+        b.take(ask(1, 64));
+        let q = b.reader();
+        let Ok(ToReader::Thumb { id, width: 64, .. }) = q.sent.try_recv() else { panic!() };
+        b.take(ask(1, 128));
+        // It is written anew while the first is being made: both sizes are made of what is there now.
+        let Change::Put(mut other) = shot(1, 1) else { unreachable!() };
+        other.text = key(7);
+        b.files(vec![Change::Put(other)]);
+        assert!(q.hear.as_ref().unwrap().say(Answer::Thumb { id, width: 2, height: 1, pixels: vec![0; 8] }));
+        b.go(Duration::ZERO);
+        assert!(!b.news.try_iter().any(|n| matches!(n, News::Thumb { .. })));
+        for wanted in [64, 128] {
+            let Ok(ToReader::Thumb { id, width, .. }) = q.sent.try_recv() else { panic!() };
+            assert_eq!(width, wanted);
+            assert!(q.hear.as_ref().unwrap().say(Answer::Thumb { id, width: 2, height: 1, pixels: vec![0; 8] }));
+            b.go(Duration::ZERO);
+            assert!(b.news.try_iter().any(|n| matches!(n, News::Thumb { width, picture: Some(_), .. } if width == wanted)));
+        }
+        // Of too many, the first ones asked for are given up.
+        for n in 0..THUMBS as u64 + 3 {
+            b.w.take(ask(100 + n, 64), b.t);
+        }
+        let unmade: Vec<Place> = b.news.try_iter().filter_map(|n| if let News::Unmade { place, .. } = n { Some(place) } else { None }).collect();
+        assert!(unmade == [100, 101, 102].map(|n| Place::File(path(n))));
     }
 
     #[test]

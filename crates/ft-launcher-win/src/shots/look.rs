@@ -988,16 +988,17 @@ impl Looks {
         let first = if elsewhere { disk::stat(&file.path).ok().filter(|(_, i)| *i == id) } else { None };
         let (path, e) = first.as_ref().map_or((path, e), |(e, _)| (&file.path[..], e));
         let is_same = (file.size, file.modified) == (e.size, Some(e.modified));
+        let digest = file.digest.filter(|_| is_same);
+        if digest.is_none() && !e.is_away() {
+            // Also when it was only in the cloud as it changed, and is here now.
+            self.job(Job { path: path.to_vec(), id, size: e.size, modified: e.modified, is_lost: false });
+        }
         if file.path != path || !is_same || file.gone.is_some() {
             if elsewhere && first.is_none() {
                 self.look_at(file.path.clone(), Instant::now(), false);
                 self.resite = true;
             }
-            let digest = file.digest.filter(|_| is_same);
             let file = OwnFile { id, path: path.to_vec(), size: e.size, modified: Some(e.modified), digest, gone: None };
-            if digest.is_none() && !e.is_away() {
-                self.job(Job { path: path.to_vec(), id, size: e.size, modified: e.modified, is_lost: false });
-            }
             self.kept.put(Own { file: Some(file), ..own.clone() });
             self.changed(Instant::now());
         }
@@ -1125,6 +1126,7 @@ mod tests {
     use super::super::disk::tests::*;
     use super::*;
     use ft_shots_core::Class;
+    use windows::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE};
     use std::path::PathBuf;
 
     const SOON: Duration = Duration::from_secs(30);
@@ -1612,6 +1614,21 @@ mod tests {
         let second = s.record();
         assert!(first.digest.is_some() && second.digest.is_some() && first.digest != second.digest);
         assert!(first.size == second.size && first.modified < second.modified);
+
+        // It changes while it is only in the cloud, and comes back with nothing else about it changed.
+        let mark = |attributes| {
+            let path = t.at(SHOT).to_str().unwrap().encode_utf16().chain([0]).collect::<Vec<u16>>();
+            // SAFETY: the path ends with a zero and lives through the call.
+            unsafe { SetFileAttributesW(windows::core::PCWSTR(path.as_ptr()), attributes) }.unwrap();
+        };
+        std::fs::write(t.at(SHOT), "six").unwrap();
+        std::fs::File::options().write(true).open(t.at(SHOT)).unwrap().set_modified(later + Duration::from_secs(5)).unwrap();
+        mark(FILE_ATTRIBUTE_OFFLINE);
+        s.look(&t, SHOT);
+        assert_eq!(s.record().digest, None);
+        mark(FILE_ATTRIBUTE_NORMAL);
+        s.look(&t, SHOT);
+        assert!(s.record().digest.is_some());
     }
 
     #[test]
