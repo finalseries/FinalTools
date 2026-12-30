@@ -961,7 +961,8 @@ mod tests {
     fn a_moment_that_is_over_has_the_time_it_had() {
         let Some(moment) = Instant::now().checked_sub(Duration::from_secs(12)) else { return };
         let apart = SystemClock.now().0 - SystemClock.at(moment).0;
-        assert!((12_000..14_000).contains(&apart), "{apart}");
+        // Two looks at the clock, each cut to whole milliseconds.
+        assert!((11_900..14_000).contains(&apart), "{apart}");
     }
 
     #[test]
