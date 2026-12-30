@@ -107,7 +107,18 @@ const NEW: Time = 10 * 60_000;
 struct Busy {
     id: u64,
     key: TextKey,
+    place: Place,
     language: String,
+}
+
+/// A thumbnail that is being made.
+struct Drawing {
+    id: u64,
+    place: Place,
+    /// What was there when it was asked for.
+    key: Option<TextKey>,
+    width: u32,
+    height: u32,
 }
 
 pub struct Worker {
@@ -150,7 +161,7 @@ pub struct Worker {
     full: Option<Instant>,
 
     thumbs: Vec<(Place, u32, u32)>,
-    drawing: Option<(u64, Place, u32, u32)>,
+    drawing: Option<Drawing>,
     copies_line: Line,
     copying: Option<(u64, Sender<Whole>)>,
 
@@ -287,8 +298,10 @@ impl Worker {
                         // It comes again when it is there after all.
                         Place::File(path) => (self.world.files)(Ask::Look(path)),
                         Place::Clip(id) => {
-                            if let Some(items) = &mut self.items {
-                                items.remove(&id);
+                            // As if it were another one now: it comes again when it is there after all, and is seen to go
+                            // when it is not.
+                            if let Some(sum) = self.items.as_mut().and_then(|items| items.get_mut(&id)) {
+                                *sum = !*sum;
                             }
                             self.history(true, now);
                         }
@@ -546,6 +559,8 @@ impl Worker {
             log(&format!("shots: some texts could not be deleted ({:?}); tried again", e.kind()));
             self.sweep = Some(now + RETRY);
         }
+        // A damaged drawer goes with all that is in it: the others of it are read again (SAFE-1507).
+        self.plan = None;
     }
 
     // ---- in turn
@@ -563,6 +578,8 @@ impl Worker {
         }
         if due(self.clear) {
             self.clear_texts(now);
+            // What was read before it went is to be read again.
+            self.is_another(now, true);
         }
         if due(self.sweep) {
             self.sweep(now);
@@ -646,7 +663,8 @@ impl Worker {
         }
     }
 
-    /// Counts what was and is to be read, and which are the next.
+    /// Counts what was and is to be read, and which are the next. New ones are always among them: on battery only they are
+    /// read, however many newer ones from before there are.
     fn plan(&mut self, language: &str) {
         let all = self.index.readable();
         let total = all.len() as u64;
@@ -654,7 +672,7 @@ impl Worker {
         let mut plan = VecDeque::new();
         for one in all.into_iter().filter(|r| !self.texts.is_read(&r.0, language)) {
             left += 1;
-            if plan.len() < PLANNED {
+            if plan.len() < PLANNED || self.fresh.contains(&one.0) {
                 plan.push_back(one);
             }
         }
@@ -692,6 +710,10 @@ impl Worker {
         if self.plan.as_ref().is_none_or(|p| p.is_empty() && self.left > 0) {
             self.plan(&language);
         }
+        if self.clear.is_some() {
+            // What is read now would be deleted with the rest.
+            return State::Waiting(Why::Stopped);
+        }
         let Some(plan) = self.plan.as_mut().filter(|p| !p.is_empty()) else { return State::Done };
         if self.full.is_some() || self.texts_line.is_paused(now) {
             let stopped = self.full.is_some() || self.texts_line.failures >= MANY;
@@ -713,7 +735,7 @@ impl Worker {
         self.asked += 1;
         let ask = ToReader::Read { id: self.asked, source, language: language.clone() };
         if self.texts_line.ask(&mut self.world.launch, &ask, LIMIT, now) {
-            self.busy = Some(Busy { id: self.asked, key, language });
+            self.busy = Some(Busy { id: self.asked, key, place, language });
         } else {
             plan.insert(next, (key, place));
         }
@@ -726,17 +748,19 @@ impl Worker {
         if !self.reads() {
             return;
         }
-        // It may have gone meanwhile.
-        let there = self.index.text_keys().contains(&busy.key);
-        if there {
-            if let Err(e) = self.texts.put(busy.key, &busy.language, outcome) {
-                log(&format!("shots: a text could not be saved ({:?}); reading waits", e.kind()));
-                self.full = Some(now + SELDOM);
-                self.plan = None;
-                return;
-            }
-            self.changed.get_or_insert(now + GATHERED);
+        if self.index.text_key(&busy.place) != Some(busy.key) {
+            // It went, was moved or was changed meanwhile, and this may be of another one that is there now. It is read
+            // again where it is.
+            self.plan = None;
+            return;
         }
+        if let Err(e) = self.texts.put(busy.key, &busy.language, outcome) {
+            log(&format!("shots: a text could not be saved ({:?}); reading waits", e.kind()));
+            self.full = Some(now + SELDOM);
+            self.plan = None;
+            return;
+        }
+        self.changed.get_or_insert(now + GATHERED);
         if self.language.as_ref().is_none_or(|l| l.tag != busy.language) {
             // Another language was chosen meanwhile: it is to be read once more.
             self.plan = None;
@@ -791,11 +815,11 @@ impl Worker {
                 line.answered(now);
                 self.is_read(Outcome::Failed, now);
             }
-            (Which::Thumbs, Answer::Thumb { id, width, height, pixels }) if self.drawing.as_ref().is_some_and(|d| d.0 == id) => {
+            (Which::Thumbs, Answer::Thumb { id, width, height, pixels }) if self.drawing.as_ref().is_some_and(|d| d.id == id) => {
                 line.answered(now);
                 self.drawn(Picture::from_straight_bgra(width, height, &pixels));
             }
-            (Which::Thumbs, Answer::Said(FromReader::Failed { id })) if self.drawing.as_ref().is_some_and(|d| d.0 == id) => {
+            (Which::Thumbs, Answer::Said(FromReader::Failed { id })) if self.drawing.as_ref().is_some_and(|d| d.id == id) => {
                 line.answered(now);
                 self.drawn(None);
             }
@@ -855,7 +879,8 @@ impl Worker {
             self.asked += 1;
             let ask = ToReader::Thumb { id: self.asked, source, width, height };
             if self.thumbs_line.ask(&mut self.world.launch, &ask, THUMB_LIMIT, now) {
-                self.drawing = Some((self.asked, place, width, height));
+                let key = self.index.text_key(&place);
+                self.drawing = Some(Drawing { id: self.asked, place, key, width, height });
             } else {
                 self.thumbs.push((place, width, height));
             }
@@ -863,9 +888,16 @@ impl Worker {
     }
 
     fn drawn(&mut self, picture: Option<Picture>) {
-        if let Some((_, place, width, height)) = self.drawing.take() {
-            (self.world.tell)(News::Thumb { place, width, height, picture });
+        let Some(Drawing { place, key, width, height, .. }) = self.drawing.take() else { return };
+        let now = self.index.text_key(&place);
+        if now.is_some() && now != key {
+            // Another picture is there now, and this may be of the one before.
+            if !self.thumbs.iter().any(|t| t.0 == place) {
+                self.thumbs.push((place, width, height));
+            }
+            return;
         }
+        (self.world.tell)(News::Thumb { place, width, height, picture });
     }
 
     fn thumb_failed(&mut self, now: Instant) {
@@ -890,7 +922,7 @@ mod tests {
     type Shared<T> = Arc<Mutex<T>>;
 
     #[derive(Clone, Default)]
-    struct Memory(Shared<HashMap<u32, Vec<u8>>>);
+    struct Memory(Shared<HashMap<u32, Vec<u8>>>, Arc<AtomicBool>);
 
     impl Drawers for Memory {
         fn list(&self) -> Vec<u32> {
@@ -904,12 +936,19 @@ mod tests {
             Ok(())
         }
         fn remove(&self, drawer: u32) -> io::Result<()> {
+            if self.1.load(SeqCst) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             self.0.lock().unwrap().remove(&drawer);
             Ok(())
         }
     }
 
     impl Memory {
+        /// Whether nothing can be deleted.
+        fn locked(&self, locked: bool) {
+            self.1.store(locked, SeqCst);
+        }
         fn has(&self, text: &str) -> bool {
             self.0.lock().unwrap().values().any(|d| String::from_utf8_lossy(d).contains(text))
         }
@@ -1437,6 +1476,114 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_found_to_be_gone_takes_its_text_with_it() {
+        let mut b = Bench::new();
+        let clips = Copies::default();
+        clips.0.lock().unwrap().0 = vec![(5, 5, None), (6, 6, None)];
+        let p = b.with_languages();
+        b.take(Order::History(Box::new(clips.clone())));
+        b.whole(vec![]);
+        for text in ["text six", "text five"] {
+            let Ok(ToReader::Read { id, .. }) = p.sent.try_recv() else { panic!() };
+            b.says(&p, FromReader::Text { id, text: text.into() });
+        }
+        b.go(S * 60);
+        b.asks.try_iter().count();
+        // Nothing else says that this one is gone.
+        clips.0.lock().unwrap().0.remove(0);
+        b.take(Order::Gone(Place::Clip(5)));
+        assert!(b.asks.try_iter().any(|a| matches!(a, Ask::Clips(t) if t == [6])));
+        b.go(S * 60);
+        assert!(!b.drawers.has("text five") && b.drawers.has("text six"));
+        // This one is still there: it is found again, and it is no new one.
+        b.take(Order::Gone(Place::Clip(6)));
+        b.go(S * 60);
+        assert!(b.found("six") == [Place::Clip(6)] && b.w.fresh.is_empty());
+    }
+
+    #[test]
+    fn nothing_is_read_until_the_old_texts_are_deleted() {
+        let mut b = Bench::new();
+        let p = b.with_languages();
+        b.whole(vec![shot(1, 1), shot(2, 2)]);
+        b.text(&p, 2, "two");
+        let id = b.reads(&p, 1);
+        b.drawers.locked(true);
+        b.take(Order::ReadAgain);
+        // One that was being read, and one that comes: both would go with the rest.
+        b.says(&p, FromReader::Text { id, text: "one".into() });
+        b.files(vec![shot(3, 3)]);
+        assert!(b.read(&p).is_none());
+        assert_eq!(b.state().0, State::Waiting(Why::Stopped));
+        b.go(S * 15);
+        assert!(b.read(&p).is_none());
+        b.drawers.locked(false);
+        b.go(S * 9);
+        // The one before had nothing to do for long enough.
+        let p = b.reader();
+        for n in [3, 2, 1] {
+            b.text(&p, n, &format!("again {n}"));
+        }
+        assert_eq!(b.state(), (State::Done, 3, 0));
+        b.go(S * 60);
+        assert_eq!(b.found("again").len(), 3);
+    }
+
+    #[test]
+    fn what_goes_with_a_damaged_drawer_is_read_again() {
+        let mut b = Bench::new();
+        let p = b.with_languages();
+        b.whole(vec![shot(1, 1), shot(2, 2)]);
+        b.text(&p, 2, "two");
+        b.text(&p, 1, "one");
+        b.drawers.0.lock().unwrap().values_mut().for_each(|d| d.truncate(3));
+        b.files(vec![Change::Gone(path(2))]);
+        b.go(SWEPT);
+        b.text(&p, 1, "one");
+        assert_eq!(b.state(), (State::Done, 1, 0));
+    }
+
+    #[test]
+    fn on_battery_a_new_picture_is_read_however_many_newer_ones_wait() {
+        let mut b = Bench::new();
+        let p = b.with_languages();
+        *b.calm.lock().unwrap() = Calm { battery: true, ..Calm::default() };
+        let now = now_ms();
+        let many = PLANNED as u64 + 6;
+        b.whole((1..=many).map(|n| shot(n, now + n as Time)).collect());
+        assert_eq!(b.state().0, State::Waiting(Why::Battery));
+        b.files(vec![shot(100, now)]);
+        b.text(&p, 100, "new");
+        assert!(b.read(&p).is_none());
+        assert_eq!(b.state(), (State::Waiting(Why::Battery), 1, many));
+    }
+
+    #[test]
+    fn a_text_is_never_kept_for_another_picture() {
+        let mut b = Bench::new();
+        let p = b.with_languages();
+        b.whole(vec![shot(1, 1)]);
+        let moved = |n: u64, to: u64| {
+            let Change::Put(mut facts) = shot(n, n as Time) else { panic!() };
+            facts.place = Place::File(path(to));
+            Change::Put(facts)
+        };
+        // Moved while it is read, and another one is where it was: whose text is this?
+        let id = b.reads(&p, 1);
+        b.files(vec![Change::Gone(path(1)), moved(1, 10), moved(2, 1)]);
+        b.says(&p, FromReader::Text { id, text: "text two".into() });
+        assert!(b.found("two").is_empty());
+        b.text(&p, 1, "text two");
+        // One that was not there any more for the reader is not given up either.
+        let id = b.reads(&p, 10);
+        b.files(vec![Change::Gone(path(10)), moved(1, 11)]);
+        b.says(&p, FromReader::Failed { id });
+        b.text(&p, 11, "text one");
+        assert!(b.found("two") == [Place::File(path(1))] && b.found("one") == [Place::File(path(11))]);
+        assert_eq!(b.state(), (State::Done, 2, 0));
+    }
+
+    #[test]
     fn another_language_reads_again_while_the_old_texts_are_found() {
         let mut b = Bench::new();
         let p = b.with_languages();
@@ -1530,6 +1677,17 @@ mod tests {
         assert!(b.news.try_iter().any(|n| matches!(n, News::Thumb { place, picture: None, .. } if place == Place::File(path(3)))));
         let q = b.reader();
         assert!(matches!(q.sent.try_recv(), Ok(ToReader::Thumb { source: Source::File { path: p }, .. }) if p == path(2)));
+        // Another picture is there before it is made: it is made once more.
+        b.files(vec![shot(2, 2)]);
+        let thumb = |id| Answer::Thumb { id, width: 2, height: 1, pixels: vec![0; 8] };
+        let told = |b: &mut Bench| {
+            assert!(q.hear.as_ref().unwrap().say(thumb(b.w.asked)));
+            b.go(Duration::ZERO);
+            b.news.try_iter().any(|n| matches!(n, News::Thumb { place, picture: Some(_), .. } if place == Place::File(path(2))))
+        };
+        assert!(!told(&mut b));
+        assert!(matches!(q.sent.try_recv(), Ok(ToReader::Thumb { source: Source::File { path: p }, .. }) if p == path(2)));
+        assert!(told(&mut b));
         // Hidden: what waits is not made.
         b.w.take(ask(Place::File(path(1))), b.t);
         b.take(Order::Shown(false));

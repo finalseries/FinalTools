@@ -372,9 +372,18 @@ impl Index {
         self.view.get_or_init(|| View::new(&self.items))
     }
 
+    fn item(&self, place: &Place) -> Option<&Item> {
+        Some(&self.items[self.by_place[self.find_place(place).ok()?] as usize])
+    }
+
+    /// Whose text the picture has that is there now.
+    pub fn text_key(&self, place: &Place) -> Option<TextKey> {
+        self.item(place).map(|i| i.text.into())
+    }
+
     /// What FinalTools said of it when it made it.
     pub fn own(&self, place: &Place) -> Option<Own> {
-        let i = &self.items[self.by_place[self.find_place(place).ok()?] as usize];
+        let i = self.item(place)?;
         i.is_own.then(|| Own { class: i.class, at: i.at, program: i.program.as_deref().map(Into::into), length_ms: i.length_ms, file: None })
     }
 
