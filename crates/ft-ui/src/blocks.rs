@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use crate::glass::{self, Glassy};
+use crate::moving::Moving;
 use crate::picture::Picture;
 use crate::slide::Slides;
 use crate::strip::{glides, unsung, Glide};
@@ -223,6 +224,10 @@ pub(crate) struct Scene<'a> {
     pub serial: usize,
     pub bar_visible: bool,
     pub lines_visible: bool,
+    /// Nothing moves.
+    pub still: bool,
+    /// How soon the next frame of what moves is due.
+    pub moves: Option<Duration>,
 }
 
 impl Scene<'_> {
@@ -456,6 +461,14 @@ impl Scene<'_> {
                     dim.flex().items_center().justify_center().debug_selector(|| "ft-strip-expands".into()).child(glyph)
                 }))
             }
+            Kind::Moving(m) => {
+                let mut picture = |i: usize| self.images.get(i).cloned().flatten().map(|p| self.local.image(p));
+                let moving = picture(m.index).map(|light| Moving { light, dark: m.dark.and_then(picture), fps: m.frames.fps });
+                let pace = moving.as_ref().and_then(|m| m.pace(self.still, t));
+                self.moves = self.moves.into_iter().chain(pace).min();
+                name = "ft-strip-moving".into();
+                div().children(moving.map(|m| m.draw(self.still, t).size_full()))
+            }
             Kind::Text { text, style } => {
                 let content = one_line(text.clone());
                 let mut text = if link { lights_up(div().min_w_0(), t).child(content) } else { content };
@@ -563,7 +576,7 @@ impl Scene<'_> {
                 });
                 d = if link || self.quiet.is_some() && matches!(n.kind, Kind::Row(_) | Kind::Column(_)) {
                     d
-                } else if matches!(n.kind, Kind::Icon { strong: true, .. } | Kind::Image { .. }) {
+                } else if matches!(n.kind, Kind::Icon { strong: true, .. } | Kind::Image { .. } | Kind::Moving(_)) {
                     d.hover(|s| s.opacity(0.88))
                 } else {
                     d.hover(|s| glass::lit(s, t, t.hover))

@@ -5,8 +5,12 @@ use ft_plugin_guest::core::protocol::{Gauge, Glow, GlowLook, Level, Ring};
 use ft_plugin_guest::core::settings::{Confirm, Group, Kind, Page, Place, Preview, Style, Value};
 use std::path::{Path, PathBuf};
 
+use crate::comet::{comet, FRAMES};
+
 const LOOKS: [(&str, &str, GlowLook); 5] =
     [("stripes", "警示条纹", GlowLook::Stripes), ("crumble", "消散", GlowLook::Crumble), ("dust", "星尘", GlowLook::Dust), ("count", "倒数", GlowLook::Count), ("fuse", "引线", GlowLook::Fuse)];
+/// A look of its own beside those FinalTools has.
+const OWN: (&str, &str) = ("comet", "彗星（自带动画）");
 const STRIPS: [(&str, &str); 3] = [("lyrics", "三行歌词"), ("line", "一行歌词"), ("bar", "只有进度")];
 
 pub(super) struct Settings {
@@ -14,6 +18,8 @@ pub(super) struct Settings {
     pub rings: bool,
     days: String,
     pub glow: GlowLook,
+    /// [`comet`] is chosen, and `glow` stands in for it where it is not played.
+    pub own: bool,
     strip: String,
     room: String,
     language: String,
@@ -28,7 +34,7 @@ pub(super) struct Settings {
 impl Default for Settings {
     fn default() -> Settings {
         let [days, strip, room, language, name, key, hotkey] = ["2", "lyrics", "study", "auto", "Echo", "", ""].map(String::from);
-        Settings { file: None, rings: false, days, glow: GlowLook::Fuse, strip, room, language, name, key, hotkey, cleared: 0 }
+        Settings { file: None, rings: false, days, glow: GlowLook::Fuse, own: false, strip, room, language, name, key, hotkey, cleared: 0 }
     }
 }
 
@@ -50,7 +56,11 @@ impl Settings {
                 return Ok(());
             }
             "glow" => {
-                self.glow = LOOKS.iter().find(|l| l.0 == value).map(|l| l.2).ok_or("没有这种样式")?;
+                let own = value == OWN.0;
+                if !own {
+                    self.glow = LOOKS.iter().find(|l| l.0 == value).map(|l| l.2).ok_or("没有这种样式")?;
+                }
+                self.own = own;
                 return Ok(());
             }
             "days" => &mut self.days,
@@ -91,22 +101,35 @@ impl Settings {
     }
 
     fn glow_id(&self) -> &'static str {
+        if self.own {
+            return OWN.0;
+        }
         LOOKS.iter().find(|l| l.2 == self.glow).map_or("stripes", |l| l.0)
     }
 
-    pub fn page(&self) -> Page {
+    /// `moves`: this FinalTools plays a picture of the plug-in's own. Where it does not, that look is not offered.
+    pub fn page(&self, moves: bool) -> Page {
+        let mut page = Page::new();
+        let comet = moves.then(comet).map(|c| (page.picture(c.light), Some(page.picture(c.dark))));
+        let mut looks: Vec<Style> = LOOKS.map(|(id, title, look)| Style::glow(id, title, look)).into();
+        looks.extend(comet.map(|(light, dark)| Style::around(OWN.0, OWN.1, light, dark, FRAMES)));
+        let chosen = if self.own && !moves { "" } else { self.glow_id() };
         let rings = vec![Ring { value: 64, ..Ring::default() }, Ring { value: 30, level: Level::Warning, mark: None }];
         let glow = Glow { step: 2, left: 20, of: 72, look: self.glow };
         let row = Gauge { rings: if self.rings { rings } else { Vec::new() }, glow: self.rings.then_some(glow), ..Gauge::default() };
         let key = if self.key.is_empty() { ("未填写", Level::Warning) } else { ("已填入", Level::Info) };
-        Page::new()
-            .group(
+        let preview = Preview::gauge(row, None);
+        let preview = match comet.filter(|_| self.own && self.rings) {
+            Some((light, dark)) => preview.around(light, dark, FRAMES),
+            None => preview,
+        };
+        page.group(
                 Group::new()
-                    .preview(Preview::gauge(row, None))
+                    .preview(preview)
                     .toggle("rings", "在输入栏显示圆环", self.rings)
                     .segments("days", "提前几天提醒", &[(1, "1"), (2, "2"), (3, "3"), (5, "5"), (7, "7")], &self.days)
                     .enabled(self.rings)
-                    .styles("glow", "提醒样式", LOOKS.map(|(id, title, look)| Style::glow(id, title, look)).into(), self.glow_id())
+                    .styles("glow", "提醒样式", looks, chosen)
                     .enabled(self.rings)
                     .note("越接近重置时间，提醒越明显。"),
             )
@@ -185,6 +208,11 @@ mod tests {
         let wrong = set("key", Value::Text("abc".into()));
         assert_eq!(wrong.trouble.as_ref().map(|t: &Trouble| t.row.as_str()), Some("key"));
         assert!(matches!(wrong.row("key").unwrap().kind, Kind::Secret { filled: false, .. }));
+        let own = set("glow", Value::Chosen("comet".into()));
+        assert_eq!((own.moving().len(), own.images.len()), (2, 2), "in the preview and among the looks");
+        let unknown = set("glow", Value::Chosen("none".into()));
+        assert_eq!((unknown.trouble.is_some(), unknown.moving().len()), (true, 2), "refused, and the look is as it was");
+        assert_eq!(super::Settings::default().page(false).moving(), [], "not where it is not played");
         let right = set("key", Value::Text("key-1".into()));
         assert!(right.trouble.is_none() && matches!(right.row("key").unwrap().kind, Kind::Secret { filled: true, .. }));
         deliver(&mut echo, ToPlugin::SettingsClose { session: 7 }, &[]);

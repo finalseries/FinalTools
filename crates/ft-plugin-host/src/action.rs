@@ -53,9 +53,8 @@ pub enum Action {
     /// (`SHOpenFolderAndSelectItems`); never the file itself. At most one for each event.
     Reveal { path: PathBuf },
     Notify { text: String, level: Level },
-    /// Show these at the end of the input row, each with the bytes of its icon, in place of those before. With a panel open
-    /// or not.
-    Gauges(Vec<(Gauge, Vec<u8>)>),
+    /// Show these at the end of the input row, in place of those before. With a panel open or not.
+    Gauges(Vec<(Gauge, GaugePictures)>),
     /// Show this over the input window with the bytes of its picture, in place of the one before, or nothing. With a panel open or
     /// not.
     Strip(Option<(Box<Strip>, Vec<u8>)>),
@@ -68,6 +67,14 @@ pub enum Action {
     Removal { go: bool },
     /// The plug-in is done with its panel: close it.
     Close,
+}
+
+/// The bytes of a gauge's icon, and of what moves around it: by day and in the dark, empty where there is none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GaugePictures {
+    pub icon: Vec<u8>,
+    pub light: Vec<u8>,
+    pub dark: Vec<u8>,
 }
 
 /// A file the person dropped on the panel, as the program knows it.

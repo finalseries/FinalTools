@@ -29,6 +29,7 @@
 //! after; `!gauges <percent>` shows a ring of that much with a card, and three that stand over it, in the input row, and from then on each showing of the window
 //! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
 //! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away);
+//! `!moving` shows one with a picture of its own that moves, until a `!strip`;
 //! `!settings <n>` makes `n` pages of settings, as a thread would;
 //! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
 //! also where nothing is typed, and the one in `on-start.txt` when the process starts. Before its removal it does as
@@ -36,6 +37,7 @@
 //! without an answer and `silent` gives none; otherwise it may go.
 
 mod blocks;
+mod comet;
 mod settings;
 #[cfg(windows)]
 pub mod window;
@@ -108,6 +110,11 @@ impl Plugin for Echo {
         if let Ok(command) = std::fs::read_to_string(host.data_dir().join("on-start.txt")) {
             self.command(command.trim_end(), host);
         }
+        // What was switched on in its settings is there again after a restart.
+        if self.own_settings(host).rings {
+            self.gauge = Some(64);
+            self.show_gauge(host);
+        }
     }
 
     fn shown(&mut self, host: &mut Host) {
@@ -134,7 +141,8 @@ impl Plugin for Echo {
     }
 
     fn settings(&mut self, host: &mut Host) -> Page {
-        self.own_settings(host).page()
+        let moves = host.takes_moving();
+        self.own_settings(host).page(moves)
     }
 
     fn changed(&mut self, id: &str, value: Value, host: &mut Host) -> Result<(), String> {
@@ -296,8 +304,8 @@ impl Echo {
         let card = |value: u8| GaugeCard { title: "Echo".into(), subtitle: "示例额度".into(), lines: vec![line("5 小时", value, "3 小时后重置"), line("7 天", value / 2, "周日 08:00 重置")], foot: "每次显示少 1%".into() };
         let other = |badge: &str, value: u8, note: &str, halo| GaugeOther { title: format!("echo {badge} · {value}%"), note: note.into(), rings: vec![Ring { value, ..Ring::default() }], badge: badge.into(), halo, ..GaugeOther::default() };
         let others = || vec![other("Ab", 64, "9小时后重置，还剩很多", Some(Level::Info)), other("Cd", 12, "快用完", Some(Level::Error)), other("Ef", 91, "5天后重置", None)];
-        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), others: others(), glow: self.settings.as_ref().filter(|s| s.rings).map(|s| Glow { step: 2, left: 20, of: 72, look: s.glow }), ..Gauge::default() })).collect();
-        host.gauges(&gauges);
+        let gauges: Vec<_> = self.gauge.iter().map(|&value| (DOT, Gauge { rings: vec![Ring { value, ..Ring::default() }], text: format!("{value}%"), card: Some(card(value)), others: others(), glow: self.settings.as_ref().filter(|s| s.rings).map(|s| Glow { step: 2, left: 20, of: 72, look: s.glow }), ..Gauge::default() }, self.settings.as_ref().filter(|s| s.rings && s.own).map(|_| comet::comet()))).collect();
+        host.moving_gauges(&gauges);
     }
 
     fn show_strip(&self, host: &Host) {
@@ -456,6 +464,11 @@ impl Echo {
                 self.gauge = arg.parse().ok();
                 self.show_gauge(host);
             }
+            "moving" if host.takes_moving() => {
+                self.player = None;
+                self.strip = None;
+                blocks::moving(host);
+            }
             "blocks" if host.takes_blocks() && !arg.is_empty() => {
                 let player = blocks::Player::new(arg);
                 player.show(host);
@@ -470,7 +483,8 @@ impl Echo {
             }
             "settings" => {
                 for _ in 0..arg.parse().unwrap_or(1) {
-                    let page = self.own_settings(host).page();
+                    let moves = host.takes_moving();
+                    let page = self.own_settings(host).page(moves);
                     host.remote().settings(page);
                 }
             }

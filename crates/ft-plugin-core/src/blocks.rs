@@ -1,4 +1,5 @@
 //! A small flex tree. It describes content and local choices, never a window or a script.
+use crate::moving::Moving;
 use crate::ui::is_id;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -114,6 +115,8 @@ pub enum Kind {
     Image {
         index: usize,
     },
+    /// One of the pictures that moves, all of it in sight. A host from before it leaves it out, and says so in its `Hello`.
+    Moving(Moving),
     Text {
         text: String,
         #[serde(default)]
@@ -243,6 +246,7 @@ fn check<'a>(n: &'a Node, images: &[u32], depth: usize, count: &mut usize, ids: 
         Kind::Scroll { id, .. } => is_id(id) && ids.insert(id),
         Kind::Slider { id, value, wheel, .. } => is_id(id) && ids.insert(id) && *value <= STEPS && *wheel <= STEPS,
         Kind::Image { index } => *index < images.len(),
+        Kind::Moving(m) => m.fits(images.len()),
         Kind::Icon { mask, .. } => mask.is_none_or(|i| i < images.len() && images[i] <= 65536),
         Kind::Capsule { text } | Kind::Text { text, .. } => says(text),
         Kind::View { key, .. } => is_id(key) && ids.insert(key),
@@ -270,6 +274,12 @@ impl Layout {
         let mut ids = HashSet::new();
         let mut count = 0;
         check(&self.root, images, 1, &mut count, &mut ids)
+    }
+    /// What of it moves.
+    pub fn moving(&self) -> Vec<Moving> {
+        let mut found = Vec::new();
+        self.root.visit(&mut |n| if let Kind::Moving(m) = n.kind { found.push(m) });
+        found
     }
     pub fn offers_press(&self, id: &str) -> bool {
         let mut found = false;

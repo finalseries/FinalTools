@@ -851,6 +851,56 @@ mod tests {
         gone(&data);
     }
 
+    /// The echo program has a look of its own: around its gauge, in its settings and in a strip.
+    #[test]
+    fn a_picture_of_the_plugins_own_moves_where_it_was_sent_for() {
+        let data = echo("own-moving", r#","settings":true,"background":true,"gauges":true,"strip":true"#);
+        let mut p = begun(&data, Limits::default());
+        p.open_own("echo", false);
+        seen(&mut p, |p| shown(p).is_some());
+        p.set_own("echo", "rings", Value::On(true));
+        p.set_own("echo", "glow", Value::Chosen("dust".into()));
+        seen(&mut p, |p| p.gauges().iter().any(|g| g.glow.is_some_and(|g| g.look == ft_plugin_core::protocol::GlowLook::Dust)));
+        assert_eq!(p.gauges()[0].moving, None);
+        p.set_own("echo", "glow", Value::Chosen("comet".into()));
+        seen(&mut p, |p| p.gauges().iter().any(|g| g.moving.is_some()));
+        let first = p.gauges()[0].moving.clone().unwrap();
+        assert_eq!((first.light.size(), first.dark.as_ref().map(Picture::size), first.fps), ((96, 96), Some((96, 96)), 12));
+        assert!(p.gauges()[0].glow.is_some(), "where it is not played");
+        p.set_own("echo", "days", Value::Chosen("7".into()));
+        p.shown();
+        seen(&mut p, |p| p.gauges()[0].rings[0].value < 64);
+        assert_eq!(p.gauges()[0].moving, Some(first), "the same picture is not made again");
+        let Some((_, OwnNow::Here(page))) = p.own_now() else { panic!("they are open") };
+        assert_eq!((page.page.moving().len(), page.pictures[0].as_ref().map(Picture::size)), (2, Some((96, 96))));
+        open(&mut p, "echo !moving");
+        seen(&mut p, |p| p.strip().is_some());
+        assert_eq!(p.strip().unwrap().images.iter().map(|i| i.as_ref().map(Picture::size)).collect::<Vec<_>>(), [Some((96, 96)); 2]);
+        p.end_all();
+        drop(p);
+        let mut p = begun(&data, Limits::default());
+        seen(&mut p, |p| p.gauges().iter().any(|g| g.moving.is_some()));
+        p.end_all();
+        gone(&data);
+    }
+
+    #[test]
+    fn pictures_are_made_once_for_each_way_they_are_cut() {
+        let bmp = super::super::mock::gradient_bmp(8, 2);
+        let (mut made, frames) = (Made::default(), |count| Some(Frames { count, fps: 9 }));
+        made.keep(1);
+        let mut of = |bytes: &[u8], frames| made.picture(0, bytes, (8, frames), "p");
+        let whole = of(&bmp, None);
+        assert_eq!((whole.as_ref().map(Picture::size), of(&bmp, None)), (Some((8, 2)), whole.clone()));
+        let cut = of(&bmp, frames(4));
+        assert_eq!((cut.as_ref().map(Picture::size), of(&bmp, frames(4))), (Some((2, 2)), cut.clone()));
+        assert_eq!((of(&bmp, frames(3)), of(&[], frames(4))), (None, None));
+        assert_eq!(of(&super::super::mock::gradient_bmp(9, 2), None), None, "larger than it may be");
+        let moving = [Moving { index: 1, dark: None, frames: frames(4).unwrap() }];
+        let sizes: Vec<_> = made.all(&[&bmp[..], &bmp[..]].concat(), &[bmp.len() as u32; 2], &moving, "p").iter().map(|p| p.as_ref().map(Picture::size)).collect();
+        assert_eq!(sizes, [Some((8, 2)), Some((2, 2))]);
+    }
+
     /// So does its strip, which is told what is done on it, as long as it still offers that.
     #[test]
     fn a_strip_stands_while_its_plugin_runs_and_tells_what_was_done_on_it() {
