@@ -1,7 +1,7 @@
 //! Screenshots and recordings (15-shots): the thread that finds them, what it keeps on the drive, and when the text in
 //! pictures is read. The window's thread only sends and receives; [`crate::app`] has its side of it.
 //!
-//! What the settings page needs is at the top: [`now`], [`apply`], [`read_again`], [`look`] and [`on_change`].
+//! What the settings page shows of it is [`ShotsNow`].
 
 mod clips;
 mod disk;
@@ -12,7 +12,6 @@ mod system;
 mod watch;
 mod work;
 
-use std::cell::Cell;
 use std::io;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Sender};
@@ -69,60 +68,6 @@ pub enum Why {
     NoLanguage,
     /// The program that reads them does not start, or ends each time.
     Stopped,
-}
-
-/// How the page reaches the app. The app puts them in before the message loop.
-#[derive(Clone, Copy)]
-pub(crate) struct Hooks {
-    pub now: fn() -> Option<ShotsNow>,
-    pub apply: fn(ShotSearch) -> Result<(), &'static str>,
-    pub read_again: fn(),
-    pub look: fn(),
-}
-
-thread_local! {
-    static HOOKS: Cell<Option<Hooks>> = const { Cell::new(None) };
-    static CHANGED: Cell<Option<fn()>> = const { Cell::new(None) };
-}
-
-pub(crate) fn install(hooks: Hooks) {
-    HOOKS.set(Some(hooks));
-}
-
-/// Something of [`now`] is another.
-pub(crate) fn changed() {
-    if let Some(told) = CHANGED.get() {
-        told();
-    }
-}
-
-/// What there is to show; `None` before the app is ready. Main thread only, as all of these.
-pub fn now() -> Option<ShotsNow> {
-    HOOKS.get().and_then(|h| (h.now)())
-}
-
-/// Saves these settings and has them in effect at once. What it says is why they were not saved.
-pub fn apply(choice: ShotSearch) -> Result<(), &'static str> {
-    HOOKS.get().map_or(Err(crate::centre::general::text::NOT_SAVED.s()), |h| (h.apply)(choice))
-}
-
-/// 重新识别
-pub fn read_again() {
-    if let Some(h) = HOOKS.get() {
-        (h.read_again)();
-    }
-}
-
-/// The page opened: the installed languages are asked for where they are not known yet, also while nothing is read.
-pub fn look() {
-    if let Some(h) = HOOKS.get() {
-        (h.look)();
-    }
-}
-
-/// Calls `told` on the main thread each time [`now`] says something else. One at a time: the last one given.
-pub fn on_change(told: fn()) {
-    CHANGED.set(Some(told));
 }
 
 /// The thread that finds them, as the rest of the program has it. Nothing here waits, until it is dropped.

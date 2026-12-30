@@ -70,7 +70,8 @@ pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow, HotkeysSwitch};
 pub use page::{Current, PageId, Section, Side};
 pub use quiet::{QuietDone, QuietEdit, QuietHooks, QuietNow};
-pub use shots::{ShotsEdit, ShotsHooks, ShotsNow};
+pub use shots::{ShotsEdit, ShotsHooks};
+use crate::shots::ShotsNow;
 
 use kit::{Event, Item};
 use launcher::Reason;
@@ -1577,7 +1578,12 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
                 (hooks.look)();
             }
         }
-        PageId::Shots => shots::enter(),
+        PageId::Shots => {
+            shots::enter();
+            if let Some(hooks) = SHOTS.with(|s| s.get()) {
+                (hooks.look)();
+            }
+        }
         PageId::Commands => {
             command_hotkeys::enter();
             commands::enter();
@@ -3469,6 +3475,7 @@ mod tests {
             thread_local! {
                 static NOW: RefCell<ShotsNow> = RefCell::new(shots::tests::now());
                 static AGAIN: Cell<u32> = const { Cell::new(0) };
+                static LOOKED: Cell<u32> = const { Cell::new(0) };
             }
             fn choice() -> ShotSearch {
                 NOW.with(|n| n.borrow().choice.clone())
@@ -3484,8 +3491,9 @@ mod tests {
             shown_on(PageId::Launcher);
             go(PageId::Shots);
             assert_eq!(shown_page(), Some(PageId::Launcher), "not without its hooks");
-            install_shots(ShotsHooks { current: || Some(NOW.with(|n| n.borrow().clone())), apply, read_again: || AGAIN.with(|a| a.set(a.get() + 1)) });
+            install_shots(ShotsHooks { current: || Some(NOW.with(|n| n.borrow().clone())), apply, read_again: || AGAIN.with(|a| a.set(a.get() + 1)), look: || LOOKED.with(|l| l.set(l.get() + 1)) });
             go(PageId::Shots);
+            assert_eq!(LOOKED.with(|l| l.get()), 1, "the languages are asked for");
             assert_eq!(build_scene().title, "搜索截图与录屏");
             told(Event::Click(shots::ID_READ));
             assert_eq!(choice().read, ReadPictures::On);
@@ -3498,7 +3506,7 @@ mod tests {
             // K-469: the state follows the recognition.
             NOW.with(|n| {
                 let mut n = n.borrow_mut();
-                (n.state, n.read, n.left) = (shots::State::Reading, 41, 7);
+                (n.state, n.read, n.left) = (crate::shots::State::Reading, 41, 7);
             });
             assert!(!texts().contains("已识别 41 张"), "not before it is told");
             shots_changed();

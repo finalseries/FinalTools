@@ -2,8 +2,7 @@
 //! ([`crate::shots`]), and what that says comes back here.
 
 use super::*;
-use crate::shots::{Choice, History, Hooks, News, Order, Shots, ShotsNow};
-use ft_launcher_core::settings::ShotSearch;
+use crate::shots::{Choice, History, News, Order, Shots, ShotsNow};
 use ft_shots_core::record::Own;
 use ft_shots_core::{Class, Place};
 use ft_ui::picture::Picture;
@@ -107,7 +106,7 @@ pub(super) fn start(hwnd: HWND, data_dir: &std::path::Path) {
     match Shots::new(data_dir.join("shots"), crate::shots::launch(), tell) {
         Ok(shots) => {
             SEARCH.with(|s| *s.borrow_mut() = Some(Search { shots, news, now: None, thumbs: Thumbs::default() }));
-            crate::shots::install(Hooks { now, apply, read_again: || order(Order::ReadAgain), look: || order(Order::Look) });
+            settings::install_shots(settings::ShotsHooks { current: now, apply, read_again: || order(Order::ReadAgain), look: || order(Order::Look) });
             follow();
         }
         Err(e) => log(&format!("shots: the thread could not be started ({:?})", e.kind())),
@@ -140,10 +139,17 @@ fn now() -> Option<ShotsNow> {
     SEARCH.with(|s| s.borrow().as_ref()?.now.clone()).map(|n| ShotsNow { choice, ..n })
 }
 
-fn apply(choice: ShotSearch) -> Result<(), &'static str> {
+/// An edit of the page over the choice in effect, which another program may have changed in the settings file.
+fn apply(edit: settings::ShotsEdit) -> Result<(), &'static str> {
+    drain_mailboxes();
     let not_saved = settings::general::text::NOT_SAVED.s();
     let mut next = with(|a| a.session.settings().clone()).ok_or(not_saved)?;
-    next.shots = choice;
+    // It may have been switched off in the settings file meanwhile.
+    if !edit.fits(&next.shots) {
+        return Err(not_saved);
+    }
+    let Some(shots) = settings::shots::edited(&next.shots, &edit) else { return Ok(()) };
+    next.shots = shots;
     if ft_prefs_core::fields::boundary(&next).is_err() {
         log("settings: the choice for the search of screenshots could not be saved");
         return Err(not_saved);
@@ -217,7 +223,7 @@ pub(super) fn on_news() {
             News::Changed => dispatch(Event::ShotsChanged),
             News::Now(now) => {
                 SEARCH.with(|s| s.borrow_mut().as_mut().map(|s| s.now = Some(now)));
-                crate::shots::changed();
+                settings::shots_changed();
             }
             News::Thumb { place, width, height, picture } => {
                 redraw |= SEARCH.with(|s| s.borrow_mut().as_mut().is_some_and(|s| s.thumbs.put(place, (width, height), picture)));

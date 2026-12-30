@@ -9,10 +9,9 @@ use std::cell::RefCell;
 use ft_files_core::rules::same;
 use ft_launcher_core::settings::{ReadPictures, ShotSearch};
 use ft_prefs_core::groups::{is_folder, SHOT_FOLDERS};
-use ft_shots_core::index::Counts;
-use ft_shots_core::wire::Language;
 
 use super::kit::{self, Event, Id, Item, Row};
+use crate::shots::{ShotsNow, State, Why};
 
 pub const ID_ON: Id = 1440;
 pub const ID_READ: Id = 1441;
@@ -21,41 +20,6 @@ pub const ID_LANGUAGE: Id = 1443;
 pub const ID_LIST: Id = 1444;
 pub const ID_ADD: Id = 1445;
 pub const ID_REMOVE: Id = 1446;
-
-/// What the page shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShotsNow {
-    pub choice: ShotSearch,
-    pub counts: Counts,
-    /// Of how many images the text is known, and how many are still to be read.
-    pub read: u64,
-    pub left: u64,
-    pub state: State,
-    /// The languages that can be recognized; nothing until they have been asked for, which takes a moment.
-    pub languages: Option<Vec<Language>>,
-    /// The tag of the one that is used now.
-    pub language_in_use: Option<String>,
-}
-
-/// How the recognition is (15's REQ-1531).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum State {
-    Reading,
-    Waiting(Wait),
-    Done,
-    Off,
-}
-
-/// What it gives way to (15's REQ-1528).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Wait {
-    /// A screenshot is taken, or the screen is recorded.
-    Capture,
-    FullScreen,
-    EnergySaver,
-    /// Only what is new is read.
-    Battery,
-}
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ShotsEdit {
@@ -100,6 +64,8 @@ pub struct ShotsHooks {
     pub apply: fn(ShotsEdit) -> Result<(), &'static str>,
     /// 重新识别
     pub read_again: fn(),
+    /// The page opened: the installed languages are asked for where they are not known yet, also while nothing is read.
+    pub look: fn(),
 }
 
 /// The choice after `edit`. `None` when it changes nothing or does not fit.
@@ -140,7 +106,7 @@ pub mod text {
     use ft_common::{tr, trf};
     use ft_shots_core::index::Counts;
 
-    use super::Wait;
+    use super::Why;
 
     pub const TITLE: Text = Text::new("搜索截图与录屏", "Screenshot Search");
     pub const ABOUT: Text = Text::new("在输入窗直接打字，就能找到以前的截图和录屏：输入「截图」或「录屏」，后面可以加上时间、当时使用的程序或文件名。", "Type in the launcher to find earlier screenshots and recordings: enter “screenshot” or “recording”, then a date, the app that was in use, or a file name if you like.");
@@ -186,12 +152,15 @@ pub mod text {
         )
     }
 
-    pub fn waits(why: Wait) -> &'static str {
+    pub fn waits(why: Why) -> &'static str {
         match why {
-            Wait::Capture => tr!("正在截图或录屏", "a screenshot or recording is being made"),
-            Wait::FullScreen => tr!("前台是全屏程序", "a full-screen app is in use"),
-            Wait::EnergySaver => tr!("Windows 开着节电模式", "Windows energy saver is on"),
-            Wait::Battery => tr!("正在用电池，以前的图等接上电源再识别", "on battery power, earlier images wait until the PC is plugged in"),
+            Why::Capture => tr!("正在截图", "a screenshot is being taken"),
+            Why::Recording => tr!("正在录屏", "the screen is being recorded"),
+            Why::FullScreen => tr!("前台是全屏程序", "a full-screen app is in use"),
+            Why::EnergySaver => tr!("Windows 开着节电模式", "Windows energy saver is on"),
+            Why::Battery => tr!("正在用电池，以前的图等接上电源再识别", "on battery power, earlier images wait until the PC is plugged in"),
+            Why::NoLanguage => tr!("没有可以使用的语言", "no language can be used"),
+            Why::Stopped => tr!("识别程序无法运行，稍后会再试", "the recognition program can’t run; it is tried again later"),
         }
     }
 
@@ -322,12 +291,12 @@ fn about_language(now: &ShotsNow) -> Vec<Item> {
     if now.choice.language.as_deref().is_some_and(|t| of(t).is_none()) {
         out.push(kit::warn(text::GONE.s()));
     }
-    if let Some(tag) = &now.language_in_use {
-        out.push(kit::note(&text::in_use(of(tag).map_or(tag, |l| &l.name))));
+    if let Some(l) = &now.language_in_use {
+        out.push(kit::note(&text::in_use(&l.name)));
     }
     if !list.iter().any(|l| is_chinese(&l.tag)) {
         out.push(kit::warn(text::NO_CHINESE.s()));
-    } else if now.language_in_use.as_deref().is_some_and(|t| !is_chinese(t)) {
+    } else if now.language_in_use.as_ref().is_some_and(|l| !is_chinese(&l.tag)) {
         out.push(kit::warn(text::NOT_CHINESE.s()));
     }
     out
@@ -391,6 +360,8 @@ pub fn items(now: &ShotsNow, out: &mut Vec<Item>) {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use ft_shots_core::index::Counts;
+    use ft_shots_core::wire::Language;
     use ft_common::lang::{self, Lang};
     use ft_ui::centre::Tone;
 
@@ -407,7 +378,7 @@ pub(super) mod tests {
             left: 209,
             state: State::Off,
             languages: Some(vec![language("zh-Hans-CN", "中文(简体，中国)"), language("en-US", "English (United States)")]),
-            language_in_use: Some("zh-Hans-CN".into()),
+            language_in_use: Some(language("zh-Hans-CN", "中文(简体，中国)")),
         }
     }
 
@@ -501,11 +472,11 @@ pub(super) mod tests {
     fn says_how_far_the_recognition_is() {
         let at = |s: State| state(&ShotsNow { state: s, ..reading() });
         assert_eq!(at(State::Reading), "正在识别：已识别 41 张，还剩 168 张。");
-        assert_eq!(at(State::Waiting(Wait::FullScreen)), "等待中（前台是全屏程序）：已识别 41 张，还剩 168 张。");
+        assert_eq!(at(State::Waiting(Why::FullScreen)), "等待中（前台是全屏程序）：已识别 41 张，还剩 168 张。");
         assert_eq!(at(State::Done), "已完成：已识别 41 张。");
         assert_eq!(at(State::Off), "还没有开始：还剩 168 张。");
         assert!(state(&now()).starts_with("没有开启识别"));
-        assert_eq!(lang::with(Lang::En, || at(State::Waiting(Wait::EnergySaver))), "Waiting (Windows energy saver is on): 41 done, 168 left.");
+        assert_eq!(lang::with(Lang::En, || at(State::Waiting(Why::EnergySaver))), "Waiting (Windows energy saver is on): 41 done, 168 left.");
         assert!(says(&page(&now()), "现在找得到：截图 182 张，录屏 1 部，其他图片 27 张。"));
         assert_eq!(lang::with(Lang::En, || text::found(now().counts)), "Found now: 182 screenshots, 1 recording, and 27 other images.");
     }
@@ -524,7 +495,7 @@ pub(super) mod tests {
         assert_eq!((edited(&n.choice, &ShotsEdit::Language(None)), said(&Event::Choose(ID_LANGUAGE, 3), &n)), (None, ShotsSaid::Nothing));
 
         n.choice = edited(&n.choice, &ShotsEdit::Language(Some("en-us".into()))).unwrap();
-        n.language_in_use = Some("en-US".into());
+        n.language_in_use = Some(language("en-US", "English (United States)"));
         assert_eq!((choice(&n).1, warnings(&page(&n))), (2, vec![text::NOT_CHINESE.s()]));
         assert_eq!(said(&Event::Choose(ID_LANGUAGE, 0), &n), ShotsSaid::Edit(ShotsEdit::Language(None)));
 
@@ -585,11 +556,11 @@ pub(super) mod tests {
     #[test]
     fn everything_is_said_in_both_languages() {
         let english = vec![language("en-US", "English (United States)")];
-        let waits = [Wait::Capture, Wait::FullScreen, Wait::EnergySaver, Wait::Battery].map(State::Waiting);
+        let waits = [Why::Capture, Why::Recording, Why::FullScreen, Why::EnergySaver, Why::Battery, Why::NoLanguage, Why::Stopped].map(State::Waiting);
         for state in [State::Reading, State::Done, State::Off].into_iter().chain(waits) {
             for languages in [None, Some(vec![]), Some(english.clone())] {
                 for (on, read) in [(true, ReadPictures::On), (true, ReadPictures::Unasked), (false, ReadPictures::Off)] {
-                    let n = ShotsNow { choice: ShotSearch { on, read, language: Some("ja-JP".into()), ..ShotSearch::default() }, state, languages: languages.clone(), language_in_use: Some("en-US".into()), ..now() };
+                    let n = ShotsNow { choice: ShotSearch { on, read, language: Some("ja-JP".into()), ..ShotSearch::default() }, state, languages: languages.clone(), language_in_use: Some(language("en-US", "English (United States)")), ..now() };
                     let texts = |l: Lang| lang::with(l, || format!("{:?}", page(&n)));
                     let (zh, en) = (texts(Lang::Zh), texts(Lang::En));
                     assert!(zh.contains("另外搜索的文件夹") && !zh.contains("插件"));
