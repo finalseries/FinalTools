@@ -2,10 +2,13 @@
 //! input row, comes and goes with the input window, and is moved with it. It stays the plug-in's: neither window is made the
 //! other's parent or owner, which would tie the two programs' input together, and one that hangs would hold the other. So
 //! everything here is asked of it without waiting.
+//!
+//! The window in which a plug-in shows the selected file (14, section 2.6) stands beside the lines in the same way ([`preview`]). It
+//! has no keys: those are the input box's.
 
 use ft_launcher_core::placement::{Dpi, FOOTER_HEIGHT_DIP};
 use ft_ui::plugin_panel::NOTICE_HEIGHT;
-use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CLOAKED, DWMWA_COLOR_NONE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetWindowThreadProcessId, ShowWindowAsync, GA_ROOT, SWP_ASYNCWINDOWPOS};
 
 use super::*;
@@ -35,11 +38,20 @@ impl Window {
     }
 }
 
-/// What is to be seen now: the window, and what is kept free under it.
+/// Where in the input window it stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// All of it under the input row, but for what is kept free at the bottom.
+    Panel { under: u32 },
+    /// Beside the lines.
+    Preview,
+}
+
+/// What is to be seen now: the window, and its place.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Wanted {
     window: Window,
-    under: u32,
+    place: Place,
 }
 
 thread_local! {
@@ -56,9 +68,25 @@ pub(super) fn process_of(hwnd: HWND) -> u32 {
 }
 
 fn wanted(a: &App) -> Option<Wanted> {
-    let free = panel_shows(a) && a.surface.shown() != Some(Mode::History);
-    let window = a.plugins.window().filter(|_| free)?;
-    Some(Wanted { window, under: FOOTER_HEIGHT_DIP + if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 } })
+    if a.surface.shown() == Some(Mode::History) {
+        return None;
+    }
+    if !panel_shows(a) {
+        return preview::window(a).map(|window| Wanted { window, place: Place::Preview });
+    }
+    let under = FOOTER_HEIGHT_DIP + if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 };
+    Some(Wanted { window: a.plugins.window()?, place: Place::Panel { under } })
+}
+
+/// The window that stands now, if it still is one.
+fn stood() -> Option<(Window, RECT)> {
+    STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there())
+}
+
+/// It, where it is wanted for: a panel's or a file's.
+fn standing(preview: bool) -> Option<Window> {
+    let (window, _) = stood()?;
+    WANTED.with(|w| w.get()).filter(|w| w.window == window && (w.place == Place::Preview) == preview).map(|w| w.window)
 }
 
 /// The panel may have changed: its window stands there, or goes. Nothing while the app's state is in use: what is changed
@@ -75,18 +103,53 @@ pub(super) fn is_seen(window: Window) -> bool {
     let wanted = APP.with(|a| a.try_borrow().ok().and_then(|a| a.as_ref().and_then(wanted)));
     let stands = STANDS.with(|s| s.get());
     // SAFETY: a plain query.
-    wanted.is_some_and(|w| w.window == window) && stands.is_some_and(|(w, _)| w == window) && window.is_there() && unsafe { IsWindowVisible(window.hwnd()) }.as_bool()
+    wanted.is_some_and(|w| w.window == window && w.place != Place::Preview) && stands.is_some_and(|(w, _)| w == window) && window.is_there() && unsafe { IsWindowVisible(window.hwnd()) }.as_bool()
 }
 
 /// Whether the plug-in's window has its place under the input row now, and with it the keys that are its.
 pub(super) fn stands() -> bool {
-    STANDS.with(|s| s.get()).is_some_and(|(w, _)| w.is_there())
+    standing(false).is_some()
 }
 
-/// The place of the panel in the input window at `input`, `under` of it left free at the bottom.
-fn place(input: RECT, under: u32, dpi: Dpi) -> Option<RECT> {
-    let r = RECT { top: input.top + dpi.px(INPUT_HEIGHT_DIP), bottom: input.bottom - dpi.px(under), ..input };
-    (r.bottom > r.top).then_some(r)
+/// The process whose window shows the selected file now.
+pub(super) fn previewer() -> Option<u32> {
+    standing(true).map(|w| w.process)
+}
+
+/// Whether there is one.
+pub(super) fn previews() -> bool {
+    previewer().is_some()
+}
+
+/// The place of the window in the input window at `input`.
+fn place(input: RECT, place: Place, dpi: Dpi) -> Option<RECT> {
+    let r = match place {
+        Place::Panel { under } => RECT { top: input.top + dpi.px(INPUT_HEIGHT_DIP), bottom: input.bottom - dpi.px(under), ..input },
+        Place::Preview => {
+            let dip = |px: i32| px as f32 * 96.0 / dpi.0 as f32;
+            let b = ft_ui::input_window::preview::place(dip(input.right - input.left), dip(input.bottom - input.top), FOOTER_HEIGHT_DIP as f32);
+            let (at, size) = (b.origin, b.size);
+            inside(input, [at.x, at.y, at.x + size.width, at.y + size.height].map(f32::from), dpi)
+        }
+    };
+    (r.bottom > r.top && r.right > r.left).then_some(r)
+}
+
+/// `[left, top, right, bottom]` of the window at `input`, given in logical units, on the screen.
+fn inside(input: RECT, [left, top, right, bottom]: [f32; 4], dpi: Dpi) -> RECT {
+    let px = |v: f32| (v * dpi.0 as f32 / 96.0).round() as i32;
+    RECT { left: input.left + px(left), top: input.top + px(top), right: input.left + px(right), bottom: input.top + px(bottom) }
+}
+
+/// Its corners are round, as the place under it has them. Asked of Windows' own drawing: the plug-in is not asked, nor waited for.
+fn round(window: HWND) {
+    let (corners, edge) = (DWMWCP_ROUND, DWMWA_COLOR_NONE);
+    // SAFETY: attributes of a window that is there, with values of the sizes their pages give; one that Windows does not know, as
+    // before Windows 11, is refused, and the corners are square.
+    unsafe {
+        let _ = DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&corners).cast(), 4);
+        let _ = DwmSetWindowAttribute(window, DWMWA_BORDER_COLOR, std::ptr::from_ref(&edge).cast(), 4);
+    }
 }
 
 /// The window stands where the input window is now, or is hidden with it.
@@ -97,8 +160,9 @@ pub(super) fn follow() {
         // On its way to another size it is as good as there: the window in it is moved once.
         (IsWindowVisible(input).as_bool(), glide::rests(), GetDpiForWindow(input).max(96))
     };
-    let stood = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there());
-    let at = WANTED.with(|w| w.get()).filter(|w| visible && w.window.is_there()).and_then(|w| Some((w.window, place(rect, w.under, Dpi(dpi))?)));
+    let stood = stood();
+    let wanted = WANTED.with(|w| w.get()).filter(|w| visible && w.window.is_there());
+    let at = wanted.and_then(|w| Some((w.window, place(rect, w.place, Dpi(dpi))?)));
     // One that comes waits until the input window is nearly as large as it will be.
     let at = at.filter(|(new, _)| glide::is_nearly_there() || stood.is_some_and(|(old, _)| old == *new));
     if at == stood {
@@ -116,6 +180,9 @@ pub(super) fn follow() {
     }
     if let Some((window, r)) = at {
         let shown = if stands.is_some() { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW };
+        if stands.is_none() && wanted.is_some_and(|w| w.place == Place::Preview) {
+            round(window.hwnd());
+        }
         // SAFETY: as above.
         match unsafe { SetWindowPos(window.hwnd(), Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | shown) } {
             Ok(()) => stands = at,
@@ -132,7 +199,7 @@ pub(super) fn under(pos: &mut WINDOWPOS) {
     if pos.flags.contains(SWP_NOZORDER) || !matches!(pos.hwndInsertAfter, HWND_TOP | HWND_TOPMOST) {
         return;
     }
-    let Some((window, _)) = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there()) else { return };
+    let Some((window, _)) = stood() else { return };
     // SAFETY: plain queries.
     let topmost = unsafe { IsWindowVisible(window.hwnd()).as_bool() && GetWindowLongPtrW(window.hwnd(), GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0 };
     // What is over the plug-in's window and the input window would stay over this one: it comes up alone, and `raise` brings the
@@ -173,7 +240,7 @@ fn covered(hwnd: HWND, area: RECT) -> bool {
 
 /// The input window moved among the windows: the plug-in's is on top again.
 pub(super) fn raise() {
-    if let Some((window, _)) = STANDS.with(|s| s.get()).filter(|(w, _)| w.is_there()) {
+    if let Some((window, _)) = stood() {
         // SAFETY: asked of another process's window without waiting.
         unsafe {
             let _ = SetWindowPos(window.hwnd(), Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE);
@@ -194,10 +261,19 @@ mod tests {
     #[test]
     fn it_stands_under_the_input_row_and_over_a_notice() {
         let input = RECT { left: 100, top: 200, right: 1570, bottom: 1160 };
-        let r = place(input, 0, Dpi(144)).unwrap();
+        let panel = |under| Place::Panel { under };
+        let r = place(input, panel(0), Dpi(144)).unwrap();
         assert_eq!((r.left, r.top, r.right, r.bottom), (100, 200 + 72, 1570, 1160));
-        assert_eq!(place(input, 24, Dpi(144)).unwrap().bottom, 1160 - 36);
-        assert_eq!(place(RECT { bottom: 272, ..input }, 0, Dpi(144)), None);
+        assert_eq!(place(input, panel(24), Dpi(144)).unwrap().bottom, 1160 - 36);
+        assert_eq!(place(RECT { bottom: 272, ..input }, panel(0), Dpi(144)), None);
+    }
+
+    /// Its edges are rounded each for itself: they are where the input window draws those of the place.
+    #[test]
+    fn it_stands_beside_the_lines() {
+        let input = RECT { left: 100, top: 200, right: 100 + 1680, bottom: 200 + 852 };
+        assert_eq!(inside(input, [648.0, 56.0, 1112.0, 520.0], Dpi(144)), RECT { left: 100 + 972, top: 200 + 84, right: 100 + 1668, bottom: 200 + 780 });
+        assert_eq!(inside(input, [648.5, 56.0, 1112.0, 520.0], Dpi(120)), RECT { left: 100 + 811, top: 200 + 70, right: 100 + 1390, bottom: 200 + 650 });
     }
 
     #[test]

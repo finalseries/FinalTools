@@ -141,6 +141,7 @@ pub(super) fn write_test_state() {
             out.push_str(&format!("stickers\t{}\t{}\n", s.count, s.text));
         }
         out.push_str(&hosted::state());
+        out.push_str(&preview::state(a));
         out.push_str(&format!("rect\t{}\t{}\t{}\t{}\n", rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top));
         if let Some(p) = a.session.placement() {
             out.push_str(&format!("placement\t{}\t{}\t{}\t{}\n", p.monitor, p.x, p.y, p.width));

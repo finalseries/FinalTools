@@ -127,6 +127,7 @@ mod settings_hooks;
 use settings_hooks::*;
 mod placement;
 use placement::*;
+mod preview;
 mod scene;
 use scene::*;
 mod row_icons;
@@ -236,6 +237,8 @@ const HOLD_TIMER: usize = 11;
 const AWAY_TIMER: usize = 12;
 /// The input window came up by itself to say that an update is in, and goes again if nobody takes it ([`renew`]).
 const TOLD_TIMER: usize = 13;
+/// The file beside the lines: one was selected long enough, or takes too long ([`preview`]).
+const PREVIEW_TIMER: usize = 14;
 
 pub struct Options {
     pub data_dir: PathBuf,
@@ -528,10 +531,10 @@ fn deactivated(mode: Mode) {
 }
 
 /// The launcher's window lost the activation to another program's window: the session hides it (01's rule). With a plug-in's
-/// panel open that waits until it is known that the person did go elsewhere ([`away`]); the panel is there again the next
-/// time. A confirm step over the panel goes with the activation, as every confirm step does (03's SAFE-301).
+/// panel open, or its window beside the lines, that waits until it is known that the person did go elsewhere ([`away`]); the panel is
+/// there again the next time. A confirm step over the panel goes with the activation, as every confirm step does (03's SAFE-301).
 fn launcher_deactivated() {
-    if with(|a| panel_shows(a)).unwrap_or(false) {
+    if with(|a| panel_shows(a)).unwrap_or(false) || hosted::previews() {
         away::begin();
     } else {
         dispatch(Event::Deactivated);
@@ -1314,10 +1317,13 @@ fn apply_settings(mut s: ft_launcher_core::settings::Settings) {
         show_notice(&equal_hotkeys_text(s.hotkey, false));
         s.hotkey = stored;
     }
-    let changed = with(|a| *a.session.settings() != s).unwrap_or(false);
+    let (changed, preview) = with(|a| (*a.session.settings() != s, a.session.settings().preview_files != s.preview_files)).unwrap_or_default();
     if changed {
         dispatch(Event::SettingsChanged(s.clone()));
         files::follow();
+        if preview {
+            settings::files_changed();
+        }
         // The settings window shows the values in effect, in every field with nothing typed or waiting (REQ-406).
         if let Some(now) = with(|a| a.session.settings().clone()) {
             settings::changed(&settings::Current { launcher: now });
@@ -2070,6 +2076,7 @@ fn apply(effect: Effect) {
             with(|a| a.store.save_user_data(a.session.user()));
         }
         Effect::RememberFromNow => remember_from_now(),
+        Effect::PreviewFiles(on) => preview::set(on),
         // 04's REQ-407: the program ends through the one close path.
         Effect::Quit => request_quit(),
     }
@@ -2493,7 +2500,7 @@ fn menu_point() -> MenuPlace {
             Some(row) => (Some(row.saturating_sub(plugin_rows(a).top)), 60),
             None => (line.map(|l| l.saturating_sub(v.top) + plugin_lines(a)), left),
         };
-        (a.menu_at, slot, left, a.session.placement().copied())
+        (a.menu_at, slot, left, a.session.placement().map(|p| shown_at(a, *p, a.strip_at_place)))
     })
     .unwrap_or((MenuAt::Pointer, None, 60, None));
     match (menu_at, slot, placement) {
@@ -2934,6 +2941,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_TIMER if wp.0 == AWAY_TIMER => {
             away::look();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == PREVIEW_TIMER => {
+            preview::tick();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == TOLD_TIMER => {

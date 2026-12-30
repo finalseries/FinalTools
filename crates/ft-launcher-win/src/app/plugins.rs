@@ -133,6 +133,7 @@ mod preview;
 mod together;
 
 pub(super) use background::Asked;
+pub(super) use preview::{Previewer, Shows};
 use kept::Keeper;
 use native::Native;
 pub use native::{Fault, Stop};
@@ -9452,6 +9453,9 @@ fn remove(id: &str) {
                 l.say_of(id, true, text::removed(&name));
             });
             save_record();
+            if id == super::preview::ID {
+                super::preview::removed();
+            }
         }
         Err(e) => {
             log(&format!("plugins: {id} not removed: {e}"));

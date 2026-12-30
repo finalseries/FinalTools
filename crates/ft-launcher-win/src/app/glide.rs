@@ -31,7 +31,7 @@ pub(super) enum Why {
     Opens,
     /// The panel went.
     Closes,
-    /// The panel is another one now.
+    /// The panel is another one now, or a file is shown beside the lines or no more.
     Changes,
 }
 
@@ -97,6 +97,8 @@ struct Held {
     extent: ft_ui::listing::Extent,
     pins_stamp: u64,
     pin_look: ft_launcher_core::settings::PinLook,
+    /// The lines keep their width beside it.
+    preview: Option<ui::preview::Preview>,
 }
 
 thread_local! {
@@ -140,6 +142,11 @@ pub(super) fn is_on_its_way() -> bool {
 /// The next change of size is one that is seen, for this reason.
 pub(super) fn because(why: Why) {
     WHY.with(|w| w.set(Some(why)));
+}
+
+/// The same, unless it is for another reason already.
+pub(super) fn or_because(why: Why) {
+    WHY.with(|w| w.set(w.get().or(Some(why))));
 }
 
 /// The panel there is now may be another than the one drawn last: its size, if it is, is one that is seen. Its first is that
@@ -265,7 +272,7 @@ pub(super) fn hold() {
     let dpi = unsafe { GetDpiForWindow(handles().input) }.max(96);
     let held = with(|a| (!panel_shows(a) && a.session.confirm().is_none()).then(|| input_scene(a, r.bottom - r.top, dpi))).flatten();
     if let Some(s) = held {
-        HELD.with(|h| *h.borrow_mut() = Some(Held { lines: s.lines, extent: s.extent, pins_stamp: s.pins_stamp, pin_look: s.pin_look }));
+        HELD.with(|h| *h.borrow_mut() = Some(Held { lines: s.lines, extent: s.extent, pins_stamp: s.pins_stamp, pin_look: s.pin_look, preview: s.preview }));
         // SAFETY: our own timer.
         unsafe {
             SetTimer(Some(handles().hwnd), HOLD_TIMER, HOLDS.as_millis() as u32, None);
@@ -295,7 +302,7 @@ pub(super) fn held_scene(chip: Option<String>, footer: Footer) -> Option<Scene> 
     HELD.with(|h| {
         let h = h.borrow();
         let h = h.as_ref()?;
-        Some(Scene { lines: h.lines.clone(), extent: h.extent, pins_stamp: h.pins_stamp, pin_look: h.pin_look, footer, chip, chip_close: true, shown: ui::Shown::default(), ..Scene::default() })
+        Some(Scene { lines: h.lines.clone(), extent: h.extent, pins_stamp: h.pins_stamp, pin_look: h.pin_look, preview: h.preview.clone(), footer, chip, chip_close: true, shown: ui::Shown::default(), ..Scene::default() })
     })
 }
 
