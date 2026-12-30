@@ -64,8 +64,9 @@ pub(super) fn follow() {
             s.health = if wanted.is_some() { Health::Starting } else { Health::Off };
         }
         if now.range == FileRange::Unasked && s.told.as_ref().is_some_and(|t| t.range != FileRange::Unasked) {
-            // The settings went back to how they are at first. What is recommended is found out anew, as at the start.
-            s.computer = None;
+            // The settings went back to how they are at first. What is recommended is found out anew, as at the start,
+            // also when an answer from before is still on its way.
+            (s.computer, s.looking) = (None, None);
         }
         // Both were about the choice before.
         (s.chosen, s.failed) = (None, None);
