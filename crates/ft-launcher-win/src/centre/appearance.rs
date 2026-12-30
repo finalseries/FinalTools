@@ -669,16 +669,17 @@ fn offers<const N: usize>(labels: [&str; N], costs: [&str; N], notes: [&str; N])
 fn colours(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rgb>) -> Group {
     let shades = [None, Some(Shade::Light), Some(Shade::Dark)];
     let themes = text::THEME_ROWS.iter().zip(shades).map(|(name, shade)| (name.to_string(), kit::sketch(Sketch::Shade(shade)))).collect();
+    let chosen = accent_row(now.accent);
     let accents: Vec<Opt> = (0..=CUSTOM_ROW)
         .map(|row| Opt {
             label: Preset::ALL.get(row).map_or(text::CUSTOM_ROW.s(), |p| text::preset_label(*p)).to_string(),
-            swatch: swatch(row, now, last_custom).map(|c| (c.0, c.1, c.2)),
+            // Before there is one of their own, its dot is of many colours, not one more of the preset in use.
+            swatch: swatch(row, now, last_custom).filter(|_| row != CUSTOM_ROW || chosen == row || last_custom.is_some()).map(|c| (c.0, c.1, c.2)),
         })
         .collect();
-    let chosen = accent_row(now.accent);
     let name = accents[chosen].label.clone();
     let field = STATE.with(|s| s.borrow().custom.limited(ID_CUSTOM, text::CUSTOM.s(), CUSTOM_UNITS));
-    let field = Set::Field { field: Box::new(field), masked: false, clears: false, buttons: vec![kit::button(ID_PICK, text::PICK.s())] };
+    let field = Set::Field { field: Box::new(field), masked: false, clears: false, short: true, buttons: vec![kit::button(ID_PICK, text::PICK.s())] };
     let rows = [
         kit::row(ID_THEME, text::THEME.s(), Set::Styles(themes, Some(theme_row(now.theme)))).warns(&reason(ID_THEME)),
         kit::row(ID_ACCENT, text::ACCENT.s(), Set::Swatches(accents, Some(chosen))).detail(&name).warns(&reason(ID_ACCENT)),

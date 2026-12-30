@@ -215,13 +215,17 @@ impl PageId {
             PageId::Appearance => vec![appearance::text::THEME.s(), appearance::text::ACCENT.s(), appearance::text::CUSTOM.s(), appearance::text::LOOK.s(), appearance::text::PINS.s(), appearance::text::FRAMES.s(), appearance::text::COST.s(), tr!("深色", "Dark"), tr!("浅色", "Light")],
             PageId::Hotkeys => vec![hotkeys::text::SUMMON.s(), hotkeys::text::CLIPBOARD.s(), hotkeys::text::HISTORY_ROW.s(), hotkeys::text::TAKE_BACK.s(), hotkeys::text::WIN_TAP.s(), hotkeys::text::FULLSCREEN_WIN_TAP.s()],
             PageId::Quiet => vec![quiet::text::FULLSCREEN.s(), quiet::text::LIST.s()],
-            PageId::Data => vec![more::text::DIR.s(), more::text::EXPORT.s(), more::text::IMPORT.s(), more::text::RESTORE.s(), more::text::CLEAR_USAGE.s(), more::text::CLEAR_CLIPBOARD.s(), more::text::EXPORT_NOTES.s(), more::text::CLEAR_LOG.s(), more::text::VERBOSE.s()],
-            PageId::About => vec![tr!("版本", "Version"), tr!("检查更新", "Check for Updates"), tr!("许可证", "License"), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
+            PageId::Data => {
+                use more::text as t;
+                // The last four are what a row's button does: they find the page, not a row.
+                [t::DIR, t::USAGE, t::CLIPBOARD, t::NOTES, t::SETTINGS_DATA, t::VERBOSE, t::LOG, t::HOLDS, t::EXPORT, t::IMPORT, t::RESTORE, t::BACKUP, t::CLEAR_USAGE, t::CLEAR_CLIPBOARD, t::CLEAR_LOG, t::EXPORT_NOTES].map(Text::s).to_vec()
+            }
+            PageId::About => vec![more::text::VERSION.s(), ft_update_core::text::CHECK.s(), more::text::LICENCE.s(), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
             PageId::Commands => vec![tr!("绑定快捷键", "Assign a Shortcut"), tr!("别名", "Alias"), tr!("启用或停用", "Turn On or Off"), tr!("固定", "Pin")],
-            PageId::Engines => vec![],
+            PageId::Engines => vec![more::text::DEFAULTS.s()],
             PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s()],
             PageId::Account | PageId::PluginPage => vec![],
-            PageId::Clipboard => vec![more::text::RECORD.s(), tr!("最大条数", "Maximum items"), tr!("保留时间", "Days to keep"), more::text::TAKE.s()],
+            PageId::Clipboard => [more::text::RECORD.s(), more::text::TAKE.s()].into_iter().chain(ft_prefs_core::clipfields::ClipField::ALL.iter().map(|f| f.label())).collect(),
             PageId::Screenshot => super::screenshot::words(),
             PageId::Apps => vec![apps::text::JOIN.s(), apps::text::COMPOSIO, apps::text::PART.s()],
             PageId::PluginStore => vec![tr!("安装扩展", "Install Extensions"), ft_plugin_store::text::STORE_TITLE.s()],

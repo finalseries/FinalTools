@@ -33,7 +33,7 @@ use ft_prefs_core::notice::Report;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
-use crate::centre::more::{self, AboutNow, ClipNow, Clearing, DataNow, Done, Folder, MoreHooks};
+use crate::centre::more::{self, AboutNow, ClipNow, Clearing, DataNow, Done, Folder, MoreHooks, Went};
 use crate::storage::SaveRefusal;
 use crate::util::log;
 
@@ -595,6 +595,17 @@ fn counts(clip: Option<ClipCounts>) -> Option<Counts> {
     super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip, notes))
 }
 
+/// What the index of the file search holds; none in a program that has none.
+fn files_reading() -> Option<String> {
+    use crate::files::Health;
+    Some(match super::files::current()?.health {
+        Health::Running(s) => readout::files(s.names, s.disk),
+        Health::Starting => ft_common::tr!("正在启动", "Starting").to_string(),
+        Health::Stopped(_) => ft_common::tr!("已停止", "Stopped").to_string(),
+        Health::Off => ft_common::tr!("没有开启", "Off").to_string(),
+    })
+}
+
 fn data_current() -> DataNow {
     // T3 as the page opens or refreshes.
     reconcile();
@@ -613,6 +624,7 @@ fn data_current() -> DataNow {
         settings: readout::settings(&c, files),
         usage: readout::usage(&c, usage),
         clipboard: readout::clipboard(clip),
+        files: files_reading(),
         notes: readout::notes(c.notes, notes.and_then(|n| n.size)),
         exporting_notes: notes.map(|n| n.exporting),
         log: readout::log(logs.len(), log_bytes),
@@ -633,20 +645,21 @@ pub(super) fn clear_log(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn clear(what: Clearing) -> (String, bool) {
+fn clear(what: Clearing) -> Went {
+    let cancelled = Ok(String::new());
     match what {
         Clearing::Usage => {
             if !confirm(text::USAGE_TITLE.s(), text::USAGE.s(), text::CLEAR_OK.s()) {
-                return (String::new(), false);
+                return cancelled;
             }
             // 01's REQ-58, as its window menu's 清空历史 does.
             super::dispatch(super::Event::Command(super::Command::ClearHistory));
             log("settings: usage history cleared");
-            (text::USAGE_DONE.to_string(), true)
+            Ok(text::USAGE_DONE.to_string())
         }
         Clearing::Clipboard => {
             let Some(engine) = super::with(|a| a.history.engine.clone()).flatten() else {
-                return (text::CLIPBOARD_NONE.to_string(), false);
+                return Err(text::CLIPBOARD_NONE.to_string());
             };
             let (owner, dpi, font) = dialog_parts();
             #[cfg(feature = "desktop-tests")]
@@ -661,35 +674,35 @@ fn clear(what: Clearing) -> (String, bool) {
                 super::with(|a| a.dialog_open = None);
                 super::write_test_state();
             }
-            let Some(pinned_too) = answer else { return (String::new(), false) };
+            let Some(pinned_too) = answer else { return cancelled };
             match engine.clear(Clear { kind: None, pinned_too }) {
                 Ok(n) => {
                     log(&format!("settings: clipboard history cleared ({n} items, pinned too: {pinned_too})"));
                     // T3 after a clear: a hold with nothing left to remove ends.
                     reconcile();
-                    (text::clipboard_done(n), true)
+                    Ok(text::clipboard_done(n))
                 }
                 Err(r) => {
                     log(&format!("settings: clipboard history not cleared ({r:?})"));
-                    (text::CLIPBOARD_FAILED.to_string(), false)
+                    Err(text::CLIPBOARD_FAILED.to_string())
                 }
             }
         }
         Clearing::Log => {
             if !confirm(text::LOG_TITLE.s(), text::LOG.s(), text::CLEAR_OK.s()) {
-                return (String::new(), false);
+                return cancelled;
             }
-            let Some(dir) = data_dir() else { return (text::LOG_FAILED.to_string(), false) };
+            let Some(dir) = data_dir() else { return Err(text::LOG_FAILED.to_string()) };
             // What was waiting reaches the file first, so the clear takes it too.
             crate::util::flush_log(std::time::Duration::from_secs(1));
             match clear_log(&dir) {
                 Ok(()) => {
                     log("settings: the log was cleared");
-                    (text::LOG_DONE.to_string(), true)
+                    Ok(text::LOG_DONE.to_string())
                 }
                 Err(e) => {
                     log(&format!("settings: the log was not cleared ({e})"));
-                    (text::LOG_FAILED.to_string(), false)
+                    Err(text::LOG_FAILED.to_string())
                 }
             }
         }
@@ -810,8 +823,8 @@ fn facts() -> Option<Facts> {
     })
 }
 
-fn copy_diagnostics() -> String {
-    let Some(f) = facts() else { return text::COPY_FAILED.to_string() };
+fn copy_diagnostics() -> Went {
+    let Some(f) = facts() else { return Err(text::COPY_FAILED.to_string()) };
     let body = diagnostics::text(&f);
     #[cfg(feature = "desktop-tests")]
     let copied = hand("copy", &body);
@@ -833,9 +846,9 @@ fn copy_diagnostics() -> String {
     };
     log(&format!("settings: diagnostics {}", if copied { "copied" } else { "not copied" }));
     if copied {
-        text::COPIED.to_string()
+        Ok(text::COPIED.to_string())
     } else {
-        text::COPY_FAILED.to_string()
+        Err(text::COPY_FAILED.to_string())
     }
 }
 

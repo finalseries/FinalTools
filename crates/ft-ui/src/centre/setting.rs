@@ -56,6 +56,8 @@ const DOT_ROOM: f32 = 26.0;
 /// The least widths of a look to choose: a gauge, a picture, a strip.
 const TILE: f32 = 92.0;
 const TILE_PICTURE: f32 = 150.0;
+/// Three of them side by side in the narrowest window.
+const TILE_SKETCH: f32 = 134.0;
 const TILE_STRIP: f32 = 250.0;
 
 /// Rows on one card.
@@ -108,7 +110,7 @@ pub enum Set {
     /// Each option drawn as it will be: [`Event::Choose`].
     Styles(Vec<(String, Option<Stage>)>, Option<usize>),
     /// An [`Item::Field`], with buttons after it. A `masked` one shows no letter of what it holds; `clears`: a cross takes
-    /// away what is there ([`Event::Press`]). A `short` one is as wide as a number needs.
+    /// away what is there ([`Event::Press`]). A `short` one is as wide as a number needs, a wide one has the line under the name.
     Field { field: Box<Item>, masked: bool, clears: bool, short: bool, buttons: Vec<Button> },
     /// [`Event::Click`] has the host record keys, and the cross, where they may be taken away, is [`Event::Press`]. `says`
     /// stands there while there are none.
@@ -420,8 +422,8 @@ impl Centre {
                 out.push(div().w_full().p(px(8.0 - INSET)).children(title).child(div().w_full().flex().flex_row().flex_wrap().gap(px(4.0)).children(tiles)).into_any_element());
             }
             Set::Field { field, clears, short, buttons, .. } => {
-                let Item::Field { id: field, .. } = **field else { return };
-                let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) }.map(|d| d.when(*short, |d| d.w(px(SHORT_FIELD))));
+                let Item::Field { id: field, wide, .. } = **field else { return };
+                let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) }.map(|d| d.when(*short, |d| d.w(px(SHORT_FIELD))).when(wide, |d| d.w_full()));
                 let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
                 let cross = (*clears && !row.off).then(|| self.cross(id, look));
                 out.push(still(div()).flex_wrap().child(text(plain, None)).children(undo).children(buttons).children(boxed).children(cross).into_any_element());
@@ -632,7 +634,8 @@ impl Centre {
         let t = look.t;
         let least = match stage.map(|s| &s.view) {
             Some(View::Layout { .. }) => TILE_STRIP,
-            Some(View::Picture(..) | View::Moving(_) | View::Sketch(_)) => TILE_PICTURE,
+            Some(View::Picture(..) | View::Moving(_)) => TILE_PICTURE,
+            Some(View::Sketch(_)) => TILE_SKETCH,
             _ => TILE,
         };
         let seen = stage.map(|s| self.view(&s.view, look, window, cx));

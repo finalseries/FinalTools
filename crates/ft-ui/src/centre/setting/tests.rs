@@ -171,6 +171,20 @@ fn what_is_off_is_drawn_and_not_pressed(cx: &mut TestAppContext) {
     assert_eq!(host.told(), []);
 }
 
+/// A number's field is short; a long text's has the line under the name.
+#[gpui::test]
+fn a_field_is_as_wide_as_what_goes_in_it(cx: &mut TestAppContext) {
+    let field = |id: Id, short: bool, long: bool| {
+        let field = Item::Field { id, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: long, limit: None };
+        Setting { title: "Name".into(), ..row(id, Set::Field { field: Box::new(field), masked: false, clears: false, short, buttons: Vec::new() }) }
+    };
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![field(41, true, false), field(42, false, false), field(43, false, true)])]);
+    let [number, text, long] = ["ft-item-41", "ft-item-42", "ft-item-43"].map(|s| at(&mut cx, s));
+    assert_eq!((number.size.width, text.size.width), (px(SHORT_FIELD), px(FIELD_WIDTH)));
+    assert_eq!(number.right(), text.right(), "both at the row's end");
+    assert!(long.size.width > px(FIELD_WIDTH) && long.left() < text.left() && long.right() == text.right());
+}
+
 /// GPUI makes a click of Enter and of Space on what has the keyboard: the menu opens under the row, as if it was pressed there.
 #[gpui::test]
 fn a_menu_opens_from_the_keyboard(cx: &mut TestAppContext) {

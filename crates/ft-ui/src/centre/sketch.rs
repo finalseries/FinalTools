@@ -6,7 +6,7 @@ use ft_prefs_core::palette::Shade;
 use super::*;
 use crate::input_window::PinLook;
 
-const WIDE: f32 = 128.0;
+const WIDE: f32 = 118.0;
 const HIGH: f32 = 84.0;
 const ROUND: f32 = 9.0;
 
@@ -85,7 +85,7 @@ fn window(p: Paint, pins: PinLook) -> Div {
     let row = |wide: f32| div().flex_1().flex().flex_row().items_center().gap(px(5.0)).child(div().flex_none().size(px(7.0)).rounded(px(2.0)).bg(p.text)).child(bar(wide, p.text));
     let recent = match pins {
         // Two columns.
-        PinLook::Plain => div().flex().flex_col().gap(px(6.0)).children((0..2).map(|i| div().flex().flex_row().gap(px(8.0)).child(row(28.0 + 6.0 * i as f32)).child(row(34.0 - 8.0 * i as f32)))),
+        PinLook::Plain => div().flex().flex_col().gap(px(6.0)).children((0..2).map(|i| div().flex().flex_row().gap(px(8.0)).child(row(28.0 + 6.0 * i as f32)).child(row(31.0 - 8.0 * i as f32)))),
         _ => div().flex().flex_col().gap(px(6.0)).child(row(58.0)).child(row(42.0)),
     };
     div()
