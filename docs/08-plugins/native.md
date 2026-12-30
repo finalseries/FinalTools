@@ -192,6 +192,32 @@ fn changed(&mut self, id: &str, value: Value, host: &mut Host) -> Result<(), Str
 }
 ```
 
+Which row for what, and what the person sees:
+
+| In the SDK | Drawn as | For |
+| --- | --- | --- |
+| `toggle` | a switch at the end of the row | on or off. The rows it governs follow it with `.enabled(self.on)`: they stay in sight, and cannot be set |
+| `segments` | two to five short options in one trough, the chosen one marked | a few that are read at a glance: days, sizes |
+| `choice` | what is chosen, with a menu behind it | more options, or longer ones |
+| `list` | a line for each option, with a mark | options the person compares. Alone in its group its title stands over the card |
+| `styles` | a tile for each, drawn as the option will look | a look. The tile is what the plug-in would show with it: a gauge, a strip, a picture |
+| `text`, `secret` | a field | told when the person is done with it: Enter, or by leaving the field, the page or the plug-in. Esc puts it back |
+| `hotkey` | its keys, recorded with a press on the row | see below |
+| `button`, `danger` | a button; `danger` asks first, in the plug-in's own words | something done now |
+| `link` | the row leads to a `page`, one level down | what would make the first page long. `value` says how it stands without going there |
+| `info` | a value | something to read |
+| `panel` | the row opens the plug-in's panel, with `input` typed | what needs a drawing of its own: the panel may be a `window`, with everything that is on it the plug-in's |
+
+- **A group is a card**: what belongs together, with a title over it and one sentence under it for what the titles do not say. A
+  `preview` at the top of the card shows what its rows come to, where it will be: `Preview::gauge` in the input row,
+  `Preview::layout` over it, `Preview::picture` by itself. It is drawn by what draws it in earnest, and changes with the page.
+- **Hotkeys** are `ctrl`, `alt`, `shift` and `win`, in this order, and a key, joined with `+`: `ctrl+alt+p`. The keys are `a` to `z`, `0` to `9`,
+  `f1` to `f24`, `space`, `tab`, `enter`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left` and `right`.
+  FinalTools refuses one without Ctrl, Alt or Win, one it has itself and one another row has. That another program
+  has it only the plug-in finds out: it says so as the error of `changed`. An empty text means none.
+- **They open** once the person has stayed with the plug-in for a fifth of a second. The program's own rows (background, input row, keywords, the
+  store, removal) stand under the plug-in's.
+
 **With no panel open**, a plug-in's notices, gauges and strip still pass. A tree or a picture is dropped, and a request is answered at once
 with `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A `pass` is the exception: asked for with no panel open, it is seen to. A background plug-in can
 `save` only with its panel or its settings open; what it gathers without one it writes in its own folder. A `reveal` that is not for the

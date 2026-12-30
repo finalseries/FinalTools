@@ -23,6 +23,7 @@ pub mod hotkeys;
 mod kit;
 mod launcher;
 pub mod more;
+mod own;
 pub mod page;
 pub mod plugins;
 pub mod screenshot;
@@ -83,6 +84,12 @@ const WM_CENTRE_MORE: u32 = WM_APP + 31;
 const GUIDE_TIMER: usize = 0x4654_4755;
 /// The timer that has the 我的扩展 page of the plug-ins look again at what runs, on while it shows.
 const RUNNING_TIMER: usize = 0x4654_5055;
+/// A plug-in's own settings open, and it starts for them, once the person has stayed with it on 我的扩展 for this long: not for
+/// each they go past with the arrows.
+const OWN_TIMER: usize = 0x4654_5056;
+const OWN_MS: u32 = 200;
+/// The slot of the recorder that is a hotkey of a plug-in's own: no row of the hotkey table has it.
+const OWN_KEYS: Slot = Slot::Plugin(u8::MAX);
 const RUNNING_EVERY_MS: u32 = 2000;
 
 /// The account's threads found something.
@@ -220,8 +227,10 @@ thread_local! {
     static FOLDED: Cell<bool> = const { Cell::new(false) };
     /// Counts the times this module put a text in the box: the store's box and the other pages' hold their own.
     static BOXED: Cell<u32> = const { Cell::new(0) };
-    /// The plug-in to bring up in the input window once that is there ([`leads_to`]).
-    static OPENS: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The plug-in whose own settings open when [`OWN_TIMER`] is due.
+    static OWN_WAITS: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The plug-in to bring up in the input window once that is there, and the text for it ([`leads_to`]).
+    static OPENS: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static MATCHER: RefCell<Option<Matcher>> = const { RefCell::new(None) };
     /// The close asked last is the way back to the input window, not the window's close button.
     static BACK: Cell<bool> = const { Cell::new(false) };
@@ -355,6 +364,7 @@ fn shows(id: PageId) -> bool {
 /// Something the window draws changed: the next frame asks for the scene again. The window's input method follows
 /// the recorder.
 fn dirty() {
+    own_watch();
     SCENE.with(|s| *s.borrow_mut() = None);
     sync_input_method();
     redraw();
@@ -462,6 +472,13 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_TIMER if wp.0 == GUIDE_TIMER => {
             guide_look();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == OWN_TIMER => {
+            OWN_WAITS.with(|o| o.borrow_mut().take());
+            watch(OWN_TIMER, OWN_MS, false);
+            plugins::own_due();
+            dirty();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == RUNNING_TIMER => {
@@ -593,6 +610,9 @@ fn on_told(told: Told) {
             close_asked();
         }
         Told::Ui(Event::Leave) => {
+            if page == PageId::PluginsInstalled && plugins::step_back() {
+                return;
+            }
             if let Some((up, _)) = TRAIL.with(|t| t.borrow().last().copied()) {
                 return switch_to(up);
             }
@@ -757,6 +777,10 @@ fn page_event(page: PageId, event: &Event) {
             _ => {}
         },
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
+            if matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Press(..) | Event::Menu { .. } | Event::Focus(_)) {
+                cancel_recording("focus lost");
+                hotkeys_say(OWN_KEYS, None);
+            }
             if let Some(way) = plugins::leads(event) {
                 leads_to(way);
             } else if !plugins::event(event) && matches!(event, Event::Escape(_)) {
@@ -811,7 +835,12 @@ fn leads_to(way: plugins::Way) {
         }
         // Whatever this one was opened from.
         plugins::Way::Open(id) => {
-            OPENS.with(|o| *o.borrow_mut() = Some(id));
+            OPENS.with(|o| *o.borrow_mut() = Some((id, String::new())));
+            BACK.with(|b| b.set(true));
+            close_asked();
+        }
+        plugins::Way::OpenWith(id, input) => {
+            OPENS.with(|o| *o.borrow_mut() = Some((id, input)));
             BACK.with(|b| b.set(true));
             close_asked();
         }
@@ -935,7 +964,8 @@ fn build_scene() -> Scene {
             items = std::mem::take(&mut drawn.items);
         }
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
-            drawn = plugins::drawn();
+            let own = Some(OWN_KEYS);
+            drawn = plugins::drawn(recording == own, said.filter(|(slot, _)| Some(*slot) == own).map(|(_, text)| text));
             items = std::mem::take(&mut drawn.items);
         }
     }
@@ -947,7 +977,9 @@ fn build_scene() -> Scene {
     };
     let text = if page == PageId::PluginStore { plugins::query() } else { SEARCHED.with(|s| s.borrow().clone()) };
     // These say themselves what they are about.
-    let named = !page.is_store() && page != PageId::Commands;
+    let named = !page.is_store() && page != PageId::Commands && drawn.bar.as_ref().is_none_or(|b| b.back.is_none());
+    // 我的扩展 has a place for each plug-in, and for each page of its settings.
+    let place = if page == PageId::PluginsInstalled { plugins::place() << 16 } else { 0 };
     Scene {
         chip: chip.to_string(),
         back: page == PageId::PluginPage,
@@ -961,10 +993,12 @@ fn build_scene() -> Scene {
         home: (side == Side::Settings).then(|| Side::Manage.title().to_string()),
         in_settings: page.side() == Some(Side::Settings),
         person: account::person(page == PageId::Account),
-        page: VISIT.with(|v| v.get()),
+        page: VISIT.with(|v| v.get()) ^ place,
         title: if named { page.title().to_string() } else { String::new() },
         items,
         focus: FOCUS.with(|f| f.get()),
+        bar: drawn.bar,
+        comes: drawn.comes,
     }
 }
 
@@ -1233,8 +1267,8 @@ fn gone_back() {
     if let Some(hooks) = HOOKS.with(|h| h.get()) {
         (hooks.back)();
     }
-    if let Some(id) = opens {
-        plugins::act(plugins::PluginsAct::Open(id));
+    if let Some((id, input)) = opens {
+        plugins::act(plugins::PluginsAct::Open(id, input));
     }
     if let Some(hwnd) = stays {
         hide_now();
@@ -1510,6 +1544,19 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         guide_look();
     }
     true
+}
+
+/// Whose own settings are to open, if the person stays with it.
+fn own_watch() {
+    let waits = plugins::own_wanted().filter(|_| shows(PageId::PluginsInstalled));
+    if OWN_WAITS.with(|o| o.replace(waits.clone())) != waits {
+        watch(OWN_TIMER, OWN_MS, waits.is_some());
+    }
+}
+
+/// The keys pressed next are for the setting of a plug-in that asked ([`plugins::recorded`]).
+pub(super) fn own_record() {
+    hotkeys_arm(OWN_KEYS);
 }
 
 /// The timer that has 快速设置 looked at again, on while the page shows.
@@ -2192,6 +2239,9 @@ fn rearm(slot: Slot) {
 /// wildcard.
 fn hotkeys_apply(edit: HotkeysEdit) {
     // PR 8: the 新增 row's recording adds a row.
+    if let HotkeysEdit::Record(OWN_KEYS, hk) = edit {
+        return plugins::recorded(hk, hotkeys_now().is_some_and(|n| n.holds(hk)));
+    }
     if let HotkeysEdit::Record(Slot::Plugin(i), hk) = edit {
         return screenshot::record(i, hk);
     }
@@ -3239,7 +3289,7 @@ mod tests {
             FROM_INPUT.with(|f| f.set(false));
             leads_to(plugins::Way::Open("echo".into()));
             assert_eq!(shown_page(), None);
-            assert_eq!(ACTS.with(|x| x.borrow().clone()), [(plugins::PluginsAct::Open("echo".into()), 1)], "once the input window is there");
+            assert_eq!(ACTS.with(|x| x.borrow().clone()), [(plugins::PluginsAct::Open("echo".into(), String::new()), 1)], "once the input window is there");
             shown_on(PageId::PluginsInstalled);
             told(Event::Leave);
             assert_eq!(ACTS.with(|x| x.borrow().len()), 1);

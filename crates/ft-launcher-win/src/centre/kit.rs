@@ -71,6 +71,11 @@ impl FieldText {
         Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: placeholder.to_string(), hint: String::new(), wide: true, limit: None }
     }
 
+    /// A short one that says `placeholder` while it is empty, `units` UTF-16 units long at the most.
+    pub fn hinting(&self, id: Id, placeholder: &str, units: u32) -> Item {
+        Item::Field { id, label: String::new(), value: self.shown.clone(), epoch: self.epoch, placeholder: placeholder.to_string(), hint: String::new(), wide: false, limit: Some(units) }
+    }
+
     pub fn hinted(&self, id: Id, label: &str, hint: &str) -> Item {
         Item::Field { id, label: label.to_string(), value: self.shown.clone(), epoch: self.epoch, placeholder: String::new(), hint: hint.to_string(), wide: false, limit: None }
     }

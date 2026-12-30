@@ -1,4 +1,4 @@
-//! The page of a plug-in's own settings in 我的扩展 (`docs/08-plugins/native.md`, section 6): groups of ready-made rows, which
+//! The page of a plug-in's own settings in 我的扩展 (`docs/08-plugins/native.md`, section 3): groups of ready-made rows, which
 //! the host draws, moves between, and asks to be confirmed. The plug-in says what there is and what it is set to, and hears
 //! what the person set ([`Value`]), once and final: no key on the way there, no menu that was open.
 //!
@@ -464,6 +464,11 @@ impl Preview {
     /// The end of the input row with the plug-in's icon, or the picture `icon` of the page.
     pub fn gauge(gauge: Gauge, icon: Option<usize>) -> Preview {
         Preview { place: Place::InputRow, look: Look::Gauge { gauge: Box::new(gauge), icon } }
+    }
+
+    /// Picture `index` of the page by itself, and `dark` in its place under the dark theme.
+    pub fn picture(index: usize, dark: Option<usize>) -> Preview {
+        Preview { place: Place::Plain, look: Look::Picture { index, dark } }
     }
 
     fn fits(&self, images: &[u32]) -> bool {

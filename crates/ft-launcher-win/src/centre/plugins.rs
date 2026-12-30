@@ -28,21 +28,24 @@ use ft_common::lang::Text;
 use ft_common::tr;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use ft_common::matcher::Matcher;
 use ft_common::name::IndexedName;
 use ft_common::text::Query;
 use ft_plugin_core::manifest::App;
+use ft_plugin_core::settings::{Page, Value};
 use ft_plugin_core::version::Version;
 use ft_plugin_store::catalog::{self, Standing};
 use ft_plugin_store::index::Entry;
 use ft_plugin_store::record::{check_keywords, join_keywords, parse_keywords};
 use ft_plugin_store::text;
-use ft_ui::centre::{Act, Block, Fact, Fold, Hero, Leaf, Sheet, Shot, Sign, Strip, Ware, SEARCH, SHEET};
+use ft_ui::centre::{Act, Bar, Block, Comes, Fact, Fold, Group, Hero, Leaf, Set, Setting, Sheet, Shot, Sign, Strip, Ware, SEARCH, SHEET};
 use ft_ui::picture::Picture;
 
 use super::kit::{self, Button, Event, FieldText, Id, Item, Tone};
+use super::own::{self, Did, Own};
 use super::page::PageId;
 
 /// The switch of the built-in screenshot helper, on 截图与贴图.
@@ -90,6 +93,8 @@ pub mod ids {
     pub const IN_ROW: Id = 1636;
     /// To go on without the plug-in that is asked before its removal.
     pub const WAIT_NO_LONGER: Id = 1637;
+    /// The row the keywords' field is on.
+    pub const KEYWORDS_ROW: Id = 1638;
 }
 
 /// The index as the app holds it.
@@ -125,6 +130,8 @@ pub struct InstalledNow {
     pub stays: bool,
     /// Whether it shows in the input row; `None` for one that is not made to.
     pub in_row: Option<bool>,
+    /// It has settings of its own.
+    pub settings: bool,
     pub running: bool,
     /// The bytes of memory of its own while it runs, when Windows says.
     pub memory: Option<u64>,
@@ -202,6 +209,42 @@ pub struct LastStep {
     pub text: String,
 }
 
+/// The page of a plug-in's own settings, with its pictures as they are drawn.
+#[derive(Clone, Debug)]
+pub struct OwnPage {
+    /// Another for each page that came.
+    number: u64,
+    pub page: Arc<Page>,
+    pub pictures: Vec<Option<Picture>>,
+    /// The colour the first of them gives a strip.
+    pub tint: Option<(f32, f32)>,
+}
+
+impl OwnPage {
+    pub fn new(page: Arc<Page>, pictures: Vec<Option<Picture>>) -> OwnPage {
+        static MADE: AtomicU64 = AtomicU64::new(0);
+        OwnPage { number: MADE.fetch_add(1, Ordering::Relaxed), page, tint: pictures.first().and_then(|p| p.as_ref()?.tint()), pictures }
+    }
+}
+
+impl PartialEq for OwnPage {
+    fn eq(&self, other: &OwnPage) -> bool {
+        self.number == other.number
+    }
+}
+
+impl Eq for OwnPage {}
+
+/// The settings of its own that the plug-in chosen has, once the page asked for them ([`PluginsAct::Own`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnNow {
+    /// It starts, or has not said what they are yet.
+    Coming,
+    Here(Arc<OwnPage>),
+    /// It is over; why.
+    Gone(String),
+}
+
 /// What the pages show.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PluginsNow {
@@ -227,6 +270,8 @@ pub struct PluginsNow {
     pub alerts: Vec<String>,
     /// What the last step came to, or each of several that were under way together; the last one last.
     pub outcomes: Vec<LastStep>,
+    /// The settings of a plug-in's own that are open, and whose they are.
+    pub own: Option<(String, OwnNow)>,
     /// The installed plug-ins' own icons, by id.
     pub icons: HashMap<String, Picture>,
     /// The store's pictures that are there, by their SHA-256 as the index writes it.
@@ -280,14 +325,19 @@ pub enum PluginsAct {
     WaitNoLonger(String),
     /// The person decided about that plug-in: to remove it though it could not say anything, or not to.
     Leave(String, bool),
-    /// Bring the plug-in up in the input window, which is there.
-    Open(String),
+    /// Bring the plug-in up in the input window, which is there, with this text for it.
+    Open(String, String),
     /// Its source, in the browser.
     Source(String),
     Enable(String, bool),
     /// Whether the plug-in, made to run all the time, does.
     Background(String, bool),
     InRow(String, bool),
+    /// The page shows this plug-in's own settings from now on: they open, and any other's close. With `again` the person wants
+    /// one started that ended.
+    Own { id: Option<String>, again: bool },
+    /// They set a row of them.
+    Set { id: String, row: String, value: Value },
     /// End the plug-in's process.
     End(String),
     /// Start the plug-in from now on, though the store did not install it: the folder the page showed, by its `place`.
@@ -316,6 +366,8 @@ pub enum Way {
     Manage(String),
     /// The input window, with this plug-in up.
     Open(String),
+    /// The same, with this text for it.
+    OpenWith(String, String),
 }
 
 struct Live {
@@ -341,6 +393,9 @@ struct Live {
     confirm_remove: Option<String>,
     /// Why the keywords were not saved.
     keywords_line: String,
+    own: Own,
+    /// The plug-ins shown on 我的扩展 since it was entered, each with the page of its own settings: each is scrolled by itself.
+    places: Vec<(Option<String>, Option<String>)>,
 }
 
 thread_local! {
@@ -388,6 +443,8 @@ fn wants_index(id: PageId, back: bool, now: &PluginsNow) -> bool {
 /// index ([`wants_index`]) when the app may connect: opening the page is one of the three moments the store goes online.
 pub fn create(id: PageId, back: bool) -> bool {
     let Some(h) = hooks() else { return false };
+    // What was typed on the page that showed is not lost with it.
+    tell(with_live(|l| l.own.commit_all()));
     let Some(now) = (h.current)() else { return false };
     let was = LIVE.with(|l| l.borrow_mut().take());
     let of = was.as_ref().and_then(|l| l.of.clone());
@@ -416,6 +473,8 @@ pub fn create(id: PageId, back: bool) -> bool {
             keywords: FieldText::new(),
             confirm_remove: None,
             keywords_line: String::new(),
+            own: Own::default(),
+            places: Vec::new(),
         },
     };
     take(&mut live, now);
@@ -471,6 +530,7 @@ pub fn forget() {
 /// The 插件 pages are left: the app hears of it (an index fetch under way stops), and the pages' state goes. Nothing
 /// is said when no 插件 page was shown.
 pub fn leave() {
+    tell(with_live(|l| l.own.commit_all()));
     if LIVE.with(|l| l.borrow().is_some()) {
         if let Some(h) = hooks() {
             (h.leave)();
@@ -511,7 +571,61 @@ fn settle() {
         if l.confirm_remove.as_ref().is_some_and(|id| !is_free(&l.now, id)) {
             l.confirm_remove = None;
         }
+        l.own.follow(l.chosen.as_deref(), &l.now);
+        let place = (l.chosen.clone(), l.own.place().map(String::from));
+        if !l.places.contains(&place) {
+            l.places.push(place);
+        }
     });
+    tell(with_live(|l| l.own.late()));
+}
+
+/// The plug-in chosen hears what its settings are set to.
+fn tell(acts: Option<Vec<PluginsAct>>) {
+    for a in acts.into_iter().flatten() {
+        act(a);
+    }
+}
+
+/// The settings that are to open once the person stays with the plug-in chosen for a moment, by its id. Those of one that
+/// is not shown any more close now.
+pub(super) fn own_wanted() -> Option<String> {
+    let stale = with_live(|l| own::left_open(&l.now, loaded(l).filter(|_| l.page == PageId::PluginsInstalled))).unwrap_or(false);
+    if stale {
+        act(PluginsAct::Own { id: None, again: false });
+    }
+    with_live(|l| own::wanted(&l.now, loaded(l)).filter(|_| l.page == PageId::PluginsInstalled)).flatten()
+}
+
+/// The person stayed with it.
+pub fn own_due() {
+    if let Some(id) = own_wanted() {
+        act(PluginsAct::Own { id: Some(id), again: false });
+    }
+}
+
+/// Which of the places on 我的扩展 shows, by a number of its own.
+pub fn place() -> u32 {
+    with_live(|l| {
+        let own = (l.chosen.as_deref(), l.own.place());
+        l.places.iter().position(|(id, at)| (id.as_deref(), at.as_deref()) == own).unwrap_or(0) as u32
+    })
+    .unwrap_or(0)
+}
+
+/// From a page of a plug-in's own settings to the one it was opened from; false where there is none.
+pub(super) fn step_back() -> bool {
+    let below = with_live(|l| (l.page == PageId::PluginsInstalled && l.own.place().is_some()).then(|| l.own.commit_all())).flatten();
+    let Some(told) = below else { return false };
+    tell(Some(told));
+    with_live(|l| l.own.step_back());
+    settle();
+    true
+}
+
+/// The keys the person pressed for a hotkey of the plug-in's.
+pub(super) fn recorded(keys: ft_common::summon::Hotkey, taken: bool) {
+    tell(with_live(|l| l.own.recorded(keys, taken).into_iter().collect()));
 }
 
 fn choose(l: &mut Live, id: Option<String>) {
@@ -545,11 +659,12 @@ pub fn turn_to(id: &str) {
 
 /// 我的扩展 shows plug-in `id`, if it is there.
 pub fn choose_installed(id: &str) {
-    with_live(|l| {
-        if is_here(&l.now, id) {
-            choose(l, Some(id.to_string()));
-        }
-    });
+    if with_live(|l| l.chosen.as_deref() == Some(id) || !is_here(&l.now, id)).unwrap_or(true) {
+        return;
+    }
+    tell(with_live(|l| l.own.commit_all()));
+    with_live(|l| choose(l, Some(id.to_string())));
+    settle();
 }
 
 /// Whether the app connects at all.
@@ -808,6 +923,7 @@ pub fn leads(event: &Event) -> Option<Way> {
             (PageId::PluginPage, Event::Click(ids::MANAGE)) => shown().map(Way::Manage),
             (PageId::PluginPage, Event::Click(ids::OPEN)) => shown().filter(|id| installed_of(&l.now, id).is_some_and(InstalledNow::opens)).map(Way::Open),
             (PageId::PluginsInstalled, Event::Click(ids::OPEN)) => loaded(l).filter(|p| p.opens()).map(|p| Way::Open(p.id.clone())),
+            (PageId::PluginsInstalled, Event::Click(id)) if l.own.opens(*id).is_some() => l.own.opens(*id).and_then(|input| Some(Way::OpenWith(loaded(l)?.id.clone(), input))),
             (PageId::PluginsInstalled, Event::Click(ids::VIEW)) => l.chosen.clone().filter(|id| l.entries.iter().any(|e| &e.id == id)).map(Way::Page),
             (PageId::PluginsInstalled, Event::Click(ids::TO_STORE)) => Some(Way::Store(String::new())),
             _ => None,
@@ -820,10 +936,11 @@ pub fn leads(event: &Event) -> Option<Way> {
 pub fn event(event: &Event) -> bool {
     let Some(page) = with_live(|l| l.page) else { return false };
     let over = match event {
-        Event::Escape(SHEET) | Event::Click(ids::CLOSE) => {
+        Event::Escape(SHEET) | Event::Click(ids::CLOSE) if with_live(|l| l.ask.is_some() || l.large.is_some()).unwrap_or(false) => {
             with_live(|l| (l.ask, l.large) = (None, None));
             true
         }
+        Event::Click(ids::CLOSE) => true,
         Event::Click(ids::INSTALL) => {
             // The version the confirm showed. The app installs it, or says why not (the list changed, the plug-in is no
             // longer listed): the click always comes to something.
@@ -912,7 +1029,12 @@ fn installed_event(event: &Event) -> bool {
     let loaded_id = || with_live(|l| loaded(l).map(|p| p.id.clone())).flatten();
     let free = || with_live(|l| l.chosen.as_ref().is_some_and(|id| is_free(&l.now, id))).unwrap_or(false);
     let leaving = || with_live(|l| leaving_of(&l.now, l.chosen.as_deref()?).cloned()).flatten();
+    if let Some(did) = with_live(|l| l.own.event(event)).flatten() {
+        own_did(did);
+        return true;
+    }
     match event {
+        Event::Escape(SHEET) => drop(with_live(|l| l.confirm_remove = None)),
         Event::Click(ids::CHECK_UPDATES) => fetch_index(),
         Event::Click(ids::UPDATE_ALL) => bring_all(),
         Event::Click(ids::ENABLE) => {
@@ -1009,6 +1131,25 @@ fn installed_event(event: &Event) -> bool {
     true
 }
 
+/// What the person did with the plug-in's own settings is carried out.
+fn own_did(did: Did) {
+    match did {
+        Did::Acts(acts) => tell(Some(acts)),
+        Did::Asks(cancel) => super::focus_on(cancel),
+        Did::Records => super::own_record(),
+        // The page is not held while the menu is up: what it shows may come meanwhile.
+        Did::Menu { id, entries, at } => {
+            if let Some(i) = super::popup(&entries, at) {
+                let did = with_live(|l| l.own.event(&Event::Choose(id, i))).flatten();
+                if let Some(Did::Acts(acts)) = did {
+                    tell(Some(acts));
+                }
+            }
+        }
+    }
+    settle();
+}
+
 /// The keywords typed, checked and saved through the hooks; a refusal shows under the field and the text stays.
 fn save_keywords(id: &str) {
     let words = parse_keywords(&with_live(|l| l.keywords.text().to_string()).unwrap_or_default());
@@ -1063,14 +1204,18 @@ pub struct Drawn {
     /// At the end of the title's line.
     pub lead: Vec<Button>,
     pub sheet: Option<Sheet>,
+    /// Over the page, and from where the page comes.
+    pub bar: Option<Bar>,
+    pub comes: Comes,
 }
 
-pub fn drawn() -> Drawn {
+/// `recording`: keys pressed are recorded for a setting of the plug-in's own; and what was said of the last ones.
+pub fn drawn(recording: bool, said: Option<&str>) -> Drawn {
     with_live(|l| {
         let mut out = match l.page {
             PageId::PluginStore => Drawn { items: store_items(l), ..Drawn::default() },
             PageId::PluginPage => Drawn { items: page_items(l), sheet: large(l), ..Drawn::default() },
-            PageId::PluginsInstalled => installed_drawn(l),
+            PageId::PluginsInstalled => installed_drawn(l, recording, said),
             _ => Drawn::default(),
         };
         if let Some(asks) = asks(l) {
@@ -1193,7 +1338,7 @@ fn page_items(l: &Live) -> Vec<Item> {
         note.push_str(&format!(" · {}", text::INSTALLED_MARK));
     }
     let page = e.page.clone().unwrap_or_default();
-    out.push(Item::Hero(Hero { picture: icon(&l.now, &l.entries, &e.id), icon: None, name: e.name.clone(), line: summary(e).to_string(), note, tags: broken.map(|b| broken_mark(b).to_string()).into_iter().collect(), buttons, large: true }));
+    out.push(Item::Hero(Hero { picture: icon(&l.now, &l.entries, &e.id), icon: None, name: e.name.clone(), line: summary(e).to_string(), note, tags: broken.map(|b| broken_mark(b).to_string()).into_iter().collect(), buttons, switch: None, large: true }));
     out.extend(said_of(l, e).map(|(text, tone)| Item::Text { text, tone }));
     out.extend(broken.map(|b| kit::warn(&why(b))));
     if !cannot(&standing).is_empty() {
@@ -1332,7 +1477,7 @@ fn update_all(l: &Live) -> Option<Button> {
     (l.now.together > 0 && !some).then(|| kit::button_if(ids::UPDATE_ALL, text::UPDATE_ALL.s(), can_connect(&l.now)))
 }
 
-fn installed_drawn(l: &Live) -> Drawn {
+fn installed_drawn(l: &Live, recording: bool, said_of_keys: Option<&str>) -> Drawn {
     let now = &l.now;
     let mut items: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
     let doing = now.getting.iter().filter(|g| !g.waits).map(|g| &g.line).filter(|line| now.busy.as_ref() != Some(line));
@@ -1342,30 +1487,49 @@ fn installed_drawn(l: &Live) -> Drawn {
         items.push(Item::Shelf { id: ids::INSTALLED_LIST, rows: Vec::new(), empty: vec![kit::text(text::EMPTY_INSTALLED.s()), kit::buttons([kit::strong_if(ids::TO_STORE, text::GO_TO_STORE.s(), true)])] });
         return Drawn { items, ..Drawn::default() };
     }
+    // A page of the plug-in's own below the first has the whole place.
+    if let Some((p, bar)) = loaded(l).and_then(|p| Some((p, l.own.bar(&p.name)?))) {
+        let own = l.own.items(now, p, recording, said_of_keys);
+        return Drawn { items: own, sheet: l.own.sheet(icon(now, &l.entries, &p.id)), bar: Some(bar), comes: l.own.comes(), ..Drawn::default() };
+    }
     // Each time the page opens the list is fetched, and nothing on the page moves for it: the button says so.
     let fetching = now.index == IndexNow::Fetching;
     let check = kit::button_if(ids::CHECK_UPDATES, if fetching { text::LOADING.s() } else { text::CHECK_UPDATES.s() }, !fetching && can_connect(now));
     items.extend(store_status(now).filter(|(_, warns)| *warns).map(|status| line(&status)));
     let mut foot = Vec::new();
+    let mut bar = None;
     if let Some(p) = loaded(l) {
-        installed_items(l, p, &mut items, &mut foot);
+        installed_items(l, p, l.own.items(now, p, recording, said_of_keys), &mut items, &mut foot);
+        bar = Some(Bar { back: None, title: p.name.clone(), picture: icon(now, &l.entries, &p.id) });
     } else if let Some(b) = l.chosen.as_deref().and_then(|id| broken_of(now, id)) {
         broken_items(l, b, &mut items, &mut foot);
     }
     items.extend(said);
-    Drawn { items, foot, lead: update_all(l).into_iter().chain([check]).collect(), sheet: None }
+    let sheet = l.own.sheet(l.chosen.as_deref().and_then(|id| icon(now, &l.entries, id))).or_else(|| removes(l));
+    Drawn { items, foot, lead: update_all(l).into_iter().chain([check]).collect(), sheet, bar, comes: l.own.comes() }
 }
 
-/// 移除…, and what it asks first, unless the plug-in does.
+/// What 移除… asks first, unless the plug-in does.
+fn removes(l: &Live) -> Option<Sheet> {
+    let id = l.confirm_remove.as_deref()?;
+    let name = installed_of(&l.now, id).map(|p| p.name.as_str()).or_else(|| broken_of(&l.now, id).map(broken_name))?;
+    let buttons = vec![kit::button(ids::CANCEL_REMOVE, text::CANCEL.s()), kit::strong_if(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE.s(), true)];
+    Some(Sheet::Ask { picture: icon(&l.now, &l.entries, id), icon: None, title: text::remove(name), note: String::new(), texts: vec![kit::warn(&text::confirm_remove(name))], buttons })
+}
+
+/// A card of the program's own rows about the plug-in.
+fn card(rows: Vec<Setting>) -> Item {
+    Item::Group(Group { rows, ..Group::default() })
+}
+
+/// 在商店查看 and 移除…, and how the plug-in answers where it is asked before it goes.
 fn remove_items(l: &Live, id: &str, name: &str, items: &mut Vec<Item>) {
-    let confirming = l.confirm_remove.as_deref() == Some(id);
     let cancel = || kit::button(ids::CANCEL_REMOVE, text::CANCEL.s());
+    let listed = l.entries.iter().any(|e| e.id == id);
+    let view = listed.then(|| Setting { id: ids::VIEW, title: text::VIEW.to_string(), set: Set::Link(String::new(), Default::default()), ..Setting::default() });
+    let remove = Setting { id: ids::REMOVE, title: text::REMOVE.to_string(), off: !is_free(&l.now, id) || l.confirm_remove.as_deref() == Some(id), set: Set::Button { label: String::new(), danger: true, busy: false }, ..Setting::default() };
     items.push(Item::Gap);
-    items.push(kit::buttons([kit::button_if(ids::REMOVE, text::REMOVE.s(), is_free(&l.now, id) && !confirming)]));
-    if confirming {
-        items.push(kit::warn(&text::confirm_remove(name)));
-        items.push(kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE.s()), cancel()]));
-    }
+    items.push(card(view.into_iter().chain([remove]).collect()));
     match leaving_of(&l.now, id).map(|l| &l.step) {
         Some(Leaving::Unheard(unheard)) => items.extend([kit::warn(unheard), kit::buttons([kit::button(ids::CONFIRM_REMOVE, text::CONFIRM_REMOVE.s()), cancel()])]),
         // 取消 stands where 移除 comes, so that a second press of 不再等待 removes nothing.
@@ -1375,10 +1539,9 @@ fn remove_items(l: &Live, id: &str, name: &str, items: &mut Vec<Item>) {
     }
 }
 
-/// The head of the one chosen, with the way to its page in the store.
-fn head(l: &Live, id: &str, name: &str, note: String, tags: Vec<String>) -> Item {
-    let listed = l.entries.iter().any(|e| e.id == id);
-    Item::Hero(Hero { picture: icon(&l.now, &l.entries, id), name: name.into(), note, tags, buttons: if listed { vec![kit::button(ids::VIEW, text::VIEW.s())] } else { Vec::new() }, ..Hero::default() })
+/// The head of the one chosen.
+fn head(l: &Live, id: &str, name: &str, note: String, tags: Vec<String>) -> Hero {
+    Hero { picture: icon(&l.now, &l.entries, id), name: name.into(), note, tags, large: true, ..Hero::default() }
 }
 
 /// What stands beside 更新 and 重新安装: whether it runs all the time, what a plug-in can do, where it comes from.
@@ -1389,16 +1552,15 @@ fn before_install(entry: &Entry, foot: &mut Vec<Item>) {
     foot.extend([kit::note(text::TRUST.s()), kit::note(text::SOURCE.s())]);
 }
 
-fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut Vec<Item>) {
+fn installed_items(l: &Live, p: &InstalledNow, own: Vec<Item>, items: &mut Vec<Item>, foot: &mut Vec<Item>) {
     let now = &l.now;
     let free = is_free(now, &p.id);
     let version = p.update.as_ref().map_or_else(|| p.version.to_string(), |e| text::from_to(&p.version, &e.version));
-    items.push(head(l, &p.id, &p.name, format!("{version} · {}", p.author), if p.background { vec![text::BACKGROUND_TAG.into()] } else { Vec::new() }));
     // The store's line is about the version it lists, and not about a plug-in made here under the same id.
     let about = l.entries.iter().find(|e| e.id == p.id && e.version == p.version && !p.hand_made).map_or(p.description.as_str(), summary);
-    if !about.is_empty() {
-        items.push(kit::text(about));
-    }
+    let head = head(l, &p.id, &p.name, format!("{version} · {}", p.author), if p.background { vec![text::BACKGROUND_TAG.into()] } else { Vec::new() });
+    let opens = p.opens().then(|| kit::strong_if(ids::OPEN, text::OPEN.s(), true)).map(|b| Button { strong: p.update.is_none(), ..b });
+    items.push(Item::Hero(Hero { line: about.into(), switch: p.enabled.map(|on| (ids::ENABLE, text::ENABLE.to_string(), on, free)), buttons: opens.into_iter().collect(), ..head }));
     if p.hand_made {
         items.push(kit::note(text::HAND_MADE.s()));
     }
@@ -1406,46 +1568,50 @@ fn installed_items(l: &Live, p: &InstalledNow, items: &mut Vec<Item>, foot: &mut
         items.push(kit::warn(text::TRUST.s()));
         items.push(kit::buttons([kit::button_if(ids::ALLOW, text::ALLOW.s(), free)]));
     }
-    items.push(Item::Gap);
-    if let Some(on) = p.enabled {
-        items.push(kit::switch_if(ids::ENABLE, text::ENABLE.s(), on, free));
+    // The plug-in's own settings, then what the program sets of any.
+    for group in own {
+        items.extend([Item::Gap, group]);
     }
+    let row = |id: Id, title: Text, set: Set| Setting { id, title: title.to_string(), set, ..Setting::default() };
+    let mut rows = Vec::new();
     if p.background {
-        items.push(kit::switch(ids::STAYS, text::STAYS.s(), p.stays));
+        rows.push(row(ids::STAYS, text::STAYS, Set::Switch(p.stays)));
     }
     if let Some(on) = p.in_row {
         // With 在后台运行 off there is nothing to show.
-        items.push(kit::switch_if(ids::IN_ROW, text::IN_INPUT_ROW.s(), on, p.background && p.stays));
+        rows.push(Setting { off: !(p.background && p.stays), ..row(ids::IN_ROW, text::IN_INPUT_ROW, Set::Switch(on)) });
     }
     if p.running {
-        items.push(kit::text(&text::running(p.memory)));
-        items.push(kit::buttons([kit::button(ids::END, text::END.s())]));
-    } else if p.background && p.stays && p.may_run && p.enabled == Some(true) {
-        items.push(kit::note(text::NOT_RUNNING.s()));
+        rows.push(Setting { title: text::running(p.memory), ..row(ids::END, text::END, Set::Button { label: text::END.to_string(), danger: false, busy: false }) });
     }
-    items.push(l.keywords.wide(ids::KEYWORDS, text::KEYWORDS.s(), ""));
-    items.push(kit::buttons([kit::button_if(ids::SAVE_KEYWORDS, text::SAVE_KEYWORDS.s(), free), kit::button_if(ids::DEFAULT_KEYWORDS, text::DEFAULT_KEYWORDS.s(), free && p.custom_keywords)]));
-    items.push(kit::warn(&l.keywords_line));
-    remove_items(l, &p.id, &p.name, items);
+    // One that runs only for the settings the page shows is not one that has ended.
+    let ended = !p.running && p.background && p.stays && p.may_run && p.enabled == Some(true);
     let mut buttons = Vec::new();
-    if p.opens() {
-        buttons.push(kit::strong_if(ids::OPEN, text::OPEN.s(), true));
+    if l.keywords.is_changed() {
+        buttons.push(kit::strong_if(ids::SAVE_KEYWORDS, text::SAVE_KEYWORDS.s(), free));
     }
+    if p.custom_keywords {
+        buttons.push(kit::button_if(ids::DEFAULT_KEYWORDS, text::DEFAULT_KEYWORDS.s(), free));
+    }
+    let field = Box::new(l.keywords.hinting(ids::KEYWORDS, "", MAX_KEYWORDS_TEXT));
+    rows.push(row(ids::KEYWORDS_ROW, text::KEYWORDS, Set::Field { field, masked: false, clears: false, buttons }));
+    items.push(Item::Gap);
+    items.push(Item::Group(Group { rows, note: if ended { text::NOT_RUNNING.to_string() } else { String::new() }, warns: l.keywords_line.clone(), ..Group::default() }));
+    remove_items(l, &p.id, &p.name, items);
     if let Some(e) = &p.update {
         before_install(e, foot);
-        buttons.iter_mut().for_each(|b| b.strong = false);
-        buttons.push(kit::strong_if(ids::UPDATE, now.getting(&p.id).map_or(text::UPDATE.s(), underway), can_get(now, &p.id)));
-    }
-    if !buttons.is_empty() {
-        foot.push(kit::buttons(buttons));
+        foot.push(kit::buttons([kit::strong_if(ids::UPDATE, now.getting(&p.id).map_or(text::UPDATE.s(), underway), can_get(now, &p.id))]));
     }
 }
+
+/// The keywords' field is this long at the most, in UTF-16 units: more than there may be of them.
+const MAX_KEYWORDS_TEXT: u32 = 1_000;
 
 /// A folder that does not load: why, then what can be done: 重新安装 (更新 when it is only outdated) the
 /// index's version when the index lists one this build runs, and 移除 always. No version, no 启用, no keywords.
 fn broken_items(l: &Live, b: &BrokenNow, items: &mut Vec<Item>, foot: &mut Vec<Item>) {
     let now = &l.now;
-    items.push(head(l, &b.id, broken_name(b), b.id.clone(), vec![broken_mark(b).into()]));
+    items.push(Item::Hero(head(l, &b.id, broken_name(b), b.id.clone(), vec![broken_mark(b).into()])));
     items.push(kit::warn(&why(b)));
     match (&b.entry, reinstall_entry(now, &b.id)) {
         (_, Some(e)) => {
@@ -1566,6 +1732,7 @@ pub(crate) mod tests {
             background: false,
             stays: true,
             in_row: None,
+            settings: false,
             running: false,
             memory: None,
             hand_made: false,
@@ -1582,7 +1749,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], leaving: None, alerts: vec![], outcomes: vec![], icons: HashMap::new(), pictures: HashMap::new() }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], leaving: None, alerts: vec![], outcomes: vec![], own: None, icons: HashMap::new(), pictures: HashMap::new() }
     }
 
     fn came(id: &str, ok: bool, text: &str) -> LastStep {
@@ -1625,7 +1792,7 @@ pub(crate) mod tests {
             }
             PluginsAct::UpdateAll => n.together = 0,
             PluginsAct::Want(id) => n.wanted.push(id),
-            PluginsAct::Look(_) | PluginsAct::Open(_) | PluginsAct::Source(_) => {}
+            PluginsAct::Look(_) | PluginsAct::Open(..) | PluginsAct::Source(_) => {}
             PluginsAct::AskToLeave(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Asked }),
             PluginsAct::WaitNoLonger(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Unheard("it is silent".into()) }),
             PluginsAct::Remove(id) => {
@@ -1649,6 +1816,8 @@ pub(crate) mod tests {
                     p.in_row = Some(on);
                 }
             }
+            PluginsAct::Own { id, .. } => n.own = id.map(|id| (id, OwnNow::Coming)),
+            PluginsAct::Set { .. } => {}
             PluginsAct::End(id) => {
                 if let Some(p) = n.installed.iter_mut().find(|p| p.id == id) {
                     (p.running, p.memory) = (false, None);
@@ -1718,6 +1887,28 @@ pub(crate) mod tests {
         did(Event::Click(id));
     }
 
+    fn drawn() -> Drawn {
+        super::drawn(false, None)
+    }
+
+    /// A group's rows as the items they would be by themselves: a row that is pressed is a button.
+    fn rows_alone(group: Group) -> Vec<Item> {
+        let mut out = vec![kit::note(&group.title)];
+        for r in group.rows {
+            let pressed = |label: &str, busy: bool| kit::buttons([kit::button_if(r.id, label, !r.off && !busy)]);
+            match r.set {
+                Set::Switch(on) => out.push(kit::switch_if(r.id, &r.title, on, !r.off)),
+                Set::Button { label, busy, .. } if label.is_empty() => out.push(pressed(&r.title, busy)),
+                Set::Button { label, busy, .. } => out.extend([kit::text(&r.title), pressed(&label, busy)]),
+                Set::Link(..) => out.push(pressed(&r.title, false)),
+                Set::Field { field, buttons, .. } => out.extend([kit::text(&r.title), *field, kit::buttons(buttons)]),
+                _ => out.push(kit::text(&r.title)),
+            }
+        }
+        out.extend([kit::warn(&group.warns), kit::note(&group.note)]);
+        out
+    }
+
     /// Everything the pages show, one after another: the title's buttons, what stands on the page, under it and over it.
     fn all() -> Vec<Item> {
         let d = drawn();
@@ -1726,7 +1917,11 @@ pub(crate) mod tests {
             match item {
                 Item::Shelf { rows, empty, .. } if rows.is_empty() => out.extend(empty),
                 Item::Strip(s) => out.extend([kit::note(&s.text), kit::buttons(s.lead.into_iter().chain(s.button))]),
-                Item::Hero(h) => out.extend([Item::Heading(h.name), kit::text(&h.line), kit::note(&h.note), kit::buttons(h.buttons)]),
+                Item::Hero(h) => {
+                    out.extend(h.switch.map(|(id, says, on, enabled)| kit::switch_if(id, &says, on, enabled)));
+                    out.extend([Item::Heading(h.name), kit::text(&h.line), kit::note(&h.note), kit::buttons(h.buttons)]);
+                }
+                Item::Group(group) => out.extend(rows_alone(group)),
                 item => out.push(item),
             }
         }
@@ -2073,7 +2268,9 @@ pub(crate) mod tests {
             enter(PageId::PluginsInstalled);
             choose_installed("free");
             assert_eq!((says(&text::downloading("echo tool")), says(&text::waiting("wait tool"))), (1, 0));
-            assert!(enabled(ids::REMOVE) && enabled(ids::SAVE_KEYWORDS));
+            assert!(enabled(ids::REMOVE) && button(ids::SAVE_KEYWORDS).is_none(), "nothing typed: nothing to save");
+            did(Event::Typed(ids::KEYWORDS, "other".into()));
+            assert!(enabled(ids::SAVE_KEYWORDS));
             click(ids::REMOVE);
             set(PluginsNow { getting: vec![on_its_way("free", false)], ..current().unwrap() });
             refresh();
@@ -2365,7 +2562,9 @@ pub(crate) mod tests {
         with_fake(n, || {
             enter(PageId::PluginsInstalled);
             choose_installed("echo");
+            did(Event::Typed(ids::KEYWORDS, "typed".into()));
             click(ids::REMOVE);
+            assert_eq!(asking(), Some(text::remove("echo tool")));
             set(PluginsNow { busy: Some(text::downloading("echo tool")), ..current().unwrap() });
             refresh();
             assert_eq!(button(ids::CONFIRM_REMOVE), None, "no confirm while a step runs");
@@ -2691,6 +2890,57 @@ pub(crate) mod tests {
         });
     }
 
+    /// A plug-in's own settings stand over what the program sets of it, and a page of theirs has the window to itself.
+    #[test]
+    fn a_plug_ins_own_settings_open_and_are_told_what_is_set() {
+        use ft_plugin_core::settings::{Group as Part, Kind};
+        let page = Page::new()
+            .group(Part::new().toggle("rings", "圆环", false).row("more", "更多", Kind::Link { page: "more".into(), value: String::new(), level: Default::default() }).panel("edit", "编辑", "draw"))
+            .page("more", "更多", vec![Part::new().text("name", "名称", "a", "")]);
+        let here = OwnNow::Here(Arc::new(OwnPage::new(Arc::new(page), vec![])));
+        let mut n = now();
+        n.installed = vec![InstalledNow { settings: true, ..installed_now("echo", "0.1.0") }, installed_now("unit", "1.0.0")];
+        with_fake(n, move || {
+            enter(PageId::PluginsInstalled);
+            choose_installed("echo");
+            assert_eq!((asked(), says(own::text::LOADING.s())), (vec![], 1), "not before the person stays with it");
+            own_due();
+            own_due();
+            assert_eq!(asked(), [PluginsAct::Own { id: Some("echo".into()), again: false }]);
+            set(PluginsNow { own: Some(("echo".into(), here)), ..current().unwrap() });
+            refresh();
+            let row = |title: &str| {
+                let rows = drawn().items.into_iter().filter_map(|i| if let Item::Group(g) = i { Some(g.rows) } else { None }).flatten();
+                rows.into_iter().find(|r| r.title == title).map(|r| r.id)
+            };
+            let set_to = |row: &str, value| PluginsAct::Set { id: "echo".into(), row: row.into(), value };
+            click(row("圆环").unwrap());
+            assert_eq!(asked(), [set_to("rings", ft_plugin_core::settings::Value::On(true))]);
+            assert_eq!(leads(&Event::Click(row("编辑").unwrap())), Some(Way::OpenWith("echo".into(), "draw".into())));
+            assert!(enabled(ids::REMOVE) && field_value(ids::KEYWORDS).is_some());
+            let first = place();
+            click(row("更多").unwrap());
+            assert!(button(ids::REMOVE).is_none() && field_value(ids::KEYWORDS).is_none() && drawn().bar.is_some_and(|b| b.back.is_some()));
+            let below = place();
+            did(Event::Typed(row("名称").unwrap(), "b".into()));
+            assert!(step_back() && !step_back());
+            assert_eq!(asked(), [set_to("name", ft_plugin_core::settings::Value::Text("b".into()))]);
+            choose_installed("unit");
+            let other = place();
+            assert!(first != below && first != other && below != other, "each keeps how far it was scrolled");
+            choose_installed("echo");
+            click(row("更多").unwrap());
+            did(Event::Typed(row("名称").unwrap(), "c".into()));
+            enter(PageId::PluginStore);
+            assert_eq!(asked()[0], set_to("name", ft_plugin_core::settings::Value::Text("c".into())), "another page is opened");
+            enter(PageId::PluginsInstalled);
+            asked();
+            choose_installed("unit");
+            assert_eq!(own_wanted(), None);
+            assert_eq!(asked(), [PluginsAct::Own { id: None, again: false }], "nobody looks at them");
+        });
+    }
+
     #[test]
     fn a_folder_made_by_hand_says_what_a_plug_in_can_do_until_it_is_allowed() {
         let mut n = now();
@@ -2738,8 +2988,8 @@ pub(crate) mod tests {
                     if !goes {
                         click(b);
                     }
-                    if asking().is_some() || button(ids::CONFIRM_REMOVE).is_some() {
-                        click(if asking().is_some() { ids::INSTALL } else { ids::CONFIRM_REMOVE });
+                    if asking().is_some() {
+                        click(if button(ids::CONFIRM_REMOVE).is_some() { ids::CONFIRM_REMOVE } else { ids::INSTALL });
                     }
                     assert!(goes || !asked().is_empty(), "{page:?} of {id}: button {b} came to nothing");
                     pressed += 1;

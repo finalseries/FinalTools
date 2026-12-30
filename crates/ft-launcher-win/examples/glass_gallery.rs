@@ -13,7 +13,9 @@
 //! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 我的扩展 first; `small` gives them
 //! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
 //! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=<plug-in>`, `failed=<plug-in>` or
-//! `busy=<plug-in>` how they start; a plug-in is told by its id or its place in the list, from 0.
+//! `busy=<plug-in>` how they start; a plug-in is told by its id or its place in the list, from 0. `settings=<file>` gives the
+//! Roon one that page of settings of its own (`ft_plugin_core::settings::Page` as JSON); `click=<n>` and
+//! `choice=<n>:<option>` do something on it.
 //! `shown <light|dark> tree=<file>` is a plug-in's panel out of a file, over a quiet backdrop: for the pictures in the
 //! store. The file has `chip`, `typed`, `tree` as the plug-in sent it, and `pictures`: what the tree calls each, and its file.
 //! `icon=<file>` is the plug-in's own, for the foot of the window.
@@ -1048,12 +1050,14 @@ mod store {
     use super::*;
     use std::cell::{Cell, RefCell};
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use centre::Event;
     use ft_launcher_win::centre::plugins::{
-        self, ids, GettingNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsHooks, PluginsNow, Way,
+        self, ids, GettingNow, IndexNow, InstalledNow, LastStep, OwnNow, OwnPage, PluginsAct, PluginsHooks, PluginsNow, Way,
     };
     use ft_launcher_win::centre::PageId;
+    use ft_plugin_core::settings::Page;
     use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
     use ft_plugin_store::{text, RELEASES};
 
@@ -1063,6 +1067,8 @@ mod store {
         static TRAIL: RefCell<Vec<(PageId, u32)>> = const { RefCell::new(Vec::new()) };
         static VISITS: Cell<u32> = const { Cell::new(0) };
         pub static WINDOW: RefCell<Option<centre::CentreHandle>> = const { RefCell::new(None) };
+        /// The page of settings that `settings=` names.
+        static SETTINGS: RefCell<Option<Page>> = const { RefCell::new(None) };
     }
 
     struct Made {
@@ -1102,6 +1108,7 @@ mod store {
             may_run: true,
             app: None,
             asks: false,
+            settings: made.id == "roon" && SETTINGS.with(|s| s.borrow().is_some()),
             update: None,
         }
     }
@@ -1145,14 +1152,22 @@ mod store {
     }
 
     fn act(a: PluginsAct) -> PluginsNow {
-        if let PluginsAct::Install { id, .. } = a {
-            begun(&id);
+        match a {
+            PluginsAct::Install { id, .. } => begun(&id),
+            PluginsAct::Own { id, .. } => {
+                let page = SETTINGS.with(|s| s.borrow().clone()).unwrap_or_default();
+                with(|n| n.own = id.map(|id| (id, OwnNow::Here(Arc::new(OwnPage::new(Arc::new(page), Vec::new()))))));
+            }
+            PluginsAct::Set { row, value, .. } => println!("{row} is set to {value:?}"),
+            _ => {}
         }
         with(|n| n.clone())
     }
 
     /// The pages over the made-up store. Its pictures are the files `<id>.png` and `<id>-<n>.png` of folder `pictures`.
-    pub fn start(pictures: Option<&str>) {
+    pub fn start(pictures: Option<&str>, settings: Option<&str>) {
+        let page = settings.map(|file| serde_json::from_str(&std::fs::read_to_string(file).expect("the settings")).expect("a page of settings"));
+        SETTINGS.with(|s| *s.borrow_mut() = page);
         let read = |name: &str| std::fs::read(std::path::Path::new(pictures?).join(format!("{name}.png"))).ok();
         let mut have = HashMap::new();
         let mut icons = HashMap::new();
@@ -1233,6 +1248,7 @@ mod store {
                 leaving: None,
                 alerts: Vec::new(),
                 outcomes: Vec::new(),
+                own: None,
                 icons,
                 pictures: have,
             });
@@ -1280,6 +1296,7 @@ mod store {
                 enter(PageId::PluginsInstalled);
                 plugins::choose_installed(&id);
             }
+            Way::OpenWith(id, input) => println!("the input window would open {id} with {input:?}"),
             Way::Open(id) => println!("the input window would open {id}"),
         }
     }
@@ -1309,15 +1326,22 @@ mod store {
                 "busy" => begun(made().id),
                 "done" => came(made().id, true),
                 "failed" => came(made().id, false),
-                "pictures" => {}
+                "pictures" | "settings" => {}
+                "choice" => {
+                    let (row, option) = row.split_once(':').expect("a row and an option");
+                    said(&Event::Choose(row.parse().expect("a row"), option.parse().expect("an option")));
+                }
                 _ => panic!("{arg}"),
             }
+            plugins::own_due();
+            plugins::refresh();
         }
         drawn_again();
     }
 
     fn drawn_again() {
         plugins::refresh();
+        plugins::own_due();
         if let Some(window) = WINDOW.with(|w| w.borrow().clone()) {
             window.refresh();
         }
@@ -1363,15 +1387,17 @@ mod store {
                 }
                 _ => {}
             }
-            let drawn = plugins::drawn();
-            scene.title = if page.is_store() { "" } else { page.title() }.into();
+            let drawn = plugins::drawn(false, None);
+            scene.title = if page.is_store() || drawn.bar.as_ref().is_some_and(|b| b.back.is_some()) { "" } else { page.title() }.into();
             scene.back = page == PageId::PluginPage;
             if page == PageId::PluginStore {
                 scene.typed.0 = plugins::query();
             }
             (scene.items, scene.lead, scene.foot, scene.sheet) = (drawn.items, drawn.lead, drawn.foot, drawn.sheet);
+            (scene.bar, scene.comes) = (drawn.bar, drawn.comes);
             scene.page = TRAIL.with(|t| t.borrow().last().expect("a page").1);
             scene.typed.1 = scene.page;
+            scene.page ^= plugins::place() << 16;
             Rc::new(scene)
         }
 
@@ -1497,7 +1523,8 @@ fn main() {
                 },
             ),
             "store" => {
-                store::start(args.iter().find_map(|a| a.strip_prefix("pictures=")));
+                let of = |name: &str| args.iter().find_map(|a| a.strip_prefix(name));
+                store::start(of("pictures="), of("settings="));
                 let small = args.iter().any(|a| a == "small");
                 let busy = args.iter().any(|a| a.starts_with("busy="));
                 centre::open(

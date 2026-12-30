@@ -76,7 +76,7 @@ const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 17.0;
 /// What the empty box says while it is the launcher's own; an open plug-in's box says nothing.
-const PLACEHOLDER: Text = Text::new("搜索应用和动作", "Search apps and actions");
+pub(crate) const PLACEHOLDER: Text = Text::new("搜索应用和动作", "Search apps and actions");
 
 /// A text and the characters to mark in it (01's REQ-51), by character index.
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -81,11 +81,16 @@ pub struct Shown {
     pub came: Instant,
 }
 
+/// A picture's colour, as light or dark as it takes to be seen.
+pub(crate) fn tinted((h, s): (f32, f32), t: &Theme) -> Hsla {
+    hsla(h, s.clamp(0.35, 0.75), if t.dark { 0.66 } else { 0.42 }, 1.0)
+}
+
 impl Shown {
     /// The colour of its bars: the picture's, as light or dark as it takes to be seen.
     fn colour(&self, t: &Theme) -> Hsla {
         match self.tint.filter(|_| !t.high_contrast) {
-            Some((h, s)) => hsla(h, s.clamp(0.35, 0.75), if t.dark { 0.66 } else { 0.42 }, 1.0),
+            Some(tint) => tinted(tint, t),
             None => t.selected_background.into(),
         }
     }
