@@ -11,8 +11,11 @@ use ft_launcher_core::session::{
     Action, ActionOutcome, ActionSettings, Attachment, Command, Copied, Effect, Event, Extension, Failure, Key, LaunchOutcome, Line, NoteRow, Notice, Pick,
     Section, Session, Status,
 };
-use ft_launcher_core::settings::Settings;
+use ft_launcher_core::settings::{ReadPictures, Settings};
 use ft_launcher_core::user::UserData;
+use ft_shots_core::index::{Found, Hit};
+use ft_shots_core::query::Asked;
+use ft_shots_core::{Class, Place};
 
 const AT: PlaceInput = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
 const SEARCH: &str = "用Google搜索";
@@ -133,6 +136,8 @@ fn shown(p: Pick<'_>) -> String {
         Pick::File(f) => f.name.clone(),
         Pick::MoreFiles => MORE.into(),
         Pick::Action(a) => a.action.display().into_owned(),
+        Pick::Shot(h) => h.name.clone(),
+        Pick::MoreShots(_) | Pick::ReadAnswer(_) => unreachable!("no test here has them"),
     }
 }
 
@@ -440,4 +445,21 @@ fn no_extension_found_by_its_name_stands_with_a_sum() {
     assert!(view.extensions.is_empty());
     h.type_text("12+");
     assert_eq!(h.s.view().extensions.len(), 1, "without a sum it is found as before");
+}
+
+/// 15's REQ-1519: pictures with the sum in their text come later, and leave it first and selected.
+#[test]
+fn pictures_that_come_late_stand_under_it() {
+    let mut settings = Settings::default();
+    settings.shots.read = ReadPictures::On;
+    let mut h = H::from(Session::with_actions(settings, UserData::default(), monitors(), ActionSettings::default()), &[]);
+    h.ev(Event::ShotsOn(true));
+    h.summon();
+    let fx = h.ev(Event::TextChanged("12+34".into()));
+    let id = fx.iter().find_map(|e| if let Effect::FindShots { id, .. } = e { Some(*id) } else { None }).expect("pictures were asked for");
+    let place = Place::File(r"D:\图\a.png".encode_utf16().collect());
+    let hit = Hit { place, class: Class::Shot, name: "a.png".into(), name_marks: vec![], at: 0, program: None, length_ms: None, size: None, snippet: None };
+    h.ev(Event::ShotsFound { id, found: Found { asked: Asked::Text, main_total: 1, main: vec![hit], others_total: 0, others: vec![], needs_reading: false } });
+    h.assert_leads("46");
+    assert_eq!(h.picks(), ["46", "a.png", SEARCH, SAVE]);
 }
