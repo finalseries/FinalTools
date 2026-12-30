@@ -54,9 +54,9 @@ fn run(mut from: impl Read, to: impl Write + Send + 'static) -> io::Result<()> {
     let mut engine = match Engine::start(setup) {
         Ok(engine) => engine,
         Err(_) => {
-            let state = State::NoFolder;
+            let (choice, state) = (0, State::NoFolder);
             let (names, memory, disk, denied, not_followed, full) = (0, 0, 0, 0, vec![], false);
-            say(FromFiles::Status(Status { state, names, memory, disk, denied, not_followed, full }));
+            say(FromFiles::Status(Status { choice, state, names, memory, disk, denied, not_followed, full }));
             // There until FinalTools ends it: started again, it would find the same.
             while receive::<ToFiles>(&mut from).is_ok() {}
             return Ok(());
@@ -64,7 +64,7 @@ fn run(mut from: impl Read, to: impl Write + Send + 'static) -> io::Result<()> {
     };
     loop {
         match receive(&mut from) {
-            Ok(ToFiles::Settings { settings }) => engine.settings(settings),
+            Ok(ToFiles::Settings { choice, settings }) => engine.settings(choice, settings),
             Ok(ToFiles::Search { id, text, limit }) => engine.search(id, text, limit as usize),
             Ok(ToFiles::Rebuild {}) => engine.rebuild(),
             Ok(ToFiles::Look { id, path }) => engine.look(id, path),

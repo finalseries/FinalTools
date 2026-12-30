@@ -10,7 +10,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::rules::Range;
 use crate::tier::Tier;
 
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 /// The names packed on the drive, and the rest of the index: all there is in the folder that `Start` names, with the
 /// last while it is written.
 pub const NAMES: &str = "names";
@@ -41,7 +41,9 @@ pub enum ToFiles {
         folder: String,
         settings: Settings,
     },
+    /// `choice` comes back in every `Status` from then on; with the settings in `Start` it is 0.
     Settings {
+        choice: u32,
         settings: Settings,
     },
     /// Takes the place of the search before, which gets no answer if it has none yet.
@@ -132,6 +134,8 @@ pub enum State {
 /// REQ-1428: numbers, no names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Status {
+    /// The `choice` of the last `Settings`: the numbers are those of what was chosen with it.
+    pub choice: u32,
     pub state: State,
     pub names: u64,
     /// Bytes this program has for itself.

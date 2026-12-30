@@ -253,7 +253,7 @@ pub mod text {
     pub fn range_note(r: FileRange) -> &'static str {
         match r {
             FileRange::All => tr!("整个硬盘，除了你自己排除的文件夹，什么都不跳过。「次要位置」（默认是系统和临时文件等）排在结果的最后，不会挤掉常用的文件。适合想找到任何文件的人。", "The whole drive, with nothing skipped but the folders you leave out yourself. “Secondary Places”, which are system and temporary files and the like by default, come last in the results, so they don’t push out the files you use. For finding any file at all."),
-            FileRange::Usual => tr!("整个硬盘，但跳过「次要位置」：默认是系统文件、临时文件，以及开发工具自动生成的文件夹，可以在进阶设置里修改。适合不想看到这些文件的人。", "The whole drive, except “Secondary Places”: by default system files, temporary files and the folders that development tools make by themselves. You can change them under Advanced. For those who don’t want to see these files."),
+            FileRange::Usual => tr!("整个硬盘，但跳过「次要位置」：默认是系统文件、临时文件，以及开发工具自动生成的文件夹，可以在进阶设置里修改。「另外搜索的文件夹」里的照常搜索。适合不想看到这些文件的人。", "The whole drive, except “Secondary Places”: by default system files, temporary files and the folders that development tools make by themselves. You can change them under Advanced. What is in “Folders to Search as Well” is searched all the same. For those who don’t want to see these files."),
             FileRange::Personal => tr!("桌面、文档、下载、图片、音乐、视频和 OneDrive。适合只找自己存的文件；放在其他位置的文件搜不到，可以在进阶设置里添加。", "Desktop, Documents, Downloads, Pictures, Music, Videos and OneDrive. For finding only the files you saved yourself. Files in other places aren’t found; you can add folders under Advanced."),
             FileRange::Off | FileRange::Unasked => tr!("输入窗只找应用、动作和笔记。不扫描硬盘，不占用内存。", "The launcher finds only apps, actions and notes. No drive is scanned, and no memory is used."),
         }
@@ -530,7 +530,7 @@ fn ranges(now: &FilesNow) -> Vec<Offer> {
             _ => text::OTHER.s(),
         };
         let cost = match (r, &now.health, &now.computer) {
-            (r, Health::Running(s), _) if *r == now.choice.range => text::about(s.names),
+            (r, Health::Running(s), _) if *r == now.choice.range && s.state == Reading::Current => text::about(s.names),
             (FileRange::All, _, Some(Computer { names: Some(n), .. })) => text::about(*n),
             _ => String::new(),
         };
@@ -549,7 +549,7 @@ fn tiers(now: &FilesNow) -> Vec<Offer> {
     use ft_common::trf;
     // How many there are in the range chosen, or at most: only the whole drives can be told without reading them.
     let running = if let Health::Running(s) = &now.health { Some(s) } else { None };
-    let known = running.filter(|s| s.state != Reading::Building).map(|s| s.names);
+    let known = running.filter(|s| s.state == Reading::Current).map(|s| s.names);
     let names = known.or_else(|| now.computer.as_ref()?.names.filter(|_| now.choice.range != FileRange::Personal));
     let best = now.computer.as_ref().map(Computer::recommended);
     let offer = |t: Tier| {
@@ -646,7 +646,7 @@ mod tests {
     }
 
     fn running(names: u64) -> Health {
-        Health::Running(Status { state: Reading::Current, names, memory: 212 << 20, disk: 189 << 20, denied: 3, not_followed: vec![], full: false })
+        Health::Running(Status { choice: 0, state: Reading::Current, names, memory: 212 << 20, disk: 189 << 20, denied: 3, not_followed: vec![], full: false })
     }
 
     fn page(now: &FilesNow) -> Vec<Item> {

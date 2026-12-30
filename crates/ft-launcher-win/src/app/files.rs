@@ -53,6 +53,10 @@ pub(super) fn follow() {
     let changed = SEARCH.with(|s| {
         let mut s = s.borrow_mut();
         let Some(s) = s.as_mut().filter(|s| s.told.as_ref() != Some(&now)) else { return false };
+        if s.told.as_ref().and_then(|t| t.wanted()) != wanted {
+            // The numbers are those of the choice before.
+            s.health = if wanted.is_some() { Health::Starting } else { Health::Off };
+        }
         s.files.choose(wanted.clone());
         s.told = Some(now);
         true
@@ -138,8 +142,14 @@ pub(super) fn on_news() {
             News::Found { id, total, files } => dispatch(Event::FilesFound { id, total, files }),
             News::Changed => dispatch(Event::FilesChanged),
             News::Known(path) => dispatch(Event::FileGoneKnown(path)),
-            News::Health(health) => {
-                SEARCH.with(|s| s.borrow_mut().as_mut().map(|s| s.health = health));
+            News::Health(health, of) => {
+                SEARCH.with(|s| {
+                    let mut s = s.borrow_mut();
+                    // Said before the choice that is in effect now was heard of, it is not of that one.
+                    if let Some(s) = s.as_mut().filter(|s| s.told.as_ref().and_then(|t| t.wanted()) == of) {
+                        s.health = health;
+                    }
+                });
                 settings::files_changed();
             }
         }

@@ -46,6 +46,7 @@ struct Run {
     engine: Option<Engine>,
     from: Receiver<FromFiles>,
     asked: u64,
+    choices: u32,
     status: Option<Status>,
 }
 
@@ -74,7 +75,7 @@ impl Run {
             follow,
             tell: Box::new(move |m| drop(tell.send(m))),
         };
-        Run { engine: Some(Engine::start(setup).unwrap()), from, asked: 0, status: None }
+        Run { engine: Some(Engine::start(setup).unwrap()), from, asked: 0, choices: 0, status: None }
     }
     fn search(&mut self, text: &str) -> (Vec<File>, u64) {
         self.asked += 1;
@@ -146,8 +147,9 @@ impl Run {
     fn current(&mut self) -> Status {
         self.waits_for(|s| s.state == State::Current)
     }
-    fn set(&self, s: Settings) {
-        self.engine.as_ref().unwrap().settings(s);
+    fn set(&mut self, s: Settings) {
+        self.choices += 1;
+        self.engine.as_ref().unwrap().settings(self.choices, s);
     }
     fn quit(mut self) {
         drop(self.engine.take());
@@ -398,8 +400,14 @@ fn another_choice_is_in_force_at_once() {
     for tier in Tier::ALL {
         s.tier = tier;
         run.set(s.clone());
+        let choice = run.choices;
+        run.waits_for(|s| s.choice == choice);
         run.finds(&room, "report", &[r"docs\report one.txt", r"more\report three.txt"]);
     }
+    // Also when nothing else about it is new.
+    run.set(s.clone());
+    let choice = run.choices;
+    run.waits_for(|s| s.choice == choice);
     s.excluded.clear();
     s.added.clear();
     run.set(s.clone());

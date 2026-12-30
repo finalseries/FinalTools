@@ -37,7 +37,8 @@ pub enum Why {
 }
 
 pub enum News {
-    Health(Health),
+    /// With what was to be searched then.
+    Health(Health, Option<Settings>),
     Found { id: u64, total: u64, files: Vec<FileRow> },
     /// Other files than those found last may be there now.
     Changed,
@@ -112,6 +113,7 @@ impl Files {
             waiting: Vec::new(),
             gone: Vec::new(),
             looks: 0,
+            choices: 0,
             health: Health::Off,
         };
         let thread = std::thread::Builder::new().name("files".into()).spawn(move || keeper.run(&rx))?;
@@ -193,6 +195,8 @@ struct Keeper {
     gone: Vec<(u64, Vec<u16>)>,
     /// How many of these messages there were.
     looks: u64,
+    /// How many other choices the running program was told of.
+    choices: u32,
     health: Health,
 }
 
@@ -257,10 +261,12 @@ impl Keeper {
                     return;
                 }
                 self.wanted = Some(settings.clone());
+                self.is(Health::Starting);
                 if self.running.is_some() {
                     self.waiting.retain(|m| !matches!(m, ToFiles::Settings { .. }));
                     // Before a search that waits: it is for what is searched now.
-                    self.waiting.insert(0, ToFiles::Settings { settings });
+                    self.choices += 1;
+                    self.waiting.insert(0, ToFiles::Settings { choice: self.choices, settings });
                 } else {
                     self.failures = 0;
                     self.start();
@@ -304,7 +310,9 @@ impl Keeper {
             }
             Some(FromFiles::Ready { .. }) => self.failed(Why::Version),
             Some(FromFiles::Status(s)) if s.state == State::NoFolder => self.failed(Why::NoFolder),
-            Some(FromFiles::Status(s)) => self.is(Health::Running(s)),
+            // The others are of the choice before, and another status follows.
+            Some(FromFiles::Status(s)) if s.choice == self.choices => self.is(Health::Running(s)),
+            Some(FromFiles::Status(_)) => {}
             Some(FromFiles::Found { id, total, hits }) => {
                 self.asked.take_if(|a| a.0 == id);
                 (self.tell)(News::Found { id, total, files: hits.into_iter().map(row).collect() });
@@ -328,7 +336,7 @@ impl Keeper {
                 (_, health) => log(&format!("files: {health:?}")),
             }
             self.health = health.clone();
-            (self.tell)(News::Health(health));
+            (self.tell)(News::Health(health, self.wanted.clone()));
         }
     }
 
@@ -343,6 +351,7 @@ impl Keeper {
             }
         }
         self.runs += 1;
+        self.choices = 0;
         let start = self.folder.to_str().map(|f| ToFiles::Start { version: wire::VERSION, folder: f.into(), settings });
         let program = start.ok_or(io::Error::from(io::ErrorKind::InvalidInput)).and_then(|start| {
             let program = (self.launch)(Hear(self.runs, self.orders.clone()))?;
@@ -610,7 +619,11 @@ mod tests {
     }
 
     fn status(state: State) -> FromFiles {
-        FromFiles::Status(Status { state, names: 3, memory: 0, disk: 0, denied: 0, not_followed: vec![], full: false })
+        status_of(0, state)
+    }
+
+    fn status_of(choice: u32, state: State) -> FromFiles {
+        FromFiles::Status(Status { choice, state, names: 3, memory: 0, disk: 0, denied: 0, not_followed: vec![], full: false })
     }
 
     impl Bench {
@@ -649,7 +662,7 @@ mod tests {
         }
         fn health(&self, want: &Health) {
             loop {
-                if let News::Health(h) = self.news.recv_timeout(SOON).unwrap_or_else(|_| panic!("never {want:?}")) {
+                if let News::Health(h, _) = self.news.recv_timeout(SOON).unwrap_or_else(|_| panic!("never {want:?}")) {
                     if h == *want {
                         return;
                     }
@@ -736,12 +749,25 @@ mod tests {
         assert_eq!((files[0].path.text().as_str(), &files[0].name_marks[..]), (r"C:\工作\报告.txt", &[0][..]));
         assert_eq!(files[1].path.0, [0x43, 0xD800]);
         assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
+        p.says(status(State::Current));
         // Another choice, and the same one again.
         b.files.choose(Some(settings(Range::All)));
         b.files.choose(Some(settings(Range::All)));
         b.files.find(5, "x".into(), 9);
-        assert!(matches!(p.gets(), ToFiles::Settings { settings } if settings.range == Range::All));
+        assert!(matches!(p.gets(), ToFiles::Settings { choice: 1, settings } if settings.range == Range::All));
         p.is_asked(5);
+        // The numbers of the choice before are not taken for those of this one.
+        p.says(status(State::CatchingUp));
+        p.says(status_of(1, State::Current));
+        let mut healths = Vec::new();
+        while healths.len() < 3 {
+            if let News::Health(h, of) = b.news.recv_timeout(SOON).unwrap() {
+                healths.push((h, of.unwrap().range));
+            }
+        }
+        let running = |m| if let FromFiles::Status(s) = m { Health::Running(s) } else { unreachable!() };
+        let (before, now) = (running(status(State::Current)), running(status_of(1, State::Current)));
+        assert_eq!(healths, [(before, Range::Usual), (Health::Starting, Range::All), (now, Range::All)]);
         assert!(b.started.try_recv().is_err(), "the same program");
         let finished = p.finished.clone();
         drop(b);
@@ -986,7 +1012,7 @@ mod tests {
         b.files.choose(Some(settings(Range::Personal)));
         assert!(p.sent.recv_timeout(Duration::from_millis(200)).is_err());
         b.full.store(false, Relaxed);
-        assert!(matches!(p.gets(), ToFiles::Settings { settings } if settings.range == Range::Personal), "before the search");
+        assert!(matches!(p.gets(), ToFiles::Settings { settings, .. } if settings.range == Range::Personal), "before the search");
         p.is_asked(2);
         assert!(p.sent.recv_timeout(Duration::from_millis(100)).is_err());
     }
