@@ -259,6 +259,105 @@ impl Drop for Rival {
 const S3_ROUNDS: u32 = 200;
 
 isolated! {
+    /// The newest item blocks the older one. Watch only the files after release: even a read of
+    /// the history would wake the engine and could hide a missing timer.
+    fn req_294_idle_cleanup_after_a_blob_lock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use ft_clip_core::store::load::load;
+        use ft_clip_win::store::clipboard_dir;
+        use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        for restart_locked in [false, true] {
+            let mut k = Kit::new();
+            k.copy_text("older inline");
+            k.copy("newer", vec![Fmt::Text("x".repeat(4300) + "locked blob")]);
+            let dir = clipboard_dir(k.data.path());
+            let blob = dir.join("blobs").join(format!("{}.txt", k.id("newer").0));
+            let sharing = (FILE_SHARE_READ | FILE_SHARE_WRITE).0;
+            let lock = std::fs::File::options().read(true).share_mode(sharing).open(&blob).unwrap();
+            assert_eq!(k.clear(None, true), Ok(2));
+            assert_eq!(k.readouts().disk_bytes, 0);
+            if restart_locked {
+                k.copy_text("survivor");
+                k.restart();
+                assert!(k.engine().open_report().recovery_incomplete);
+                assert_eq!(k.normal(), ["survivor"]);
+            }
+            assert_eq!(text_found(&dir, "locked blob"), std::slice::from_ref(&blob));
+            let log = dir.join("history.log");
+            assert_eq!(text_found(&dir, "older inline"), std::slice::from_ref(&log));
+            drop(lock);
+            let start = Instant::now();
+            // Once the only blob is gone, replay the log without running recovery. Even a
+            // zeroed payload can still have a live header needing cleanup.
+            while blob.exists() || !load(&std::fs::read(&log).unwrap(), &[]).unwrap().kills.is_empty() {
+                assert!(start.elapsed() < Duration::from_secs(10), "clear left cleanup pending");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(text_found(&dir, "older inline").is_empty());
+            k.restart();
+            assert!(!k.engine().open_report().recovery_incomplete);
+            if restart_locked {
+                assert_eq!(k.normal(), ["survivor"]);
+                assert_eq!(text_of(k.content("survivor")), "survivor");
+            } else {
+                assert!(k.normal().is_empty());
+            }
+        }
+    }
+
+    fn req_290_a_persistent_lock_backs_off_even_with_continuous_messages() {
+        use ft_clip_win::engine::{Engine, EngineOptions};
+        use ft_clip_win::store::{clipboard_dir, label, Fault, FileStore, Options, Probe};
+
+        struct Locked(mpsc::Sender<(&'static str, Instant)>);
+        impl Probe for Locked {
+            fn fault(&mut self, step: &'static str) -> Option<Fault> {
+                self.0.send((step, Instant::now())).unwrap();
+                (step == label::DELETE).then_some(Fault::Fail)
+            }
+        }
+
+        let data = TempDir::new("locked");
+        let dir = clipboard_dir(data.path());
+        let mut opened = FileStore::open(&dir, ClipSettings::default());
+        let body = text(&"z".repeat(4300));
+        let Decision::Added(id) = support::copy(&mut opened.history, &mut opened.store, &body, T0) else { panic!() };
+        drop(opened);
+        let (tx, rx) = mpsc::channel();
+        let options = EngineOptions {
+            store: Options { flush: true, probe: Some(Box::new(Locked(tx))) },
+            clock: Box::new(TestClock(Arc::new(std::sync::atomic::AtomicI64::new(T0.0)))),
+            io: hooks(IoHooks::default()),
+            ..EngineOptions::default()
+        };
+        let engine = Engine::start(data.path(), options).unwrap();
+        engine.delete(id).unwrap();
+        for step in [label::APPEND, label::ZERO, label::OVERWRITE] {
+            assert_eq!(rx.recv_timeout(PATIENCE).unwrap().0, step);
+        }
+        let (step, start) = rx.recv_timeout(PATIENCE).unwrap();
+        assert_eq!(step, label::DELETE);
+        let mut previous = start;
+        for delay in [100, 200, 400] {
+            loop {
+                engine.clock_changed();
+                if let Ok((step, at)) = rx.try_recv() {
+                    assert_eq!(step, label::DELETE, "do not rewrite durable records");
+                    assert!(at - previous >= Duration::from_millis(delay), "retry storm");
+                    previous = at;
+                    break;
+                }
+                assert!(start.elapsed() < PATIENCE, "messages starved cleanup");
+            }
+        }
+        engine.stop();
+        assert!(dir.join("blobs").join(format!("{}.txt", id.0)).exists());
+        let reopened = FileStore::open(&dir, ClipSettings::default());
+        assert_eq!(reopened.store.kills_owed(), 0);
+        assert!(reopened.store.content(id).is_err());
+    }
+
     // Read the store through search calls. A snapshot would run its own expiry check and hide a stale timer.
     fn req_233_search_reads_follow_the_clock_and_the_earliest_normal_item() {
         let mut k = Kit::set_up(|s| s.retention_days = 1);
