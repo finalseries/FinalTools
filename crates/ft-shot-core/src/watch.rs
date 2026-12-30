@@ -6,7 +6,7 @@ use crate::{
     notice::{HostNotice, Notice},
     ocr::{Languages, Recognition},
     record::{Sounds, Switches},
-    wire::{Error, FromHelper, QuitReason, SaveFolder, State, ToHelper, VERSION},
+    wire::{Error, FromHelper, Made, QuitReason, SaveFolder, State, ToHelper, VERSION},
 };
 
 pub const POLL: u64 = 250;
@@ -120,6 +120,7 @@ pub enum Effect {
     Kill,
     Log(Error),
     Notify(HostNotice),
+    Made(Made),
     /// Launch on demand and retain the triggering action until Ready.
     StartHelper,
     /// Launch without an action. One retained for an earlier process is void.
@@ -464,6 +465,19 @@ impl Monitor {
     }
 
     fn message(&mut self, now: u64, msg: Result<FromHelper, Error>, out: &mut Vec<Effect>) {
+        let msg = match msg {
+            // Also of a helper that is on its way out: it closes its film first.
+            Ok(FromHelper::Made(made))
+                if matches!(
+                    self.process,
+                    Process::Quitting { .. } | Process::Killing { .. } | Process::Live(Live { ready: true, .. })
+                ) =>
+            {
+                out.push(Effect::Made(made));
+                return;
+            }
+            other => other,
+        };
         let Process::Live(live) = &mut self.process else {
             return;
         };

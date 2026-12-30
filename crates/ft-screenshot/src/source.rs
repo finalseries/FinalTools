@@ -15,12 +15,14 @@ use ft_screenshot::pin::PinImage;
 use ft_shot_core::{
     notice::{Notice, PinError},
     source::{JobId, Jobs, Pixels, Stage},
-    wire::State,
+    wire::{self, State, Taken},
 };
+use ft_shots_core::wire::Source;
 use std::{
     cell::OnceCell,
     collections::VecDeque,
-    os::windows::io::AsRawHandle,
+    ffi::OsString,
+    os::windows::{ffi::OsStringExt, io::AsRawHandle},
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
@@ -77,11 +79,13 @@ type Choose = dyn Fn(Arc<dialog::Window>, HWND, Refused) -> Chosen + Send + Sync
 type Load =
     dyn Fn(&Path, &AtomicBool, &mut dyn FnMut(Stage)) -> Result<Pixels, Notice> + Send + Sync;
 
-/// The two steps of a pin from a file. Both block, on threads of their own.
+/// The two steps of a pin from a file, and the second for a pixel file of the
+/// clipboard history. All block, on threads of their own.
 #[derive(Clone)]
 struct Files {
     choose: Arc<Choose>,
     load: Arc<Load>,
+    load_pixels: Arc<Load>,
 }
 
 impl Files {
@@ -95,6 +99,7 @@ impl Files {
                 crate::acceptance::lose_file(path);
                 file::load(path, stop, enter)
             }),
+            load_pixels: Arc::new(file::load_pixels),
         }
     }
 }
@@ -127,6 +132,8 @@ enum Event {
 struct Request {
     /// "新贴图保持在最上层" as it was when the pin was asked for.
     topmost: bool,
+    /// Goes with the pin, for what is told of its copies.
+    taken: Option<Taken>,
     _loading: Option<Loading>,
 }
 
@@ -162,7 +169,7 @@ pub struct Desk {
     events: (Sender<Event>, Receiver<Event>),
     /// Complete, but a capture, the prompt to close all pins or the lock
     /// screen is open.
-    waiting: VecDeque<(Picture, bool)>,
+    waiting: VecDeque<(Picture, Option<Taken>, bool)>,
 }
 
 impl Desk {
@@ -191,6 +198,7 @@ impl Desk {
         let read = self.clipboard.clone();
         let request = Request {
             topmost,
+            taken: None,
             _loading: None,
         };
         self.start(request, Stage::Decoding, now, move |_| read())?;
@@ -232,12 +240,35 @@ impl Desk {
         Ok(())
     }
 
-    fn load(&mut self, path: PathBuf, topmost: bool, now: u64) -> Result<(), Notice> {
-        let load = self.files.load.clone();
+    /// Without a dialog. As with the clipboard, every call makes a pin.
+    pub fn pin_picture(
+        &mut self,
+        wire::Picture(source): wire::Picture,
+        taken: Option<Taken>,
+        topmost: bool,
+        now: u64,
+    ) -> Result<(), Notice> {
+        let (path, load) = match source {
+            Source::File { path } => (path, &self.files.load),
+            Source::Pixels { path } => (path, &self.files.load_pixels),
+        };
+        let load = load.clone();
+        self.load(load, OsString::from_wide(&path).into(), taken, topmost, now)
+    }
+
+    fn load(
+        &mut self,
+        load: Arc<Load>,
+        path: PathBuf,
+        taken: Option<Taken>,
+        topmost: bool,
+        now: u64,
+    ) -> Result<(), Notice> {
         let thread = Rc::new(OnceCell::new());
         let stop = Arc::new(AtomicBool::new(false));
         let request = Request {
             topmost,
+            taken,
             _loading: Some(Loading {
                 thread: thread.clone(),
                 stop: stop.clone(),
@@ -315,7 +346,10 @@ impl Desk {
                         continue;
                     };
                     match chosen {
-                        Ok(Some(path)) => self.load(path, topmost, now),
+                        Ok(Some(path)) => {
+                            let load = self.files.load.clone();
+                            self.load(load, path, None, topmost, now)
+                        }
                         Ok(None) => Ok(()),
                         Err(notice) => Err(notice),
                     }
@@ -332,7 +366,8 @@ impl Desk {
                     None => Ok(()),
                 },
                 Event::Finished(id, result) => match self.jobs.finish(id) {
-                    Some(request) => result.and_then(|picture| self.keep(picture, request.topmost)),
+                    Some(request) => result
+                        .and_then(|picture| self.keep(picture, request.taken, request.topmost)),
                     // Given up before.
                     None => Ok(()),
                 },
@@ -356,21 +391,27 @@ impl Desk {
         // user's desktop, such as on the lock screen, there is no cursor to
         // place one by.
         while !self.waiting.is_empty() && !capturing && !board.dialog_open() && input_desktop() {
-            let Some((picture, topmost)) = self.waiting.pop_front() else {
+            let Some((picture, taken, topmost)) = self.waiting.pop_front() else {
                 break;
             };
             // It reports a failure itself.
-            if board.create_centered(picture.image, topmost).is_ok() && picture.reduced {
+            let made = board.create_centered(picture.image, taken, topmost);
+            if made.is_ok() && picture.reduced {
                 notify(Notice::PinReducedDepth);
             }
         }
     }
 
-    fn keep(&mut self, picture: Picture, topmost: bool) -> Result<(), Notice> {
+    fn keep(
+        &mut self,
+        picture: Picture,
+        taken: Option<Taken>,
+        topmost: bool,
+    ) -> Result<(), Notice> {
         self.waiting
             .try_reserve(1)
             .map_err(|_| Notice::OutOfMemory)?;
-        self.waiting.push_back((picture, topmost));
+        self.waiting.push_back((picture, taken, topmost));
         Ok(())
     }
 

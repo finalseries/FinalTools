@@ -92,7 +92,7 @@ impl Desk {
 
     fn pin(&mut self, width: u32, height: u32) -> PinId {
         let image = PinImage::from_vec(width, height, pixels(width, height)).unwrap();
-        self.board.create_centered(image, true).unwrap()
+        self.board.create_centered(image, None, true).unwrap()
     }
 
     fn poll_with(&mut self, language: Option<&str>) {

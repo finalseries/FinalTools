@@ -667,3 +667,28 @@ fn pins_are_known_only_while_their_helper_lives() {
     m.handle(4, Exited);
     assert_eq!(m.pins(), (0, 0));
 }
+
+/// 15's REQ-1505. A film is closed, and told, after the host asked the helper to end.
+#[test]
+fn what_was_made_is_passed_on_also_while_the_helper_ends() {
+    let made = Made {
+        kind: Kind::Film,
+        at: 1,
+        program: None,
+        length_ms: Some(1),
+        out: Out::Saved(vec![1]),
+    };
+    let told = || msg(FromHelper::Made(made.clone()));
+    let mut m = live();
+    assert_eq!(m.handle(1, told()), [Effect::Made(made.clone())]);
+    m.handle(2, Request(EventSource::Disable));
+    assert_eq!(m.status(), Status::Disabled);
+    assert_eq!(m.handle(3, told()), [Effect::Made(made.clone())]);
+    assert_eq!(m.handle(2 + QUIT_GRACE, Tick), [Kill]);
+    assert_eq!(m.handle(3 + QUIT_GRACE, told()), [Effect::Made(made.clone())]);
+    m.handle(4 + QUIT_GRACE, Exited);
+    assert!(m.handle(5 + QUIT_GRACE, told()).is_empty());
+    let mut early = Monitor::new(true);
+    early.handle(0, Started);
+    assert!(early.handle(1, told()).contains(&Kill));
+}

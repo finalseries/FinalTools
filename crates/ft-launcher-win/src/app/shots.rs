@@ -10,7 +10,6 @@ use ft_ui::picture::Picture;
 pub(super) const WM_SHOTS: u32 = WM_APP + 0x41;
 
 /// What the screenshot extension just made (15's REQ-1505).
-#[allow(dead_code)]
 pub(super) struct Made {
     pub class: Class,
     pub at: ft_shots_core::Time,
@@ -20,7 +19,6 @@ pub(super) struct Made {
     pub out: Out,
 }
 
-#[allow(dead_code)]
 pub(super) enum Out {
     /// The full path of the file.
     Saved(Vec<u16>),
@@ -158,7 +156,6 @@ fn apply(edit: settings::ShotsEdit) -> Result<(), &'static str> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub(super) fn made(m: Made) {
     let Made { class, at, program, length_ms, out } = m;
     let own = Own { class, at, program, length_ms, file: None };
@@ -196,7 +193,6 @@ pub(super) fn shown(shown: bool) {
 }
 
 /// The thumbnail at a size in pixels, where it is ready. When it is not, it is made, and the window is drawn again then.
-#[allow(dead_code)]
 pub(super) fn thumb(place: &Place, width: u32, height: u32) -> Option<Picture> {
     SEARCH.with(|s| {
         let mut s = s.borrow_mut();

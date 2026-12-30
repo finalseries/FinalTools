@@ -110,7 +110,7 @@ pub fn entries(control: HWND, board: &mut PinBoard) -> Entries {
         let picture = synthetic(name, max).expect("picture");
         let (width, height) = picture.size();
         let image = PinImage::from_vec(width, height, picture.bgra().to_vec()).expect("image");
-        board.create_centered(image, true).expect("pin");
+        board.create_centered(image, None, true).expect("pin");
     }
     entries
 }

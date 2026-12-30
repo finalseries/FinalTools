@@ -48,7 +48,7 @@ use ft_shot_core::{
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
     watch::Choice,
-    wire::State,
+    wire::{Kind, ProgramName, State, Taken},
 };
 use hear::{Ear, Found, Microphones, State as Hearing};
 use input::{Input, Wanted};
@@ -640,6 +640,8 @@ pub struct Recording {
     drawn: Drawn,
     /// The shortcuts that end it.
     ends: Vec<Hotkey>,
+    /// Was in use when its part of the screen was chosen.
+    program: Option<ProgramName>,
     /// What the film gets over the screen.
     over: Arc<Over>,
     /// None where Windows can not leave a window out of the film.
@@ -672,8 +674,11 @@ impl Recording {
         settings: &Settings,
         sounds: Sounds,
         ends: Vec<Hotkey>,
+        program: Option<ProgramName>,
     ) -> Result<Self, Notice> {
-        Self::on(snapshot()?, selected, marks, settings, sounds, ends)
+        let mut this = Self::on(snapshot()?, selected, marks, settings, sounds, ends)?;
+        this.program = program;
+        Ok(this)
     }
 
     fn on(
@@ -741,6 +746,7 @@ impl Recording {
                 pointer: settings.record_pointer,
             },
             ends,
+            program: None,
             over,
             annotate,
             prefs,
@@ -1159,6 +1165,11 @@ impl Recording {
             },
             hardware: self.hardware == Some(true),
             ears,
+            taken: Taken {
+                kind: Kind::Film,
+                program: self.program.clone(),
+            },
+            tell: Box::new(crate::report),
         };
         // The number goes with this, and one frame later it is off the screen.
         self.phase = Phase::Ready;

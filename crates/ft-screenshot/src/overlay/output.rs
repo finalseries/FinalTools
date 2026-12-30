@@ -2,6 +2,7 @@
 //! An unavailable target must never crop, signal success or dismiss the overlay.
 use super::*;
 use ft_screenshot::output::capture::Update;
+use ft_shot_core::wire::FromHelper;
 
 #[cfg(feature = "shot-test-actions")]
 mod preview;
@@ -108,6 +109,12 @@ impl<F: Background> Overlay<F> {
         }
     }
 
+    /// A save tells of itself.
+    pub(super) fn copied(&self, notice: Option<&Notice>) -> Option<FromHelper> {
+        let number = (notice == Some(&Notice::Copied)).then(|| (self.number)());
+        Some(crate::made::copied(&self.taken(), number??))
+    }
+
     /// Run only after cancellation and display changes have been checked.
     pub(super) fn dispatch_output(
         &self,
@@ -138,9 +145,11 @@ impl<F: Background> Overlay<F> {
                 // Release the region borrow before creating a native window.
                 // PinBoard already reports creation errors. Only crop errors
                 // need a notice from the overlay.
-                let result = self
-                    .flatten(rect)
-                    .map(|shot| board.create_from_shot(shot, self.topmost).is_ok());
+                let result = self.flatten(rect).map(|shot| {
+                    board
+                        .create_from_shot(shot, self.taken(), self.topmost)
+                        .is_ok()
+                });
                 if result != Ok(true) {
                     self.select_bar_for(Some(rect));
                 }
@@ -165,9 +174,9 @@ impl<F: Background> Overlay<F> {
         // errors, while crop and startup failures need a notice here.
         match update {
             Update::Finish { notice } => {
-                if let Some(n) = notice {
-                    crate::report(ft_shot_core::wire::FromHelper::Notice(n));
-                }
+                let made = self.copied(notice.as_ref());
+                let notice = notice.map(FromHelper::Notice);
+                notice.into_iter().chain(made).for_each(crate::report);
                 return Ok(true);
             }
             Update::Recover { save_as, notice } => {

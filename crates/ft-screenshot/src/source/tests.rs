@@ -1,6 +1,9 @@
 use super::*;
 use crate::pin_window::NATIVE_TEST;
-use ft_shot_core::{notice::PinError, wire::Action};
+use ft_shot_core::{
+    notice::PinError,
+    wire::{Action, Kind, ProgramName},
+};
 use std::{
     sync::{atomic::AtomicU64, Mutex, MutexGuard},
     time::{Duration, Instant},
@@ -275,6 +278,10 @@ impl Fakes {
                     }
                 }
             }),
+            load_pixels: Arc::new(|path, _, _| {
+                assert_eq!(path, Path::new("7.px"));
+                picture(false)
+            }),
         };
         Self {
             opened,
@@ -342,6 +349,48 @@ fn a_chosen_file_becomes_a_pin_and_there_is_one_dialog_at_a_time() {
     fakes.opened.recv_timeout(Duration::from_secs(5)).unwrap();
     fakes.close.send(Ok(None)).unwrap();
     b.wait();
+}
+
+/// 15's REQ-1523.
+#[test]
+fn a_given_picture_becomes_a_pin_without_a_dialog_and_keeps_what_it_is() {
+    let mut b = Bench::new();
+    let fakes = Fakes::install(&mut b.desk);
+    let path = |name: &str| name.encode_utf16().collect();
+    let file = || {
+        wire::Picture(Source::File {
+            path: path("a.png"),
+        })
+    };
+    let pixels = wire::Picture(Source::Pixels { path: path("7.px") });
+    let ours = Some(Taken {
+        kind: Kind::LongShot,
+        program: Some(ProgramName("Browser".into())),
+    });
+    b.desk.pin_picture(file(), None, false, 0).unwrap();
+    assert!(b.loading() && !b.dialog());
+    fakes.steps.send(Step::End(picture(true))).unwrap();
+    b.wait();
+    assert!(!topmost(b.pins()[0]));
+    assert_eq!(b.board.taken(), [None]);
+    assert_eq!(std::mem::take(&mut b.notices), [Notice::PinReducedDepth]);
+
+    // During a capture it waits.
+    b.desk.pin_picture(pixels, ours.clone(), true, 0).unwrap();
+    b.woken.recv_timeout(Duration::from_secs(5)).unwrap();
+    b.poll(true);
+    assert!(b.pins().len() == 1 && b.loading());
+    b.poll(false);
+    assert_eq!(b.pins().len(), 2);
+    let taken = b.board.taken();
+    assert!(taken.contains(&None) && taken.contains(&ours));
+
+    b.desk.pin_picture(file(), ours, true, 0).unwrap();
+    fakes.steps.send(Step::End(Err(unreadable()))).unwrap();
+    b.wait();
+    assert_eq!(b.notices, [unreadable()]);
+    assert!(b.pins().len() == 2 && !b.loading());
+    assert!(fakes.opened.try_recv().is_err());
 }
 
 #[test]
@@ -502,6 +551,7 @@ fn files_that_load_together_do_not_end_each_others_time() {
     let mut start = |now| {
         let request = Request {
             topmost: true,
+            taken: None,
             _loading: None,
         };
         b.desk.jobs.start(request, Stage::Loading, now).unwrap()
