@@ -98,6 +98,7 @@ fn look() {
         let mut s = s.borrow_mut();
         let Some(s) = s.as_mut().filter(|s| s.looking.is_none()) else { return };
         let (told, looking) = std::sync::mpsc::channel();
+        let instead = told.clone();
         let looks = std::thread::Builder::new().name("files-look".into()).spawn(move || {
             let computer = crate::files::look().unwrap_or_else(|e| {
                 log(&format!("files: the computer could not be looked at ({:?})", e.kind()));
@@ -106,10 +107,11 @@ fn look() {
             let _ = told.send(computer);
             post_to(hwnd, WM_FILES);
         });
-        match looks {
-            Ok(_) => s.looking = Some(looking),
-            Err(_) => s.computer = Some(settings::files::unknown()),
+        if looks.is_err() {
+            let _ = instead.send(settings::files::unknown());
+            post_to(hwnd, WM_FILES);
         }
+        s.looking = Some(looking);
     });
 }
 
