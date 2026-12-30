@@ -103,6 +103,9 @@ pub struct Echo {
     window: Option<u64>,
     /// The one a file is shown in.
     shown: Option<u64>,
+    /// The program with a window of its own that was started last.
+    #[cfg(windows)]
+    other: Option<window::OfChild>,
 }
 
 struct Entry {
@@ -549,8 +552,8 @@ impl Echo {
             },
             "none" => return host.no_preview(number, "这个文件读不了"),
             "stranger" => how.parse().ok(),
-            "child" => window::of_a_child(0),
-            "brief" => window::of_a_child(1_000),
+            "child" => window::of_a_child(&mut self.other, 0),
+            "brief" => window::of_a_child(&mut self.other, 1_000),
             _ => {
                 self.shown = self.shown.or_else(|| window::make(host.remote()));
                 self.shown

@@ -3,6 +3,8 @@
 //! beside the results is shown in, also as one of a program the plug-in started ([`alone`], [`of_a_child`]).
 
 use std::ffi::c_void;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, OnceLock};
 
 use ft_plugin_guest::core::protocol::Level;
@@ -65,22 +67,47 @@ pub const ALONE: &str = "--window";
 
 /// Such a window in a program of its own, which the plug-in starts: its handle is the line it prints.
 pub fn alone(goes_after: u64) -> ! {
-    if let Some(window) = open() {
-        println!("{window}");
-    }
+    let Some(window) = open() else { std::process::exit(1) };
+    println!("{window}");
     let forever = std::time::Duration::from_secs(3_600);
     std::thread::sleep(if goes_after == 0 { forever } else { std::time::Duration::from_millis(goes_after) });
     std::process::exit(0)
 }
 
-/// Starts that program. The window it has; the program ends with the plug-in.
-pub fn of_a_child(goes_after: u64) -> Option<u64> {
-    use std::io::{BufRead, BufReader};
-    use std::process::{Command, Stdio};
-    let mut child = Command::new(std::env::current_exe().ok()?).args([ALONE, &goes_after.to_string()]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
-    let mut line = String::new();
-    BufReader::new(child.stdout.take()?).read_line(&mut line).ok()?;
-    line.trim().parse().ok()
+/// That program, started. It ends with this, or with the plug-in.
+pub struct OfChild {
+    child: Child,
+    goes_after: u64,
+    window: u64,
+}
+
+impl OfChild {
+    fn start(goes_after: u64) -> Option<OfChild> {
+        let child = Command::new(std::env::current_exe().ok()?).args([ALONE, &goes_after.to_string()]).stdin(Stdio::null()).stdout(Stdio::piped()).spawn().ok()?;
+        let mut of = OfChild { child, goes_after, window: 0 };
+        let mut line = String::new();
+        BufReader::new(of.child.stdout.take()?).read_line(&mut line).ok()?;
+        of.window = line.trim().parse().ok()?;
+        Some(of)
+    }
+}
+
+impl Drop for OfChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// The window of that program: of the one in `last`, if it stays and is still there, or of a new one in its place.
+pub fn of_a_child(last: &mut Option<OfChild>, goes_after: u64) -> Option<u64> {
+    let stays = |of: &mut OfChild| goes_after == 0 && of.goes_after == 0 && matches!(of.child.try_wait(), Ok(None));
+    if !last.as_mut().is_some_and(stays) {
+        // The one before ends first.
+        *last = None;
+        *last = OfChild::start(goes_after);
+    }
+    last.as_ref().map(|of| of.window)
 }
 
 /// Makes the window, hidden, on a thread of its own that sees to it as long as the process lives. Its handle.

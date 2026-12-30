@@ -228,9 +228,10 @@ impl Plugins {
             tries = w.tries + 1;
         }
         self.preview.over = None;
-        // One that hangs over the file before is still to be found out.
+        // Another file is no more time for a process that hangs over the one before: the first of the moments stays.
         let limit = self.preview.times.answers;
-        self.preview.check = self.preview.check.map(|(at, _)| (at, limit));
+        let at = Instant::now() + limit;
+        self.preview.check = Some((self.preview.check.map_or(at, |(before, _)| before.min(at)), limit));
         self.preview.wanted = Some(Wanted { folder, path, id: String::new(), now: Now::Unasked(Instant::now()), tries, moved: false });
         self.watch(None);
         self.ask_preview();
@@ -561,11 +562,13 @@ mod tests {
         p.preview(file("b.txt"));
         assert!(matches!(p.preview_shows(), Shows::Waits(_)));
         let window = shows(&mut p, "c.txt");
-        assert_eq!(told(&data), ["c.txt"]);
+        // The process may have been quick enough for one before.
+        let first = told(&data);
+        assert!(first.is_sorted() && first.last().is_some_and(|t| t == "c.txt"), "{first:?}");
         assert!(woken.load(Ordering::Acquire) > 0);
         assert!(p.in_use("echo") && !p.is_open(), "it is not changed unasked meanwhile");
         p.preview(file("late-300.txt"));
-        soon("it was handed that", || told(&data).len() == 2);
+        soon("it was handed that", || told(&data).len() == first.len() + 1);
         assert!(matches!(p.preview_shows(), Shows::Waits(_)), "what was of the file before is not of this one");
         p.preview(file("none"));
         seen(&mut p, "its reason", |p| p.preview_shows() == Shows::Trouble("这个文件读不了".into()));
@@ -576,7 +579,7 @@ mod tests {
         p.preview(file("d.txt"));
         assert_eq!((p.preview_shows(), p.running().len()), (Shows::Window(window), 1));
         std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(told(&data), ["c.txt", "late-300.txt", "none", "d.txt"]);
+        assert_eq!(told(&data)[first.len()..], ["late-300.txt", "none", "d.txt"]);
         drop(p);
         gone(&data);
     }
@@ -644,6 +647,59 @@ mod tests {
         assert_eq!(told(&data), ["none"; 4]);
         drop(p);
         gone(&data);
+    }
+
+    /// A process that hangs over a file is found out when that one is late, however many are selected after it, and the last of
+    /// them is shown by another process.
+    #[test]
+    fn one_that_hangs_is_found_out_though_other_files_are_selected() {
+        let data = echo("preview-hangs", KEPT);
+        let mut p = begun(&data);
+        p.background.slow_restarts();
+        shows(&mut p, "a.txt");
+        let first = p.preview.run;
+        p.preview.times.answers = Duration::from_secs(2);
+        p.preview(None);
+        p.preview(file("b.txt"));
+        seen(&mut p, "b.txt", |p| matches!(p.preview_shows(), Shows::Window(_)));
+        p.preview(file("hang"));
+        soon("it was handed that", || told(&data).last().is_some_and(|t| t == "hang"));
+        let since = Instant::now();
+        for n in 0..12 {
+            let until = since + Duration::from_millis(150 * (n + 1));
+            p.preview(file(&format!("c{n}.txt")));
+            while Instant::now() < until {
+                p.poll();
+                assert!(!matches!(p.preview_shows(), Shows::Trouble(_)), "it was never handed that");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        p.preview.times.answers = ANSWERS;
+        seen(&mut p, "another shows it", |p| matches!(p.preview_shows(), Shows::Window(_)));
+        assert!(since.elapsed() < Duration::from_secs(8), "{:?}", since.elapsed());
+        assert_ne!(p.preview.run, first);
+        assert_eq!(told(&data).last().map(String::as_str), Some("c11.txt"));
+        drop(p);
+        gone(&data);
+    }
+
+    /// A call for a file gives way to a later one and to the end of the preview, whatever else waits between them.
+    #[test]
+    fn of_the_files_that_wait_the_last_is_handed_on() {
+        let of = |number| Call::Preview(File { number, folder: false, path: Vec::new() });
+        let mut waiting = VecDeque::from([of(1), Call::Input("x".into()), of(2), Call::PreviewOver, of(3), Call::Shown]);
+        let mut handed = Vec::new();
+        while let Some(call) = waiting.pop_front() {
+            if !gives_way(&call, &waiting) {
+                handed.push(match call {
+                    Call::Preview(f) => f.number.to_string(),
+                    Call::Input(text) => text,
+                    Call::Shown => "shown".into(),
+                    _ => "over".into(),
+                });
+            }
+        }
+        assert_eq!(handed, ["x", "3", "shown"]);
     }
 
     /// One that only says nothing goes on, one that hangs is stopped; the next file is shown either way.

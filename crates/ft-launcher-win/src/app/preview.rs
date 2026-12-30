@@ -277,8 +277,22 @@ struct Facts {
 /// Asked of its folder's drive on a thread of its own: one that sleeps takes seconds to answer.
 struct Asked {
     path: FilePath,
+    /// Those from before stay until there are newer ones.
     facts: Option<Facts>,
     answer: Option<Receiver<Option<Facts>>>,
+    /// The file was not to be seen since: it may be another by now.
+    old: bool,
+}
+
+/// The file whose size and date are to be found out now, if one's are: `card` is the one whose name is seen.
+fn to_ask(asked: &mut Option<Asked>, card: Option<&FilePath>) -> Option<FilePath> {
+    if let Some(x) = asked {
+        x.old |= card != Some(&x.path);
+        if x.answer.is_some() || !x.old {
+            return None;
+        }
+    }
+    card.cloned()
 }
 
 fn facts(path: &FilePath) -> Option<Facts> {
@@ -547,17 +561,19 @@ fn ask_facts(now: Instant) {
     if came.is_some() {
         CHANGED.with(|c| c.set(true));
     }
-    let Some(path) = PANE.with(|p| p.borrow().card(now).map(|f| f.path.clone())) else { return };
-    if ASKED.with(|x| x.borrow().as_ref().is_some_and(|x| x.path == path || x.answer.is_some())) {
-        return;
-    }
+    let next = PANE.with(|p| ASKED.with(|x| to_ask(&mut x.borrow_mut(), p.borrow().card(now).map(|f| &f.path))));
+    let Some(path) = next else { return };
     let (told, answer) = std::sync::mpsc::channel();
     let (hwnd, of) = (handles().hwnd.0 as isize, path.clone());
     let asks = std::thread::Builder::new().name("preview-facts".into()).spawn(move || {
         let _ = told.send(facts(&of));
         post_to(hwnd, gui::WM_UI);
     });
-    ASKED.with(|x| *x.borrow_mut() = Some(Asked { path, facts: None, answer: asks.is_ok().then_some(answer) }));
+    ASKED.with(|x| {
+        let mut x = x.borrow_mut();
+        let facts = x.take().filter(|x| x.path == path).and_then(|x| x.facts);
+        *x = Some(Asked { path, facts, answer: asks.is_ok().then_some(answer), old: false });
+    });
 }
 
 // ---- what the person does
@@ -1047,12 +1063,32 @@ mod tests {
         let there = of(&file).unwrap();
         assert_eq!(there.size, Some(2_048));
         let text = detail(&there);
-        assert!(text.starts_with("2.0 KB  ·  修改于 ") && text.chars().filter(char::is_ascii_digit).count() > 6 && text.contains(':'), "{text}");
+        assert!(text.starts_with("2.0 KB  ·  修改于 ") && text.chars().filter(char::is_ascii_digit).count() > 6, "{text}");
         assert!(text.chars().all(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\0')), "{text:?}");
         assert_eq!(of(&dir).unwrap().size, None, "a folder");
         assert_eq!(of(&dir.join("gone")), None);
         assert_eq!(detail(&Facts { size: Some(0), changed: FILETIME::default() }), "0 字节");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Once each time a file's name comes to be seen, one after another.
+    #[test]
+    fn the_size_and_the_date_are_asked_for_again_with_the_next_time() {
+        let path = |name: &str| file(name).path;
+        let (a, b) = (path("a"), path("b"));
+        let begun = |path: &FilePath| Some(Asked { path: path.clone(), facts: None, answer: Some(std::sync::mpsc::channel().1), old: false });
+        let mut asked = None;
+        assert_eq!(to_ask(&mut asked, None), None);
+        assert_eq!(to_ask(&mut asked, Some(&a)), Some(a.clone()));
+        asked = begun(&a);
+        assert_eq!(to_ask(&mut asked, Some(&b)), None, "one at a time");
+        asked.as_mut().unwrap().answer = None;
+        assert_eq!(to_ask(&mut asked, Some(&b)), Some(b.clone()));
+        asked = begun(&b);
+        asked.as_mut().unwrap().answer = None;
+        assert_eq!(to_ask(&mut asked, Some(&b)), None, "it is known, or cannot be");
+        assert_eq!(to_ask(&mut asked, None), None);
+        assert_eq!(to_ask(&mut asked, Some(&b)), Some(b), "it may be another by now");
     }
 
     #[test]

@@ -6991,6 +6991,10 @@ mod panel_tests {
         install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
         let p = Rc::new(RefCell::new(Plugins::scanned_with(app_scan(&data), quiet(), loopback_system())));
         assert!(p.borrow_mut().open_row(0, "spin").is_some());
+        let began = Instant::now();
+        while p.borrow().alive.load(Ordering::Acquire) == 0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(p.borrow().alive.load(Ordering::Acquire), 1, "spinning");
         let manifest = data.join("plugins").join("spin").join("plugin.json");

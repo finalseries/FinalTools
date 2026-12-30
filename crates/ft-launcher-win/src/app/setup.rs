@@ -418,7 +418,7 @@ pub(super) fn plugins(dir: &Path) -> Vec<String> {
 pub(super) fn begin(dir: &Path) -> Vec<String> {
     let Some(was) = read(dir) else { return Vec::new() };
     let ids = was.to_fetch();
-    if !ids.is_empty() && write(dir, &Choices { starts: (was.starts + 1).min(STARTS), ..was }) { ids } else { Vec::new() }
+    if !ids.is_empty() && write(dir, &Choices { starts: was.starts.saturating_add(1).min(STARTS), ..was }) { ids } else { Vec::new() }
 }
 
 /// 文件预览 is here, or the person does not want it: it is not fetched for the installer's sake again.
