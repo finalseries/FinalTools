@@ -17,7 +17,10 @@ use std::{
 use windows::Win32::{
     Foundation::{RECT, WPARAM},
     System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS},
-    UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{
+        Input::{Ime::ImmDisableIME, KeyboardAndMouse::*},
+        WindowsAndMessaging::*,
+    },
 };
 
 struct Sandbox(PathBuf);
@@ -250,6 +253,9 @@ fn failed_capture_pin_preserves_hidden_sources_and_retry_is_pixel_exact() {
 
 #[test]
 fn fifty_full_hd_pins_and_failed_upload() {
+    // Windows' Chinese input method keeps a device context as the focus changes, also for a bare window. None on this
+    // thread, before its first window: what is counted below is the pins' own.
+    assert!(unsafe { ImmDisableIME(0) }.as_bool());
     let (_guard, mut b, rx) = setup();
     let gdi = || unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) };
     // Warm class registration and native controls before measuring.
