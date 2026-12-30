@@ -2,8 +2,9 @@
 //! out once, and laid over each new picture. A redaction is worked out from the
 //! picture that is there, every time.
 use super::{
-    apply_mark, opaque, shapes::rectangle_spans, Color, LocalRect, Mark, Notice, Pixel,
-    TextRasterizer,
+    apply_mark, blend, opaque,
+    shapes::{rectangle_spans, segment_pixels},
+    Color, LocalPoint, LocalRect, Mark, Notice, Pixel, TextRasterizer,
 };
 use ft_shot_core::annotate::Measure;
 
@@ -41,6 +42,48 @@ pub struct Drawn {
 }
 
 impl Drawn {
+    /// A single segment blends each pixel once. White would add exactly
+    /// 255 - alpha to each channel, so we already know the two-pass opacity.
+    fn segment(
+        area: LocalRect,
+        start: LocalPoint,
+        end: LocalPoint,
+        color: Color,
+        stroke: u32,
+        arrow: bool,
+    ) -> Result<Self, Notice> {
+        let mut pixels = Vec::new();
+        let mut runs: Vec<Run> = Vec::new();
+        let size = (area.width(), area.height());
+        segment_pixels(size, start, end, stroke, arrow).try_for_each(|(x, y, alpha)| {
+            if alpha == 0 {
+                return Ok(());
+            }
+            let (x, y) = (area.left + x as i32, area.top + y as i32);
+            let at = pixels.len();
+            if let Some(run) = runs
+                .last_mut()
+                .filter(|run| run.y == y && run.x + run.pixels.len() as i32 == x)
+            {
+                run.pixels.end += 1;
+            } else {
+                runs.try_reserve(1).map_err(|_| Notice::OutOfMemory)?;
+                runs.push(Run {
+                    x,
+                    y,
+                    pixels: at..at + 1,
+                });
+            }
+            let mut pixel = [0; 4];
+            blend(&mut pixel, color, alpha);
+            pixel[3] = alpha;
+            pixels.try_reserve(1).map_err(|_| Notice::OutOfMemory)?;
+            pixels.push(pixel);
+            Ok(())
+        })?;
+        Ok(Self { area, runs, pixels })
+    }
+
     /// Rectangle strokes are opaque, so the canvas spans are already the runs.
     fn rectangle(
         area: LocalRect,
@@ -258,6 +301,21 @@ impl Stack {
                 color,
                 stroke,
             } => Drawn::rectangle(area, bounds, color, stroke)?,
+            Mark::Arrow {
+                start,
+                end,
+                color,
+                stroke,
+            } => Drawn::segment(area, start, end, color, stroke, true)?,
+            // Axis-aligned lines use integer bands instead of capsules.
+            Mark::Line {
+                start,
+                end,
+                color,
+                stroke,
+            } if start.x != end.x && start.y != end.y => {
+                Drawn::segment(area, start, end, color, stroke, false)?
+            }
             _ => Drawn::of(area, |pixels| apply_mark(w, h, pixels, &here, text))?,
         };
         Ok(Layer::Drawn(Some(drawn)))
