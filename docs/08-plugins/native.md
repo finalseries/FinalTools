@@ -94,7 +94,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | --- | --- |
 | `ready { api }` | Answer to `hello`. Another number ends it |
 | `done` | The last host message is handled. Sent by the SDK |
-| `stay { on }` | The person turned running in the background on or off in the plug-in's own window. Answered by `stays` |
+| `stay { on }` | The person turned running in the background on or off in the plug-in's own window. Always answered by `stays`: a plug-in whose last window closes before that is not told to end until it has it |
 | `opened` | A window of the plug-in's is up that no `open` asked for, as after a click on its icon in the taskbar. It is not at rest until its next `close` |
 | `removal { go }` | The answer to `removing`, whenever the person gave theirs: whether the plug-in is to be removed. It is the last thing: what was to be deleted is, and the person was told what could not be. The host then sends `quit`. Passed over where nothing was asked |
 

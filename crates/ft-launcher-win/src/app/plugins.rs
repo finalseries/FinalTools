@@ -1250,8 +1250,8 @@ enum Call {
     Saved { request: RequestId, outcome: SaveOutcome },
     Tool { request: RequestId, outcome: ToolOutcome, result: Vec<u8>, held: Option<Held> },
     Theme(bool),
-    /// Whether the plug-in, which may be, is kept running from now on.
-    Stays(bool),
+    /// Whether the plug-in, which may be, is kept running from now on; and which of its askings this answers, with those before.
+    Stays { on: bool, asked: u64 },
     /// The input window came up with its gauges or its strip.
     Shown,
     /// The person did this on its strip.
@@ -1486,8 +1486,8 @@ enum Back {
     Said { run: u64, text: String },
     /// Process `run` is over ([`background`]): it was told to end, or for this.
     Over { run: u64, fault: Option<Fault> },
-    /// The person turned running in the background on or off in process `run`'s own window.
-    Stay { run: u64, on: bool },
+    /// The person turned running in the background on or off in process `run`'s own window, the `asked`th time.
+    Stay { run: u64, on: bool, asked: u64 },
     /// The wait before process `run`'s plug-in is started again is over.
     Due { run: u64 },
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
@@ -1682,6 +1682,11 @@ struct PluginLoop {
     untaken: bool,
     /// Nor the last notice given without a panel.
     unheard: bool,
+    /// How often it asked to be kept running, or not to be, and how many of those are answered.
+    asked: u64,
+    answered: u64,
+    /// Its last window went before the answer, which decides whether it goes on: until then it counts as up.
+    undecided: bool,
     /// The panel is over; the plug-in is told to close and ends.
     closing: bool,
     /// What it ended for, for the window.
@@ -1823,13 +1828,16 @@ impl PluginLoop {
                 running.passed(request, outcome, pass)
             }
             Call::Theme(dark) => running.theme(dark),
-            Call::Stays(on) => running.stays(on),
+            Call::Stays { on, asked } => {
+                self.answered = self.answered.max(asked);
+                running.stays(on)
+            }
             Call::Shown => running.shown(),
             Call::Strip(act) => running.strip(act),
             Call::Services => app.map_or(Ok(Vec::new()), |app| running.app(app)),
             Call::Open { gen, books } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
-                (self.owed, self.untaken) = (0, false);
+                (self.owed, self.untaken, self.undecided) = (0, false, false);
                 self.status.windows.store(self.status.alone, Ordering::Release);
                 app.map_or(Ok(Vec::new()), |app| running.app(app)).and_then(|mut actions| {
                     actions.extend(running.open(self.keeper.as_mut().map(|k| k.load()))?);
@@ -1973,13 +1981,15 @@ impl PluginLoop {
         }
         let newest = actions.extract_if(.., |a| matches!(a, Action::Stay { .. })).last();
         if let Some(Action::Stay { on }) = newest.filter(|_| self.status.may_stay && !self.closing) {
-            if self.back.send(Back::Stay { run: self.status.run, on }).is_ok() {
+            self.asked += 1;
+            if self.back.send(Back::Stay { run: self.status.run, on, asked: self.asked }).is_ok() {
                 (self.wake)();
             }
         }
         // It is back at work in a window: what it had closed before that no longer counts.
         if let Some(at) = actions.iter().rposition(|a| matches!(a, Action::Opened)).filter(|_| self.status.may_stay && !self.closing) {
             self.status.windows.store(true, Ordering::Release);
+            self.undecided = false;
             let mut n = 0;
             actions.retain(|a| (n += 1, n > at || !matches!(a, Action::Close)).1);
         }
@@ -1994,11 +2004,11 @@ impl PluginLoop {
         if self.closing {
             // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
         } else if !self.is_live() && self.goes_on() {
-            let done = self.status.alone && s.iter().any(|s| matches!(s, Step::Close));
+            let closed = self.status.alone && s.iter().any(|s| matches!(s, Step::Close));
+            self.undecided |= closed && self.asked != self.answered;
+            let done = closed && !self.undecided;
             if done {
-                self.status.windows.store(false, Ordering::Release);
-                // Either this sees that it is not kept any more, or whoever turned that off sees that it has no window.
-                fence(Ordering::SeqCst);
+                self.has_no_window();
             }
             let ends = done && !self.status.stays();
             self.without_a_panel(s);
@@ -2015,10 +2025,25 @@ impl PluginLoop {
         } else if !s.is_empty() || (self.owed > 0 && !self.at_work()) {
             self.tell(Ok(s), false);
         }
+        // It took the answer: now its window is gone.
+        if self.undecided && self.asked == self.answered && !self.closing && !self.at_work() {
+            self.undecided = false;
+            self.has_no_window();
+            if !self.status.stays() && !self.close_itself() {
+                return self.finish();
+            }
+        }
         if self.closing && !self.at_work() {
             return self.finish();
         }
         Turn::Did
+    }
+
+    /// Its last window is gone. Either this sees after it that it is not kept any more, or whoever turned that off sees that it has
+    /// none.
+    fn has_no_window(&self) {
+        self.status.windows.store(false, Ordering::Release);
+        fence(Ordering::SeqCst);
     }
 
     /// It closed its panel itself, or is done, and has the same time to end as when the person closes it. `false` when it
@@ -2057,7 +2082,8 @@ impl PluginLoop {
         answers.into_iter().rev().for_each(|a| self.waiting.push_front(a));
         if let Some(text) = said {
             if self.back.send(Back::Said { run: self.status.run, text }).is_ok() {
-                self.unheard = true;
+                // Once it is told to close, the window answers it nothing more.
+                self.unheard = !self.waiting.iter().any(|c| matches!(c, Call::Close));
                 (self.wake)();
             }
         }
@@ -2116,7 +2142,7 @@ fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, (newest, gen): (&'a A
 
 /// Whether a plug-in without a panel is to hear this too.
 fn no_panels(call: &Call) -> bool {
-    matches!(call, Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Theme(_) | Call::Stays(_) | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+    matches!(call, Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Theme(_) | Call::Stays { .. } | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
 }
 
 /// How the person's account stands for `plugin`; none for one that does not use it.
@@ -3094,6 +3120,9 @@ impl Plugins {
             looked: false,
             untaken: false,
             unheard: false,
+            asked: 0,
+            answered: 0,
+            undecided: false,
             closing: false,
             fault: None,
             ended: false,
@@ -3513,6 +3542,7 @@ impl Plugins {
                 }
                 // A list read after the store's change: what it withheld before is shown as this list has it.
                 self.withheld.retain(|(_, at)| *at >= scan);
+                self.background.scan = scan;
                 self.replace(runtime, icons)
             }
             Back::Said { run, text } => {
@@ -3520,8 +3550,8 @@ impl Plugins {
                 Outcome::default()
             }
             Back::Over { run, fault } => self.over(run, fault),
-            Back::Stay { run, on } => {
-                self.background.asked(run, on);
+            Back::Stay { run, on, asked } => {
+                self.background.asked(run, on, asked);
                 Outcome::default()
             }
             Back::Services => {
@@ -5688,8 +5718,8 @@ mod panel_tests {
         let _ = std::fs::remove_dir_all(&data);
     }
 
-    /// One that may run in the background is off until the person turns that on, in it or on the page; what is so already is not
-    /// written again, and neither is what one asks for that may not.
+    /// One that may run in the background is off until the person turns that on, in it or on the page. Nothing is written for one
+    /// that may not, or is another by now. The list is read again whatever came of it, for the plug-in waits to hear that.
     #[test]
     fn what_a_plugin_asks_for_is_written_down_like_the_switch() {
         let data = temp_dir("store-stay");
@@ -5700,17 +5730,27 @@ mod panel_tests {
         let shown = || current().unwrap().installed.iter().map(|p| (p.may_stay, p.may_stay && p.stays)).collect::<Vec<_>>();
         let listed = || app_scan(&data)().plugins().iter().map(|p| p.background).collect::<Vec<_>>();
         assert_eq!((shown(), listed()), (vec![(true, false), (false, false)], vec![false, false]));
-        let before = told();
-        assert!(!stay("may", false) && !stay("spin", true) && !stay("none", true) && told() == before);
-        assert!(stay("may", true) && told() > before);
+        let plugins = app_scan(&data)().plugins().to_vec();
+        let asks = |plugin: &Plugin, on: bool| {
+            let before = told();
+            stay(plugin, on);
+            assert!(told() > before, "{} {on}", plugin.id);
+        };
+        asks(&plugins[0], false);
+        asks(&plugins[1], true);
+        asks(&Plugin { name: "another".into(), ..plugins[0].clone() }, true);
+        assert_eq!((shown(), listed()), (vec![(true, false), (false, false)], vec![false, false]));
+        asks(&plugins[0], true);
         assert_eq!((shown(), listed()), (vec![(true, true), (false, false)], vec![true, false]));
-        assert!(!stay("may", true), "it is so already");
+        asks(&plugins[0], true);
+        assert!(shown()[0].1, "as it was");
         act(PluginsAct::Background("may".into(), false));
         assert_eq!((shown()[0], listed()), ((true, false), vec![false, false]));
         // One that cannot be written down stays as it was, and the page says so.
         use std::os::windows::fs::OpenOptionsExt;
         let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(data.join(record::FILE)).unwrap();
-        assert!(!stay("may", true) && !shown()[0].1 && current().unwrap().line().contains(text::NOT_SAVED.s()));
+        asks(&plugins[0], true);
+        assert!(!shown()[0].1 && current().unwrap().line().contains(text::NOT_SAVED.s()));
         drop(held);
         LIVE.with(|l| *l.borrow_mut() = None);
         let _ = std::fs::remove_dir_all(&data);
@@ -8813,11 +8853,13 @@ fn set_background(id: &str, on: bool) -> bool {
     true
 }
 
-/// The same, as plug-in `id` asks for it: the person set it there. Whether the list is read again for it; it is not when that is
-/// how it is already, or when it could not be written down.
-pub(super) fn stay(id: &str, on: bool) -> bool {
-    let is = with_live(|l| l.found.iter().find_map(|f| f.plugin.as_ref().ok().filter(|p| p.id == id && p.may_stay).map(|p| l.record.in_background(p, f.mark.as_deref())))).flatten();
-    is == Some(!on) && set_background(id, on)
+/// The same, as `plugin` asks for it: the person set it there. The list is read again in any case, which is how the plug-in hears
+/// what came of it ([`Plugins::take_asks`]).
+pub(super) fn stay(plugin: &Plugin, on: bool) {
+    let is = with_live(|l| l.found.iter().find_map(|f| f.plugin.as_ref().ok().filter(|p| p.may_stay && same_installation(plugin, p)).map(|p| l.record.in_background(p, f.mark.as_deref())))).flatten();
+    if is != Some(!on) || !set_background(&plugin.id, on) {
+        installed_changed();
+    }
 }
 
 /// 在输入栏显示 of an installed plug-in switched: its gauges go, or come back, with the list read after this.
@@ -9689,7 +9731,9 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::WaitNoLonger(id) => farewell::wait_no_longer(&id),
         PluginsAct::Leave(id, go) => farewell::decide(&id, go),
         PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
-        PluginsAct::Background(id, on) => drop(set_background(&id, on)),
+        PluginsAct::Background(id, on) => {
+            set_background(&id, on);
+        }
         PluginsAct::InRow(id, on) => set_gauges(&id, on),
         PluginsAct::Own { id, again } => {
             super::with(|a| match &id {

@@ -23,8 +23,10 @@ pub(super) struct Background {
     pub(super) read: bool,
     /// The program ends, or an installer is about to end it: none is started any more.
     over: bool,
-    /// What the person set in a plug-in's own window, by its process: whether it is to be kept running.
-    asks: Vec<(u64, bool)>,
+    /// What the person set in the plug-ins' own windows, not looked at yet.
+    asks: Vec<Ask>,
+    /// The number of the list read last ([`Back::Scanned`]).
+    pub(super) scan: u64,
     /// The notices of plug-ins with no panel to show them in, for the notice window.
     said: Vec<String>,
     waits: [Duration; 3],
@@ -32,8 +34,16 @@ pub(super) struct Background {
 
 impl Default for Background {
     fn default() -> Background {
-        Background { list: Vec::new(), runs: 0, read: false, over: false, asks: Vec::new(), said: Vec::new(), waits: RESTART_AFTER }
+        Background { list: Vec::new(), runs: 0, read: false, over: false, asks: Vec::new(), scan: 0, said: Vec::new(), waits: RESTART_AFTER }
     }
+}
+
+/// Whether the plug-in in process `run`, which may be gone by now, is to be kept running: the last it asked, its `asked`th.
+struct Ask {
+    run: u64,
+    plugin: Plugin,
+    on: bool,
+    asked: u64,
 }
 
 struct Resident {
@@ -45,6 +55,8 @@ struct Resident {
     kept: bool,
     /// What it was told last of that, for one the person may have kept.
     told: Option<bool>,
+    /// Which of its askings the list numbered so answers, or one read after that.
+    owed: Option<(u64, u64)>,
     /// The person chose it, and is waiting for its window.
     chosen: bool,
     /// In a row, the ones it was started again after.
@@ -120,9 +132,9 @@ impl Background {
     }
 
     /// Process `run` asked to be kept running, or not to be.
-    pub(super) fn asked(&mut self, run: u64, on: bool) {
-        self.asks.retain(|(r, _)| *r != run);
-        self.asks.push((run, on));
+    pub(super) fn asked(&mut self, run: u64, on: bool, asked: u64) {
+        self.asks.retain(|a| a.run != run);
+        self.asks.extend(self.plugin(run).cloned().map(|plugin| Ask { run, plugin, on, asked }));
     }
 
     /// The plug-in process `run` is.
@@ -315,7 +327,7 @@ impl Plugins {
         let what = if for_own { " for its settings" } else if plugin.background { " in the background" } else { "" };
         log(&format!("plugin {}: started{what}", plugin.id));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
-        self.background.list.push(Resident { kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
+        self.background.list.push(Resident { kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
         Some((run, calls, stop))
     }
 
@@ -327,7 +339,7 @@ impl Plugins {
         }
         let open = self.open.as_ref().map_or(0, |o| o.run);
         let mut ending = Vec::new();
-        let plugins = self.runtime.plugins();
+        let (plugins, read) = (self.runtime.plugins(), self.background.scan);
         self.background.list.retain_mut(|r| {
             let now = plugins.iter().find(|p| p.id == r.plugin.id && same_installation(&r.plugin, p));
             let kept = now.is_some_and(|p| p.background);
@@ -340,9 +352,11 @@ impl Plugins {
             let shown = r.plugin.may_stay && matches!(&r.state, State::Runs { status, .. } if status.windows.load(Ordering::Acquire));
             let ends = now.is_none() || r.kept && !kept && r.run != open && !edited && !shown;
             if let State::Runs { calls, .. } = &r.state {
-                if !ends && r.told.is_some_and(|told| told != kept) {
-                    r.told = Some(kept);
-                    let _ = calls.send(Call::Stays(kept));
+                // Also one that ends for it: that is what it asked, or has to hear before it goes.
+                let answers = r.owed.take_if(|(_, scan)| *scan <= read).map(|(asked, _)| asked);
+                if answers.is_some() || r.told.is_some_and(|told| told != kept) {
+                    r.told = r.told.map(|_| kept);
+                    let _ = calls.send(Call::Stays { on: kept, asked: answers.unwrap_or(0) });
                 }
             }
             if ends {
@@ -397,17 +411,16 @@ impl Plugins {
         self.background.said.push(said);
     }
 
-    /// What the person set in the plug-ins' own windows since, by the plug-in.
-    pub fn take_asks(&mut self) -> Vec<(u64, String, bool)> {
+    /// What the person set in the plug-ins' own windows since. After it is written down, or could not be, the list is to be read
+    /// again ([`Plugins::rescan`]): each is told then how it is.
+    pub fn take_asks(&mut self) -> Vec<(Plugin, bool)> {
         let asks = std::mem::take(&mut self.background.asks);
-        asks.into_iter().filter_map(|(run, on)| Some((run, self.background.plugin(run)?.id.clone(), on))).collect()
-    }
-
-    /// Nothing came of what process `run` asked: it is told how it is.
-    pub fn as_before(&self, run: u64) {
-        if let Some(told) = self.background.list.iter().find(|r| r.run == run).and_then(|r| r.told) {
-            self.background.tell_one(run, Call::Stays(told));
+        for a in &asks {
+            if let Some(r) = self.background.list.iter_mut().find(|r| r.run == a.run) {
+                r.owed = Some((a.asked, self.scans + 1));
+            }
         }
+        asks.into_iter().map(|a| (a.plugin, a.on)).collect()
     }
 
     /// What is to be said in the notice window, once.
@@ -445,12 +458,11 @@ impl Plugins {
             self.background.list.remove(at);
         } else if why.is_some() {
             r.chosen = false;
-            if r.plugin.may_stay {
-                // Not again by itself: the person does, or FinalTools' next start.
-            } else if since.elapsed() >= RAN_WELL {
-                r.crashes = 0;
-            }
+            // One the person may have kept is not started again by itself: they do, or FinalTools' next start.
             if !r.plugin.may_stay {
+                if since.elapsed() >= RAN_WELL {
+                    r.crashes = 0;
+                }
                 wait = self.background.waits.get(r.crashes).copied();
                 match wait {
                     Some(_) => (r.state, r.crashes) = (State::Waits, r.crashes + 1),
@@ -528,7 +540,7 @@ impl Plugins {
                 if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
                     self.background.runs += 1;
                     self.background.list.retain(|r| r.plugin.id != id);
-                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, told: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, state: State::Down });
+                    self.background.list.push(Resident { plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, state: State::Down });
                 }
                 self.close();
             }
@@ -1128,9 +1140,7 @@ mod tests {
         // What the window does with what is asked for in the plug-in.
         let asked = |p: &mut Plugins, on: bool| {
             until(p, |p| !p.background.asks.is_empty());
-            let asks = p.take_asks();
-            assert_eq!(asks.iter().map(|(_, id, on)| (id.as_str(), *on)).collect::<Vec<_>>(), [("echo", on)]);
-            asks[0].0
+            assert_eq!(p.take_asks().iter().map(|(p, on)| (p.id.as_str(), *on)).collect::<Vec<_>>(), [("echo", on)]);
         };
         let set = |p: &mut Plugins, on: bool| {
             let file = data.join(record::FILE);
@@ -1148,8 +1158,9 @@ mod tests {
         said(&mut p, "Some(false)");
         // It could not be written down, or is so already: it is told how it is.
         open(&mut p, "stay on");
-        let run = asked(&mut p, true);
-        p.as_before(run);
+        asked(&mut p, true);
+        assert!(p.rescan());
+        rescanned(&mut p);
         said(&mut p, "told false");
         open(&mut p, "stay on");
         asked(&mut p, true);
@@ -1182,6 +1193,80 @@ mod tests {
         assert_eq!(p.running().len(), 1, "with FinalTools, from then on");
         open(&mut p, "stays");
         said(&mut p, "Some(true)");
+        drop(p);
+        gone(&data);
+    }
+
+    /// The person sets it and closes the window at once: the process waits for what came of it, hears it, and goes on or ends as
+    /// that says. What they set holds though the process is gone before anyone looked at it.
+    #[test]
+    fn what_is_set_just_before_the_window_closes_is_kept_and_answered() {
+        let data = echo("may-stay-at-once", MAY);
+        let file = data.join(record::FILE);
+        let command = |c: &str| {
+            std::fs::create_dir_all(folder_in(&data)).unwrap();
+            std::fs::write(folder_in(&data).join("on-open.txt"), c).unwrap();
+        };
+        let write = |on: bool| {
+            let mut record = install::read_record(&StdFs, &file).unwrap().unwrap();
+            install::set_background(&StdFs, &data.join("plugins"), &mut record, &the_plugin(&data), on).unwrap();
+            install::write_record(&StdFs, &file, &record).unwrap();
+        };
+        // Asked, and the window closed; what is asked is taken once both came.
+        let set_and_close = |p: &mut Plugins, on: bool| {
+            command(if on { "stay on" } else { "stay off" });
+            assert!(p.open_row(0, "echo !close").is_some());
+            until(p, |p| !p.background.asks.is_empty());
+            std::thread::sleep(Duration::from_millis(300));
+            assert_eq!((p.poll().is_some_and(|o| o.closed), p.running().len(), p.busy()), (false, 1, true), "it waits for the answer");
+            assert_eq!(p.take_asks().iter().map(|(_, on)| *on).collect::<Vec<_>>(), [on]);
+        };
+        let said = |p: &mut Plugins, line: &str| {
+            until(p, |p| !p.background.said.is_empty());
+            assert_eq!(p.take_said(), [format!("echo 插件：{line}")]);
+        };
+        let read = |p: &mut Plugins| {
+            assert!(p.rescan());
+            rescanned(p);
+        };
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), System::real());
+        read(&mut p);
+        // It could not be written down.
+        set_and_close(&mut p, true);
+        // A look at the list from before says nothing yet.
+        p.tend();
+        read(&mut p);
+        said(&mut p, "told false");
+        until(&mut p, |p| p.running().is_empty());
+        // On and at once off again: in the only list that is read it is as it was told last, and it is told all the same.
+        set_and_close(&mut p, true);
+        write(true);
+        set_and_close(&mut p, false);
+        write(false);
+        read(&mut p);
+        said(&mut p, "told false");
+        until(&mut p, |p| p.running().is_empty());
+        // It could.
+        set_and_close(&mut p, true);
+        write(true);
+        read(&mut p);
+        said(&mut p, "told true");
+        soon("it goes on, at rest", || !p.busy());
+        assert_eq!(p.running().len(), 1);
+        // As it is already.
+        set_and_close(&mut p, true);
+        read(&mut p);
+        said(&mut p, "told true");
+        set_and_close(&mut p, false);
+        write(false);
+        read(&mut p);
+        said(&mut p, "told false");
+        until(&mut p, |p| p.running().is_empty());
+        // It asks, and quits before anyone looks.
+        command("stay on");
+        assert!(p.open_row(0, "echo !exit 0").is_some());
+        until(&mut p, |p| p.running().is_empty());
+        assert_eq!(p.take_asks().iter().map(|(p, on)| (p.id.as_str(), *on)).collect::<Vec<_>>(), [("echo", true)]);
         drop(p);
         gone(&data);
     }
