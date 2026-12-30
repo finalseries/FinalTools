@@ -11,11 +11,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ft_clip_core::capture::{Decision, Skip, EXCLUDE_FROM_MONITOR};
+use ft_clip_core::capture::{Decision, Skip, CAN_INCLUDE_IN_HISTORY, EXCLUDE_FROM_MONITOR, VIEWER_IGNORE};
 use ft_clip_core::content::{Content, TextBody};
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_win::engine::{Event, UpdateOutcome, WriteOutcome};
-use ft_clip_win::tap::{Brought, Offered, Tap};
+use ft_clip_win::tap::{self, Brought, Offered, Tap};
 use ft_clip_win::{IoHooks, WriteFault};
 use kit::clip::{self, cf, Fmt};
 use kit::*;
@@ -306,6 +306,19 @@ isolated! {
         assert_eq!(k.copy("marked", marked()), UpdateOutcome::Skipped(Skip::Off));
         k.settle(200);
         assert!(taken(&tap).is_none());
+    }
+
+    /// A paste key asks for the marks alone, by their names.
+    fn a_marked_copy_is_known_as_one() {
+        let mut k = Kit::new();
+        k.copy_text("no password");
+        assert!(!tap::is_marked());
+        for name in [EXCLUDE_FROM_MONITOR, VIEWER_IGNORE, CAN_INCLUDE_IN_HISTORY] {
+            k.copy("marked", vec![Fmt::Text("a password".into()), Fmt::Named(name.into(), vec![0; 4])]);
+            assert!(tap::is_marked(), "{name}");
+        }
+        k.copy_text("no password again");
+        assert!(!tap::is_marked());
     }
 
     /// A take of this program puts its own content on the clipboard: never brought in.

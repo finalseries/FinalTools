@@ -193,6 +193,9 @@ pub(super) struct Desk {
     visible: bool,
     /// Nothing was asked for since the summon.
     fresh: bool,
+    /// Something a password manager marked was pasted in the box: no plug-in is asked about what is typed there until the window comes
+    /// up with an empty box. Not before, as undo brings back what was deleted.
+    kept_out: bool,
     /// Not asked again until the next summon.
     failed: BTreeSet<String>,
     question: Option<Question>,
@@ -207,11 +210,12 @@ pub(super) struct Desk {
 }
 
 impl Desk {
-    /// The input window is there, or not.
-    pub fn see(&mut self, visible: bool, selected: &mut Option<usize>) -> bool {
+    /// The input window is there, or not, and its box is empty or not.
+    pub fn see(&mut self, visible: bool, empty: bool, selected: &mut Option<usize>) -> bool {
         if std::mem::replace(&mut self.visible, visible) == visible {
             return false;
         }
+        self.kept_out &= !(visible && empty);
         self.fresh = visible;
         self.failed.clear();
         self.drop_question(selected)
@@ -571,7 +575,7 @@ impl Plugins {
     /// is given up. Whether the rows are others, or drawn otherwise. After every event of the window's, before the frame it makes,
     /// after [`Plugins::poll`], and at [`Plugins::answers_due`].
     pub fn answers_settle(&mut self, look: &Look, now: Instant) -> bool {
-        let mut changed = self.answers.see(look.visible, &mut self.selected);
+        let mut changed = self.answers.see(look.visible, look.text.is_empty(), &mut self.selected);
         let wanted = self.wanted(look);
         changed |= self.answers.wants(wanted, &mut self.selected, now);
         let (asks, drawn) = self.answers.tick(&mut self.selected, now);
@@ -604,6 +608,9 @@ impl Plugins {
             let attached = look.attached?.trim();
             return Some(Wanted { from: AskFrom::Attached, text: attached.to_string(), who: those(&|a| a.takes_attached(attached)), recognized: look.recognized });
         }
+        if self.answers.kept_out {
+            return None;
+        }
         let found = self.found(look.text);
         if found.is_empty() {
             return look.bare.then(|| Wanted { from: AskFrom::Typed, text: text.to_string(), who: those(&|a| a.takes_typed(text)), recognized: false });
@@ -611,6 +618,11 @@ impl Plugins {
         let rest = rest_of(plugins, look.text).trim().to_string();
         let who = found.iter().take(MAX_ROWS).filter_map(|m| plugins.get(m.index).filter(|p| asked_after(p, m))).map(|p| p.id.clone()).collect();
         (!rest.is_empty()).then_some(Wanted { from: AskFrom::Keyword, text: rest, who, recognized: false })
+    }
+
+    /// What the person is about to paste in the box is marked as not to be passed on (02's REQ-210, REQ-211).
+    pub fn answers_keep_out(&mut self) {
+        self.answers.kept_out = true;
     }
 
     /// When [`Plugins::answers_settle`] is to be called again though nothing happened.
@@ -758,7 +770,7 @@ mod tests {
         /// The input window came up at 0.
         fn new() -> Bench {
             let mut b = Bench { desk: Desk::default(), selected: None, start: Instant::now(), at: Duration::ZERO, asks: Vec::new() };
-            assert!(!b.desk.see(true, &mut b.selected));
+            assert!(!b.desk.see(true, true, &mut b.selected));
             b
         }
 
@@ -1163,8 +1175,8 @@ mod tests {
         assert_eq!(b.asks.iter().map(|a| a.id.as_str()).collect::<Vec<_>>(), ["b"]);
         assert!(!b.wants(Keyword, "lover", &["a"]), "nobody left to ask");
         assert_eq!(b.due(), None);
-        b.desk.see(false, &mut b.selected);
-        b.desk.see(true, &mut b.selected);
+        b.desk.see(false, true, &mut b.selected);
+        b.desk.see(true, true, &mut b.selected);
         b.wants(Attached, "love", &["a"]);
         assert_eq!((b.asked("a").text.as_str(), b.desk.holds()), ("love", true));
     }
@@ -1212,7 +1224,7 @@ mod tests {
         b.wants(Attached, "pasted later", &["a"]);
         assert!(!b.desk.holds() && b.asks.len() == 1);
         assert_eq!(b.says("a", "x", false), Some(true));
-        assert!(b.desk.see(false, &mut b.selected), "the window goes, and the row with it");
+        assert!(b.desk.see(false, true, &mut b.selected), "the window goes, and the row with it");
         assert_eq!((b.rows("").len(), b.selected, b.desk.unshown(), b.due()), (0, None, None, None));
     }
 
@@ -1702,6 +1714,33 @@ mod tests {
             assert!(p.running().is_empty());
             drop(p);
             gone(&data);
+        }
+    }
+
+    /// Not alone, not after a keyword, not once it was deleted, which undo takes back, and not where the next summon has the text still.
+    #[test]
+    fn nobody_is_asked_about_a_pasted_password() {
+        for before in ["", "mock "] {
+            let mut p = answering();
+            let now = Instant::now();
+            let asked = |p: &Plugins| p.answers.question.is_some();
+            typed(&mut p, before, now);
+            p.answers_keep_out();
+            let secret = format!("{before}hunter");
+            for text in [secret.as_str(), "", &secret] {
+                typed(&mut p, text, now);
+                assert!(!asked(&p), "{text:?}");
+            }
+            let hidden = |text| Look { visible: false, ..look(text, None) };
+            p.answers_settle(&hidden(&secret), now);
+            typed(&mut p, &secret, now);
+            assert!(!asked(&p), "the text was kept");
+            p.answers_settle(&look("", Some("love")), now);
+            assert!(asked(&p), "what came along is another text");
+            p.answers_settle(&hidden(""), now);
+            typed(&mut p, "", now);
+            typed(&mut p, "love", now);
+            assert!(asked(&p));
         }
     }
 

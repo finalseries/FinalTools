@@ -1069,7 +1069,13 @@ fn on_event(event: InputEvent, at: u32) {
         // 03's REQ-328: a paste key with files on the clipboard attaches them; any paste key ends a read still out.
         InputEvent::PasteKey { files: true } => start_paste(),
         InputEvent::PasteKey { files: false } => {
-            with(|a| a.paste.end());
+            let marked = tap::is_marked();
+            with(|a| {
+                a.paste.end();
+                if marked {
+                    a.plugins.answers_keep_out();
+                }
+            });
         }
         // Every left press reaches the session, which voids a confirm step on any press but a fresh one on a choice.
         InputEvent::LeftDown { line, pin, double } => {

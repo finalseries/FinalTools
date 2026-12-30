@@ -247,6 +247,7 @@ after keystrokes.
     the row is as it always was.
   - *A text typed alone* is asked about where no plug-in's row, entry, named action, address or path goes by it, and nothing is attached. A row
     comes over the others once there is an answer, and is selected. Notes, files and web searches do not count.
+  - After a paste of what a password manager marked (02's REQ-210, REQ-211) nothing typed in the box is asked about, until the window comes up with an empty box.
   - What is typed is asked about once it has stood still for 60 ms. While the person types on, a row that had something to say stays with the new text and an empty
     second line until the new answer is there, so that the window does not go up and down.
   - *What the person did before counts for what they saw.* An answer that comes later goes to the top and is selected only while no key, button or wheel was used since the
