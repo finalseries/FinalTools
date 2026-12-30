@@ -32,7 +32,9 @@ pub enum ToProcess {
     /// what stands over a gauge ([`crate::protocol::Gauge::others`]) and the small cards of dials ([`crate::ui::Kind::Dials`]). `six`: it takes
     /// that many gauges and three rings around an icon; one from before it takes five and two, and would end the plug-in for sending more.
     /// `settings`: it shows the plug-in's settings in 我的扩展 ([`crate::protocol::ToPlugin::SettingsOpen`]); where it does not, they belong
-    /// in the panel.
+    /// in the panel. `moving`: it plays a picture around a gauge ([`crate::protocol::Gauge::moving`]), in a layout
+    /// ([`crate::blocks::Kind::Moving`]) and in the settings ([`crate::settings::Look::Moving`]); one from before it would end the plug-in for
+    /// the first, and leaves the other two out.
     Hello {
         api: u32,
         data_dir: String,
@@ -51,6 +53,8 @@ pub enum ToProcess {
         six: bool,
         #[serde(default)]
         settings: bool,
+        #[serde(default)]
+        moving: bool,
         #[serde(default)]
         host: u32,
     },
@@ -186,7 +190,7 @@ mod tests {
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, host: 7 }, ToProcess::Theme { dark: false }, ToProcess::Shown, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

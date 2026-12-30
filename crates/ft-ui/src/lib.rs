@@ -16,6 +16,7 @@ mod glass;
 pub mod history_window;
 pub mod input_window;
 pub mod listing;
+pub mod moving;
 mod native;
 pub mod note_editor;
 pub mod notes_window;

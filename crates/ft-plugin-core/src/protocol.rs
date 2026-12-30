@@ -19,6 +19,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::moving::Around;
 use crate::settings::{self, Page, Value};
 use crate::strip::Strip;
 use crate::ui::{Event, Tree};
@@ -323,7 +324,7 @@ pub enum FromPlugin {
     },
     /// What the plug-in shows at the end of the input row while the box is empty, replacing what it showed before; none
     /// takes it away. With a panel open or not. The payload is the icons (PNG) one after the other, each as long as its
-    /// gauge says. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
+    /// gauge says, and after each what moves around that gauge. Only to a host whose `Hello` said that it takes them, from a plug-in whose manifest says `gauges`.
     Gauges { gauges: Vec<Gauge> },
     /// What the plug-in shows over the input window, replacing what it showed before; none takes it away. With a panel open or
     /// not. The payload is its picture or, with `blocks`, the pictures of the layout in order. Only to a host whose `Hello` said that it takes one, from a plug-in whose
@@ -373,6 +374,12 @@ pub struct Gauge {
     /// host whose `Hello` said `stacks`: one from before it does not show them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub others: Vec<GaugeOther>,
+    /// A picture of the plug-in's own that moves around the rings, in place of the glow and the halo: over the middle of the gauge
+    /// and 48 units wide, so with something to spare for a 200 % screen its frames are 96 pixels wide and high. The glow is still what
+    /// colours its words, and stands there under high contrast and where the picture cannot be read. Only to a host whose
+    /// `Hello` said `moving`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moving: Option<Around>,
 }
 
 /// One that stands over a [`Gauge`] while the pointer is on that: its rings around the same icon, and beside them what it is.
@@ -407,6 +414,11 @@ impl Gauge {
             && self.others.len() <= MAX_GAUGE_OTHERS
             && self.others.iter().all(GaugeOther::fits)
             && (self.others.is_empty() || self.card.is_some())
+    }
+
+    /// How many bytes of the payload are its own.
+    fn bytes(&self) -> usize {
+        self.icon as usize + self.moving.as_ref().map_or(0, Around::bytes)
     }
 }
 
@@ -661,9 +673,9 @@ impl FromPlugin {
                 ok.then_some(()).ok_or(Fault::Notice)
             }
             FromPlugin::Gauges { gauges } => {
-                let ok = |g: &Gauge| (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize)) && g.looks_right();
-                let icons = || gauges.iter().map(|g| g.icon as usize).sum::<usize>();
-                (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && icons() == payload_len).then_some(()).ok_or(Fault::Gauges)
+                let ok = |g: &Gauge| (1..=MAX_GAUGE_ICON).contains(&(g.icon as usize)) && g.looks_right() && g.moving.as_ref().is_none_or(Around::fits);
+                let bytes = || gauges.iter().map(Gauge::bytes).sum::<usize>();
+                (gauges.len() <= MAX_GAUGES && gauges.iter().all(ok) && bytes() == payload_len).then_some(()).ok_or(Fault::Gauges)
             }
             FromPlugin::Strip { strip } => strip.as_ref().map_or(payload_len == 0, |s| s.fits(payload_len)).then_some(()).ok_or(Fault::Strip),
             FromPlugin::Settings { page, .. } => page.check(payload_len).map_err(Fault::Settings),
@@ -711,6 +723,12 @@ mod tests {
         let check = |gauges: Vec<Gauge>, payload| FromPlugin::Gauges { gauges }.check(payload);
         assert_eq!(check(vec![], 0), Ok(()));
         assert_eq!(check(vec![gauge.clone(); MAX_GAUGES], 3 * MAX_GAUGES), Ok(()));
+        let frames = |count, fps| crate::moving::Frames { count, fps };
+        let moves = |light, dark, frames| Gauge { moving: Some(Around { light, dark, frames }), ..gauge.clone() };
+        assert_eq!(check(vec![moves(5, 0, frames(24, 12)), moves(5, 7, frames(2, 30))], 3 + 5 + 3 + 5 + 7), Ok(()));
+        for (light, dark, frames, payload) in [(5, 0, frames(24, 12), 3), (0, 5, frames(24, 12), 8), (5, 0, frames(1, 12), 8), (5, 0, frames(24, 31), 8), (crate::moving::MAX_MOVING as u32 + 1, 0, frames(24, 12), 4 + crate::moving::MAX_MOVING)] {
+            assert_eq!(check(vec![moves(light, dark, frames)], payload), Err(Fault::Gauges), "{light} {dark} {frames:?}");
+        }
         assert_eq!(check(vec![Gauge { rings: vec![], text: String::new(), ..gauge.clone() }], 3), Ok(()));
         assert_eq!(check(vec![gauge.clone(); MAX_GAUGES + 1], 3 * (MAX_GAUGES + 1)), Err(Fault::Gauges));
         let bad = [

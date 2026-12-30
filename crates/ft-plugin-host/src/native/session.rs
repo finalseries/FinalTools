@@ -22,7 +22,7 @@ use ft_plugin_core::ui::{DroppedFile, Event, Kind, Tree};
 use ft_plugin_core::{wire, API};
 
 use super::{Fault, MAX_EVENTS, MAX_REQUESTS};
-use crate::{Action, Dropped, Limits, Record};
+use crate::{Action, Dropped, GaugePictures, Limits, Record};
 
 /// Pictures a panel may have at once (their bytes together are bounded by [`Limits::picture_bytes`]).
 pub const MAX_PICTURES: usize = 64;
@@ -666,12 +666,17 @@ impl Session {
             return Err(Fault::Request(request));
         }
         if let FromPlugin::Gauges { gauges } = message {
-            // `check` saw that the icons are the payload.
+            // `check` saw that they are the payload.
             let mut rest = payload;
-            let taken = gauges.into_iter().filter_map(|g| {
-                let (icon, after) = rest.split_at_checked(g.icon as usize)?;
+            let mut next = |len: u32| {
+                let (part, after) = rest.split_at_checked(len as usize)?;
                 rest = after;
-                Some((g, icon.to_vec()))
+                Some(part.to_vec())
+            };
+            let taken = gauges.into_iter().filter_map(|g| {
+                let (light, dark) = g.moving.map_or((0, 0), |m| (m.light, m.dark));
+                let pictures = GaugePictures { icon: next(g.icon)?, light: next(light)?, dark: next(dark)? };
+                Some((g, pictures))
             });
             return Ok(Some(Action::Gauges(taken.collect())));
         }
@@ -1232,8 +1237,13 @@ mod tests {
         let mut s = Session::new(Limits::default());
         let gauge = |icon: u32, text: &str| ft_plugin_core::protocol::Gauge { icon, text: text.into(), ..Default::default() };
         let sent = || FromPlugin::Gauges { gauges: vec![gauge(1, "a"), gauge(2, "b")] };
-        let shown = Some(Action::Gauges(vec![(gauge(1, "a"), vec![7]), (gauge(2, "b"), vec![8, 9])]));
+        let icon = |icon: &[u8]| GaugePictures { icon: icon.to_vec(), ..GaugePictures::default() };
+        let shown = Some(Action::Gauges(vec![(gauge(1, "a"), icon(&[7])), (gauge(2, "b"), icon(&[8, 9]))]));
         assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown.clone()));
+        let frames = ft_plugin_core::moving::Frames { count: 24, fps: 12 };
+        let moves = ft_plugin_core::protocol::Gauge { moving: Some(ft_plugin_core::moving::Around { light: 2, dark: 1, frames }), ..gauge(1, "c") };
+        let around = Action::Gauges(vec![(moves.clone(), GaugePictures { icon: vec![1], light: vec![2, 3], dark: vec![4] }), (gauge(1, "d"), icon(&[5]))]);
+        assert_eq!(s.receive(FromPlugin::Gauges { gauges: vec![moves, gauge(1, "d")] }, &[1, 2, 3, 4, 5]), Ok(Some(around)));
         s.open(None);
         assert!(matches!(handed(&mut s), ToPlugin::Open { .. }));
         assert_eq!(s.receive(sent(), &[7, 8, 9]), Ok(shown));

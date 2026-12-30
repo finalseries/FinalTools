@@ -565,10 +565,12 @@ impl Render for StripWindow {
             serial: 0,
             bar_visible: false,
             lines_visible: false,
+            still,
+            moves: None,
         };
         let content = scene.node(&tree.root, false, false);
         let edge = scene.edge();
-        let mut next = reset;
+        let mut next = reset.into_iter().chain(scene.moves).min();
         if let Some(p) = tree.progress.filter(|p| p.moves && (p.of == 0 || at < p.of) && self.slides.held("").is_none()) {
             let line = tree
                 .lines

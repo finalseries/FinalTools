@@ -6,18 +6,19 @@
 //! system's switch for animations it is there at once.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ft_plugin_core::blocks::Layout;
 use ft_plugin_core::protocol::Level;
 use ft_plugin_core::settings::Place;
-use gpui::{ease_out_quint, linear_color_stop, linear_gradient, Animation, AnimationExt, NavigationDirection, ObjectFit};
+use gpui::{ease_out_quint, linear_color_stop, linear_gradient, Animation, AnimationExt, Canvas, NavigationDirection, ObjectFit, Task};
 
 use super::roster::{keycaps, menu_at};
 use super::*;
 use crate::blocks::{self, Local};
 use crate::gauge::{self, Gauge};
 use crate::input_window::PLACEHOLDER;
+use crate::moving::Moving;
 use crate::slide::Slides;
 
 /// A row's height, the space beside its texts, and how far its light under the pointer stays from the card's edge.
@@ -117,6 +118,7 @@ pub enum View {
     Gauge(Box<Gauge>),
     /// A picture, and another for the dark theme.
     Picture(Picture, Option<Picture>),
+    Moving(Moving),
 }
 
 // No number in it is ever not a number: they come out of JSON, which has none.
@@ -152,6 +154,8 @@ pub(super) struct Rows {
     /// What the stages keep of their strips.
     local: Local,
     slides: Slides,
+    /// When the next frame of what moves is due.
+    due: Option<(Instant, Task<()>)>,
 }
 
 impl Rows {
@@ -466,7 +470,7 @@ impl Centre {
         let t = look.t;
         let least = match stage.map(|s| &s.view) {
             Some(View::Layout { .. }) => TILE_STRIP,
-            Some(View::Picture(..)) => TILE_PICTURE,
+            Some(View::Picture(..) | View::Moving(_)) => TILE_PICTURE,
             _ => TILE,
         };
         let seen = stage.map(|s| self.view(&s.view, look, window, cx));
@@ -540,16 +544,54 @@ impl Centre {
             .into_any_element()
     }
 
+    /// Has what is drawn there drawn again `after` a while: as long as it is in sight, and the window is the one in use.
+    fn plays(&self, after: Duration, cx: &mut Context<Self>) -> Canvas<()> {
+        let this = cx.weak_entity();
+        let look = move |bounds: Bounds<Pixels>, _, window: &mut Window, cx: &mut App| {
+            if window.is_window_active() && bounds.intersects(&window.content_mask().bounds) {
+                let _ = this.update(cx, |this, cx| this.play_on(after, cx));
+            }
+        };
+        canvas(|_, _, _| (), look).absolute().inset_0().size_full()
+    }
+
+    fn play_on(&mut self, after: Duration, cx: &mut Context<Self>) {
+        let at = cx.background_executor().now() + after;
+        if self.rows.due.as_ref().is_some_and(|due| due.0 <= at) {
+            return;
+        }
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(after).await;
+            let _ = this.update(cx, |this, cx| {
+                this.rows.due = None;
+                cx.notify();
+            });
+        });
+        self.rows.due = Some((at, timer));
+    }
+
     fn view(&mut self, view: &View, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = look.t;
         let scale = window.scale_factor();
+        let still = cx.reduce_motion();
+        let shape = |picture: &Picture| {
+            let (w, h) = picture.size();
+            let high = STAGE_PICTURE.min(h as f32);
+            (high * w as f32 / h.max(1) as f32, high)
+        };
         match view {
-            View::Gauge(g) => gauge::draw(g, &t, scale, cx.reduce_motion(), 1.0).into_any_element(),
+            View::Gauge(g) => {
+                let plays = gauge::pace(g, &t, still).map(|after| self.plays(after, cx));
+                gauge::draw(g, &t, scale, still, 1.0).children(plays).into_any_element()
+            }
+            View::Moving(m) => {
+                let (wide, high) = shape(m.picture(&t));
+                let plays = m.pace(still, &t).map(|after| self.plays(after, cx));
+                div().relative().max_w_full().w(px(wide)).h(px(high)).child(m.draw(still, &t).size_full()).children(plays).into_any_element()
+            }
             View::Picture(light, dark) => {
                 let picture = dark.as_ref().filter(|_| t.dark).unwrap_or(light);
-                let (w, h) = picture.size();
-                let high = STAGE_PICTURE.min(h as f32);
-                let wide = high * w as f32 / h.max(1) as f32;
+                let (wide, high) = shape(picture);
                 img(ImageSource::Render(picture.drawn_at((wide * scale).round() as u32).0)).max_w_full().w(px(wide)).h(px(high)).object_fit(ObjectFit::Contain).into_any_element()
             }
             View::Layout { tree, images, tint } => {
@@ -576,9 +618,12 @@ impl Centre {
                     serial: 0,
                     bar_visible: false,
                     lines_visible: false,
+                    still,
+                    moves: None,
                 };
                 let content = scene.node(&tree.root, false, false);
                 let edge = scene.edge();
+                let plays = scene.moves.map(|after| self.plays(after, cx));
                 div()
                     .relative()
                     .w_full()
@@ -591,6 +636,7 @@ impl Centre {
                     .children(tint.filter(|_| !t.high_contrast).map(|_| div().absolute().inset_0().bg(linear_gradient(90.0, linear_color_stop(accent.opacity(0.10), 0.0), linear_color_stop(accent.opacity(0.02), 1.0)))))
                     .child(div().relative().size_full().flex().flex_col().child(content))
                     .children(edge)
+                    .children(plays)
                     .into_any_element()
             }
         }
