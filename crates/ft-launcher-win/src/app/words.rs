@@ -314,6 +314,8 @@ pub(super) fn file_look(item: &FileItem) -> (u8, char, String) {
         FileItem::RunAsAdmin => return item_look(&MenuItem::RunAsAdmin),
         FileItem::CopyPath => (1, '\u{E8C8}', tr!("复制路径", "Copy Path")),
         FileItem::AddUserItem => (1, '\u{E710}', tr!("加为自添条目", "Add as an Item")),
+        FileItem::Preview(true) => (2, '\u{E8FF}', tr!("显示预览\tAlt+P", "Show Preview\tAlt+P")),
+        FileItem::Preview(false) => (2, '\u{ED1A}', tr!("不显示预览\tAlt+P", "Hide Preview\tAlt+P")),
     };
     (group, glyph, label.into())
 }

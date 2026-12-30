@@ -44,7 +44,7 @@ pub(super) fn start(hwnd: HWND, data_dir: &std::path::Path) {
             let search = Search { files, news, told: None, health: Health::Off, computer: None, looking: None, chosen: None, failed: None };
             SEARCH.with(|s| *s.borrow_mut() = Some(search));
             if crate::files::is_there() {
-                settings::install_files(settings::FilesHooks { current, apply, rebuild, look });
+                settings::install_files(settings::FilesHooks { current, apply, rebuild, look, preview: preview::set, previewer: preview::take });
             }
             follow();
         }
@@ -88,8 +88,8 @@ pub(super) fn follow() {
 
 /// What the 搜索文件 page shows.
 fn current() -> Option<settings::FilesNow> {
-    let choice = with(|a| a.session.settings().files.clone())?;
-    SEARCH.with(|s| s.borrow().as_ref().map(|s| settings::FilesNow { choice, health: s.health.clone(), computer: s.computer.clone() }))
+    let (choice, preview) = with(|a| (a.session.settings().files.clone(), preview::on_the_page(a)))?;
+    SEARCH.with(|s| s.borrow().as_ref().map(|s| settings::FilesNow { choice, health: s.health.clone(), computer: s.computer.clone(), preview }))
 }
 
 /// An edit of the page over the choice in effect, which another program may have changed in the settings file.

@@ -291,6 +291,7 @@ mod tests {
                 show_recents: false,
                 show_notes: false,
                 files: FileSearch { range: FileRange::Off, added: vec![r"D:\工作".into()], ..FileSearch::default() },
+                preview_files: false,
                 pinned_limit: 1,
                 recents_limit: 50,
             }),

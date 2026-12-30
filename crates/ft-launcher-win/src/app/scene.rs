@@ -7,8 +7,7 @@ pub(super) fn plugin_rows(a: &App) -> plugins::Rows {
     if a.session.confirm().is_some() || a.plugins.is_open() {
         return plugins::Rows::default();
     }
-    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    a.plugins.rows(a.session.text(), max)
+    a.plugins.rows(a.session.text(), preview::line_room(a))
 }
 
 /// How many of them the window shows.
@@ -16,8 +15,10 @@ pub(super) fn plugin_lines(a: &App) -> usize {
     plugin_rows(a).shown
 }
 
-/// The lines that are not the session's: the plug-in rows over them, and the room of a question under them.
+/// The lines that are not the session's: the plug-in rows over them, and the room of a question under them; and those there are
+/// only beside a file.
 pub(super) fn reserve_lines(a: &mut App) {
+    preview::look(a);
     let lines = plugin_lines(a) + files::question_lines(a);
     a.session.set_reserved_lines(lines);
 }
@@ -38,8 +39,7 @@ pub(super) fn shown_lines(a: &App) -> usize {
     }
     let v = a.session.view();
     let rows = plugin_lines(a);
-    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    let own = a.session.session_lines().min(max.saturating_sub(rows));
+    let own = a.session.session_lines().min(preview::line_room(a).saturating_sub(rows));
     rows + v.lines.len().saturating_sub(v.top).min(own)
 }
 
@@ -349,7 +349,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let room = a.session.text().is_empty() && chip.is_none();
     let gauges = if room { a.plugins.gauges() } else { Vec::new() };
     let stickers = if room { shot::launcher::stickers() } else { None };
-    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, footer: launcher_footer(a), ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, preview: preview::scene(a), footer: launcher_footer(a), ..Scene::default() }
 }
 
 /// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`, over the bar at its

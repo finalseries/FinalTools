@@ -14,23 +14,35 @@ use ft_launcher_core::settings::{FileRange, FileSearch};
 use super::kit::{self, Event, FieldText, Id, Item, Row};
 use crate::files::{Health, Why};
 use ft_ui::centre::Offer;
+use ft_ui::input_window::preview::Offer as PluginOffer;
 
 pub const ID_START: Id = 1400;
 pub const ID_REBUILD: Id = 1401;
 pub const ID_RANGE: Id = 1402;
 pub const ID_TIER: Id = 1403;
+pub const ID_PREVIEW: Id = 1404;
+pub const ID_PREVIEWER: Id = 1405;
 pub const ID_PLACE: Id = 1420;
 
 /// The ranges, as the page lists them.
 pub const RANGES: [FileRange; 4] = [FileRange::All, FileRange::Usual, FileRange::Personal, FileRange::Off];
 
+/// 预览文件 (04's REQ-453).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PreviewNow {
+    pub on: bool,
+    /// What there is to do about the plug-in that shows files; nothing while it is here.
+    pub offer: Option<PluginOffer>,
+}
+
 /// What the page shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FilesNow {
     pub choice: FileSearch,
     pub health: Health,
     /// Nothing until it has been looked at, which takes a moment.
     pub computer: Option<Computer>,
+    pub preview: PreviewNow,
 }
 
 /// One of the lists of folders.
@@ -107,6 +119,10 @@ pub struct FilesHooks {
     pub rebuild: fn(),
     /// Has the computer looked at, off this thread; the page is told when that is done.
     pub look: fn(),
+    /// 预览文件 is on or off from now on.
+    pub preview: fn(bool),
+    /// 安装, 重试, 启用 or 更新 of the plug-in that shows files.
+    pub previewer: fn(),
 }
 
 /// The choice after `edit`. `None` when it changes nothing or does not fit.
@@ -210,6 +226,15 @@ pub mod text {
     pub const UNASKED: Text = Text::new("还没有开启：没有扫描硬盘，也不占用内存。可以直接用推荐的选择，或在下面选一种范围。", "Not turned on yet: no drive has been scanned, and no memory is used. Use the recommended choices, or pick a range below.");
     pub const REBUILD: Text = Text::new("重新建立索引", "Rebuild the Index");
     pub const REBUILD_NOTE: Text = Text::new("结果不对时使用：重新扫描硬盘。期间原有的结果照常可以搜索。", "For when results are wrong: the drives are scanned again. The results there are can be searched meanwhile.");
+    pub const PREVIEW: Text = Text::new("预览", "Preview");
+    pub const PREVIEW_FILES: Text = Text::new("预览文件", "Preview Files");
+    pub const PREVIEW_NOTE: Text = Text::new("在输入窗选到文件时，右边会显示它的内容。会读取高亮的那一个文件，内容不会离开这台电脑。快捷键是 Alt+P。", "When a file is selected in the launcher, what is in it is shown on the right. The one file that is highlighted is read, and what is in it never leaves this PC. The shortcut is Alt+P.");
+    pub const PREVIEW_BY: Text = Text::new("内容由「文件预览」扩展显示。", "The “File Preview” extension shows it.");
+    pub const PREVIEW_MISSING: Text = Text::new("它还没有安装。", "It isn’t installed yet.");
+    pub const PREVIEW_OFF: Text = Text::new("它已停用。", "It is turned off.");
+    pub const PREVIEW_ENABLE: Text = Text::new("启用", "Turn On");
+    pub const PREVIEW_OLD: Text = Text::new("它的版本太旧，需要更新。", "Its version is too old and has to be updated.");
+    pub const PREVIEW_COMES: Text = Text::new("正在准备…", "Getting it ready…");
     pub const RANGE: Text = Text::new("搜索范围", "Where to Search");
     pub const TIER: Text = Text::new("内存档位", "Memory Use");
     pub const TIER_NOTE: Text = Text::new("三档找到的结果完全一样，只有快慢和占用的内存不同。随时可以更换，马上生效，不需要重新扫描。显示的是文件搜索一直占用的内存，不含程序的其他部分。", "All three find exactly the same; only speed and memory differ. You can change it at any time. It takes effect at once, without another scan. The figures are what the file search keeps in memory all the time, without the rest of the program.");
@@ -391,7 +416,7 @@ pub mod text {
 /// What the search at the top finds the page by.
 pub fn words() -> Vec<&'static str> {
     let lists = List::ALL.map(|l| text::list(l).0);
-    [text::RANGE.s(), text::TIER.s(), text::REBUILD.s()].into_iter().chain(RANGES.map(text::range)).chain(lists).collect()
+    [text::RANGE.s(), text::TIER.s(), text::REBUILD.s(), text::PREVIEW_FILES.s()].into_iter().chain(RANGES.map(text::range)).chain(lists).collect()
 }
 
 /// What to show when the computer could not be looked at.
@@ -452,6 +477,9 @@ pub enum FilesSaid {
     /// 添加文件夹…
     Pick(List),
     Rebuild,
+    Preview(bool),
+    /// The button of [`PreviewNow::offer`].
+    Previewer,
 }
 
 pub fn said(event: &Event, now: &FilesNow) -> FilesSaid {
@@ -461,6 +489,8 @@ pub fn said(event: &Event, now: &FilesNow) -> FilesSaid {
         Event::Click(ID_START) | Event::Choose(ID_RANGE, _) if !can_choose(now) => return FilesSaid::Nothing,
         Event::Click(ID_START) => FilesEdit::Recommended,
         Event::Click(ID_REBUILD) if on => return FilesSaid::Rebuild,
+        Event::Click(ID_PREVIEW) if on => return FilesSaid::Preview(!now.preview.on),
+        Event::Click(ID_PREVIEWER) if on && previewer(&now.preview).1.is_some() => return FilesSaid::Previewer,
         Event::Choose(ID_RANGE, i) => match RANGES.get(*i) {
             Some(r) => FilesEdit::Range(*r),
             None => return FilesSaid::Nothing,
@@ -609,6 +639,26 @@ fn tiers(now: &FilesNow) -> Vec<Offer> {
     Tier::ALL.map(offer).to_vec()
 }
 
+/// What is to be known of the plug-in, and what its button says, if there is one.
+fn previewer(now: &PreviewNow) -> (String, Option<&'static str>) {
+    use ft_common::trf;
+    use ft_plugin_store::text as store;
+    let by = text::PREVIEW_BY.s();
+    let (more, button) = match &now.offer {
+        None => return (by.into(), None),
+        Some(PluginOffer::Install) => (text::PREVIEW_MISSING.s(), Some(store::INSTALL.s())),
+        Some(PluginOffer::Enable) => (text::PREVIEW_OFF.s(), Some(text::PREVIEW_ENABLE.s())),
+        Some(PluginOffer::Update) => (text::PREVIEW_OLD.s(), Some(store::UPDATE.s())),
+        Some(PluginOffer::Getting(None)) => (text::PREVIEW_COMES.s(), None),
+        Some(PluginOffer::Getting(Some(part))) => {
+            let done = (part * 100.0) as u32;
+            return (joined(by, &trf!("正在安装：{done}%。", "Installing: {done}%.")), None);
+        }
+        Some(PluginOffer::Failed(why)) => return (joined(by, why), Some(store::RETRY.s())),
+    };
+    (joined(by, more), button)
+}
+
 pub fn items(now: &FilesNow, out: &mut Vec<Item>) {
     let on = now.choice.wanted().is_some();
     STATE.with(|s| {
@@ -639,6 +689,15 @@ pub fn items(now: &FilesNow, out: &mut Vec<Item>) {
         out.push(kit::note(&now.computer.as_ref().map_or_else(|| text::LOOKING.s().to_string(), text::tier_why)));
         out.push(kit::warn(&s.said[3]));
         out.push(kit::note(if on { "" } else { text::OFF.s() }));
+
+        out.push(kit::heading(text::PREVIEW.s()));
+        out.push(kit::switch_if(ID_PREVIEW, text::PREVIEW_FILES.s(), now.preview.on, on));
+        out.push(kit::note(text::PREVIEW_NOTE.s()));
+        let (says, button) = previewer(&now.preview);
+        out.push(if matches!(now.preview.offer, Some(PluginOffer::Failed(_))) { kit::warn(&says) } else { kit::note(&says) });
+        if let Some(label) = button {
+            out.push(kit::buttons([kit::button_if(ID_PREVIEWER, label, on)]));
+        }
 
         out.push(kit::heading(text::MORE.s()));
         for list in List::ALL {
@@ -683,7 +742,7 @@ mod tests {
     }
 
     fn now(range: FileRange, health: Health) -> FilesNow {
-        FilesNow { choice: FileSearch { range, ..FileSearch::default() }, health, computer: Some(computer(32)) }
+        FilesNow { choice: FileSearch { range, ..FileSearch::default() }, health, computer: Some(computer(32)), preview: PreviewNow { on: true, offer: None } }
     }
 
     fn running(names: u64) -> Health {
@@ -731,6 +790,36 @@ mod tests {
         assert!(!offers(&page(&n), ID_RANGE).2);
         assert_eq!([said(&Event::Click(ID_START), &n), said(&Event::Choose(ID_RANGE, 0), &n)], [FilesSaid::Nothing, FilesSaid::Nothing]);
         assert_eq!(unknown().recommended(), Tier::Packed);
+    }
+
+    /// 04's REQ-453: the switch and what is to be known of it are there also while no files are searched, and cannot be used then.
+    #[test]
+    fn the_preview_of_files_is_switched_here() {
+        let switch = |items: &[Item]| items.iter().find_map(|i| if let Item::Switch { id: ID_PREVIEW, on, enabled, .. } = i { Some((*on, *enabled)) } else { None });
+        let button = |items: &[Item]| {
+            let all = items.iter().filter_map(|i| if let Item::Buttons(b) = i { Some(b) } else { None });
+            all.flatten().find(|b| b.id == ID_PREVIEWER).map(|b| (b.label.clone(), b.enabled))
+        };
+        for (range, on) in [(FileRange::Usual, true), (FileRange::Off, false), (FileRange::Unasked, false)] {
+            let n = now(range, Health::Off);
+            assert_eq!((switch(&page(&n)), button(&page(&n))), (Some((true, on)), None));
+            assert!(page(&n).contains(&kit::note(text::PREVIEW_NOTE.s())), "{range:?}");
+            assert_eq!(said(&Event::Click(ID_PREVIEW), &n), if on { FilesSaid::Preview(false) } else { FilesSaid::Nothing });
+            assert_eq!(said(&Event::Click(ID_PREVIEWER), &n), FilesSaid::Nothing, "there is no button");
+            let n = FilesNow { preview: PreviewNow { on: false, offer: Some(PluginOffer::Install) }, ..n };
+            assert_eq!((switch(&page(&n)), button(&page(&n))), (Some((false, on)), Some(("安装".into(), on))));
+            assert_eq!(said(&Event::Click(ID_PREVIEWER), &n), if on { FilesSaid::Previewer } else { FilesSaid::Nothing });
+        }
+        let of = |offer| FilesNow { preview: PreviewNow { on: true, offer: Some(offer) }, ..now(FileRange::Usual, Health::Off) };
+        for (offer, label) in [(PluginOffer::Enable, Some("启用")), (PluginOffer::Update, Some("更新")), (PluginOffer::Getting(None), None), (PluginOffer::Failed("连不上商店。".into()), Some("重试"))] {
+            assert_eq!(button(&page(&of(offer))).map(|b| b.0).as_deref(), label);
+        }
+        assert!(page(&of(PluginOffer::Failed("连不上商店。".into()))).contains(&kit::warn("内容由「文件预览」扩展显示。连不上商店。")));
+        assert!(previewer(&of(PluginOffer::Getting(Some(0.42))).preview).0.contains("42%"));
+        for lang in [Lang::Zh, Lang::En] {
+            let says = lang::with(lang, || text::PREVIEW_NOTE.s());
+            assert!(says.contains("Alt+P"));
+        }
     }
 
     /// REQ-1406 and REQ-1432: what each option costs, and what a change of it brings.
