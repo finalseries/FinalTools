@@ -514,6 +514,8 @@ struct ListState {
     scroll: UniformListScrollHandle,
     /// The row index last brought into view, so a selection that stayed leaves the list where it was scrolled.
     shown: Option<usize>,
+    /// The same of the row that is marked ([`Panel::chosen_row`]).
+    marked: Option<usize>,
     /// Which line each row is where there are others between them, and how high a line is: the talks of a chat.
     slots: Option<(Vec<usize>, f32)>,
 }
@@ -820,7 +822,7 @@ impl Panel {
         // Lists: the selected row stays while it is there; otherwise the first row.
         self.lists.retain(|id, _| lists.contains_key(id));
         for (id, rows) in lists {
-            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None, slots: None });
+            let state = self.lists.entry(id).or_insert_with(|| ListState { row: None, target: None, scroll: UniformListScrollHandle::new(), shown: None, marked: None, slots: None });
             if let Some(row) = state.row.as_ref().and_then(|id| rows.iter().find(|row| &row.id == id)) {
                 if state.target.as_ref().is_some_and(|id| !row.buttons.iter().any(|b| &b.id == id)) {
                     state.target = None;
@@ -1814,11 +1816,17 @@ impl Panel {
         let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
         let with_rings = self.row_of_rings(&scene.tree, id);
         let ringed = with_rings.clone().flatten();
+        let marked = Self::chosen_row(&scene.tree, id).and_then(|m| rows.iter().position(|x| x.id == m));
         let Some(state) = self.lists.get_mut(id) else { return div().into_any_element() };
         let selected = state.row.as_ref().and_then(|r| rows.iter().position(|x| &x.id == r));
         if state.shown != selected {
             state.shown = selected;
             if let Some(i) = selected {
+                state.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+            }
+        }
+        if std::mem::replace(&mut state.marked, marked) != marked {
+            if let Some(i) = marked {
                 state.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
             }
         }
@@ -1840,7 +1848,10 @@ impl Panel {
             range
                 .filter_map(|r| {
                     let row = rows.get(r)?;
-                    let chosen = focused && selected == Some(r);
+                    // While the keyboard is on another row, the marked one has a frame alone.
+                    let picked = focused && selected == Some(r);
+                    let framed = focused && !picked && marked == Some(r);
+                    let chosen = picked || !focused && marked == Some(r);
                     let (fg, sec): (Hsla, Hsla) = if chosen { (t.selected_text.into(), t.selected_text.into()) } else { (t.text.into(), t.secondary.into()) };
                     let icon: Option<AnyElement> = with_icons.then(|| match row.icon.and_then(|k| pictures.iter().find(|(x, _)| *x == k).map(|(_, p)| p.clone())) {
                         Some(p) => img(ImageSource::Render(p.0.clone())).size(px(ICON)).flex_none().into_any_element(),
@@ -1855,7 +1866,7 @@ impl Panel {
                         .enumerate()
                         .map(|(b, button)| {
                             let (view, host, list_id, row_id, button_id) = (view.clone(), host.clone(), list_id.clone(), row.id.clone(), button.id.clone());
-                            let outlined = chosen && target.as_deref() == Some(button.id.as_str());
+                            let outlined = picked && target.as_deref() == Some(button.id.as_str());
                             let (drawn, key) = (drawn.clone(), format!("{list_id}/{}/{}", row.id, button.id));
                             div()
                                 .id(ElementId::NamedInteger(SharedString::from(format!("ft-plugin-row-button-{list_id}-{}", row.id)), b as u64))
@@ -1905,6 +1916,7 @@ impl Panel {
                             .cursor_pointer()
                             .rounded(px(glass::ROW_RADIUS))
                             .when(chosen, |d| d.child(glass::row_mark(&t)))
+                            .when(framed, |d| d.child(glass::row_box().border_2().border_color(look.accent)))
                             // The slice of the same thing is on.
                             .when(!chosen && ringed.as_ref() == Some(&row.id), |d| glass::lit(d, &t, look.hover))
                             .when(!chosen, |d| d.hover(|s| glass::lit(s, &t, look.hover)))

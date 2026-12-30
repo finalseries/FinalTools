@@ -3274,6 +3274,8 @@ mod tests {
     fn a_slice_of_rings_and_their_middle_are_buttons(cx: &mut TestAppContext) {
         let host = PanelHost::open(Tree { root: rings_node(some_rings(true)) });
         let (_shared, view, window) = panel_window(cx, host.clone());
+        cx.executor().advance_clock(std::time::Duration::from_millis(500));
+        redraw(cx, &view, window);
         let at = |cx: &TestAppContext, slice: Option<&str>| view.read_with(cx, |v, _| v.panel.ring_point("r", slice));
         let (a, b, many, middle) = (at(cx, Some("a")), at(cx, Some("b")), at(cx, Some("many")), at(cx, None));
         let circle = view.read_with(cx, |v, _| v.panel.drawn("r/circle")).unwrap();
@@ -3295,7 +3297,11 @@ mod tests {
             cx.simulate_mouse_up(b, MouseButton::Left, Modifiers::none());
             assert_eq!(host.told(), [], "let go on another");
         }
-        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("r"), "a press takes the focus");
+        assert_eq!(focused_control(cx, &view, window), None, "the box has the focus again");
+        cx.simulate_keystrokes(window, "q");
+        assert_eq!(view.read_with(cx, |v, cx| v.field.read(cx).text().to_string()), "q");
+        cx.simulate_keystrokes(window, "backspace");
+        host.told();
         // What is pressed stays so while trees come, as long as it is there.
         let hold = |cx: &mut TestAppContext, on, then: pui::Rings| {
             gpui::VisualTestContext::from_window(window, cx).simulate_mouse_down(on, MouseButton::Left, Modifiers::none());
@@ -3306,6 +3312,42 @@ mod tests {
         };
         assert_eq!(hold(cx, a, pui::Rings { busy: true, ..some_rings(true) }), [clicked("a")]);
         assert_eq!(hold(cx, middle, some_rings(false)), [], "it leads nowhere any more");
+    }
+
+    /// A double press goes one step, not two: the second is on what the first brought there. A press while the slices still move takes only
+    /// what is drawn there and stays.
+    #[gpui::test]
+    fn a_double_press_on_rings_goes_one_step(cx: &mut TestAppContext) {
+        let host = PanelHost::open(Tree { root: rings_node(some_rings(true)) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let at = |cx: &TestAppContext, slice: Option<&str>| view.read_with(cx, |v, _| v.panel.ring_point("r", slice));
+        let press = |cx: &mut TestAppContext, position, click_count| {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            cx.simulate_event(MouseDownEvent { position, modifiers: Modifiers::none(), button: MouseButton::Left, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { position, modifiers: Modifiers::none(), button: MouseButton::Left, click_count });
+            host.told()
+        };
+        let slice = |id: &str| [PanelEvent::Component(pui::Event::SliceClicked { id: "r".into(), slice: id.into() })];
+        let back = [PanelEvent::Component(pui::Event::Clicked { id: "r".into() })];
+        let later = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(std::time::Duration::from_millis(500));
+            redraw(cx, &view, window);
+        };
+        later(cx);
+        host.told();
+        let (a, middle) = (at(cx, Some("a")), at(cx, None));
+        assert_eq!((press(cx, a, 1), press(cx, a, 2)), (slice("a").to_vec(), slice("a").to_vec()), "no other tree came");
+        assert_eq!((press(cx, middle, 1), press(cx, middle, 2)), (back.to_vec(), vec![]));
+        let inside = pui::Rings { slices: vec![pui::Slice { within: None, ..self::slice("b", None, 900_000) }], ..some_rings(true) };
+        press(cx, a, 1);
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: rings_node(inside) }));
+        redraw(cx, &view, window);
+        let b = at(cx, Some("b"));
+        assert_eq!(press(cx, b, 1), [], "it is not there yet");
+        later(cx);
+        press(cx, middle, 1);
+        assert_eq!(press(cx, b, 2), [], "the first was on something else");
+        assert_eq!(press(cx, b, 1), slice("b"));
     }
 
     /// The rings are one stop. The arrows go round and from ring to ring, Enter and Space press, and Backspace is the middle, where
@@ -3354,6 +3396,8 @@ mod tests {
         let (_, view, window) = window(cx, host.clone());
         gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(980.0), px(640.0)));
         cx.simulate_keystrokes(window, "a backspace");
+        cx.executor().advance_clock(std::time::Duration::from_millis(500));
+        redraw(cx, &view, window);
         let circle = view.read_with(cx, |v, _| v.panel.drawn("r/circle")).unwrap();
         assert_eq!((circle.size.width, circle.size.height), (px(460.0), px(460.0)));
         let state = |cx: &TestAppContext| view.read_with(cx, |v, cx| v.panel.ring_state("r", cx.background_executor().now()));
@@ -3371,6 +3415,15 @@ mod tests {
         assert_eq!(to(cx, a), (is("a"), Some("a".into())));
         assert_eq!(to(cx, b), (is("b"), Some("a".into())), "the row of what it is in, for it has none");
         assert_eq!(to(cx, circle.origin + point(px(3.0), px(3.0))), (None, None));
+        let marked = |chosen: &str| {
+            let mut tree = Tree::clone(host.tree.borrow().as_ref().unwrap());
+            let Kind::Row { children } = &mut tree.root.kind else { panic!() };
+            let Kind::Column { children } = &mut children[1].kind else { panic!() };
+            let Kind::Rings(rings) = &mut children[0].kind else { panic!() };
+            rings.chosen = chosen.into();
+            crate::plugin_panel::Panel::chosen_row(&tree, "l")
+        };
+        assert_eq!(["", "a", "b", "many"].map(marked), [None, Some("a".into()), Some("a".into()), None]);
         // What comes to be under a pointer that rests after a press is there by chance.
         gpui::VisualTestContext::from_window(window, cx).simulate_click(first, Modifiers::none());
         redraw(cx, &view, window);
@@ -3394,15 +3447,17 @@ mod tests {
             cx.executor().advance_clock(std::time::Duration::from_millis(500));
             redraw(cx, &view, window);
         };
+        let rests = |cx: &TestAppContext| view.read_with(cx, |v, _| v.panel.ring_rests("r"));
         assert!(moves(cx));
         rest(cx);
-        assert!(!moves(cx));
+        assert!(!moves(cx) && rests(cx));
         let before = view.read_with(cx, |v, _| v.panel.ring_point("r", Some("s599")));
         *host.tree.borrow_mut() = Some(Rc::new(tree(40)));
         redraw(cx, &view, window);
-        assert!(moves(cx));
+        assert!(moves(cx) && !rests(cx));
+        // The picture after the first of the movement comes when it is over.
         rest(cx);
-        assert!(!moves(cx));
+        assert!(!moves(cx) && rests(cx), "drawn where they are to be");
         let after = view.read_with(cx, |v, _| v.panel.ring_point("r", Some("s599")));
         assert!((after - before).magnitude() > 50.0);
         host.told();

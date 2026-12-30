@@ -1,7 +1,7 @@
 //! `!rings`: what fills a made-up drive, as rings with a list of the same things. A press on a slice or a row that has
-//! something in it goes into it, one on the middle goes out again; the ids stay the same, so FinalTools moves the slices.
+//! something in it goes into it, one on the middle goes out again, and so does Esc until the whole drive is there; the ids stay the same, so FinalTools moves the slices.
 
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Slice, WHOLE};
+use ft_plugin_guest::core::ui::{Action, Event, Kind, ListRow, Node, Slice, ESC, WHOLE};
 
 /// A folder: its name, and what is in it, or how many GB it has.
 enum Folder {
@@ -76,12 +76,18 @@ impl Rings {
                 }
                 true
             }
-            Event::Clicked { id } if id == "rings" => {
+            Event::Clicked { id } | Event::Acted { id, .. } if id == "rings" || id == "out" => {
                 self.way.pop();
                 true
             }
             _ => false,
         }
+    }
+
+    /// Esc goes one step out; none at the outermost, where it closes the panel.
+    pub fn out(&self) -> Option<Node> {
+        let action = Action { id: "up".into(), label: "上一级".into(), shortcut: ESC.into(), enabled: true, danger: false };
+        (!self.way.is_empty()).then(|| Node { id: "out".into(), kind: Kind::Actions { actions: vec![action] } })
     }
 
     pub fn node(&self) -> Node {
@@ -132,5 +138,8 @@ mod tests {
         assert!(rings.event(&Event::RowClicked { list: "folders".into(), row: "c.0.0".into() }) && ids(&rings).0 == "视频");
         assert!(rings.event(&Event::Clicked { id: "rings".into() }) && ids(&rings).0 == "用户");
         assert!(!rings.event(&Event::Clicked { id: "clear".into() }));
+        let out = Tree { root: rings.out().unwrap() };
+        assert_eq!((out.check(), out.esc_action().map(|(id, a)| (id, a.id.as_str()))), (Ok(()), Some(("out", "up"))));
+        assert!(rings.event(&Event::Acted { id: "out".into(), action: "up".into() }) && rings.out().is_none());
     }
 }

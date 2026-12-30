@@ -4732,6 +4732,20 @@ mod panel_tests {
         assert_eq!(p.selected(false), None);
     }
 
+    /// A slice that went, or that is many things together now, is not pressed, and the middle only where it leads back.
+    #[test]
+    fn a_press_on_rings_fits_what_they_are_by_then() {
+        let rings = |rest, back| {
+            let slices = vec![pui::Slice { id: "a".into(), share: 1, rest, ..pui::Slice::default() }];
+            Tree { root: node("r", Kind::Rings(Box::new(pui::Rings { slices, back, ..pui::Rings::default() }))) }
+        };
+        let slice = |id: &str, slice: &str| pui::Event::SliceClicked { id: id.into(), slice: slice.into() };
+        let fits = |tree: Tree| [slice("r", "a"), slice("r", "b"), slice("x", "a"), pui::Event::Clicked { id: "r".into() }, pui::Event::Clicked { id: "a".into() }].map(|e| event_fits(&tree, &e));
+        assert_eq!(fits(rings(false, true)), [true, false, false, true, false]);
+        assert_eq!(fits(rings(true, false)), [false; 5]);
+        assert_eq!(fits(Tree { root: node("r", Kind::Divider) }), [false; 5]);
+    }
+
     /// Fix round 1, item 7: two events queued behind each other, the first of which changed the tree: the second is
     /// checked against the tree on screen and dropped when its button went, was disabled, its row or row button
     /// went, its field became something else, or its drop zone went (no file is handed over then).

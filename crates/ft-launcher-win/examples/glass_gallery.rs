@@ -11,7 +11,7 @@
 //! `renewal` is the input window while an update goes in: the offer, how far it is, and what says that it is in, one after
 //! the other (`RENEWAL` tells when); `renewal=plugins` is the same for plug-ins alone.
 //! `rings` is a large panel with what fills a drive, as rings and as a list, `busy` while it is counted; `open` goes into a folder of it and
-//! back again and again, and `many` has as many slices as there may be.
+//! back again and again, and `many` has as many slices as there may be; `chosen` marks one.
 //! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 我的扩展 first; `small` gives them
 //! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
 //! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=<plug-in>`, `failed=<plug-in>` or
@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ft_plugin_core::protocol::{Glow, GlowLook, Level, Ring};
-use ft_plugin_core::ui::{Action, Kind, ListRow, Node, Rings, RowButton, Slice, TextStyle, Tile, TileState, Tree, HUES, MAX_SLICES, WHOLE};
+use ft_plugin_core::ui::{Action, Kind, ListRow, Node, Rings, RowButton, Slice, TextStyle, Tile, TileState, Tree, ESC, HUES, MAX_SLICES, WHOLE};
 use ft_prefs_core::palette::{Look, Palette, Shade, System, SystemColours};
 use ft_prefs_core::prefs::{Accent, PinLook, Preset, ThemeMode};
 use ft_ui::gpui::{
@@ -663,7 +663,7 @@ fn slices(folder: &Folder, path: &str, within: Option<u32>, (whole, hue, deep): 
 }
 
 /// What fills a made-up drive, or the first folder of it.
-fn drive(opened: bool, busy: bool, many: bool) -> PanelScene {
+fn drive(opened: bool, busy: bool, many: bool, chosen: bool) -> PanelScene {
     let first = DRIVE.within()[0];
     let (folder, path) = if opened { (first, "d-0") } else { (&DRIVE, "d") };
     let mut all = Vec::new();
@@ -676,9 +676,14 @@ fn drive(opened: bool, busy: bool, many: bool) -> PanelScene {
     }
     let row = |s: &Slice| ListRow { id: s.id.clone(), icon: None, title: s.label.clone(), subtitle: format!("{:.0}%", f64::from(s.share) / f64::from(WHOLE) * 100.0), right: s.value.clone(), buttons: Vec::new() };
     let rows = all.iter().filter(|s| s.within.is_none()).map(row).collect();
-    let rings = Rings { title: folder.0.into(), value: gigabytes(folder.size()), note: if opened { "118,204 个文件" } else { "共 1.86 TB" }.into(), slices: all, back: opened, busy, list: "folders".into(), ..Rings::default() };
+    let rings = Rings { title: folder.0.into(), value: gigabytes(folder.size()), note: if opened { "118,204 个文件" } else { "共 1.86 TB" }.into(), slices: all, back: opened, busy, list: "folders".into(), chosen: if chosen { format!("{path}-1") } else { String::new() } };
     let node = |id: &str, kind| Node { id: id.into(), kind };
-    let children = vec![node("folders", Kind::List { rows }), node("beside", Kind::Column { children: vec![node("rings", Kind::Rings(Box::new(rings)))] })];
+    let mut beside = vec![node("rings", Kind::Rings(Box::new(rings)))];
+    if opened {
+        let up = Action { id: "up".into(), label: "上一级".into(), shortcut: ESC.into(), enabled: true, danger: false };
+        beside.push(node("actions", Kind::Actions { actions: vec![up] }));
+    }
+    let children = vec![node("folders", Kind::List { rows }), node("beside", Kind::Column { children: beside })];
     PanelScene {
         tree: Rc::new(Tree { root: node("root", Kind::Row { children }) }),
         pictures: Vec::new(),
@@ -694,13 +699,14 @@ struct Drive {
     since: std::time::Instant,
     busy: bool,
     many: bool,
+    chosen: bool,
     goes: bool,
 }
 
 impl input::InputHost for Drive {
     fn scene(&self, a: i32, b: i32, c: f32) -> input::Scene {
         let opened = self.goes && self.since.elapsed().as_secs() / 2 % 2 == 1;
-        let panel = if self.goes { Some(drive(opened, self.busy, self.many)) } else { self.input.panel.clone() };
+        let panel = if self.goes { Some(drive(opened, self.busy, self.many, self.chosen)) } else { self.input.panel.clone() };
         input::Scene { panel, ..self.input.scene(a, b, c) }
     }
 
@@ -1762,8 +1768,8 @@ fn main() {
             ),
             "rings" => {
                 let has = |name: &str| args.iter().any(|a| a == name);
-                let input = Input { lines: false, panel: Some(drive(false, has("busy"), has("many"))), chip: "磁盘空间".into(), icon: None };
-                input::open(cx, Rc::new(Drive { input, since: std::time::Instant::now(), busy: has("busy"), many: has("many"), goes: has("open") }), move |h| {
+                let input = Input { lines: false, panel: Some(drive(false, has("busy"), has("many"), has("chosen"))), chip: "磁盘空间".into(), icon: None };
+                input::open(cx, Rc::new(Drive { input, since: std::time::Instant::now(), busy: has("busy"), many: has("many"), chosen: has("chosen"), goes: has("open") }), move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
                     // The launcher's window is all client area; this one keeps a sizing frame free.

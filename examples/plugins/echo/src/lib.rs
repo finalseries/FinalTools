@@ -639,6 +639,7 @@ impl Echo {
             // In place of the drop zone, or it is a long way down.
             children.pop();
             children.push(rings.node());
+            children.extend(rings.out());
         }
         if let Some(app) = self.app {
             children.push(Node { id: "app".into(), kind: Kind::Text { text: format!("app: {app:?}"), style: TextStyle::Hint } });

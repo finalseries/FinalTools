@@ -38,6 +38,11 @@ pub(super) struct Arc {
 }
 
 impl Arc {
+    /// Whether the place this far from the middle, in this direction, is in it.
+    fn holds(self, far: f32, turn: f32) -> bool {
+        self.inner <= far && far < self.outer && self.from <= turn && turn < self.to
+    }
+
     fn mix(self, to: Arc, part: f32) -> Arc {
         let mix = |a: f32, b: f32| a + (b - a) * part;
         Arc { from: mix(self.from, to.from), to: mix(self.to, to.to), inner: mix(self.inner, to.inner), outer: mix(self.outer, to.outer) }
@@ -109,6 +114,11 @@ fn on(r: f32, angle: f32) -> Point<f32> {
     point(r * angle.sin(), -r * angle.cos())
 }
 
+/// How far round this place is from the top, as a part of the whole way.
+fn turn_of(off: Point<f32>) -> f64 {
+    (f64::from(off.x).atan2(-f64::from(off.y)) / f64::from(TAU)).rem_euclid(1.0)
+}
+
 /// A slice where it is to be.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Placed {
@@ -168,7 +178,7 @@ impl Plan {
         if ring == 0 {
             return Some(At::Middle);
         }
-        let turn = (f64::from(off.x).atan2(-f64::from(off.y)) / f64::from(TAU)).rem_euclid(1.0) * f64::from(WHOLE);
+        let turn = turn_of(off) * f64::from(WHOLE);
         let holds = |s: &&Placed| s.ring == ring && f64::from(s.start) <= turn && turn < f64::from(s.start + s.share);
         self.slices.iter().find(holds).map(|s| At::Slice(s.id.clone()))
     }
@@ -398,6 +408,20 @@ impl Moving {
         self.middle.map_or(to, |(from, since)| from + (to - from) * eased(now.saturating_duration_since(since)))
     }
 
+    /// What is there ([`Plan::at`]): on the way only what is drawn there now and stays there.
+    pub fn at(&self, off: Point<f32>, radius: f32, now: Instant) -> Option<At> {
+        let at = self.plan.at(off, radius)?;
+        if !self.moves(now) {
+            return Some(at);
+        }
+        let far = off.x.hypot(off.y) / radius;
+        let there = match &at {
+            At::Middle => far < self.middle(now),
+            At::Slice(id) => self.pieces[self.plan.find(id)?].at(now).arc.holds(far, turn_of(off) as f32),
+        };
+        there.then_some(at)
+    }
+
     pub fn moves(&self, now: Instant) -> bool {
         self.pieces.iter().chain(&self.gone).any(|p| p.moves(now))
     }
@@ -536,6 +560,22 @@ mod tests {
         assert!(near(d.arc.from, 1.0) && near(d.arc.to, 1.0) && d.ink.a == 0.0);
         assert!(moving.gone.iter().map(|p| p.id.as_str()).eq(["e"]), "what went before is forgotten");
         assert_eq!(shown(&moving, "d", end + WAY).arc, outer().slices[3].arc);
+    }
+
+    #[test]
+    fn on_the_way_only_what_is_there_and_stays_is_under_a_place() {
+        let t = Instant::now();
+        let mut moving = Moving::default();
+        moving.go_to(outer(), &inks(&outer()), t, true);
+        moving.go_to(opened(), &inks(&opened()), t + WAY, false);
+        let place = |plan: &Plan, id: &str| plan.slices[plan.find(id).unwrap()].arc.centre(200.0);
+        let on = |id: &str| Some(At::Slice(id.into()));
+        let inside = opened().slices[0].id.clone();
+        let to = place(&opened(), &inside);
+        assert_eq!(moving.plan.at(to, 200.0), on(&inside));
+        assert_ne!(outer().at(to, 200.0), on(&inside), "something else was there");
+        assert_eq!((moving.at(to, 200.0, t + WAY), moving.at(to, 200.0, t + WAY * 2)), (None, on(&inside)));
+        assert_eq!(moving.at(point(0.0, 0.0), 200.0, t + WAY), Some(At::Middle));
     }
 
     #[test]

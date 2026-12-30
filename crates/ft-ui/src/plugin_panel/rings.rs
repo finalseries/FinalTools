@@ -84,12 +84,26 @@ pub(super) fn has_stops(rings: &ui::Rings) -> bool {
     rings.back || !rings.slices.is_empty()
 }
 
+/// How high what is above and below the rings in here is, with the gaps between. What is beside them takes nothing of their height.
+fn around(node: &Node) -> Option<f32> {
+    match &node.kind {
+        Kind::Rings(_) => Some(0.0),
+        Kind::Row { children } => children.iter().find_map(around),
+        Kind::Column { children } => {
+            let within = children.iter().find_map(around)?;
+            let sizes = super::Sizes { rows: LIST_ROWS, rings: 0.0 };
+            let others = super::in_place(children).filter(|c| around(c).is_none()).map(|c| height_with(c, sizes) + super::GAP);
+            Some(within + others.sum::<f32>())
+        }
+        _ => None,
+    }
+}
+
 /// How high the rings of a tree are: in a large panel one alone has the room that everything else leaves.
 pub(super) fn high(scene: &PanelScene) -> f32 {
     let Some(room) = scene.room.filter(|_| all_of(&scene.tree).len() == 1) else { return SMALL };
-    let main = side(scene).map_or(&scene.tree.root, |(_, column)| column);
     let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
-    (room - 2.0 * PAD - notice - height_with(main, super::Sizes { rows: LIST_ROWS, rings: 0.0 })).floor().max(LEAST)
+    (room - 2.0 * PAD - notice - around(&scene.tree.root).unwrap_or(0.0)).floor().max(LEAST)
 }
 
 /// How wide the circle is where the panel is so wide.
@@ -112,7 +126,9 @@ pub(super) struct State {
     /// Where the pointer is, while it is over them. Not after a press until it moves: what is then under it is there by chance.
     pointer: Option<Point<Pixels>>,
     pressed: Option<At>,
-    /// What the keyboard is on.
+    /// What the first press of a double one was on.
+    first: Option<At>,
+    /// What the keyboard is on, while they have the focus.
     at: Option<At>,
     /// What the pointer or the keyboard is on, in this picture.
     on: Option<At>,
@@ -121,21 +137,26 @@ pub(super) struct State {
     drawn: Rc<RefCell<Drawn>>,
 }
 
-/// The last picture: where the circle is in the window, and the slices' edges, kept while they are the same.
+/// The last picture: where the circle is in the window, with the panel scrolled so far, and the slices' edges, which are kept while `of`,
+/// what they are the edges of, is the same.
 #[derive(Default)]
 struct Drawn {
     middle: Point<Pixels>,
+    scrolled: Point<Pixels>,
     radius: f32,
+    of: Vec<Arc>,
     edges: Vec<Option<Path>>,
 }
 
 impl State {
-    fn under(&self, at: Point<Pixels>) -> Option<At> {
+    /// What is under this place of the window now, the panel being scrolled so far.
+    fn under(&self, at: Point<Pixels>, scrolled: Point<Pixels>, now: Instant) -> Option<At> {
         let drawn = self.drawn.borrow();
         if drawn.radius <= 0.0 {
             return None;
         }
-        self.moving.plan.at(point(f32::from(at.x - drawn.middle.x), f32::from(at.y - drawn.middle.y)), drawn.radius)
+        let off = at - drawn.middle - (scrolled - drawn.scrolled);
+        self.moving.at(point(f32::from(off.x), f32::from(off.y)), drawn.radius, now)
     }
 
     /// Whether it is there and has something to be on.
@@ -148,8 +169,9 @@ impl State {
 
     /// Where the keyboard is or, on coming here, begins.
     fn stop(&self, rings: &ui::Rings) -> Option<At> {
-        let chosen = (!rings.chosen.is_empty()).then(|| At::Slice(rings.chosen.clone()));
-        self.at.clone().or(chosen).filter(|at| self.has(at, rings.back)).or_else(|| self.moving.plan.step(None, "up", rings.back)).or(rings.back.then_some(At::Middle))
+        let there = |at: &At| self.has(at, rings.back);
+        let chosen = Some(At::Slice(rings.chosen.clone())).filter(there);
+        self.at.clone().filter(there).or(chosen).or_else(|| self.moving.plan.step(None, "up", rings.back)).or(rings.back.then_some(At::Middle))
     }
 }
 
@@ -159,6 +181,15 @@ fn event(id: &str, at: &At, rings: &ui::Rings) -> Option<ui::Event> {
         At::Middle => rings.back.then(|| ui::Event::Clicked { id: id.into() }),
         At::Slice(slice) => rings.slices.iter().any(|s| s.id == *slice && !s.rest).then(|| ui::Event::SliceClicked { id: id.into(), slice: slice.clone() }),
     }
+}
+
+/// The row of the same thing as this slice, or as the nearest that it is in and that has one.
+fn row_with(slice: &str, rings: &ui::Rings, rows: &[ui::ListRow]) -> Option<String> {
+    let mut at = rings.slices.iter().find(|s| s.id == slice);
+    while let Some(s) = at.filter(|s| !rows.iter().any(|r| r.id == s.id)) {
+        at = s.within.and_then(|w| rings.slices.get(w as usize));
+    }
+    at.map(|s| s.id.clone())
 }
 
 fn pressed_in(tree: &Tree, id: &str, at: &At) -> Option<ui::Event> {
@@ -197,9 +228,11 @@ impl Panel {
                 let inks: Vec<Rgba> = plan.slices.iter().zip(&rings.slices).map(|(s, slice)| ink(slice, s.ring, &look.t)).collect();
                 state.moving.go_to(plan, &inks, now, look.still);
                 state.said = Some((rings.clone(), look.t, radius));
-                state.drawn.borrow_mut().edges.clear();
             }
-            let on = self.ring_on(id, rings, window);
+            // Where the keyboard was the last time is nothing the next time.
+            let focused = self.handles.get(id).is_some_and(|h| h.is_focused(window));
+            state.at = if focused { state.stop(rings) } else { None };
+            let on = self.ring_on(id, rings, window, now);
             let Some(state) = self.rings.get_mut(id) else { continue };
             let line = match &on {
                 Some(At::Slice(id)) => state.moving.plan.find(id).map(|i| state.moving.plan.line(i).collect::<Vec<_>>()),
@@ -215,7 +248,7 @@ impl Panel {
     }
 
     /// What of the rings is on.
-    fn ring_on(&self, id: &str, rings: &ui::Rings, window: &Window) -> Option<At> {
+    fn ring_on(&self, id: &str, rings: &ui::Rings, window: &Window, now: Instant) -> Option<At> {
         let state = self.rings.get(id)?;
         let slice = |id: String| state.moving.plan.find(&id).map(|_| At::Slice(id));
         if window.last_input_was_keyboard() {
@@ -227,7 +260,13 @@ impl Panel {
                 return self.lists.get(&rings.list).and_then(|l| l.row.clone()).and_then(slice);
             }
         }
-        state.pointer.and_then(|at| state.under(at)).or_else(|| self.row_under(&rings.list).and_then(slice))
+        state.pointer.and_then(|at| state.under(at, self.scrolled(), now)).or_else(|| self.row_under(&rings.list).and_then(slice))
+    }
+
+    /// How far the panel is scrolled, as the next picture has it: a turn of the wheel may have gone past the end.
+    fn scrolled(&self) -> Point<Pixels> {
+        let (at, most) = (self.scroll.offset(), self.scroll.max_offset());
+        point(at.x, at.y.min(px(0.0)).max(-most.y))
     }
 
     /// The row of this list under the pointer, for the rings beside it.
@@ -246,12 +285,14 @@ impl Panel {
     pub(crate) fn row_of_rings(&self, tree: &Tree, list: &str) -> Option<Option<String>> {
         let (id, rings) = all_of(tree).into_iter().find(|(_, r)| r.list == list)?;
         let on = self.rings.get(id).and_then(|s| s.on.as_ref());
-        let mut slice = on.and_then(|on| rings.slices.iter().find(|s| *on == At::Slice(s.id.clone())));
         let rows = super::rows_of(tree, list);
-        while let Some(s) = slice.filter(|s| !rows.iter().any(|r| r.id == s.id)) {
-            slice = s.within.and_then(|w| rings.slices.get(w as usize));
-        }
-        Some(slice.map(|s| s.id.clone()))
+        Some(on.and_then(|on| if let At::Slice(slice) = on { row_with(slice, rings, &rows) } else { None }))
+    }
+
+    /// The row of this list that is marked, for its slice is the one the rings beside it have `chosen`.
+    pub(crate) fn chosen_row(tree: &Tree, list: &str) -> Option<String> {
+        let (_, rings) = all_of(tree).into_iter().find(|(_, r)| r.list == list)?;
+        row_with(&rings.chosen, rings, &super::rows_of(tree, list))
     }
 
     /// The pointer is there on a list that has rings, or has left it. Whether it is on another row.
@@ -288,6 +329,14 @@ impl Panel {
     pub(crate) fn ring_state(&self, id: &str, now: Instant) -> (Option<At>, bool) {
         let state = &self.rings[id];
         (state.on.clone(), state.lit.is_some() || state.moving.moves(now))
+    }
+
+    /// Whether the edges that were drawn last are those of the slices where they are to be.
+    #[cfg(test)]
+    pub(crate) fn ring_rests(&self, id: &str) -> bool {
+        let state = &self.rings[id];
+        let drawn = state.drawn.borrow();
+        drawn.edges.len() == drawn.of.len() && drawn.of.iter().eq(state.moving.plan.slices.iter().map(|s| &s.arc))
     }
 
     /// A key on rings that have the focus. False when they are none, or have no use for it.
@@ -341,7 +390,6 @@ impl Panel {
         let on = state.on.clone();
         let moving = &state.moving;
         let middle = moving.middle(now) * radius - MOAT;
-        let moves = moving.moves(now);
         // Those on their way out lie under the others.
         let mut slices: Vec<(Arc, Hsla)> = Vec::with_capacity(moving.pieces.len() + moving.gone.len());
         slices.extend(moving.gone.iter().filter(|p| p.moves(now)).chain(&moving.pieces).map(|p| {
@@ -357,15 +405,15 @@ impl Panel {
         let (drawn, busy, still) = (state.drawn.clone(), rings.busy, look.still);
         let (view, host, name, of) = (cx.entity(), host.clone(), id.to_string(), scene.tree.clone());
         let accent = look.accent;
+        let scroll = self.scroll.clone();
         let whole = canvas(
             move |bounds, window, _| {
                 let mut drawn = drawn.borrow_mut();
-                if drawn.middle != bounds.center() || drawn.radius != radius || moves {
-                    (drawn.middle, drawn.radius) = (bounds.center(), radius);
-                    drawn.edges.clear();
-                }
-                let centre = drawn.middle;
-                if drawn.edges.len() != slices.len() {
+                let centre = bounds.center();
+                drawn.scrolled = scroll.offset();
+                if drawn.middle != centre || drawn.radius != radius || !drawn.of.iter().eq(slices.iter().map(|(arc, _)| arc)) {
+                    (drawn.middle, drawn.radius) = (centre, radius);
+                    drawn.of = slices.iter().map(|(arc, _)| *arc).collect();
                     drawn.edges = slices.iter().map(|(arc, _)| arc.path(centre, radius, 0.0, PathBuilder::fill())).collect();
                 }
                 let edges = drawn.edges.clone();
@@ -416,8 +464,9 @@ impl Panel {
                 window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
                     if phase == DispatchPhase::Bubble {
                         let at = over.is_hovered(window).then_some(e.position);
+                        let now = cx.background_executor().now();
                         to.update(cx, |this, cx| {
-                            if this.panel.over_ring(&named, at) {
+                            if this.panel.over_ring(&named, at, now) {
                                 cx.notify();
                             }
                         });
@@ -425,8 +474,9 @@ impl Panel {
                 });
                 let (to, named) = (view.clone(), name.clone());
                 window.on_mouse_event(move |_: &MouseExitEvent, _, _, cx| {
+                    let now = cx.background_executor().now();
                     to.update(cx, |this, cx| {
-                        if this.panel.over_ring(&named, None) {
+                        if this.panel.over_ring(&named, None, now) {
                             cx.notify();
                         }
                     });
@@ -438,13 +488,21 @@ impl Panel {
                         return;
                     }
                     let inside = over.is_hovered(window);
+                    let now = cx.background_executor().now();
                     to.update(cx, |this, cx| {
+                        let scrolled = this.panel.scrolled();
                         let Some(state) = this.panel.rings.get_mut(&named) else { return };
                         // Where there is nothing it is the release of the press before it that went elsewhere.
-                        state.pressed = inside.then(|| state.under(e.position)).flatten().filter(|at| pressed_in(&pressed, &named, at).is_some());
-                        if let Some(at) = state.pressed.clone() {
-                            state.at = Some(at);
-                            this.panel.focus(&named, window, cx);
+                        let at = inside.then(|| state.under(e.position, scrolled, now)).flatten().filter(|at| pressed_in(&pressed, &named, at).is_some());
+                        // The second of a double press is on what the first brought there, unless that is what it was on. The middle always is another
+                        // whole's by then.
+                        let again = e.click_count > 1;
+                        state.pressed = at.clone().filter(|at| !again || *at != At::Middle && state.first.as_ref() == Some(at));
+                        if !again {
+                            state.first = at;
+                        }
+                        if state.pressed.is_some() {
+                            // The focus is the box's again once it is let go.
                             window.prevent_default();
                             cx.notify();
                         }
@@ -455,11 +513,15 @@ impl Panel {
                         return;
                     }
                     let inside = hitbox.is_hovered(window);
+                    let now = cx.background_executor().now();
                     let told = view.update(cx, |this, cx| {
+                        let scrolled = this.panel.scrolled();
                         let state = this.panel.rings.get_mut(&name)?;
                         let held = state.pressed.take()?;
-                        let told = pressed_in(&of, &name, &held).filter(|_| inside && state.under(e.position) == Some(held))?;
+                        let told = pressed_in(&of, &name, &held).filter(|_| inside && state.under(e.position, scrolled, now) == Some(held))?;
                         state.pointer = None;
+                        // It changed what is here, and what is typed next is for that, as after a press on a row of the list at the side.
+                        window.focus(&this.panel.box_focus, cx);
                         cx.notify();
                         Some(told)
                     });
@@ -482,13 +544,14 @@ impl Panel {
     }
 
     /// The pointer is there on the rings, or on nothing of them. Whether something else is under it now.
-    fn over_ring(&mut self, id: &str, at: Option<Point<Pixels>>) -> bool {
+    fn over_ring(&mut self, id: &str, at: Option<Point<Pixels>>, now: Instant) -> bool {
+        let scrolled = self.scrolled();
         let Some(state) = self.rings.get_mut(id) else { return false };
         if state.pointer.is_none() && at.is_none() {
             return false;
         }
         state.pointer = at;
-        let under = at.and_then(|at| state.under(at));
+        let under = at.and_then(|at| state.under(at, scrolled, now));
         // While the keyboard was what is used, the first move takes over.
         under != state.on
     }
@@ -519,7 +582,8 @@ fn words((title, value, note): (&str, &str, &str), radius: f32, back: bool, t: &
     if radius < 20.0 {
         return whole;
     }
-    let (number, unit) = parts_of(value);
+    let value = one_line(value);
+    let (number, unit) = parts_of(&value);
     // How wide the circle is so far from its middle, less a margin.
     let room = |off: f32| 2.0 * (radius * radius - off * off).max(0.0).sqrt() - 10.0;
     let weight = FontWeight::SEMIBOLD;
@@ -592,6 +656,35 @@ mod tests {
         assert!(Hsla::from(ink(&slice(3, true), 1, &t)).s < 0.12);
         let high = Theme { high_contrast: true, ..t };
         assert_eq!(ink(&slice(3, false), 2, &high), t.background);
+    }
+
+    #[test]
+    fn what_is_beside_them_takes_nothing_of_their_height() {
+        let node = |id: &str, kind| Node { id: id.into(), kind };
+        let rings = || node("r", Kind::Rings(Box::default()));
+        let button = |id: &str| node(id, Kind::Button { label: "x".into(), enabled: true, strong: false });
+        let rows = (0..30).map(|i| ui::ListRow { id: i.to_string(), icon: None, title: "x".into(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
+        let row = node("w", Kind::Row { children: vec![node("l", Kind::List { rows }), rings()] });
+        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, room: Some(552.0), least: 0.0 };
+        let whole = 552.0 - 2.0 * PAD;
+        assert_eq!((high(&scene(rings())), high(&scene(row.clone()))), (whole, whole));
+        let under = scene(node("c", Kind::Column { children: vec![row, button("b")] }));
+        assert_eq!(high(&under), whole - super::super::BUTTON_HEIGHT - super::super::GAP);
+        assert!(super::super::wanted_height(&under) <= 552.0);
+    }
+
+    #[test]
+    fn the_keyboard_begins_on_the_chosen_one_when_it_was_on_none_that_is_there() {
+        let slice = |id: &str, share| ui::Slice { id: id.into(), share, ..ui::Slice::default() };
+        let rings = |chosen: &str| ui::Rings { slices: vec![slice("a", 9), slice("b", 5)], chosen: chosen.into(), ..ui::Rings::default() };
+        let mut state = State::default();
+        state.moving.plan = Plan::of(&rings(""), 200.0);
+        let stop = |at: Option<&str>, chosen: &str, state: &mut State| {
+            state.at = at.map(|at| At::Slice(at.into()));
+            state.stop(&rings(chosen))
+        };
+        let is = |id: &str| Some(At::Slice(id.into()));
+        assert_eq!([stop(None, "b", &mut state), stop(Some("gone"), "b", &mut state), stop(Some("a"), "b", &mut state), stop(Some("gone"), "", &mut state)], [is("b"), is("b"), is("a"), is("a")]);
     }
 
     #[test]
