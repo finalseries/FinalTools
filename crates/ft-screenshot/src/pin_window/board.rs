@@ -532,7 +532,8 @@ impl PinBoard {
             PinEffect::Hide(ids) => self.hide(&ids),
             PinEffect::Show(ids) => self.show(ids, PinWindow::show),
             PinEffect::Notify(n) => self.notify(n),
-            PinEffect::ConfirmClose { count, .. } => match self.ask_to_close(count, trigger_window) {
+            PinEffect::ConfirmClose { count, .. } => match self.ask_to_close(count, trigger_window)
+            {
                 Ok(dialog) => {
                     self.confirm = Some(dialog);
                     for pin in self.entries.values() {

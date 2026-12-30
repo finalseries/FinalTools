@@ -196,6 +196,34 @@ fn a_read_that_was_given_up_does_not_begin_again() {
     assert_eq!(decoded, Err(failed(PinError::Unreadable)));
 }
 
+/// 15-shots' REQ-1503 has WebP among the pictures; a person cannot choose one
+/// (SC-REQ-907).
+#[test]
+fn a_webp_that_was_found_is_loaded() {
+    let mut webp = Vec::new();
+    image::codecs::webp::WebPEncoder::new_lossless(&mut webp)
+        .encode(
+            &[3, 2, 1, 255, 6, 5, 4, 128],
+            2,
+            1,
+            image::ExtendedColorType::Rgba8,
+        )
+        .unwrap();
+    let folder = Folder::new();
+    let path = folder.file("a.png", &webp);
+    let found = load_found(&path, &GO, &mut |_| ()).unwrap();
+    assert_eq!(found.bgra(), [1, 2, 3, 255, 4, 5, 6, 128]);
+    let unsupported = Err(failed(PinError::Unsupported));
+    assert_eq!(load(&path, &GO, &mut |_| ()), unsupported);
+    let cut = folder.file("b.webp", &webp[..webp.len() - 1]);
+    let damaged = Err(failed(PinError::Damaged));
+    assert_eq!(load_found(&cut, &GO, &mut |_| ()), damaged);
+    let bmp = folder.file("c.webp", &bmp());
+    assert!(load_found(&bmp, &GO, &mut |_| ()).is_ok());
+    let other = folder.file("d.webp", b"RIFF\x04\0\0\0WAVE and more of it");
+    assert_eq!(load_found(&other, &GO, &mut |_| ()), unsupported);
+}
+
 #[test]
 fn a_pixel_file_of_the_history_is_whole_or_damaged() {
     use ft_clip_core::{

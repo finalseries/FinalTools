@@ -1,6 +1,6 @@
 //! Reads the chosen file once, only to read it, and closes it before anything
 //! is decoded (SC-REQ-908). Other programs may use, rename or delete it.
-use super::decode::decode;
+use super::decode::{decode, is_webp, webp};
 use ft_clip_core::store::blob::{BlobKind, PixelCheck, PixelHead, PIXEL_HEAD_LEN};
 use ft_shot_core::{
     notice::{Notice, PinError},
@@ -36,6 +36,24 @@ pub fn load(
     enter: &mut dyn FnMut(Stage),
 ) -> Result<Pixels, Notice> {
     load_with(path, no_picture, |file| decode(&file), stop, enter)
+}
+
+/// The same for a picture that was found, which can also be a WebP
+/// (15-shots' REQ-1503 and REQ-1523).
+pub fn load_found(
+    path: &Path,
+    stop: &AtomicBool,
+    enter: &mut dyn FnMut(Stage),
+) -> Result<Pixels, Notice> {
+    let wrong = |head: &[u8]| no_picture(head).filter(|_| !is_webp(head));
+    let decode = |file: Vec<u8>| {
+        if is_webp(&file) {
+            webp(&file)
+        } else {
+            decode(&file)
+        }
+    };
+    load_with(path, wrong, decode, stop, enter)
 }
 
 /// The same for the pixel file of an item in the clipboard history.

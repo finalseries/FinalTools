@@ -79,12 +79,13 @@ type Choose = dyn Fn(Arc<dialog::Window>, HWND, Refused) -> Chosen + Send + Sync
 type Load =
     dyn Fn(&Path, &AtomicBool, &mut dyn FnMut(Stage)) -> Result<Pixels, Notice> + Send + Sync;
 
-/// The two steps of a pin from a file, and the second for a pixel file of the
-/// clipboard history. All block, on threads of their own.
+/// The two steps of a pin from a file, and the second for a picture that was
+/// found and for a pixel file of the clipboard history. All block, on threads of their own.
 #[derive(Clone)]
 struct Files {
     choose: Arc<Choose>,
     load: Arc<Load>,
+    load_found: Arc<Load>,
     load_pixels: Arc<Load>,
 }
 
@@ -99,6 +100,7 @@ impl Files {
                 crate::acceptance::lose_file(path);
                 file::load(path, stop, enter)
             }),
+            load_found: Arc::new(file::load_found),
             load_pixels: Arc::new(file::load_pixels),
         }
     }
@@ -249,7 +251,7 @@ impl Desk {
         now: u64,
     ) -> Result<(), Notice> {
         let (path, load) = match source {
-            Source::File { path } => (path, &self.files.load),
+            Source::File { path } => (path, &self.files.load_found),
             Source::Pixels { path } => (path, &self.files.load_pixels),
         };
         let load = load.clone();

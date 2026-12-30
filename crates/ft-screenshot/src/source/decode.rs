@@ -149,13 +149,17 @@ fn jpeg(file: &[u8], size: (u32, u32), rgba: &mut [u8]) -> Result<(), Error> {
     Ok(())
 }
 
-/// Not among the pictures that can be pinned (SC-REQ-907), so `sniff` does not
-/// know it. None for any other file.
+/// Not among the pictures a person can choose to pin (SC-REQ-907), so `sniff`
+/// does not know it. None for any other file.
 /// https://developers.google.com/speed/webp/docs/riff_container
 pub fn webp_size(file: &[u8]) -> Option<(u32, u32)> {
-    let known = file.starts_with(b"RIFF") && file.get(8..12) == Some(b"WEBP");
-    let decoder = known.then(|| WebPDecoder::new(Cursor::new(file)).ok())??;
+    let decoder = is_webp(file).then(|| WebPDecoder::new(Cursor::new(file)).ok())??;
     Some(decoder.dimensions())
+}
+
+/// Whether a file that begins like this is one.
+pub fn is_webp(head: &[u8]) -> bool {
+    head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP")
 }
 
 /// Of an animation, the first frame.

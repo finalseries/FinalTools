@@ -261,6 +261,15 @@ impl Fakes {
         let (steps, next) = mpsc::channel::<Step>();
         let dialog = Mutex::new((open, closed, refuse_tx, window_tx));
         let next = Mutex::new(next);
+        let load: Arc<Load> = Arc::new(move |path, _, enter| {
+            assert_eq!(path, Path::new("a.png"));
+            loop {
+                match next.lock().unwrap().recv().unwrap() {
+                    Step::Enter(stage) => enter(stage),
+                    Step::End(read) => return read,
+                }
+            }
+        });
         desk.files = Files {
             choose: Arc::new(move |window, back, refused| {
                 let dialog = dialog.lock().unwrap();
@@ -269,15 +278,8 @@ impl Fakes {
                 dialog.2.send(refused).unwrap();
                 dialog.1.recv().unwrap()
             }),
-            load: Arc::new(move |path, _, enter| {
-                assert_eq!(path, Path::new("a.png"));
-                loop {
-                    match next.lock().unwrap().recv().unwrap() {
-                        Step::Enter(stage) => enter(stage),
-                        Step::End(read) => return read,
-                    }
-                }
-            }),
+            load_found: load.clone(),
+            load,
             load_pixels: Arc::new(|path, _, _| {
                 assert_eq!(path, Path::new("7.px"));
                 picture(false)
