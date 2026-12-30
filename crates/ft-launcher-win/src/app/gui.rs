@@ -122,6 +122,7 @@ impl InputHost for Host {
         let drawn = |a: &mut App| {
             let mut scene = input_scene(a, height_px, dpi);
             renew::draw(a, &mut scene);
+            files::draw(a, &mut scene);
             scene
         };
         match with(drawn) {
@@ -669,8 +670,7 @@ fn plugin_outcome(out: plugins::Outcome) {
                     let text = a.session.text().to_string();
                     a.plugins.text_changed(&text);
                 }
-                let rows = plugin_lines(a);
-                a.session.set_reserved_lines(rows);
+                reserve_lines(a);
             });
         }
         plugin_resize();
@@ -954,6 +954,7 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::FooterMenu => footer_menu(),
         InputEvent::RenewClicked(asks) => renew::pressed(asks),
+        InputEvent::Answered(which) => files::answered(which),
         // As Enter would, on what is selected now.
         InputEvent::FooterEnter => {
             if !panel_open {

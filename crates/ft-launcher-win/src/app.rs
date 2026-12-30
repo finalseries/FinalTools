@@ -1511,8 +1511,7 @@ fn dispatch_counted(event: Event) -> Option<usize> {
             effects.extend(guarded("notes found", || find_notes(&mut a.session, now)).unwrap_or_default());
         }
         // 08-plugins: the plug-in rows for the text as it is now take their lines from the session's.
-        let rows = plugin_lines(a);
-        a.session.set_reserved_lines(rows);
+        reserve_lines(a);
         effects
     })
     .flatten()
