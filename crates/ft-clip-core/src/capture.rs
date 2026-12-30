@@ -47,7 +47,7 @@ pub fn web_picture(html: &[u8]) -> bool {
     let mut local = false;
     for (at, _) in html.windows(4).enumerate().filter(|(_, w)| w.eq_ignore_ascii_case(b"<img")) {
         let tag = &html[at + 4..];
-        let tag = &tag[..tag.iter().position(|&b| b == b'>').unwrap_or(tag.len())];
+        let tag = &tag[..tag_end(tag)];
         if !source_of(tag).is_some_and(local_file) {
             return true;
         }
@@ -58,17 +58,43 @@ pub fn web_picture(html: &[u8]) -> bool {
 
 /// The value of the `src` attribute, from its first character on.
 fn source_of(tag: &[u8]) -> Option<&[u8]> {
-    let mut before = b' ';
-    for (at, w) in tag.windows(3).enumerate() {
-        if w.eq_ignore_ascii_case(b"src") && (before.is_ascii_whitespace() || matches!(before, b'"' | b'\'')) {
-            if let Some(value) = tag[at + 3..].trim_ascii_start().strip_prefix(b"=") {
-                let value = value.trim_ascii_start();
-                return Some(value.strip_prefix(b"\"").or_else(|| value.strip_prefix(b"'")).unwrap_or(value).trim_ascii_start());
-            }
+    let mut rest = tag;
+    loop {
+        // Attribute by attribute: the value of another one may look like this one.
+        rest = &rest[rest.iter().position(|b| !b.is_ascii_whitespace() && *b != b'/')?..];
+        let end = rest.iter().skip(1).position(|&b| b.is_ascii_whitespace() || matches!(b, b'=' | b'/')).map_or(rest.len(), |n| n + 1);
+        let name;
+        (name, rest) = rest.split_at(end);
+        let Some(value) = rest.trim_ascii_start().strip_prefix(b"=") else { continue };
+        let value = value.trim_ascii_start();
+        let (value, quote) = match value {
+            [q @ (b'"' | b'\''), inside @ ..] => (inside, Some(*q)),
+            _ => (value, None),
+        };
+        if name.eq_ignore_ascii_case(b"src") {
+            return Some(value.trim_ascii_start());
         }
-        before = tag[at];
+        let ends = |b: &u8| quote.map_or(b.is_ascii_whitespace(), |q| *b == q);
+        rest = &value[value.iter().position(ends)? + usize::from(quote.is_some())..];
     }
-    None
+}
+
+/// Where the tag ends whose inside begins here: a `>` in quotes is part of a value.
+fn tag_end(html: &[u8]) -> usize {
+    let (mut quote, mut before) = (None, b' ');
+    for (at, &b) in html.iter().enumerate() {
+        match quote {
+            Some(q) if b == q => quote = None,
+            Some(_) => {}
+            None if b == b'>' => return at,
+            None if matches!(b, b'"' | b'\'') && before == b'=' => quote = Some(b),
+            None => {}
+        }
+        if !b.is_ascii_whitespace() {
+            before = b;
+        }
+    }
+    html.len()
 }
 
 fn local_file(src: &[u8]) -> bool {

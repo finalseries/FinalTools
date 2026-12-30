@@ -1055,7 +1055,6 @@ version = "0.0.0"
 dependencies = [
  "ft-common",
  "ft-shot-core",
- "ft-shots-core",
  "image",
  "windows 0.101.0",
  "windows-core 0.101.0",

@@ -113,8 +113,10 @@ pub(crate) fn capture(settings: &ClipSettings) -> ReadResult {
     if !within_limit(kind, content.measure().amount(), settings) {
         return ReadResult::Skipped(Skip::TooLarge);
     }
+    // Before the web content is asked for: its owner may take a while to give it, and the person goes on meanwhile.
+    let front = foreground_pid();
     let wrote = if kind == Kind::Image { Wrote { process: owner_pid(), web: live.web() } } else { Wrote::default() };
-    ReadResult::Captured(Captured { content, origin: Origin::Foreground(foreground_pid()), wrote })
+    ReadResult::Captured(Captured { content, origin: Origin::Foreground(front), wrote })
 }
 
 /// Reads the open clipboard through stages ② to ④ for 03's tap alone (recording off, or a paste of files): what

@@ -140,7 +140,7 @@ impl Records {
         let mut damaged = lines.next() != Some(HEAD.as_bytes()) || !bytes.ends_with(b"\n");
         for line in lines.filter(|l| !l.is_empty()) {
             match read(line) {
-                Some(own) => records.put(own),
+                Some(own) => records.insert(own),
                 None => damaged = true,
             }
         }
@@ -165,15 +165,20 @@ impl Records {
     /// Adds it, or takes the place of the one of the same file. One without a file is not kept here.
     ///
     /// It also takes the place of a lost one that is the same picture: its file is found, so no other one is it.
-    pub fn put(&mut self, mut own: Own) {
-        let Some(file) = own.file.as_mut() else { return };
-        file.path.shrink_to_fit();
-        let (id_, size, digest) = (file.id, file.size, file.digest);
+    pub fn put(&mut self, own: Own) {
+        let Some(file) = &own.file else { return };
+        let (size, digest) = (file.size, file.digest);
         if digest.is_some() && file.gone.is_none() {
             let same = |o: &Own| o.file.as_ref().is_some_and(|f| f.gone.is_some() && (f.size, f.digest) == (size, digest));
             self.list.retain(|o| !((o.at, o.class) == (own.at, own.class) && same(o)));
         }
-        match self.place(id_) {
+        self.insert(own);
+    }
+
+    fn insert(&mut self, mut own: Own) {
+        let Some(file) = own.file.as_mut() else { return };
+        file.path.shrink_to_fit();
+        match self.place(file.id) {
             Ok(i) => self.list[i] = own,
             Err(i) => {
                 crate::room(&mut self.list);
@@ -260,6 +265,23 @@ mod tests {
             let (back, damaged) = Records::decode(none);
             assert!(!damaged && back.all().next().is_none());
         }
+    }
+
+    #[test]
+    fn a_lost_one_beside_its_copy_comes_back_too() {
+        let mut r = Records::default();
+        let same = |n| {
+            let mut o = own(n, "");
+            o.at = 1;
+            let f = o.file.as_mut().unwrap();
+            (f.size, f.digest) = (9, Some([1; 32]));
+            o
+        };
+        r.put(same(4));
+        r.put(same(5));
+        assert!(r.gone(FileId { volume: 7, file: 4 }, 50));
+        let (back, damaged) = Records::decode(&r.encode());
+        assert!(!damaged && back.all().count() == 2 && self::same(&r, &back));
     }
 
     #[test]
