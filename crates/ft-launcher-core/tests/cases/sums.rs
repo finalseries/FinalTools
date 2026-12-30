@@ -8,7 +8,7 @@ use ft_launcher_core::files::{FilePath, FileRow, MAX_FILES};
 use ft_launcher_core::persist::encode_user_data;
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
 use ft_launcher_core::session::{
-    Action, ActionOutcome, ActionSettings, Attachment, Command, Copied, Effect, Event, Failure, Key, LaunchOutcome, Line, NoteRow, Notice, Pick,
+    Action, ActionOutcome, ActionSettings, Attachment, Command, Copied, Effect, Event, Extension, Failure, Key, LaunchOutcome, Line, NoteRow, Notice, Pick,
     Section, Session, Status,
 };
 use ft_launcher_core::settings::Settings;
@@ -427,4 +427,17 @@ fn a_session_built_by_new_calculates_nothing() {
     h.summon();
     h.type_text("1+1");
     assert_eq!(h.s.view().lines, [Line::Status(Status::NoMatch { loading: false })]);
+}
+
+/// REQ-338, K-37: an extension that the typed text finds by its name, even one that leads the results for it, is not there with a sum.
+#[test]
+fn no_extension_found_by_its_name_stands_with_a_sum() {
+    let mut h = H::new(&[]);
+    h.s.replace_extensions([Extension { key: EntryKey::new("sums"), display: "12+34".into(), aliases: &[], glyph: 'x', leads: &["12+34"] }], None);
+    h.type_text("12+34");
+    let view = h.s.view();
+    assert!(view.leads_with_sum() && view.first_is_settled);
+    assert!(view.extensions.is_empty());
+    h.type_text("12+");
+    assert_eq!(h.s.view().extensions.len(), 1, "without a sum it is found as before");
 }

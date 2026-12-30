@@ -3472,12 +3472,6 @@ impl Session {
                 let mut hits = self.set.search(&q, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
                 // 04-preferences' REQ-425: a disabled entry is in no result.
                 hits.retain(|h| !self.disabled.contains(&h.entry.key));
-                // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
-                let on: Vec<_> = self.named.iter().filter(|i| match i.action {
-                    Source::Builtin(n) => self.actions.enabled(n),
-                    Source::Extension(_) => true,
-                }).cloned().collect();
-                let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
                 // 03's REQ-302, REQ-303: the actions on what is attached, or else on the window in front, join the
                 // name search; with something attached nothing searches or recognizes the typed text.
                 let (searched, after) = match offer(&cx, &self.actions) {
@@ -3485,6 +3479,13 @@ impl Session {
                     Offer::Idle(_) | Offer::Attached(_) => (Vec::new(), Vec::new()),
                 };
                 let (sum, after): (Vec<_>, Vec<_>) = after.into_iter().partition(|c| c.kind() == ContentKind::Calculate);
+                // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
+                // No extension stands with a sum (REQ-338).
+                let on: Vec<_> = self.named.iter().filter(|i| match i.action {
+                    Source::Builtin(n) => self.actions.enabled(n),
+                    Source::Extension(_) => sum.is_empty(),
+                }).cloned().collect();
+                let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
                 for c in sum {
                     view.lines.push(Line::Action(view.actions.len()));
                     view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
