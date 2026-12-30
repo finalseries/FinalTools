@@ -118,14 +118,15 @@ pub fn edited(now: &FileSearch, edit: &FilesEdit, recommended: Tier) -> Option<F
         FilesEdit::Recommended => (next.range, next.tier) = (FileRange::All, recommended),
         FilesEdit::Add(list, path) => {
             let mut all = list.of(now);
-            if !all.iter().any(|p| p.eq_ignore_ascii_case(path)) {
-                all.push(path.clone());
+            if all.iter().any(|p| p.eq_ignore_ascii_case(path)) {
+                return None;
             }
+            all.push(path.clone());
             set(&mut next, *list, all);
         }
         FilesEdit::Remove(list, path) => {
             let mut all = list.of(now);
-            all.retain(|p| p != path);
+            all.remove(all.iter().position(|p| p == path)?);
             set(&mut next, *list, all);
         }
         FilesEdit::Default => next.secondary = None,
@@ -150,7 +151,7 @@ pub fn typed(text: &str) -> Result<String, &'static str> {
     }
     // `C:` before the rest of a path is no part of a name.
     let rest = match name.split_once(':') {
-        Some((drive, rest)) if drive.len() == 1 && (rest.is_empty() || rest.starts_with('\\')) => rest.trim_start_matches('\\'),
+        Some((drive, rest)) if matches!(drive.as_bytes(), [d] if d.is_ascii_alphabetic()) && (rest.is_empty() || rest.starts_with('\\')) => rest.strip_prefix('\\').unwrap_or(rest),
         _ => name,
     };
     let bad = |c: char| c.is_control() || r#":*?"<>|"#.contains(c);
@@ -665,6 +666,10 @@ mod tests {
         said(&Event::Typed(ids.name, " build/out/ ".into()), &n);
         let FilesSaid::Edit(edit) = said(&Event::Enter(ids.name), &n) else { panic!() };
         assert_eq!(edit, FilesEdit::Add(List::Secondary, r"build\out".into()));
+        // What is there already, or is not, leaves the list the one that FinalTools comes with.
+        let first = crate::files::secondary()[0].to_uppercase();
+        assert_eq!(edited(&n.choice, &FilesEdit::Add(List::Secondary, first), Tier::Plain), None);
+        assert_eq!(edited(&n.choice, &FilesEdit::Remove(List::Secondary, "x".into()), Tier::Plain), None);
         n.choice = edited(&n.choice, &edit, Tier::Plain).unwrap();
         let all = List::Secondary.of(&n.choice);
         assert_eq!((all.len(), all.last().map(String::as_str)), (crate::files::secondary().len() + 1, Some(r"build\out")));
@@ -673,7 +678,7 @@ mod tests {
         let FilesSaid::Edit(edit) = said(&Event::Click(ids.remove), &n) else { panic!() };
         assert_eq!(edit, FilesEdit::Remove(List::Secondary, all[0].clone()));
         assert_eq!(edited(&n.choice, &FilesEdit::Default, Tier::Plain).unwrap().secondary, None);
-        for bad in ["", " \\ ", "a*b", "..", r"a\..\b", "a:b:c", r"C:\a\\b"] {
+        for bad in ["", " \\ ", "a*b", "..", r"a\..\b", "a:b:c", r"C:\a\\b", r"C:\\a", "C://a", "*:", r"1:\a", r"字:\a"] {
             assert!(typed(bad).is_err(), "{bad:?}");
         }
         assert_eq!(typed(r"D:\Games\").as_deref(), Ok(r"D:\Games"));
