@@ -23,7 +23,7 @@ use crate::files::{is_enough, wanted, FileItem, FilePath, FileRow, FileUse, File
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
-use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
+use crate::search::{ranked, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet, SessionSearch};
 use crate::settings::{Hotkey, InputRetention, PinLook, Settings};
 use ft_common::lang::{current, with, Lang, Text};
 use ft_common::summon::SummonPosition;
@@ -1083,7 +1083,7 @@ pub struct Session {
     user: UserData,
     catalog: Arc<CatalogSnapshot>,
     missing: HashSet<EntryKey>,
-    set: SearchSet,
+    set: SessionSearch,
     matcher: Matcher,
     monitors: Vec<MonitorInfo>,
     visible: bool,
@@ -1258,7 +1258,7 @@ impl Session {
         let lang = current();
         let catalog = Arc::new(CatalogSnapshot::default());
         let missing = HashSet::new();
-        let set = SearchSet::new(&catalog, &user, &missing);
+        let set = SessionSearch::new(&catalog, &user, &missing);
         Session {
             settings,
             user,
@@ -1540,7 +1540,7 @@ impl Session {
         let Some(q) = Query::parse(text) else {
             return all.iter().map(|i| i.key.clone()).collect();
         };
-        let hits = search(&q, &self.set, &self.user.history, true, &mut self.matcher);
+        let hits = self.set.search(&q, &self.user.history, true, &mut self.matcher);
         let named = search_named(&q, &all, &self.user.history, &mut self.matcher);
         ranked(hits, named, Vec::new())
             .into_iter()
@@ -3089,7 +3089,7 @@ impl Session {
     }
 
     fn rebuild_set(&mut self) {
-        self.set = SearchSet::new(&self.catalog, &self.user, &self.missing);
+        self.set = SessionSearch::new(&self.catalog, &self.user, &self.missing);
     }
 
     fn visible_lines(&self) -> usize {
@@ -3129,7 +3129,7 @@ impl Session {
         let cx = Context { attached, typed: &self.text, window: self.front.window.as_ref() };
         match Query::parse(&self.text) {
             Some(q) => {
-                let mut hits = search(&q, &self.set, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
+                let mut hits = self.set.search(&q, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
                 // 04-preferences' REQ-425: a disabled entry is in no result.
                 hits.retain(|h| !self.disabled.contains(&h.entry.key));
                 // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
@@ -3914,6 +3914,7 @@ mod tests {
     fn check_index(s: &Session, catalog: &CatalogSnapshot) {
         let expected = SearchSet::new(catalog, &s.user, &s.missing);
         assert_eq!(s.entries().items.len(), expected.items.len());
+        s.set.check_masks();
         for (item, want) in s.entries().items.iter().zip(&expected.items) {
             assert_eq!(item.entry, want.entry);
             assert!(std::ptr::eq(s.entries().get(&want.entry.key).unwrap(), item));
@@ -3923,6 +3924,38 @@ mod tests {
                 assert_eq!(alias.name, expected.name);
             }
         }
+    }
+
+    #[test]
+    fn imported_and_edited_aliases_follow_their_item_through_removal_and_catalog_changes() {
+        let mut s = catalog_session(&[r"C:\old"]);
+        let key = EntryKey::for_user_item(r"C:\book");
+        let items = [r"C:\first", r"C:\book"].map(|path| UserItem { path: path.into(), is_dir: false });
+        s.handle(0, Event::Command(Command::ReplaceCommandData {
+            user_items: items.into(), aliases: [(key.clone(), vec!["合同".into()])].into(), pinned: vec![],
+        }));
+        let check = |s: &mut Session, text: &str, count| {
+            s.handle(1, Event::TextChanged(text.into()));
+            let q = Query::parse(text).unwrap();
+            let hits = crate::search::search(&q, s.entries(), &s.user.history, true, &mut Matcher::new());
+            assert_eq!(hits.len(), count, "{text}");
+            assert!(s.view().rows.iter().map(|r| (&r.entry.key, &r.alias)).eq(hits.iter().map(|h| (&h.entry.key, &h.alias))));
+        };
+        s.handle(1, Event::Hotkey { focused: false, at: AT });
+        check(&mut s, "hetong", 1);
+        s.handle(2, Event::Command(Command::RenameAlias { key: key.clone(), old: "合同".into(), new: "行-A".into() }));
+        check(&mut s, "hetong", 0);
+        check(&mut s, "hang-a", 1);
+        s.handle(3, Event::Command(Command::RemoveUserItems([EntryKey::for_user_item(r"C:\first")].into())));
+        check(&mut s, "h-a", 1);
+        check_refresh(&mut s, &[user_entry(r"C:\合同", false, true)]);
+        check(&mut s, "hetong", 1);
+        check(&mut s, "hang-a", 1);
+        s.handle(4, Event::Command(Command::RemoveAlias { key, alias: "行-A".into() }));
+        check(&mut s, "hang-a", 0);
+        check_refresh(&mut s, &[]);
+        check(&mut s, "hetong", 0);
+        check(&mut s, "book", 1);
     }
 
     #[test]
