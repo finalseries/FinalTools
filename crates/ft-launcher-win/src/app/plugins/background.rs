@@ -55,7 +55,8 @@ struct Resident {
     kept: bool,
     /// What it was told last of that, for one the person may have kept.
     told: Option<bool>,
-    /// Which of its askings the list numbered so answers, or one read after that.
+    /// Which of its askings the list numbered so answers, or one read after that; none yet while nobody looked at it. Until then
+    /// the lists before do not end it, nor is it forgotten when it ends itself: it is not to be started for what it asked.
     owed: Option<(u64, u64)>,
     /// The person chose it, and is waiting for its window.
     chosen: bool,
@@ -134,7 +135,10 @@ impl Background {
     /// Process `run` asked to be kept running, or not to be.
     pub(super) fn asked(&mut self, run: u64, on: bool, asked: u64) {
         self.asks.retain(|a| a.run != run);
-        self.asks.extend(self.plugin(run).cloned().map(|plugin| Ask { run, plugin, on, asked }));
+        if let Some(r) = self.list.iter_mut().find(|r| r.run == run) {
+            r.owed = Some((asked, u64::MAX));
+            self.asks.push(Ask { run, plugin: r.plugin.clone(), on, asked });
+        }
     }
 
     /// The plug-in process `run` is.
@@ -350,10 +354,11 @@ impl Plugins {
             let edited = matches!(&r.state, State::Runs { status, .. } if status.is_edited());
             // The person is at work in its window, and may have turned it off there: it goes on as one that was only opened.
             let shown = r.plugin.may_stay && matches!(&r.state, State::Runs { status, .. } if status.windows.load(Ordering::Acquire));
-            let ends = now.is_none() || r.kept && !kept && r.run != open && !edited && !shown;
+            let unread = r.owed.is_some_and(|(_, scan)| scan > read);
+            let ends = now.is_none() || r.kept && !kept && !unread && r.run != open && !edited && !shown;
+            let answers = r.owed.take_if(|(_, scan)| *scan <= read).map(|(asked, _)| asked);
             if let State::Runs { calls, .. } = &r.state {
                 // Also one that ends for it: that is what it asked, or has to hear before it goes.
-                let answers = r.owed.take_if(|(_, scan)| *scan <= read).map(|(asked, _)| asked);
                 if answers.is_some() || r.told.is_some_and(|told| told != kept) {
                     r.told = r.told.map(|_| kept);
                     let _ = calls.send(Call::Stays { on: kept, asked: answers.unwrap_or(0) });
@@ -395,6 +400,8 @@ impl Plugins {
     pub(super) fn withdraw_background(&mut self, id: &str) {
         let Some(at) = self.background.list.iter().position(|r| r.plugin.id == id) else { return };
         let r = self.background.list.remove(at);
+        // What it asked was for this installation, which may be another's from now on.
+        self.background.asks.retain(|a| a.run != r.run);
         self.own.take_if(|o| o.id == id);
         if let Some(stop) = self.let_end(id, r.state) {
             stop.is_gone(CLOSE_GRACE);
@@ -454,6 +461,8 @@ impl Plugins {
             _ => EXITED,
         });
         let mut wait = None;
+        // What it asked is not written down yet: once it is, it is as any that was kept and ended.
+        r.kept |= r.owed.is_some();
         if !r.kept {
             self.background.list.remove(at);
         } else if why.is_some() {
@@ -1266,7 +1275,22 @@ mod tests {
         command("stay on");
         assert!(p.open_row(0, "echo !exit 0").is_some());
         until(&mut p, |p| p.running().is_empty());
+        // The list from before does not let it be forgotten.
+        p.tend();
         assert_eq!(p.take_asks().iter().map(|(p, on)| (p.id.as_str(), *on)).collect::<Vec<_>>(), [("echo", true)]);
+        p.tend();
+        write(true);
+        read(&mut p);
+        assert!(p.running().is_empty(), "it is kept from the next time it is opened, and not started for this");
+        read(&mut p);
+        assert!(p.running().is_empty() && p.take_said().is_empty());
+        write(false);
+        read(&mut p);
+        // The store takes it out, or puts another in its place: what was asked goes with it.
+        command("stay on");
+        assert!(p.open_row(0, "echo").is_some());
+        until(&mut p, |p| !p.background.asks.is_empty());
+        assert!(p.withdraw("echo").1 && p.take_asks().is_empty());
         drop(p);
         gone(&data);
     }

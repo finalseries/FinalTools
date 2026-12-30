@@ -344,8 +344,8 @@ pub enum FromPlugin {
     /// The answer to [`crate::process::ToProcess::Removing`], after everything the plug-in had to do for it: whether it is to be
     /// removed. The host ends it. Passed over where nothing was asked.
     Removal { go: bool },
-    /// The person turned running in the background on or off in the plug-in's own window. Answered by
-    /// [`crate::process::ToProcess::Stays`]. Only to a host whose `Hello` said `stays`, from a plug-in whose manifest says
+    /// The person turned running in the background on or off in the plug-in's own window. Of several in a row the last counts, and
+    /// one [`crate::process::ToProcess::Stays`] may answer them all. Only to a host whose `Hello` said `stays`, from a plug-in whose manifest says
     /// `may_stay`.
     Stay { on: bool },
     /// A window of the plug-in's is up that no `Open` asked for, as after a click on its icon in the taskbar: the person may be at

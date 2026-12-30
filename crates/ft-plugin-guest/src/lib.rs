@@ -346,7 +346,7 @@ impl Remote {
     }
 
     /// Asks for the plug-in to be kept running, or not to be any more: what the person set in a window of its own.
-    /// [`Plugin::stays`] says what came of it. Does nothing where [`Remote::stays`] is none.
+    /// [`Plugin::stays`] says what came of it, once for several asked in a row. Does nothing where [`Remote::stays`] is none.
     pub fn stay(&self, on: bool) {
         if self.stays().is_some() {
             self.send(&FromPlugin::Stay { on }, &[]);
