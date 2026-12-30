@@ -184,12 +184,15 @@ pub(super) fn follow() {
         stands = None;
     }
     if let Some((window, r)) = at {
-        let shown = if stands.is_some() { SET_WINDOW_POS_FLAGS(0) } else { SWP_SHOWWINDOW };
         if stands.is_none() && wanted.is_some_and(|w| matches!(w.place, Place::Preview { .. })) {
             round(window.hwnd());
         }
         // SAFETY: as above.
-        match unsafe { SetWindowPos(window.hwnd(), Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | shown) } {
+        let put = |shown| unsafe { SetWindowPos(window.hwnd(), Some(HWND_TOPMOST), r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | shown) };
+        // Put there first and then shown: a window of a program in the background that becomes topmost and is seen for the first
+        // time in one go comes under the one in front, which is ours.
+        let put = if stands.is_some() { put(SET_WINDOW_POS_FLAGS(0)) } else { put(SET_WINDOW_POS_FLAGS(0)).and_then(|()| put(SWP_SHOWWINDOW)) };
+        match put {
             Ok(()) => stands = at,
             Err(e) => log(&format!("a plug-in's window could not be placed; asked again: {e}")),
         }
