@@ -566,10 +566,10 @@ fn editing(id: Id) {
 /// What `event` means on values `now`.
 pub fn said(event: &Event, now: &AppearanceNow) -> AppearanceSaid {
     match event {
-        Event::Click(id @ (ID_BACKGROUND | ID_CHARACTER | ID_NO_CHARACTER)) | Event::Choose(id @ (ID_LOOK | ID_CORNER), _) => STATE.with(|s| {
+        Event::Click(id @ (ID_BACKGROUND | ID_CHARACTER | ID_NO_CHARACTER)) | Event::Choose(id @ (ID_LOOK | ID_CORNER), _) if !now.own.copying => STATE.with(|s| {
             let mut s = s.borrow_mut();
             s.asked = *id;
-            // What was said is of what was asked before.
+            // What was said is of what was asked before. A picture on its way keeps its row until it is there or refused.
             s.picture.clear();
         }),
         Event::Click(ID_PICK) => editing(ID_CUSTOM),
@@ -1145,6 +1145,8 @@ mod tests {
         let row = |now: &AppearanceNow, id| groups(now)[1].rows.iter().find(|r| r.id == id).cloned().expect("the row");
         assert!(matches!(row(&copying, ID_CHARACTER).set, Set::Button { busy: true, .. }) && row(&copying, ID_CHARACTER).detail == text::COPYING.s());
         assert!(matches!(row(&copying, ID_BACKGROUND).set, Set::Button { busy: false, .. }) && row(&copying, ID_BACKGROUND).off);
+        let _ = said(&Event::Choose(ID_LOOK, 1), &copying);
+        assert!(matches!(row(&copying, ID_CHARACTER).set, Set::Button { busy: true, .. }), "whatever else is pressed meanwhile");
         say_picture("too large");
         assert_eq!((row(&own, ID_CHARACTER).warns.as_str(), row(&own, ID_BACKGROUND).warns.as_str(), groups(&own)[1].warns.as_str()), ("too large", "", ""));
         let _ = said(&Event::Click(ID_BACKGROUND), &own);

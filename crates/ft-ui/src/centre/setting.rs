@@ -187,7 +187,8 @@ pub(super) struct Rows {
     slides: Slides,
     /// The next frame of what moves.
     again: Again,
-    /// The number of the last [`Scene::seek`], and in the frame that brings its row into sight, that.
+    /// The number of the last [`Scene::seek`] whose row was brought into sight, and whether one waits for that: its row may
+    /// come after it.
     sought: Option<u32>,
     pub(super) brings: bool,
 }
@@ -206,7 +207,9 @@ impl Rows {
     pub(super) fn seek(&mut self, asked: Option<&(String, u32)>) {
         let number = asked.map(|(_, number)| *number);
         self.brings = number.is_some() && self.sought != number;
-        self.sought = number;
+        if number.is_none() {
+            self.sought = None;
+        }
     }
 
     /// Another page shows.
@@ -232,6 +235,7 @@ impl Group {
         self.rows.iter().any(|r| matches!(&r.set, Set::Field { field, masked: true, .. } if matches!(**field, Item::Field { id: f, .. } if f == id)))
     }
 
+    /// The buttons on it, without those of a row that is off.
     pub(super) fn all_buttons(&self) -> Vec<&Button> {
         fn of(set: &Set) -> &[Button] {
             match set {
@@ -239,13 +243,18 @@ impl Group {
                 _ => &[],
             }
         }
-        self.rows.iter().flat_map(|r| of(&r.set)).collect()
+        self.rows.iter().filter(|r| !r.off).flat_map(|r| of(&r.set)).collect()
     }
 
     /// The lists on it.
     pub(super) fn lists(&self) -> impl Iterator<Item = &Item> {
         self.rows.iter().filter_map(|r| if let Set::List { list, .. } = &r.set { Some(&**list) } else { None })
     }
+}
+
+/// The buttons of a row: none can be pressed in one that is off.
+fn of_row(buttons: &[Button], off: bool) -> Vec<Button> {
+    buttons.iter().map(|b| Button { enabled: b.enabled && !off, ..b.clone() }).collect()
 }
 
 /// The colour of a value.
@@ -280,7 +289,10 @@ impl Centre {
             self.setting(row, scene, look, window, cx, &mut lines);
             if let Some((_, number)) = scene.seek.as_ref().filter(|(title, _)| *title == row.title || !group.title.is_empty() && *title == group.title && row.id == group.rows[0].id) {
                 // What the person looked for is brought into sight, and lit until they have seen which it is.
-                let brings = self.rows.brings.then(|| into_sight(&self.scroll));
+                let brings = (std::mem::take(&mut self.rows.brings) && lines.len() > first).then(|| {
+                    self.rows.sought = Some(*number);
+                    into_sight(&self.scroll)
+                });
                 let glow = div().absolute().inset_0().rounded(px(glass::ROW_RADIUS)).bg(look.accent).moves(("ft-sought", *number as usize), Move::once(SOUGHT), |d, k| d.opacity(0.22 * (1.0 - k * k)));
                 if let Some(line) = lines.get_mut(first) {
                     let made = std::mem::replace(line, div().into_any_element());
@@ -424,7 +436,7 @@ impl Centre {
             Set::Field { field, clears, short, buttons, .. } => {
                 let Item::Field { id: field, wide, .. } = **field else { return };
                 let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) }.map(|d| d.when(*short, |d| d.w(px(SHORT_FIELD))));
-                let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
+                let buttons = self.buttons_as(&of_row(buttons, row.off), Kind::Card, look, window, cx);
                 let cross = (*clears && !row.off).then(|| self.cross(id, look));
                 if wide {
                     let under = div().w_full().pb(px(4.0)).flex().flex_row().items_center().gap(px(8.0)).children(boxed.map(|d| d.flex_1().min_w_0())).children(cross).children(buttons);
@@ -462,10 +474,10 @@ impl Centre {
                 out.push(still(div()).child(text(plain, None)).children(ring).child(made.child(shared(label))).into_any_element());
             }
             Set::Buttons(buttons) => {
-                let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
+                let buttons = self.buttons_as(&of_row(buttons, row.off), Kind::Card, look, window, cx);
                 let buttons = div().flex_none().max_w_full().flex().flex_row().flex_wrap().justify_end().gap(px(6.0)).children(buttons);
-                // Without a title to stand under, what is wrong stands under the buttons.
-                let said = (row.title.is_empty() && !row.warns.is_empty()).then(|| text(plain, None).flex_none().w_full());
+                // Without a title to stand under, what there is to say stands under the buttons.
+                let said = (row.title.is_empty() && !(row.warns.is_empty() && row.detail.is_empty())).then(|| text(plain, None).flex_none().w_full());
                 out.push(still(div()).flex_wrap().when(row.title.is_empty(), |d| d.justify_start()).when(!row.title.is_empty(), |d| d.child(text(plain, None))).children(undo).child(buttons).children(said).into_any_element());
             }
             Set::List { list, buttons } => {
@@ -475,7 +487,7 @@ impl Centre {
                 out.extend(self.list(list, (true, row.off), scene, look, cx));
                 let says = row.title.is_empty() && !(row.warns.is_empty() && row.detail.is_empty());
                 if !buttons.is_empty() || says {
-                    let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
+                    let buttons = self.buttons_as(&of_row(buttons, row.off), Kind::Card, look, window, cx);
                     let said = says.then(|| text(plain, None).flex_none().w_full());
                     out.push(still(div()).flex_wrap().gap(px(6.0)).children(buttons).children(said).into_any_element());
                 }

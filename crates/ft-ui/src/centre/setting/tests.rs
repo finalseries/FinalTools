@@ -209,6 +209,45 @@ fn buttons_without_a_title_say_what_is_wrong(cx: &mut TestAppContext) {
     assert!(says.top() >= button.bottom() && says.size.height > px(0.0));
 }
 
+/// And what there is to say of them when nothing is wrong.
+#[gpui::test]
+fn buttons_without_a_title_say_what_they_are_for(cx: &mut TestAppContext) {
+    let buttons = |id| Set::Buttons(vec![crate::centre::Button::new(id, "Add")]);
+    let untitled = |id, detail: &str| Setting { title: String::new(), detail: detail.into(), ..row(id, buttons(id + 1)) };
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![untitled(70, ""), row(75, Set::Switch(true)), untitled(80, "What it adds."), row(85, Set::Switch(true))])]);
+    let mut under = |button, next| at(&mut cx, next).top() - at(&mut cx, button).bottom();
+    let (bare, told) = (under("ft-item-71", "ft-item-75"), under("ft-item-81", "ft-item-85"));
+    assert!(told > bare + px(8.0), "{told:?} {bare:?}");
+}
+
+/// The buttons of a row that is off tell nothing, whatever kind of row has them, and those of the same row turned on do.
+#[gpui::test]
+fn the_buttons_of_a_row_that_is_off_are_not_pressed(cx: &mut TestAppContext) {
+    let button = |id| vec![crate::centre::Button::new(id, "Add")];
+    let field = Item::Field { id: 74, label: String::new(), value: String::new(), epoch: 0, placeholder: String::new(), hint: String::new(), wide: false, limit: None };
+    let list = Item::List { id: 76, rows: Vec::new(), selected: None, visible: 1, two_lines: false, empty: "None".into(), sortable: false };
+    let rows = |off| {
+        let rows = [
+            row(70, Set::Buttons(button(71))),
+            row(72, Set::Field { field: Box::new(field.clone()), masked: false, clears: false, short: false, buttons: button(73) }),
+            row(75, Set::List { list: Box::new(list.clone()), buttons: button(77) }),
+        ];
+        vec![group(rows.into_iter().map(|r| Setting { off, ..r }).collect())]
+    };
+    let (host, view, mut cx) = shown(cx, rows(true));
+    let pressed = |cx: &mut VisualTestContext| {
+        for selector in ["ft-item-71", "ft-item-73", "ft-item-77"] {
+            click(cx, selector);
+        }
+        host.told()
+    };
+    assert_eq!(pressed(&mut cx), []);
+    assert!(![71, 73, 77].into_iter().any(|id| host.scene().has_button(id)), "nor from the keyboard");
+    host.items.replace(rows(false));
+    again(&view, &mut cx);
+    assert_eq!(pressed(&mut cx), [Event::Click(71), Event::Click(73), Event::Click(77)]);
+}
+
 /// A number's field is short; a long text's has the line under the name.
 #[gpui::test]
 fn a_field_is_as_wide_as_what_goes_in_it(cx: &mut TestAppContext) {
@@ -494,4 +533,19 @@ fn the_row_looked_for_is_brought_into_sight_once(cx: &mut TestAppContext) {
     host.seek.replace(Some(("第 155 行".into(), 2)));
     again(&view, &mut cx);
     assert!(view.read_with(&cx, |v, _| v.scroll.offset().y) < px(0.0), "looked for again");
+}
+
+/// The row looked for may come after the page that has it, as what is read from the disk does.
+#[gpui::test]
+fn a_row_that_comes_later_is_brought_into_sight_too(cx: &mut TestAppContext) {
+    let rows = |to: Id| vec![group((100..to).map(|i| row(i, Set::Switch(false))).collect::<Vec<_>>())];
+    let (host, view, mut cx) = shown(cx, rows(140));
+    host.seek.replace(Some(("第 155 行".into(), 1)));
+    again(&view, &mut cx);
+    assert_eq!(view.read_with(&cx, |v, _| v.scroll.offset().y), px(0.0));
+    host.items.replace(rows(160));
+    again(&view, &mut cx);
+    again(&view, &mut cx);
+    let there = at(&mut cx, "ft-sought");
+    assert!(there.top() >= px(0.0) && there.bottom() <= px(1200.0), "{there:?}");
 }
