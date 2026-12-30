@@ -112,8 +112,10 @@ pub fn look() -> bool {
         Step::Counts(from) => {
             let cost = cost(from, From::now(), std::thread::available_parallelism().map_or(1, |n| n.get()));
             s.missed = cost.is_none().then_some(Missed::Hidden);
-            GRAPHICS.with(|g| g.borrow().iter().for_each(Graphics::ask));
-            cost.map(|cost| Step::Asked(cost, 0))
+            cost.map(|cost| {
+                GRAPHICS.with(|g| g.borrow().iter().for_each(Graphics::ask));
+                Step::Asked(cost, 0)
+            })
         }
         Step::Asked(cost, ticks) if said == Said::Wait && ticks < SOON => Some(Step::Asked(cost, ticks + 1)),
         Step::Asked(cost, _) => {

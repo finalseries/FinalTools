@@ -291,7 +291,7 @@ impl CentreHost for Host {
     }
 
     fn event(&self, event: Event) {
-        if matches!(event, Event::Frame) && hwnd().is_some_and(Step::is_of) {
+        if matches!(event, Event::Frame) && hwnd().is_some_and(Step::takes) {
             return;
         }
         tell(Told::Ui(event));
@@ -1240,10 +1240,13 @@ fn step() {
         // by then, or that frame would show nothing along the edges. What reaches past them is not seen.
         let soon = way.at(now + grow::AHEAD);
         AHEAD.with(|a| a.set((!way.back).then_some((soon.right - soon.left, soon.bottom - soon.top))));
-        let _step = Step::of(hwnd);
+        let step = Step::of(hwnd);
         put(hwnd, way.at(now));
         AHEAD.with(|a| a.set(None));
         draw_now(hwnd);
+        if step.again() {
+            tell(Told::Ui(Event::Frame));
+        }
     }
 }
 
@@ -1627,7 +1630,7 @@ fn watch(timer: usize, every_ms: u32, on: bool) {
 /// Finds out what 动画帧率 costs as it is now ([`cost`]).
 fn measure(rate: ft_prefs_core::prefs::FrameRate) {
     cost::begin(rate);
-    watch(COST_TIMER, cost::EVERY_MS, true);
+    watch(COST_TIMER, cost::EVERY_MS, cost::is_under_way());
     dirty();
 }
 

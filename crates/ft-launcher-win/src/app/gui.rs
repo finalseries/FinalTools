@@ -93,6 +93,24 @@ pub(super) fn let_go(hwnd: HWND) -> Option<(RECT, bool)> {
     Some((r, from.is_some_and(|at| at != (r.left, r.top))))
 }
 
+/// Puts an event in the queue, for the app's own message.
+pub(super) fn tell(event: InputEvent) {
+    // A frame's report is stamped now: no input made before this moment saw the frame. Anything else carries
+    // the time of the input message being handled, which is when the key or button was made.
+    // SAFETY: plain queries.
+    let at = unsafe {
+        match event {
+            InputEvent::Presented(_) => GetTickCount(),
+            _ => GetMessageTime() as u32,
+        }
+    };
+    EVENTS.with(|q| q.borrow_mut().push_back((event, at)));
+    // SAFETY: posting to our own window.
+    if unsafe { PostMessageW(Some(handles().hwnd), WM_UI, WPARAM(0), LPARAM(0)) }.is_err() {
+        log("input window: an event is queued; its message could not be posted");
+    }
+}
+
 struct Host;
 
 impl InputHost for Host {
@@ -120,23 +138,10 @@ impl InputHost for Host {
     }
 
     fn event(&self, event: InputEvent) {
-        if matches!(event, InputEvent::Frame) && crate::centre::Step::is_of(handles().input) {
+        if matches!(event, InputEvent::Frame) && crate::centre::Step::takes(handles().input) {
             return;
         }
-        // A frame's report is stamped now: no input made before this moment saw the frame. Anything else carries
-        // the time of the input message being handled, which is when the key or button was made.
-        // SAFETY: plain queries.
-        let at = unsafe {
-            match event {
-                InputEvent::Presented(_) => GetTickCount(),
-                _ => GetMessageTime() as u32,
-            }
-        };
-        EVENTS.with(|q| q.borrow_mut().push_back((event, at)));
-        // SAFETY: posting to our own window.
-        if unsafe { PostMessageW(Some(handles().hwnd), WM_UI, WPARAM(0), LPARAM(0)) }.is_err() {
-            log("input window: an event is queued; its message could not be posted");
-        }
+        tell(event);
     }
 
     fn window_stands(&self) -> bool {

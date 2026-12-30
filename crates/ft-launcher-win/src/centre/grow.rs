@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, VREFRESH};
 use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
 
 /// How long the window takes to grow, and to shrink: leaving is the shorter, since the person is done with it.
@@ -92,29 +93,76 @@ impl Way {
 }
 
 thread_local! {
-    static STEPS: Cell<Option<HWND>> = const { Cell::new(None) };
+    /// The window a step is under way for, and whether that told of a frame meanwhile.
+    static STEPS: Cell<Option<(HWND, bool)>> = const { Cell::new(None) };
+    /// The window of the last step, and the refresh of the screen that was for.
+    static LAST: Cell<Option<(HWND, Instant)>> = const { Cell::new(None) };
 }
 
 /// A window of ours is put on the next picture of its way and drawn there at once, as long as this is held. That drawing tells
 /// of the frame before it, which is no refresh of the screen: a step for each of those made the next at once, and more pictures than
-/// the screen shows. The frame that is drawn is told of with the screen's next refresh.
-pub struct Step(Option<HWND>);
+/// the screen shows. The frame that is drawn is told of with the screen's next refresh. A step that takes most of the time between
+/// two may miss that and wait for the one after it, so [`Step::again`] says to go on at once where the next is due by then.
+pub struct Step {
+    /// The refresh this step is for, and the time between two.
+    due: Instant,
+    every: Duration,
+    before: Option<(HWND, bool)>,
+}
 
 impl Step {
     pub fn of(hwnd: HWND) -> Step {
-        Step(STEPS.with(|s| s.replace(Some(hwnd))))
+        let (now, every) = (Instant::now(), refresh(hwnd));
+        let last = LAST.with(|l| l.get()).filter(|(of, _)| *of == hwnd);
+        let due = turn(last.map(|(_, at)| at), now, every);
+        LAST.with(|l| l.set(Some((hwnd, due))));
+        Step { due, every, before: STEPS.with(|s| s.replace(Some((hwnd, false)))) }
     }
 
-    /// Whether a frame that window tells of is not to be followed by a step.
-    pub fn is_of(hwnd: HWND) -> bool {
-        STEPS.with(|s| s.get()) == Some(hwnd)
+    /// Whether a frame that window tells of is its step's own, and not to be followed by another here.
+    pub fn takes(hwnd: HWND) -> bool {
+        let is = STEPS.with(|s| s.get()).is_some_and(|(of, _)| of == hwnd);
+        if is {
+            STEPS.with(|s| s.set(Some((hwnd, true))));
+        }
+        is
+    }
+
+    /// The step is done: whether the next is to follow at once.
+    pub fn again(self) -> bool {
+        let told = STEPS.with(|s| s.get()).is_some_and(|(_, told)| told);
+        told && follows(self.due, Instant::now(), self.every)
     }
 }
 
 impl Drop for Step {
     fn drop(&mut self) {
-        STEPS.with(|s| s.set(self.0));
+        STEPS.with(|s| s.set(self.before));
     }
+}
+
+/// The refresh a step that begins `now` is for: the one after the last step's, or this moment where that is past.
+fn turn(last: Option<Instant>, now: Instant, every: Duration) -> Instant {
+    last.map_or(now, |last| (last + every).max(now))
+}
+
+/// Whether the step after the one for `due` is to begin `now`: never more than half a refresh ahead of the screen, so that
+/// there are no more steps than refreshes.
+fn follows(due: Instant, now: Instant, every: Duration) -> bool {
+    now >= due + every / 2
+}
+
+/// How long a picture stays on the screen the window is on.
+fn refresh(hwnd: HWND) -> Duration {
+    // SAFETY: a query of our own window's device context, given back at once.
+    let hertz = unsafe {
+        let dc = GetDC(Some(hwnd));
+        let hertz = GetDeviceCaps(Some(dc), VREFRESH);
+        ReleaseDC(Some(hwnd), dc);
+        hertz
+    };
+    // 0 and 1 stand for the hardware's own, which is not said.
+    Duration::from_secs(1) / u32::try_from(hertz).ok().filter(|h| *h > 1).unwrap_or(60)
 }
 
 /// Whether the system animates what is inside windows: the person's own switch, 动画效果 in Windows' settings.
@@ -133,11 +181,48 @@ mod tests {
     fn a_step_is_of_its_own_window_and_ends_with_it() {
         let (one, other) = (HWND(16 as *mut _), HWND(32 as *mut _));
         let outer = Step::of(one);
-        assert!(Step::is_of(one) && !Step::is_of(other));
+        assert!(Step::takes(one) && !Step::takes(other));
         drop(Step::of(other));
-        assert!(Step::is_of(one) && !Step::is_of(other));
+        assert!(Step::takes(one) && !Step::takes(other));
         drop(outer);
-        assert!(!Step::is_of(one));
+        assert!(!Step::takes(one));
+    }
+
+    #[test]
+    fn a_step_follows_at_once_only_where_a_refresh_was_missed() {
+        let hwnd = HWND(16 as *mut _);
+        assert!(!Step::of(hwnd).again(), "nothing was told");
+        let hwnd = HWND(32 as *mut _);
+        let step = Step::of(hwnd);
+        assert!(Step::takes(hwnd));
+        std::thread::sleep(refresh(hwnd));
+        assert!(step.again());
+    }
+
+    /// How many steps there are in a second at 144 Hz where each takes so long: the next at once, or with the next refresh.
+    fn steps(took: Duration) -> u32 {
+        let (began, every) = (Instant::now(), Duration::from_secs(1) / 144);
+        let (mut now, mut last, mut count) = (began, None, 0);
+        while now < began + Duration::from_secs(1) {
+            let due = turn(last, now, every);
+            (last, count) = (Some(due), count + 1);
+            now += took;
+            if !follows(due, now, every) {
+                let gone = (now - began).as_nanos() / every.as_nanos() + 1;
+                now = began + every * gone as u32;
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn there_are_as_many_steps_as_refreshes_or_as_there_is_time_for() {
+        let of = |tenths: u64| steps(Duration::from_micros(tenths * 100));
+        for tenths in [5, 20, 34, 40, 49, 60, 69] {
+            assert!((138..=148).contains(&of(tenths)), "{tenths}: {}", of(tenths));
+        }
+        assert!((123..=127).contains(&of(80)), "{}", of(80));
+        assert!((82..=86).contains(&of(120)), "{}", of(120));
     }
 
     const SMALL: RECT = RECT { left: 140, top: 100, right: 780, bottom: 156 };

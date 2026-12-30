@@ -130,12 +130,17 @@ impl StripHost for Host {
     }
 
     fn event(&self, event: StripEvent) {
-        if matches!(event, StripEvent::Frame) && crate::centre::Step::is_of(native(Which::Strip).hwnd) {
+        if matches!(event, StripEvent::Frame) && crate::centre::Step::takes(native(Which::Strip).hwnd) {
             return;
         }
-        EVENTS.with(|q| q.borrow_mut().push_back(event));
-        let _ = post_to(handles().hwnd.0 as isize, gui::WM_UI);
+        tell(event);
     }
+}
+
+/// Puts an event in the queue, for the app's own message.
+fn tell(event: StripEvent) {
+    EVENTS.with(|q| q.borrow_mut().push_back(event));
+    let _ = post_to(handles().hwnd.0 as isize, gui::WM_UI);
 }
 
 pub(super) fn begin(cx: &ft_ui::gpui::App) {
@@ -522,11 +527,14 @@ fn fold_on() {
         return write_test_state();
     }
     FOLD.with(|f| f.set(Some(fold)));
-    let _step = crate::centre::Step::of(native(Which::Strip).hwnd);
+    let step = crate::centre::Step::of(native(Which::Strip).hwnd);
     put(Which::Strip, Some(fold.at(now)));
     // As in `glide::step`: the next frame is only told of one that is drawn.
     refresh();
     glide::draw_now(native(Which::Strip).hwnd);
+    if step.again() {
+        tell(StripEvent::Frame);
+    }
 }
 
 /// Puts one of the windows at `r`, over the input window it belongs to. That stays where it is among the windows: brought up

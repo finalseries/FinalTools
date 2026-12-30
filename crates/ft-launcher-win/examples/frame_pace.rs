@@ -38,6 +38,10 @@ thread_local! {
     static HANDLE: RefCell<Option<input::InputHandle>> = const { RefCell::new(None) };
     static STEPS: RefCell<Vec<Duration>> = const { RefCell::new(Vec::new()) };
     static STEPPING: Cell<bool> = const { Cell::new(false) };
+    /// A frame was told of within a step.
+    static TOLD: Cell<bool> = const { Cell::new(false) };
+    /// The refresh the last step was for.
+    static LAST: Cell<Option<Instant>> = const { Cell::new(None) };
     static SINCE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -78,10 +82,11 @@ impl input::InputHost for Input {
         scene
     }
     fn event(&self, event: InputEvent) {
-        if self.0 == "grows" && event == InputEvent::Frame && !STEPPING.with(|s| s.get()) {
-            // As the program does: from the queue, outside GPUI's own state.
-            let cx = ASYNC.with(|a| a.borrow().clone()).expect("the app");
-            cx.spawn(async move |_| step()).detach();
+        if self.0 == "grows" && event == InputEvent::Frame {
+            match STEPPING.with(|s| s.get()) {
+                true => TOLD.with(|t| t.set(true)),
+                false => step_soon(),
+            }
         }
     }
     fn clipboard_offers_files(&self) -> bool {
@@ -93,7 +98,14 @@ impl input::InputHost for Input {
     }
 }
 
-/// One frame of the way, as `app::glide::step`.
+/// As the program does: from the queue, outside GPUI's own state.
+fn step_soon() {
+    let cx = ASYNC.with(|a| a.borrow().clone()).expect("the app");
+    cx.spawn(async move |_| step()).detach();
+}
+
+/// One frame of the way, as `app::glide::step`; the next follows at once where it is due, on a screen with 144 pictures a
+/// second, as `centre::Step` has it.
 fn step() {
     let from = Instant::now();
     let gone = SINCE.with(|s| s.get()).map_or(0.0, |s| from.duration_since(s).as_secs_f32()) / WAY;
@@ -112,6 +124,12 @@ fn step() {
         let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_UPDATENOW);
     }
     STEPPING.with(|s| s.set(false));
+    let every = Duration::from_secs(1) / 144;
+    let due = LAST.with(|l| l.get()).map_or(from, |last| (last + every).max(from));
+    LAST.with(|l| l.set(Some(due)));
+    if TOLD.with(|t| t.replace(false)) && Instant::now() >= due + every / 2 {
+        step_soon();
+    }
     STEPS.with(|s| s.borrow_mut().push(from.elapsed()));
 }
 
