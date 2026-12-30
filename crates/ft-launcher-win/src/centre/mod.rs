@@ -189,6 +189,9 @@ thread_local! {
     static HANDLING: Cell<bool> = const { Cell::new(false) };
     /// What the window is to give the keyboard to ([`focus_on`]), with the count of such asks.
     static FOCUS: Cell<Option<(kit::Id, u32)>> = const { Cell::new(None) };
+    /// The setting the box's text found on the page gone to, and how many were gone to so.
+    static SEEK: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    static SEEKS: Cell<u32> = const { Cell::new(0) };
     static FOCUS_ASKS: Cell<u32> = const { Cell::new(0) };
 
     /// Set for the whole of an open: the window then counts as one of ours (D9).
@@ -684,6 +687,7 @@ fn on_told(told: Told) {
                 go_to(*id);
             }
         }
+        Told::Ui(Event::Menu { id, at, .. }) if choose_in_menu(page, id, at) => {}
         Told::Ui(event) => page_event(page, &event),
     }
 }
@@ -693,8 +697,43 @@ fn go_to(id: PageId) {
     let first = SEARCHED.with(|s| plugins::first_found(&s.borrow())).filter(|_| id == PageId::PluginsInstalled);
     match first {
         Some(plugin) => leads_to(plugins::Way::Manage(plugin)),
-        None => switch_to(id),
+        None => {
+            // What of the page the box's text found is brought into sight there.
+            let what = found().into_iter().find(|(p, what)| *p == id && !what.is_empty()).map(|(_, what)| what.to_string());
+            switch_to(id);
+            if shows(id) {
+                seek(what);
+            }
+        }
     }
+}
+
+/// The page shown brings the setting called `what` into sight and lights it, or none.
+fn seek(what: Option<String>) {
+    let number = SEEKS.with(|n| n.replace(n.get().wrapping_add(1)));
+    SEEK.with(|s| *s.borrow_mut() = what.map(|what| (what, number)));
+    dirty();
+}
+
+/// The menu of a setting with a few options ([`ft_ui::centre::Set::Popup`]), which is told as a choice made on the page. False when no such
+/// setting asked for it.
+fn choose_in_menu(page: PageId, id: kit::Id, at: (i32, i32)) -> bool {
+    let popup_of = || {
+        let groups = build_scene().items.into_iter().filter_map(|i| if let Item::Group(g) = i { Some(g.rows) } else { None });
+        groups.flatten().find_map(|r| match r.set {
+            kit::Set::Popup(options, chosen) if r.id == id => Some((options, chosen)),
+            _ => None,
+        })
+    };
+    let Some((options, chosen)) = popup_of() else { return false };
+    // CheckMark.
+    let entry = |(i, o): (usize, &String)| if chosen == Some(i) { crate::dialogs::MenuEntry::with_glyph(o, '\u{E73E}') } else { crate::dialogs::MenuEntry::plain(o) };
+    let picked = popup(&options.iter().enumerate().map(entry).collect::<Vec<_>>(), at);
+    // While a menu is up the program goes on: what it was about may be gone, or offer something else.
+    if let Some(i) = picked.filter(|_| shows(page) && popup_of().is_some_and(|(now, _)| now == options)) {
+        page_event(page, &Event::Choose(id, i));
+    }
+    true
 }
 
 /// What the person did on page `page`.
@@ -750,9 +789,12 @@ fn page_event(page: PageId, event: &Event) {
             let said = hotkeys::said(event);
             // A click anywhere but on a hotkey field, and the keyboard going to a text field, end a recording, as the
             // focus leaving the field did: what is typed next is that field's, not a combination (REQ-414).
-            let elsewhere = matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Focus(_));
+            let elsewhere = matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Press(..) | Event::Focus(_));
             if elsewhere && !matches!(said, hotkeys::HotkeysSaid::Arm(_)) {
                 cancel_recording("focus lost");
+            }
+            if said != hotkeys::HotkeysSaid::Nothing {
+                hotkeys::refuse(None);
             }
             match said {
                 hotkeys::HotkeysSaid::Nothing => {}
@@ -986,8 +1028,7 @@ fn build_scene() -> Scene {
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::items(&mut items),
         PageId::Screenshot => screenshot::items(&mut items),
         PageId::Guide => {
-            let said = said.filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
-            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), app.as_ref(), said, &mut items);
+            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), app.as_ref(), &mut items);
         }
         PageId::Apps => {
             drawn = apps::drawn(app.as_ref());
@@ -1027,6 +1068,7 @@ fn build_scene() -> Scene {
         title: if named { page.title().to_string() } else { String::new() },
         items,
         focus: FOCUS.with(|f| f.get()),
+        seek: SEEK.with(|s| s.borrow().clone()),
         bar: drawn.bar,
         comes: drawn.comes,
     }
@@ -1547,6 +1589,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     SHOWN_FILES.with(|s| *s.borrow_mut() = files);
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    hotkeys::refuse(None);
     match id {
         PageId::General => general::enter(),
         PageId::Launcher => launcher::enter(&now.launcher),
@@ -1666,6 +1709,7 @@ fn switch_to(id: PageId) {
     }
     let (Some(now), false, true) = (current(), refusal_shown(), pending(|p| p.is_empty())) else { return };
     cancel_recording("page switch");
+    SEEK.with(|s| *s.borrow_mut() = None);
     let from = (PAGE.with(|p| p.get()), VISIT.with(|v| v.get()));
     let came = TRAIL.with(|t| t.borrow().last().copied()).filter(|(up, _)| *up == id && from.0 == PageId::PluginPage);
     if enter_page(id, now, came.map(|(_, visit)| visit)) {
@@ -1779,6 +1823,7 @@ pub fn palette_changed(p: Palette, high_contrast: bool) {
 /// what was said of an earlier step is not said again.
 pub fn language_changed() {
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    hotkeys::refuse(None);
     general::language_changed();
     launcher::language_changed();
     appearance::say("");
@@ -2388,16 +2433,18 @@ fn hotkeys_apply(edit: HotkeysEdit) {
     hotkeys_changed(now);
 }
 
-/// One of the page's switches: what it is to be, from what the page shows. A refusal goes on the summon's line.
+/// One of the page's switches: what it is to be, from what the page shows. A refusal goes on its row.
 fn hotkeys_switch(to: impl FnOnce(&HotkeysNow) -> HotkeysSwitch) {
     let (Some(hooks), Some(shown)) = (HOTKEYS.with(|h| h.get()), SHOWN_HOTKEYS.with(|s| s.get())) else { return };
-    match (hooks.switch)(to(&shown)) {
+    let edit = to(&shown);
+    match (hooks.switch)(edit) {
         Ok(now) => {
+            hotkeys::refuse(None);
             hotkeys_say(Slot::Summon, None);
             hotkeys_changed(&now);
         }
         Err(reason) => {
-            hotkeys_say(Slot::Summon, Some(reason));
+            hotkeys::refuse(Some((edit.row(), reason)));
             dirty();
         }
     }
@@ -2673,6 +2720,12 @@ fn quiet_say(text: &str) {
     }
 }
 
+/// The same for what an edit did.
+fn quiet_did(text: &str) {
+    quiet_say(text);
+    quiet::did(text);
+}
+
 /// What a refused or overtaken edit says; `None` for an applied or already-listed one, whose line the caller writes.
 fn quiet_refusal(done: &QuietDone) -> Option<String> {
     match done {
@@ -2709,7 +2762,7 @@ fn quiet_add(name: ft_prefs_core::prefs::ProgramName) -> bool {
             false
         }
         None => {
-            quiet_say(&if matches!(done, QuietDone::Already(_)) { quiet::text::already(&short) } else { quiet::text::added(&short) });
+            quiet_did(&if matches!(done, QuietDone::Already(_)) { quiet::text::already(&short) } else { quiet::text::added(&short) });
             true
         }
     }
@@ -2725,7 +2778,7 @@ fn quiet_remove() {
     let Some(done) = quiet_apply(QuietEdit::Remove(name)) else { return };
     match quiet_refusal(&done) {
         Some(why) => quiet_say(&why),
-        None => quiet_say(&quiet::text::removed(&short)),
+        None => quiet_did(&quiet::text::removed(&short)),
     }
 }
 
@@ -3017,7 +3070,7 @@ pub fn test_lines() -> String {
     for fold in scene.nav.iter().flat_map(|g| &g.pages).filter_map(|p| p.fold.as_ref()) {
         out.push_str(&format!("settings_list_{}\t{}\t{}\n", fold.id, fold.selected.map_or(-1, |r| r as i64), fold.rows.len()));
     }
-    for item in scene.items.into_iter().chain(scene.foot) {
+    for item in kit::plain(scene.items).into_iter().chain(scene.foot) {
         match item {
             Item::Shelf { id, rows, empty } => {
                 out.push_str(&format!("settings_list_{id}\t-1\t{}\n", rows.len()));
@@ -3060,7 +3113,7 @@ pub fn test_lines() -> String {
                 headings += 1;
             }
             Item::Switch { id, on, .. } => out.push_str(&format!("settings_switch_{id}\t{}\n", u8::from(*on))),
-            Item::Choice { id, selected, .. } | Item::Offers { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
+            Item::Choice { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
             Item::Field { id, value, .. } => out.push_str(&format!("settings_field_{id}\t{}\n", esc(value))),
             Item::Hotkey { id, text, .. } => out.push_str(&format!("settings_hotkey_{id}\t{}\n", esc(text))),
             Item::List { id, rows, selected, .. } => out.push_str(&format!("settings_list_{id}\t{}\t{}\n", selected.map_or(-1, |s| s as i64), rows.len())),
@@ -3383,7 +3436,7 @@ mod tests {
             let hooks = FILES.with(|f| f.get()).unwrap();
             let at = || {
                 let is = |i: &Item| if let Item::List { rows, selected, .. } = i { Some((selected.as_ref().copied()?, rows.len())) } else { None };
-                build_scene().items.iter().find_map(is)
+                kit::plain(build_scene().items).iter().find_map(is)
             };
             assert_eq!(at(), None);
             files_edit(hooks, FilesEdit::Add(files::List::Secondary, "素材库".into()));

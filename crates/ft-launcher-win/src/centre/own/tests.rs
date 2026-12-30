@@ -126,7 +126,7 @@ fn the_groups_are_what_the_plug_in_says() {
     assert!(matches!(groups[0].stage.as_ref().unwrap(), Stage { place: Place::InputRow, view: View::Gauge(_) }));
     assert_eq!((at.set_of("rings"), at.set_of("days"), at.set_of("room")), (Set::Switch(true), Set::Segments(vec!["1".into(), "2".into()], Some(1)), Set::Menu("书房".into())));
     assert_eq!(at.set_of("language"), Set::Listed(vec!["跟随".into(), "中文".into()], Some(0)));
-    assert_eq!(at.set_of("play"), Set::Hotkey { keys: ["Ctrl", "Alt", "P"].map(String::from).to_vec(), says: text::NOT_SET.to_string(), recording: false });
+    assert_eq!(at.set_of("play"), Set::Hotkey { keys: ["Ctrl", "Alt", "P"].map(String::from).to_vec(), says: text::NOT_SET.to_string(), recording: false, clears: true });
     assert_eq!(at.set_of("clear"), Set::Button { label: String::new(), danger: true, busy: false }, "the whole row is the button");
     assert_eq!((at.set_of("account"), at.holds("name").0.as_str()), (Set::Link("已填入".into(), Level::Info), "Echo"));
 }

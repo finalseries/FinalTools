@@ -87,7 +87,7 @@ pub(super) fn follow() {
 }
 
 /// What the 搜索文件 page shows.
-fn current() -> Option<settings::FilesNow> {
+pub(super) fn current() -> Option<settings::FilesNow> {
     let choice = with(|a| a.session.settings().files.clone())?;
     SEARCH.with(|s| s.borrow().as_ref().map(|s| settings::FilesNow { choice, health: s.health.clone(), computer: s.computer.clone() }))
 }
