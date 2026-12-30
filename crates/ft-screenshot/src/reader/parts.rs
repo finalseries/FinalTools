@@ -15,14 +15,16 @@ pub struct Part {
 }
 
 /// Row by row, each of them from the left. No side is longer than `side`, and
-/// none has more than about `area` pixels. None if `side` leaves no room.
+/// none has more than `area` pixels. None if these leave no room.
 pub fn plan(size: (u32, u32), side: u32, area: u32) -> Option<Vec<Vec<Part>>> {
-    if side < 4 * OVERLAP {
+    // So wide at most that a part can be as high as it has to be.
+    let widest = side.min(area / size.1.clamp(1, 4 * OVERLAP));
+    if widest < 4 * OVERLAP {
         return None;
     }
-    let columns = spans(size.0, side);
+    let columns = spans(size.0, widest);
     let width = columns.iter().map(|c| c.1).max()?;
-    let rows = spans(size.1, (area / width).clamp(4 * OVERLAP, side));
+    let rows = spans(size.1, (area / width.max(1)).min(side));
     let row = |&(top, height): &(u32, u32)| {
         let part = |&(left, width): &(u32, u32)| Part {
             left,
@@ -60,44 +62,70 @@ pub type Line = Vec<Word>;
 /// The lines of two parts beside each other. A line that goes on in the other
 /// part becomes one again.
 pub fn beside(left: Vec<Line>, right: Vec<Line>, cut: f32) -> Vec<Line> {
+    merge(left, right, |_, word| middle(word) < cut)
+}
+
+/// The lines of two parts, one below the other. All words of a line come from
+/// the same part, but for those that only the other one has read.
+pub fn below(mut upper: Vec<Line>, lower: Vec<Line>, cut: f32) -> Vec<Line> {
+    // What ends above the lower part is not in it. A long picture has much of it.
+    let top = (lower.iter().flatten()).fold(f32::INFINITY, |top, word| top.min(word.at.top));
+    let above = upper
+        .iter()
+        .take_while(|line| area(line).bottom <= top)
+        .count();
+    let end = upper.split_off(above);
+    upper.extend(merge(end, lower, |line, _| {
+        (line.top + line.bottom) / 2. < cut
+    }));
+    upper
+}
+
+/// Every word once, in the lines of `a` and then those of `b`. `first` tells
+/// for a line of `a` and a word of it whether `a` is where to read it.
+fn merge(a: Vec<Line>, b: Vec<Line>, first: impl Fn(&Area, &Area) -> bool) -> Vec<Line> {
     let areas = |lines: &[Line]| -> Vec<Area> { lines.iter().flatten().map(|w| w.at).collect() };
-    let middle = |a: &Area| (a.left + a.right) / 2.;
-    let (keep_left, keep_right) = once(&areas(&left), &areas(&right), |a| middle(a) < cut);
-    let mut lines = only(left, &keep_left);
+    let first: Vec<bool> = (a.iter())
+        .flat_map(|line| {
+            let (all, first) = (area(line), &first);
+            line.iter().map(move |word| first(&all, &word.at))
+        })
+        .collect();
+    let (keep_a, keep_b) = once(&areas(&a), &areas(&b), &first);
+    let mut lines = only(a, &keep_a);
     let whole = lines.len();
-    for line in only(right, &keep_right) {
-        let start = line[0].at;
-        // From the end of one to the start of the other.
-        let gap = |before: &Line| {
-            let end = before.last().map(|w| w.at)?;
-            let gap = start.left - end.right;
-            let height = (end.bottom - end.top).max(start.bottom - start.top);
-            let near = gap.abs() <= height * 1.5;
-            (near && shared(end.top, end.bottom, start.top, start.bottom)).then_some(gap.abs())
-        };
+    for line in only(b, &keep_b) {
         let nearest = (lines[..whole].iter().enumerate())
-            .filter_map(|(at, before)| Some((at, gap(before)?)))
+            .filter_map(|(at, other)| Some((at, gap(other, &line)?)))
             .min_by(|a, b| a.1.total_cmp(&b.1));
         match nearest {
-            Some((at, _)) => lines[at].extend(line),
+            Some((at, _)) => {
+                lines[at].extend(line);
+                // One may have a word from the middle of the other.
+                lines[at].sort_by(|a, b| middle(&a.at).total_cmp(&middle(&b.at)));
+            }
             None => lines.push(line),
         }
     }
     lines
 }
 
-/// The lines of two parts, one below the other.
-pub fn below(upper: Vec<Line>, lower: Vec<Line>, cut: f32) -> Vec<Line> {
-    let areas = |lines: &[Line]| -> Vec<Area> { lines.iter().map(area).collect() };
-    let middle = |a: &Area| (a.top + a.bottom) / 2.;
-    let (keep_upper, keep_lower) = once(&areas(&upper), &areas(&lower), |a| middle(a) < cut);
-    let kept = |lines: Vec<Line>, keep: Vec<bool>| {
-        let lines = lines.into_iter().zip(keep);
-        lines.filter(|(_, keep)| *keep).map(|(line, _)| line)
+/// From the left.
+fn middle(word: &Area) -> f32 {
+    (word.left + word.right) / 2.
+}
+
+/// Between the two words that are closest, if they can be of one line.
+fn gap(a: &Line, b: &Line) -> Option<f32> {
+    let between = |a: &Area, b: &Area| {
+        let gap = (b.left - a.right).max(a.left - b.right).max(0.);
+        let height = (a.bottom - a.top).max(b.bottom - b.top);
+        let near = gap <= height * 1.5;
+        (near && shared(a.top, a.bottom, b.top, b.bottom)).then_some(gap)
     };
-    kept(upper, keep_upper)
-        .chain(kept(lower, keep_lower))
-        .collect()
+    (a.iter())
+        .flat_map(|a| b.iter().filter_map(move |b| between(&a.at, &b.at)))
+        .min_by(f32::total_cmp)
 }
 
 fn area(line: &Line) -> Area {
@@ -123,17 +151,17 @@ fn only(lines: Vec<Line>, keep: &[bool]) -> Vec<Line> {
 
 /// Which of both to keep, so that nothing is there twice. What is dropped has
 /// always been read in the other part too. Of two, the one further from the
-/// edge of its part wins: `first` tells whether that is the first part.
-fn once(a: &[Area], b: &[Area], first: impl Fn(&Area) -> bool) -> (Vec<bool>, Vec<bool>) {
-    let mut keep_a: Vec<bool> = (a.iter())
-        .map(|a| first(a) || !b.iter().any(|b| same(a, b)))
+/// edge of its part wins: `first` tells for each of `a` whether that is it.
+fn once(a: &[Area], b: &[Area], first: &[bool]) -> (Vec<bool>, Vec<bool>) {
+    let mut keep_a: Vec<bool> = (a.iter().zip(first))
+        .map(|(a, first)| *first || !b.iter().any(|b| same(a, b)))
         .collect();
     let kept = |a: &[Area], keep: &[bool], b: &Area| {
         (a.iter().zip(keep)).any(|(a, keep)| *keep && same(a, b))
     };
     let keep_b: Vec<bool> = b.iter().map(|b| !kept(a, &keep_a, b)).collect();
     for (at, a) in a.iter().enumerate() {
-        keep_a[at] |= !kept(b, &keep_b, a);
+        keep_a[at] = keep_a[at] || !kept(b, &keep_b, a);
     }
     (keep_a, keep_b)
 }
@@ -220,6 +248,25 @@ mod tests {
         }
     }
 
+    /// As for the first and for the second reading of a large picture.
+    #[test]
+    fn a_wide_part_does_not_have_more_pixels_because_it_must_be_high() {
+        for (size, side, area) in [
+            ((5000, 15_000), 5000, 1_500_000),
+            ((5000, 15_000), 3333, 1_333_333),
+            ((30_000, 481), 5000, 1_500_000),
+            ((480, 480), 480, 480 * 480),
+        ] {
+            for part in plan(size, side, area).unwrap().iter().flatten() {
+                assert!(part.width <= side && part.height <= side, "{part:?}");
+                assert!(part.width * part.height <= area, "{part:?}");
+            }
+        }
+        // A low one may be wider.
+        assert_eq!(plan((5000, 300), 5000, 1_500_000).unwrap()[0].len(), 1);
+        assert_eq!(plan((5000, 15_000), 5000, 480 * 480 - 1), None);
+    }
+
     #[test]
     fn a_line_read_twice_is_kept_once_and_whole() {
         // The parts share 800 to 1000, and the edge cuts through the last line.
@@ -245,6 +292,57 @@ mod tests {
         let lower = vec![line(&[("丙", 0.)], 810.), line(&[("丁", 100.)], 950.)];
         let all = below(upper, lower, 900.);
         assert_eq!(texts(&all), ["甲", "乙", "丙", "丁"]);
+    }
+
+    #[test]
+    fn a_word_that_one_part_missed_stays_in_its_line() {
+        let all = [("甲", 0.), ("乙", 15.), ("丙", 30.), ("丁", 45.)];
+        let some = |which: &[usize]| {
+            let words: Vec<_> = which.iter().map(|n| all[*n]).collect();
+            line(&words, 0.)
+        };
+        // Above and below the cut, so that each part wins once.
+        for top in [880., 910.] {
+            let at = |which: &[usize], more: f32| {
+                let mut line = some(which);
+                for word in &mut line {
+                    word.at.top += top + more;
+                    word.at.bottom += top + more;
+                }
+                vec![line]
+            };
+            for (upper, lower) in [
+                (&[0, 1, 2, 3][..], &[0][..]),
+                (&[0], &[0, 1, 2, 3]),
+                (&[0, 1, 3], &[1, 2, 3]),
+                (&[0, 2, 3], &[0, 1, 3]),
+                (&[0, 1], &[2, 3]),
+            ] {
+                let all = below(at(upper, 0.), at(lower, 1.), 900.);
+                assert_eq!(texts(&all), ["甲 乙 丙 丁"], "{top}, {upper:?}, {lower:?}");
+                let all = beside(at(upper, 0.), at(lower, 1.), 22.);
+                assert_eq!(texts(&all), ["甲 乙 丙 丁"], "{top}, {upper:?}, {lower:?}");
+            }
+        }
+        // Too far away to be of the same line.
+        let upper = vec![line(&[("甲", 0.), ("乙", 200.)], 910.)];
+        let all = below(upper, vec![line(&[("甲", 0.)], 910.)], 900.);
+        assert_eq!(texts(&all), ["乙", "甲"]);
+    }
+
+    /// A small mark stands low, just behind where the next word begins.
+    #[test]
+    fn a_mark_below_the_start_of_a_word_stays_before_it() {
+        let mut left = line(&[("甲", 880.), ("、", 898.)], 0.);
+        left[1].at = Area {
+            left: 898.,
+            top: 12.,
+            right: 902.,
+            bottom: 20.,
+        };
+        let right = line(&[("乙", 897.), ("丙", 912.)], 0.);
+        let all = beside(vec![left], vec![right], 902.);
+        assert_eq!(texts(&all), ["甲 、 乙 丙"]);
     }
 
     /// One line on one side of the cut, two pieces of it on the other.

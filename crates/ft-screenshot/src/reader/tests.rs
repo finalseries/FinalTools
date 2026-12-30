@@ -214,6 +214,40 @@ fn a_picture_over_the_limit_fails_and_the_next_one_is_read() {
     host.ends();
 }
 
+/// REQ-1529. More requests and a late text are there already when the time is over.
+#[test]
+fn a_text_that_comes_after_the_limit_does_not_count_whatever_else_waits() {
+    let eyes = Arc::new(Fake::default());
+    let (tx, events) = mpsc::channel();
+    let ask = |name: &str| ToReader::Read {
+        id: 1,
+        source: Source::File {
+            path: name.encode_utf16().collect(),
+        },
+        language: "de".into(),
+    };
+    let late = Some(Answer::Text("late".into()));
+    for event in [
+        Event::Asked(ask("a")),
+        Event::Asked(ask("b")),
+        Event::Done(1, late),
+    ] {
+        assert!(tx.send(event).is_ok());
+    }
+    let mut desk = Desk {
+        eyes: eyes.clone(),
+        limit: Duration::ZERO,
+        tx,
+        events,
+        waiting: VecDeque::new(),
+        last: 0,
+        stuck: 0,
+    };
+    assert!(matches!(desk.answer(ask("slow")), Some(None)));
+    assert_eq!((desk.waiting.len(), desk.stuck), (2, 0));
+    assert_eq!(*eyes.ways.lock().unwrap(), [true, false]);
+}
+
 #[test]
 fn the_reader_goes_when_its_input_ends_even_in_the_middle_of_a_picture() {
     let mut host = Host::started(LONG);
@@ -609,6 +643,62 @@ fn strips_from_windows_are_the_same_picture() {
             assert!(all(&path, limit).as_ref() == Some(&bgra), "{name}, {limit}");
             let cut = folder.file(name, &bytes[..bytes.len() / 2]);
             assert!(all(&cut, limit).is_none(), "{name} cut off, {limit}");
+        }
+    }
+}
+
+/// The same, for a camera that was held upright.
+#[test]
+fn a_file_too_long_for_memory_is_turned_as_a_shorter_one() {
+    use picture::{of_file, Limits};
+    let _runtime = Runtime::enter().unwrap();
+    let folder = Folder::new();
+    let (width, height) = (64, 48);
+    let rgb = [90; 64 * 48 * 3];
+    // Exif, big-endian: orientation 6.
+    let mut tiff = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0\x06\0\0".to_vec();
+    tiff.extend([0; 4]);
+    let png = |tiff: &[u8]| {
+        let mut file = Vec::new();
+        let mut encoder = codecs::png::PngEncoder::new(&mut file);
+        encoder.set_exif_metadata(tiff.to_vec()).unwrap();
+        encoder
+            .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+            .unwrap();
+        file
+    };
+    let mut jpeg = Vec::new();
+    let mut encoder = codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 95);
+    encoder.set_exif_metadata(tiff.clone()).unwrap();
+    encoder
+        .write_image(&rgb, width, height, ExtendedColorType::Rgb8)
+        .unwrap();
+    let before = png(&tiff);
+    // The same chunk behind the pixels, and in both places.
+    let at = before.windows(4).position(|w| w == b"eXIf").unwrap() - 4;
+    let chunk = before[at..at + 12 + tiff.len()].to_vec();
+    let mut twice = before.clone();
+    twice.splice(before.len() - 12..before.len() - 12, chunk.clone());
+    let mut behind = twice.clone();
+    behind.drain(at..at + chunk.len());
+    let mut damaged = before.clone();
+    damaged[at + 8 + 19] ^= 1;
+    for (name, bytes, turn) in [
+        ("before", &before, 6),
+        ("behind", &behind, 6),
+        ("twice", &twice, 1),
+        ("damaged", &damaged, 1),
+        ("jpeg", &jpeg, 6),
+    ] {
+        let path = folder.file(name, bytes);
+        let long = bytes.len() as u64 - 1;
+        for (whole, file) in [(0, 1 << 30), (1 << 20, long)] {
+            let limits = Limits { whole, file };
+            let picture = of_file(open(&file::Drive, &path).unwrap(), &limits);
+            let picture = picture.unwrap_or_else(|| panic!("{name}, {file}"));
+            assert_eq!(picture.size(), (width, height), "{name}, {file}");
+            assert_eq!(picture.turn.value(), turn, "{name}, {file}");
+            assert!(picture.whole().is_some(), "{name}, {file}");
         }
     }
 }

@@ -284,8 +284,10 @@ mod tests {
             }
         }
         let leaf = format!("ft-said-{}", std::process::id());
-        let folder = Folder(std::env::temp_dir().join(leaf));
-        std::fs::create_dir(&folder.0).unwrap();
+        let path = std::env::temp_dir().join(leaf);
+        std::fs::create_dir(&path).unwrap();
+        // Only now, because it deletes what is there.
+        let folder = Folder(path);
         let taken = Taken {
             kind: Kind::Shot,
             program: Some(ProgramName("Browser".into())),

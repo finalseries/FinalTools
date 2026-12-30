@@ -153,16 +153,26 @@ pub fn of_file(mut file: File, limits: &Limits) -> Option<Picture> {
         .read_to_end(&mut bytes)
         .ok()?;
     if bytes.len() as u64 > limits.file {
-        // Too long to look for how it is turned.
         let kind = sniff(&bytes)?;
         let layers = match kind {
             Kind::Png => png_layers(&bytes),
             Kind::Bmp => false,
             _ => true,
         };
+        // How it is turned, as for a shorter one.
+        let mut turn = Orientation::default();
+        if kind == Kind::Jpeg {
+            let facts = jpeg_start(&bytes).and_then(|start| scan::jpeg(&start).ok());
+            turn = facts.map(|f| f.orientation).unwrap_or_default();
+        }
         drop(bytes);
         has_end(&mut file, kind)?;
-        return strips(file, layers, Orientation::default(), limits);
+        if kind == Kind::Png {
+            turn = scan::png(&without_data(&mut file, limits.file)?)
+                .ok()?
+                .orientation;
+        }
+        return strips(file, layers, turn, limits);
     }
     if let Some((width, height)) = webp_size(&bytes) {
         // The pixels as they are in the file, two more copies in the decoder.
@@ -179,6 +189,60 @@ pub fn of_file(mut file: File, limits: &Limits) -> Option<Picture> {
         return None;
     }
     strips(file, about.layers, about.turn, limits)
+}
+
+/// A PNG file that says all that `scan` asks for, but has no pixels. How it is
+/// turned may stand behind them. None if the file breaks off.
+/// https://www.w3.org/TR/png-3/#5Chunk-layout
+fn without_data(file: &mut File, most: u64) -> Option<Vec<u8>> {
+    file.rewind().ok()?;
+    let mut short = vec![0; 8];
+    file.read_exact(&mut short).ok()?;
+    let mut data = false;
+    loop {
+        let mut head = [0; 8];
+        file.read_exact(&mut head).ok()?;
+        let (len, kind) = head.split_at(4);
+        let len = u32::from_be_bytes(*len.first_chunk()?);
+        let wanted = matches!(kind, b"IHDR" | b"eXIf" | b"IEND");
+        if wanted && short.len() as u64 + u64::from(len) <= most {
+            short.extend(head);
+            let whole = u64::from(len) + 4;
+            let read = file.by_ref().take(whole).read_to_end(&mut short).ok()?;
+            if read as u64 != whole {
+                return None;
+            }
+        } else {
+            if kind == b"IDAT" && !data {
+                // No body, and a checksum that nobody asks for.
+                short.extend(b"\0\0\0\0IDAT\0\0\0\0");
+                data = true;
+            }
+            file.seek(SeekFrom::Current(i64::from(len) + 4)).ok()?;
+        }
+        if kind == b"IEND" {
+            return Some(short);
+        }
+    }
+}
+
+/// A JPEG file up to its first pixels, with an end. All that tells how it is
+/// turned stands there.
+/// https://www.w3.org/Graphics/JPEG/itu-t81.pdf, annex B
+fn jpeg_start(file: &[u8]) -> Option<Vec<u8>> {
+    let mut at = 2;
+    while let &[0xff, marker, high, low] = file.get(at..at + 4)? {
+        if marker == 0xff {
+            // Fill.
+            at += 1;
+            continue;
+        }
+        at += 2 + usize::from(u16::from_be_bytes([high, low]));
+        if marker == 0xda {
+            return Some([file.get(..at)?, b"\xff\xd9"].concat());
+        }
+    }
+    None
 }
 
 /// Windows makes up the rows that a file which was cut off lacks.
