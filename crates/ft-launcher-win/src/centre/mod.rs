@@ -1875,8 +1875,8 @@ fn files_event(event: &Event) {
 fn files_edit(hooks: FilesHooks, edit: FilesEdit) {
     let list = edit.list();
     let made = (hooks.apply)(edit.clone());
-    if made.is_ok() {
-        files::done(&edit);
+    if let (Ok(()), Some(now)) = (&made, files_now()) {
+        files::done(&edit, &now);
     }
     files::say(list, made.err().unwrap_or_default());
     files_changed();
@@ -3281,6 +3281,16 @@ mod tests {
             assert_eq!(REBUILT.with(|r| r.get()), 1);
             told(Event::Choose(files::ID_TIER, 2));
             assert!(format!("{:?}", build_scene().items).contains("不变"), "why it was not done");
+            // What was added is selected: the list is longer than what shows of it.
+            let hooks = FILES.with(|f| f.get()).unwrap();
+            let at = || {
+                let is = |i: &Item| if let Item::List { rows, selected, .. } = i { Some((selected.as_ref().copied()?, rows.len())) } else { None };
+                build_scene().items.iter().find_map(is)
+            };
+            assert_eq!(at(), None);
+            files_edit(hooks, FilesEdit::Add(files::List::Secondary, "素材库".into()));
+            let (row, rows) = at().expect("a selected row");
+            assert!(row == rows - 1 && rows > 6, "{row} of {rows}");
         })
         .join()
         .unwrap();

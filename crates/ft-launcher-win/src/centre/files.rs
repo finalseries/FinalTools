@@ -391,12 +391,15 @@ pub fn say(list: Option<List>, text: &str) {
     });
 }
 
-/// The edit is made: a name that was typed for it goes from its box.
-pub fn done(edit: &FilesEdit) {
-    if let FilesEdit::Add(List::Secondary, path) = edit {
+/// The edit is made, and this is how it is now. What was added is selected, which brings it into view, and a name that was
+/// typed for it goes from its box.
+pub fn done(edit: &FilesEdit, now: &FilesNow) {
+    if let FilesEdit::Add(list, path) = edit {
         STATE.with(|s| {
             let mut s = s.borrow_mut();
-            if typed(s.name.text()).as_ref() == Ok(path) {
+            // It may have been there already, written in another way.
+            s.selected[*list as usize] = list.of(&now.choice).into_iter().find(|p| same(p, path));
+            if *list == List::Secondary && typed(s.name.text()).as_ref() == Ok(path) {
                 s.name.show("");
             }
         });
@@ -742,13 +745,13 @@ mod tests {
         let FilesSaid::Edit(edit) = said(&Event::Enter(ids.name), &n) else { panic!() };
         assert_eq!(edit, FilesEdit::Add(List::Secondary, r"build\out".into()));
         let name = || STATE.with(|s| s.borrow().name.text().to_string());
-        done(&FilesEdit::Add(List::Secondary, "another".into()));
+        done(&FilesEdit::Add(List::Secondary, "another".into()), &n);
         assert_eq!(name(), " build/out/ ", "until it is saved");
         // With nothing searched its box is not there, and it is in it again afterwards.
         let shown = |n: &FilesNow| page(n).into_iter().find_map(|i| if let Item::Field { value, .. } = i { Some(value) } else { None });
         assert_eq!(shown(&now(FileRange::Off, Health::Off)), None);
         assert_eq!(shown(&n).as_deref(), Some(" build/out/ "));
-        done(&edit);
+        done(&edit, &n);
         assert_eq!(name(), "");
         // What is there already, or is not, leaves the list the one that FinalTools comes with.
         let first = crate::files::secondary()[0].to_uppercase();
