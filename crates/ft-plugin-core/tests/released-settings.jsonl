@@ -13,3 +13,4 @@
 {"value":{"chosen":"a"}}
 {"value":{"text":"t"}}
 {"value":"pressed"}
+{"id":"r","title":"T","kind":"styles","options":[{"id":"a","title":"A","preview":{"place":"plain","look":"gauge","gauge":{"icon":0,"rings":[],"text":""},"moving":{"index":0,"dark":0,"frames":{"count":24,"fps":12}}}},{"id":"b","title":"B","preview":{"place":"plain","look":"moving","index":0,"frames":{"count":2,"fps":30}}},{"id":"c","title":"C","preview":{"place":"plain","look":"layout","layout":{"height":40,"root":{"kind":"moving","index":0,"frames":{"count":60,"fps":1}}}}}],"chosen":"a"}

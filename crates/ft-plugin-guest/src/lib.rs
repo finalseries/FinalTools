@@ -9,6 +9,7 @@ use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use ft_plugin_core::moving::{Around, Frames};
 use ft_plugin_core::protocol::{FileId, FromPlugin, Gauge, Level, RecordOutcome, RequestId, ToPlugin};
 use ft_plugin_core::settings::{Page, Trouble, Value};
 use ft_plugin_core::strip::{Act, Strip};
@@ -97,6 +98,14 @@ impl Deref for Host {
     }
 }
 
+/// A picture of the plug-in's own that moves: the frames side by side in one PNG, and another for the dark theme or nothing.
+#[derive(Clone, Copy, Debug)]
+pub struct Moving<'a> {
+    pub light: &'a [u8],
+    pub dark: &'a [u8],
+    pub frames: Frames,
+}
+
 /// The way back to the host: every method that sends, sends one frame.
 #[derive(Clone, Debug)]
 pub struct Remote {
@@ -164,13 +173,27 @@ impl Remote {
     /// with something to spare for a 200 % screen, 48 pixels wide, whose length is filled in here. Passed over by a
     /// FinalTools from before there were any.
     pub fn gauges(&self, gauges: &[(&[u8], Gauge)]) {
+        self.moving_gauges(&gauges.iter().map(|(icon, gauge)| (*icon, gauge.clone(), None)).collect::<Vec<_>>());
+    }
+
+    /// As [`Remote::gauges`], and around each a picture of the plug-in's own, if it has one ([`Gauge::moving`], whose lengths are
+    /// filled in here). A FinalTools that does not take it shows the gauge's glow or halo.
+    pub fn moving_gauges(&self, gauges: &[(&[u8], Gauge, Option<Moving>)]) {
         #[cfg(windows)]
         if self.link().is_some_and(|l| !l.takes_gauges()) {
             return;
         }
-        let icons = gauges.iter().flat_map(|(icon, ..)| icon.iter().copied()).collect::<Vec<u8>>();
-        let gauges = gauges.iter().map(|(icon, gauge)| Gauge { icon: icon.len() as u32, ..gauge.clone() }).collect();
-        self.send(&FromPlugin::Gauges { gauges }, &icons);
+        let takes = self.takes_moving();
+        let mut payload = Vec::new();
+        let gauges = gauges.iter().map(|(icon, gauge, moving)| {
+            let moving = moving.filter(|_| takes);
+            payload.extend_from_slice(icon);
+            moving.iter().for_each(|m| payload.extend([m.light, m.dark].concat()));
+            let around = moving.map(|m| Around { light: m.light.len() as u32, dark: m.dark.len() as u32, frames: m.frames });
+            Gauge { icon: icon.len() as u32, moving: around, ..gauge.clone() }
+        });
+        let message = FromPlugin::Gauges { gauges: gauges.collect() };
+        self.send(&message, &payload);
     }
 
     /// When false send the older fields instead, if the host takes them.
@@ -204,6 +227,15 @@ impl Remote {
     pub fn takes_settings(&self) -> bool {
         #[cfg(windows)]
         return self.link().is_none_or(|l| l.takes_settings());
+        #[cfg(not(windows))]
+        true
+    }
+
+    /// Whether this FinalTools plays a picture of the plug-in's own ([`Remote::moving_gauges`], [`ft_plugin_core::blocks::Kind::Moving`],
+    /// [`ft_plugin_core::settings::Look::Moving`]). One from before it leaves it out, so what it says has to be somewhere else there.
+    pub fn takes_moving(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_moving());
         #[cfg(not(windows))]
         true
     }
@@ -408,6 +440,20 @@ mod tests {
         assert!(out[0].0.check(2).is_err());
         let FromPlugin::Strip { strip: Some(s) } = &out[0].0 else { panic!("missing layout") };
         assert_eq!(s.layout.as_ref().unwrap().images, [2, 1]);
+    }
+
+    #[test]
+    fn what_moves_around_a_gauge_follows_its_icon() {
+        let frames = Frames { count: 24, fps: 12 };
+        let own = Moving { light: &[2, 3], dark: &[4], frames };
+        Host::default().moving_gauges(&[(&[1], Gauge::default(), Some(own)), (&[5, 6], Gauge::default(), None)]);
+        // What the plug-in left in it says nothing.
+        Host::default().gauges(&[(&[7], Gauge { moving: Some(Around { light: 9, dark: 9, frames }), ..Gauge::default() })]);
+        let out = sent();
+        assert_eq!((&out[0].1[..], &out[1].1[..]), (&[1, 2, 3, 4, 5, 6][..], &[7][..]));
+        assert!(out[0].0.check(6).is_ok() && out[1].0.check(1).is_ok());
+        let FromPlugin::Gauges { gauges } = &out[0].0 else { panic!("gauges") };
+        assert_eq!((gauges[0].moving, gauges[1].moving), (Some(Around { light: 2, dark: 1, frames }), None));
     }
 
     #[test]

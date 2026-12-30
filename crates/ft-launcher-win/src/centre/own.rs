@@ -15,6 +15,7 @@ use ft_plugin_core::protocol::Level;
 use ft_plugin_core::settings::{self, Choice, Kind, Look, Preview, Sub, Value, MAX_TYPED};
 use ft_ui::centre::{Bar, Comes, Group, Set, Setting, Sheet, Stage, View, SHEET};
 use ft_ui::gauge::Gauge;
+use ft_plugin_core::moving::Moving;
 use ft_ui::picture::Picture;
 
 use super::kit::{self, Event, FieldText, Id, Item};
@@ -497,9 +498,10 @@ pub(super) enum Did {
 /// What `preview` of a plug-in, with its own icon, shows, drawn by what draws it in earnest.
 fn stage((plugin, own_icon): &(String, Option<Picture>), preview: &Preview, page: &OwnPage) -> Option<Stage> {
     let picture = |i: usize| page.pictures.get(i).cloned().flatten();
+    let moving = |m: &Moving| Some(ft_ui::moving::Moving { light: picture(m.index)?, dark: m.dark.and_then(picture), fps: m.frames.fps });
     let view = match &preview.look {
         Look::Layout { layout } => View::Layout { tree: Arc::new((**layout).clone()), images: page.pictures.clone().into(), tint: page.tint },
-        Look::Gauge { gauge: g, icon } => View::Gauge(Box::new(Gauge {
+        Look::Gauge { gauge: g, icon, moving: around } => View::Gauge(Box::new(Gauge {
             plugin: plugin.clone(),
             icon: icon.map_or_else(|| own_icon.clone(), picture),
             rings: g.rings.clone(),
@@ -509,7 +511,9 @@ fn stage((plugin, own_icon): &(String, Option<Picture>), preview: &Preview, page
             card: None,
             halo: g.halo,
             others: Vec::new(),
+            moving: around.as_ref().and_then(moving),
         })),
+        Look::Moving(m) => View::Moving(moving(m)?),
         Look::Picture { index, dark } => View::Picture(picture(*index)?, dark.and_then(picture)),
         Look::Nothing => return None,
     };

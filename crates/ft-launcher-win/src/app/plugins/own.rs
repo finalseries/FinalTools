@@ -26,24 +26,15 @@ pub(super) type Sent = Mutex<Option<(u32, Arc<OwnPage>)>>;
 pub(super) struct OwnLoop {
     /// Which time they are open in the process; none while they are not.
     pub(super) session: Option<u32>,
-    /// The pictures of the last page, as they were sent and as they are drawn.
-    pictures: Vec<(Vec<u8>, Option<Picture>)>,
+    /// The pictures of the last page.
+    pictures: Made,
 }
 
 impl OwnLoop {
-    /// The page with its pictures decoded. The same picture again is not made again.
-    pub(super) fn page(&mut self, page: Arc<Page>, payload: &[u8]) -> OwnPage {
-        self.pictures.resize_with(page.images.len(), Default::default);
-        let mut rest = payload;
-        for (cache, &len) in self.pictures.iter_mut().zip(&page.images) {
-            // The host checked that they are as long as the payload.
-            let (part, after) = rest.split_at((len as usize).min(rest.len()));
-            rest = after;
-            if cache.0 != part {
-                *cache = (part.to_vec(), small_picture(part, MAX_STRIP_SIDE));
-            }
-        }
-        OwnPage::new(page, self.pictures.iter().map(|(_, p)| p.clone()).collect())
+    /// The page with its pictures decoded.
+    pub(super) fn page(&mut self, page: Arc<Page>, payload: &[u8], id: &str) -> OwnPage {
+        let pictures = self.pictures.all(payload, &page.images, &page.moving(), id);
+        OwnPage::new(page, pictures)
     }
 }
 

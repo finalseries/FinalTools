@@ -262,6 +262,13 @@ pub fn set(cx: &mut App, palette: Palette) {
     }
 }
 
+/// A light one.
+#[cfg(test)]
+pub(crate) fn tests_theme() -> Theme {
+    let system = ft_prefs_core::palette::System { dark: false, high_contrast: None, transparency: true };
+    Theme::from(Palette::resolve(ft_prefs_core::prefs::ThemeMode::Light, ft_prefs_core::prefs::Accent::Custom(Rgb(0, 90, 200)), system))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

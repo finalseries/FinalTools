@@ -107,6 +107,7 @@ use ft_launcher_core::session::{Extension, PIN_PLACE, PLUGIN_PREFIX};
 use ft_plugin_core::manifest::{AccountUse, App, Plugin};
 use ft_plugin_core::settings::Value;
 use ft_plugin_core::strip::Act;
+use ft_plugin_core::moving::{Frames, Moving};
 use ft_plugin_core::protocol::{AccountState, AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome, MAX_GAUGES};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
@@ -1420,6 +1421,45 @@ fn small_picture(bytes: &[u8], most: u32) -> Option<Picture> {
     Picture::sent_size(bytes).filter(|(w, h)| (*w).max(*h) <= most).and_then(|_| Picture::from_sent(bytes))
 }
 
+/// Pictures as a plug-in sent them last, with how they are cut if they move, and as they are drawn. The same again is not made
+/// again.
+#[derive(Default)]
+struct Made(Vec<(Vec<u8>, Option<Frames>, Option<Picture>)>);
+
+impl Made {
+    /// As many as this and no more.
+    fn keep(&mut self, count: usize) {
+        self.0.resize_with(count, Default::default);
+    }
+
+    /// The `k`th, of plug-in `id`: one within `most`, or that moves.
+    fn picture(&mut self, k: usize, bytes: &[u8], (most, frames): (u32, Option<Frames>), id: &str) -> Option<Picture> {
+        let kept = &mut self.0[k];
+        if kept.0 != bytes || kept.1 != frames {
+            let made = frames.map_or_else(|| small_picture(bytes, most), |f| Picture::moving(bytes, f));
+            if let (None, Some(f)) = (&made, frames.filter(|_| !bytes.is_empty())) {
+                log(&format!("plugin {id}: a moving picture is not shown: {:?} pixels, to be {} frames", Picture::sent_size(bytes), f.count));
+            }
+            *kept = (bytes.to_vec(), frames, made);
+        }
+        kept.2.clone()
+    }
+
+    /// All of `payload`, each as long as `lengths` says; those that `moving` names move.
+    fn all(&mut self, payload: &[u8], lengths: &[u32], moving: &[Moving], id: &str) -> Vec<Option<Picture>> {
+        self.keep(lengths.len());
+        let mut rest = payload;
+        let mut next = |(k, &len): (usize, &u32)| {
+            // The host checked that they are as long as the payload.
+            let (part, after) = rest.split_at((len as usize).min(rest.len()));
+            rest = after;
+            let frames = moving.iter().find(|m| m.pictures().any(|i| i == k)).map(|m| m.frames);
+            self.picture(k, part, (MAX_STRIP_SIDE, frames), id)
+        };
+        lengths.iter().enumerate().map(&mut next).collect()
+    }
+}
+
 /// What comes back to the window's thread.
 enum Back {
     Io(Done),
@@ -1635,8 +1675,9 @@ struct PluginLoop {
     /// What it ended for, for the window.
     fault: Option<Fault>,
     ended: bool,
-    /// The picture of its strip, as it was sent and as it is drawn.
-    strip_picture: Vec<(Vec<u8>, Option<Picture>)>,
+    /// The pictures of its strip, and those that move around its gauges, two for each.
+    strip_pictures: Made,
+    around: Made,
     _alive: Alive,
 }
 
@@ -1885,7 +1926,14 @@ impl PluginLoop {
         // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
         let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
         if let Some(Action::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
-            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow, card: g.card, halo: g.halo, others: g.others }).collect();
+            self.around.keep(2 * gauges.len());
+            let gauges = gauges.into_iter().enumerate().map(|(k, (g, sent))| {
+                let mut moving = |k, bytes: &[u8]| self.around.picture(k, bytes, (0, g.moving.map(|m| m.frames)), &self.id);
+                let (light, dark) = (moving(2 * k, &sent.light), moving(2 * k + 1, &sent.dark));
+                let moving = light.zip(g.moving).map(|(light, m)| ft_ui::moving::Moving { light, dark, fps: m.frames.fps });
+                Gauge { plugin: self.id.to_string(), icon: small_picture(&sent.icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow, card: g.card, halo: g.halo, others: g.others, moving }
+            });
+            let gauges = gauges.collect();
             if self.status.gauges.lock().unwrap_or_else(PoisonError::into_inner).replace(gauges).is_none() {
                 (self.wake)();
             }
@@ -1894,18 +1942,9 @@ impl PluginLoop {
         if let Some(Action::Strip(strip)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
             let came = Instant::now();
             let shown = strip.map(|(strip, bytes)| {
-                // The same picture again, as with every other thing that changes, is not made again.
                 let lengths = strip.layout.as_ref().map_or(std::slice::from_ref(&strip.picture), |l| l.images.as_slice());
-                self.strip_picture.resize_with(lengths.len(), Default::default);
-                let mut payload = &bytes[..];
-                for (cache, &len) in self.strip_picture.iter_mut().zip(lengths) {
-                    let (part, rest) = payload.split_at(len as usize);
-                    payload = rest;
-                    if cache.0 != part {
-                        *cache = (part.to_vec(), small_picture(part, MAX_STRIP_SIDE));
-                    }
-                }
-                let images: Arc<[_]> = self.strip_picture.iter().map(|(_, p)| p.clone()).collect();
+                let moving = strip.layout.as_ref().map_or(Vec::new(), |l| l.moving());
+                let images: Arc<[_]> = self.strip_pictures.all(&bytes, lengths, &moving, &self.id).into();
                 let picture = images.first().cloned().flatten();
                 // A mask supplies opacity only, including when it is the first picture in the frame.
                 let mut mask = false;
@@ -1921,7 +1960,7 @@ impl PluginLoop {
         }
         let newest = actions.extract_if(.., |a| matches!(a, Action::Settings { .. })).last();
         if let Some(Action::Settings { session, page, pictures }) = newest.filter(|_| !self.closing) {
-            let page = Arc::new(self.own.page(page, &pictures));
+            let page = Arc::new(self.own.page(page, &pictures, &self.id));
             if self.status.own.lock().unwrap_or_else(PoisonError::into_inner).replace((session, page)).is_none() {
                 (self.wake)();
             }
@@ -3031,7 +3070,8 @@ impl Plugins {
             closing: false,
             fault: None,
             ended: false,
-            strip_picture: Default::default(),
+            strip_pictures: Made::default(),
+            around: Made::default(),
             _alive: Alive(self.alive.clone()),
         };
         self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block)).then_some((calls, stop))

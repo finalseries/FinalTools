@@ -73,7 +73,7 @@ fn strip() -> Stage {
 
 fn gauge() -> Stage {
     let ring = ft_plugin_core::protocol::Ring { value: 64, ..Default::default() };
-    let gauge = Gauge { plugin: "echo".into(), icon: None, rings: vec![ring], text: String::new(), badge: String::new(), glow: None, card: None, halo: None, others: Vec::new() };
+    let gauge = Gauge { plugin: "echo".into(), icon: None, rings: vec![ring], text: String::new(), badge: String::new(), glow: None, card: None, halo: None, others: Vec::new(), moving: None };
     Stage { place: Place::InputRow, view: View::Gauge(Box::new(gauge)) }
 }
 
@@ -254,6 +254,47 @@ fn a_stage_is_looked_at_only(cx: &mut TestAppContext) {
         click(&mut cx, "ft-stage");
         cx.simulate_click(point(stage.left() + px(60.0), stage.top() + px(40.0)), Modifiers::default());
         assert_eq!(host.told(), []);
+    }
+}
+
+/// What moves is drawn again in time while it is in sight, and not once it is scrolled away or where nothing moves.
+#[gpui::test]
+fn what_moves_is_drawn_again_while_it_is_in_sight(cx: &mut TestAppContext) {
+    let picture = Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap();
+    let own = crate::moving::Moving { light: picture, dark: None, fps: 10 };
+    let around = {
+        let Stage { place, view: View::Gauge(g) } = gauge() else { unreachable!() };
+        Stage { place, view: View::Gauge(Box::new(Gauge { moving: Some(own.clone()), ..*g })) }
+    };
+    for stage in [around, Stage { place: Place::Plain, view: View::Moving(own) }] {
+        let with = Item::Group(Group { stage: Some(stage), rows: (0..60).map(|i| row(LINK + i, Set::Link(String::new(), Level::Info))).collect(), ..Group::default() });
+        let (_host, view, mut cx) = shown(cx, vec![with]);
+        let due = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.rows.due.is_some());
+        let later = |cx: &mut VisualTestContext| {
+            cx.executor().advance_clock(Duration::from_millis(120));
+            cx.run_until_parked();
+        };
+        assert!(due(&mut cx));
+        later(&mut cx);
+        assert!(due(&mut cx), "and again");
+        view.update(&mut cx, |v, cx| {
+            v.scroll.set_offset(point(px(0.0), px(-900.0)));
+            cx.notify();
+        });
+        later(&mut cx);
+        later(&mut cx);
+        assert!(!due(&mut cx), "scrolled away");
+        view.update(&mut cx, |v, cx| {
+            v.scroll.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(due(&mut cx));
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        later(&mut cx);
+        later(&mut cx);
+        assert!(!due(&mut cx), "nothing moves");
+        cx.update(|_, cx| cx.set_reduce_motion(false));
     }
 }
 

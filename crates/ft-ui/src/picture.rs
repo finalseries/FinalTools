@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::io::Cursor;
 use std::sync::{Arc, Weak};
 
+use ft_plugin_core::moving::Frames;
 use gpui::{RenderImage, Rgba};
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits, RgbaImage};
 
@@ -104,6 +105,22 @@ impl Picture {
     /// width × height × 4 bytes. `None` for bytes that are no picture of the kinds a plug-in may send.
     pub fn sent_size(bytes: &[u8]) -> Option<(u32, u32)> {
         reader(bytes)?.into_dimensions().ok()
+    }
+
+    /// A picture of a plug-in's own that moves: its frames, side by side in `bytes`. `None` where it cannot be cut so or is over
+    /// the limits ([`Frames::cut`]), which is seen before anything is decoded.
+    pub fn moving(bytes: &[u8], frames: Frames) -> Option<Picture> {
+        let (width, height) = frames.cut(Picture::sent_size(bytes)?)?;
+        let mut reader = reader(bytes)?;
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(SENT_BYTES);
+        reader.limits(limits);
+        let mut all = reader.decode().ok()?.into_rgba8();
+        for p in (*all).as_chunks_mut::<4>().0 {
+            p.swap(0, 2);
+        }
+        let cut = |k| Frame::new(image::imageops::crop_imm(&all, k * width, 0, width, height).to_image());
+        Some(Picture(Arc::new(RenderImage::new((0..u32::from(frames.count)).map(cut).collect::<Vec<_>>()))))
     }
 
     fn decode(bytes: &[u8], side: u32, alloc: u64, keep: u32) -> Option<Picture> {
@@ -252,6 +269,18 @@ mod tests {
         let middle = &small.0.as_bytes(0).unwrap()[(3 * 8 + 3) * 4..][..4];
         assert!(middle[..3].iter().all(|c| *c > 250), "the see-through ones darken nothing: {middle:?}");
         assert!((110..146).contains(&middle[3]), "{middle:?}");
+    }
+
+    #[test]
+    fn a_moving_picture_is_cut_into_its_frames() {
+        let row = RgbaImage::from_fn(6, 2, |x, _| image::Rgba([x as u8 / 2 * 100, 0, 7, 255]));
+        let mut png = Cursor::new(Vec::new());
+        row.write_to(&mut png, ImageFormat::Png).unwrap();
+        let frames = |count| Frames { count, fps: 12 };
+        let three = Picture::moving(png.get_ref(), frames(3)).unwrap();
+        assert_eq!((three.0.frame_count(), three.size()), (3, (2, 2)));
+        assert_eq!([0, 1, 2].map(|k| three.0.as_bytes(k).unwrap()[..4].to_vec()), [[7, 0, 0, 255], [7, 0, 100, 255], [7, 0, 200, 255]].map(Vec::from));
+        assert_eq!((Picture::moving(png.get_ref(), frames(4)), Picture::moving(b"no picture", frames(3))), (None, None));
     }
 
     #[test]

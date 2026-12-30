@@ -13,6 +13,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::blocks::{Layout, MAX_IMAGES};
+use crate::moving::{Frames, Moving};
 use crate::protocol::{Gauge, Glow, GlowLook, Level, Ring};
 use crate::ui::is_id;
 
@@ -228,11 +229,14 @@ pub enum Place {
 pub enum Look {
     /// A strip. Its pictures are the page's: it names none itself, and an index is one into those.
     Layout { layout: Box<Layout> },
-    /// What stands at the end of the input row, with its glow; its icon is a picture of the page, or the plug-in's own.
+    /// What stands at the end of the input row, with its glow; its icon is a picture of the page, or the plug-in's own. What
+    /// moves around it is named here and not in the gauge.
     Gauge {
         gauge: Box<Gauge>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moving: Option<Moving>,
     },
     /// A picture of the page, and another for the dark theme.
     Picture {
@@ -240,6 +244,8 @@ pub enum Look {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dark: Option<usize>,
     },
+    /// One that moves.
+    Moving(Moving),
     #[default]
     #[serde(other)]
     Nothing,
@@ -360,6 +366,20 @@ impl Page {
         self.groups.iter().chain(self.pages.iter().flat_map(|p| &p.groups))
     }
 
+    /// What of it moves.
+    pub fn moving(&self) -> Vec<Moving> {
+        let looks = |r: &Row| if let Kind::Styles { options, .. } = &r.kind { options.iter().map(|o| o.preview.clone()).collect() } else { Vec::new() };
+        let previews = self.all_groups().flat_map(|g| g.preview.iter().cloned().chain(g.rows.iter().flat_map(looks)));
+        previews
+            .flat_map(|p| match p.look {
+                Look::Layout { layout } => layout.moving(),
+                Look::Gauge { moving, .. } => moving.into_iter().collect(),
+                Look::Moving(m) => vec![m],
+                Look::Picture { .. } | Look::Nothing => Vec::new(),
+            })
+            .collect()
+    }
+
     pub fn row(&self, id: &str) -> Option<&Row> {
         self.all_groups().flat_map(|g| &g.rows).find(|r| r.id == id)
     }
@@ -463,7 +483,20 @@ impl Preview {
 
     /// The end of the input row with the plug-in's icon, or the picture `icon` of the page.
     pub fn gauge(gauge: Gauge, icon: Option<usize>) -> Preview {
-        Preview { place: Place::InputRow, look: Look::Gauge { gauge: Box::new(gauge), icon } }
+        Preview { place: Place::InputRow, look: Look::Gauge { gauge: Box::new(gauge), icon, moving: None } }
+    }
+
+    /// Of a gauge: what moves around it, in place of its glow ([`Gauge::moving`]). Those are pictures of the page.
+    pub fn around(mut self, index: usize, dark: Option<usize>, frames: Frames) -> Preview {
+        if let Look::Gauge { moving, .. } = &mut self.look {
+            *moving = Some(Moving { index, dark, frames });
+        }
+        self
+    }
+
+    /// As [`Preview::picture`], for one that moves.
+    pub fn moving(index: usize, dark: Option<usize>, frames: Frames) -> Preview {
+        Preview { place: Place::Plain, look: Look::Moving(Moving { index, dark, frames }) }
     }
 
     /// Picture `index` of the page by itself, and `dark` in its place under the dark theme.
@@ -475,7 +508,8 @@ impl Preview {
         let there = |i: usize| i < images.len();
         match &self.look {
             Look::Layout { layout } => layout.images.is_empty() && layout.fits_among(images),
-            Look::Gauge { gauge, icon } => gauge.icon == 0 && gauge.looks_right() && icon.is_none_or(there),
+            Look::Gauge { gauge, icon, moving } => gauge.icon == 0 && gauge.moving.is_none() && gauge.looks_right() && icon.is_none_or(there) && moving.is_none_or(|m| m.fits(images.len())),
+            Look::Moving(m) => m.fits(images.len()),
             Look::Picture { index, dark } => there(*index) && dark.is_none_or(there),
             Look::Nothing => true,
         }
@@ -491,7 +525,13 @@ impl Style {
     /// A gauge that asks to be seen like this, with little time left.
     pub fn glow(id: &str, title: &str, look: GlowLook) -> Style {
         let gauge = Gauge { rings: vec![Ring { value: 30, level: Level::Warning, mark: None }], glow: Some(Glow { step: 2, left: 20, of: 72, look }), ..Gauge::default() };
-        Style { id: id.into(), title: title.into(), preview: Preview { place: Place::Plain, look: Look::Gauge { gauge: Box::new(gauge), icon: None } } }
+        Style { id: id.into(), title: title.into(), preview: Preview { place: Place::Plain, ..Preview::gauge(gauge, None) } }
+    }
+
+    /// One with a picture of the plug-in's own around it.
+    pub fn around(id: &str, title: &str, index: usize, dark: Option<usize>, frames: Frames) -> Style {
+        let style = Style::glow(id, title, GlowLook::default());
+        Style { preview: style.preview.around(index, dark, frames), ..style }
     }
 }
 
@@ -720,6 +760,24 @@ mod tests {
         assert!(!named.fits(&[1]), "its pictures are the page's");
         assert!(!Preview::gauge(Gauge::default(), Some(0)).fits(&[]));
         assert!(!Preview::gauge(Gauge { rings: vec![Ring { value: 101, ..Ring::default() }], ..Gauge::default() }, None).fits(&[]));
+    }
+
+    #[test]
+    fn what_moves_is_found_wherever_it_is_and_names_pictures_that_are_there() {
+        let frames = Frames { count: 24, fps: 12 };
+        let moving = |index, dark| Moving { index, dark, frames };
+        let block = Node::new(Block::Moving(moving(2, None)));
+        let page = |images: Vec<u32>| {
+            Page { images, ..Page::new() }
+                .group(Group::new().preview(Preview::gauge(Gauge::default(), None).around(0, Some(1), frames)).styles("look", "Look", vec![Style::around("own", "Own", 1, None, frames), Style::new("strip", "Strip", Layout::new(40, block.clone()))], "own"))
+                .page("sub", "Sub", vec![Group::new().preview(Preview::moving(3, None, frames))])
+        };
+        let p = page(vec![1; 4]);
+        assert_eq!(p.check(4), Ok(()));
+        assert_eq!(p.moving(), [moving(0, Some(1)), moving(1, None), moving(2, None), moving(3, None)]);
+        assert_eq!(serde_json::from_str::<Page>(&serde_json::to_string(&p).unwrap()).unwrap(), p);
+        assert_eq!(page(vec![1; 3]).check(3), Err(Fault::Preview(String::new())), "the last is not there");
+        assert!(!Preview::moving(0, None, Frames { count: 1, fps: 12 }).fits(&[1]));
     }
 
     #[test]
