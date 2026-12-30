@@ -1,6 +1,7 @@
 //! Which folders are searched, and which of them are secondary (14's REQ-1403, REQ-1410).
 
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -78,6 +79,8 @@ pub struct Rules {
     begun: Vec<String>,
     /// The last part of every folder a rule is about something below of.
     above: HashSet<String>,
+    /// Logical roots for repeated placement checks. A new choice or drive list gets a new Rules.
+    placement_roots: OnceLock<Vec<(String, Zone)>>,
 }
 
 fn tidy(paths: &[String]) -> Vec<String> {
@@ -114,6 +117,7 @@ impl Rules {
             last: HashSet::new(),
             begun: Vec::new(),
             above: HashSet::new(),
+            placement_roots: OnceLock::new(),
         };
         let parts = rules.secondary.iter().filter(|p| !is_full(p));
         rules.begun = parts.flat_map(|p| over(p)).map(str::to_owned).collect();
@@ -246,7 +250,8 @@ impl Rules {
     pub fn place(&self, path: &str) -> Option<Zone> {
         let path = path.to_lowercase();
         let zone = self.by_path(&path)?;
-        self.roots().iter().any(|(root, _)| self.reaches(root, &path)).then_some(zone)
+        let roots = self.placement_roots.get_or_init(|| self.roots());
+        roots.iter().any(|(root, _)| self.reaches(root, &path)).then_some(zone)
     }
 }
 
@@ -297,6 +302,42 @@ pub(crate) mod tests {
         assert_eq!(r.roots().len(), 2);
         assert_eq!(walk(&r, r"C:\Users\me"), None);
         assert_eq!(walk(&r, r"C:\Users\me\Documents\node_modules"), Some(Zone::Secondary));
+    }
+
+    #[test]
+    fn placement_roots_belong_to_one_choice() {
+        let mut c = choice(Range::Personal);
+        c.added = vec![r"D:\work".into(), r"E:\archive".into()];
+        let original = Rules::new(&c);
+        assert_eq!(original.place(r"D:\work"), Some(Zone::Usual));
+        assert_eq!(original.place(r"E:\archive"), None);
+
+        c.drives = vec!["C:".into(), "E:".into()];
+        c.excluded.push(r"C:\Users\me\Documents".into());
+        let changed = Rules::new(&c);
+        assert_eq!(changed.place(r"E:\archive"), Some(Zone::Usual));
+        assert_eq!(changed.place(r"D:\work"), None);
+        assert_eq!(changed.place(r"C:\Users\me\Documents\a"), None);
+        assert_eq!(original.place(r"C:\Users\me\Documents\a"), Some(Zone::Personal));
+        assert_eq!(original.place(r"D:\work"), Some(Zone::Usual));
+    }
+
+    #[test]
+    fn placement_with_many_disjoint_roots() {
+        let mut c = choice(Range::Personal);
+        c.added = (0..256).map(|i| format!(r"D:\work\{i}")).collect();
+        c.added.extend(["d:/WORK/0/".into(), r"D:\work\1\child".into()]);
+        c.excluded.push(r"D:\work\128".into());
+        let rules = Rules::new(&c);
+        for i in 0..256 {
+            let zone = (i != 128).then_some(Zone::Usual);
+            assert_eq!(rules.place(&format!(r"D:\Work\{i}\child")), zone);
+        }
+        let roots = rules.placement_roots.get().unwrap();
+        assert_eq!(roots.len(), c.personal.len() + 255);
+        assert_eq!(roots, &rules.roots());
+        assert_eq!(rules.place(r"D:\work\1\node_modules"), Some(Zone::Secondary));
+        assert_eq!(rules.place(r"D:\work\256"), None);
     }
 
     #[test]
