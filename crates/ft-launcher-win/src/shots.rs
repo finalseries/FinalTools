@@ -28,6 +28,8 @@ use ft_win_common::child::interrupt;
 pub(crate) use clips::History;
 pub(crate) use reader::{launch, Whole};
 pub(crate) use system::capturing;
+#[cfg(feature = "desktop-tests")]
+pub(crate) use system::stand_in;
 pub(crate) use work::{Choice, News, Order};
 
 /// What the settings show (15's REQ-1526 and REQ-1531).

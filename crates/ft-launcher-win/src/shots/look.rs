@@ -93,6 +93,10 @@ pub struct Looker {
 impl Looker {
     /// `folder` is `<data>\shots`.
     pub fn new(folder: &Path, known: Known, tell: impl Fn(Said) + Send + 'static) -> io::Result<Looker> {
+        Looker::with(folder, known, disk::is_removable, tell)
+    }
+
+    fn with(folder: &Path, known: Known, removable: fn(&std::fs::File) -> bool, tell: impl Fn(Said) + Send + 'static) -> io::Result<Looker> {
         let (asks, rx) = channel();
         let heard = asks.clone();
         let watcher = Watcher::new(move |e| drop(heard.send(Ask::Heard(e))))?;
@@ -103,6 +107,7 @@ impl Looker {
                 save: None,
                 tidy: Instant::now(),
                 known,
+                removable,
                 tell: Box::new(tell),
                 asks: again,
                 watcher,
@@ -227,6 +232,8 @@ struct Looks {
     save: Option<Instant>,
     tidy: Instant,
     known: Known,
+    /// Whether an open folder is on a drive that may be taken out: nothing there stays open.
+    removable: fn(&std::fs::File) -> bool,
     tell: Box<dyn Fn(Said) + Send>,
     asks: Sender<Ask>,
     watcher: Watcher,
@@ -266,8 +273,8 @@ const WRITTEN: Duration = Duration::from_secs(1);
 const MARKED: Duration = Duration::from_secs(3);
 /// After somebody wanted the folder.
 const YIELDS: Duration = Duration::from_secs(1);
-/// How often a folder that cannot be watched is looked at, and one that cannot be reached is tried. The latter becomes
-/// rarer.
+/// How often a folder that is not watched is looked at, and one that is not there is tried. On a computer that cannot be
+/// reached it becomes rarer.
 const SELDOM: Duration = Duration::from_secs(60);
 const RAREST: Duration = Duration::from_secs(600);
 /// The records are written this long after a change nobody waits for.
@@ -309,7 +316,7 @@ fn folder_of(roles: u8, name: &str, film: bool, own: bool) -> Option<Folder> {
     of_place.or(own.then_some(Folder::Elsewhere))
 }
 
-fn is_under(fold: &[u16], over: &[u16]) -> bool {
+pub(super) fn is_under(fold: &[u16], over: &[u16]) -> bool {
     let rest = fold.strip_prefix(over);
     rest.is_some_and(|r| r.first() == Some(&u16::from(b'\\')) || !r.is_empty() && over.last() == Some(&u16::from(b'\\')))
 }
@@ -382,7 +389,8 @@ impl Looks {
             Ask::Shown => {
                 // Those that nothing is told of.
                 let Some(from) = Instant::now().checked_sub(Duration::from_secs(5)) else { return };
-                let unwatched = self.sites.iter_mut().filter(|s| matches!(s.state, At::Later(_)) && s.volume.is_some() && s.since < from);
+                let of_use = |s: &Site| if s.volume.is_some() { s.since < from } else { !disk::is_remote(&s.path) };
+                let unwatched = self.sites.iter_mut().filter(|s| matches!(s.state, At::Later(_)) && of_use(s));
                 unwatched.for_each(|s| s.state = At::Later(from));
             }
             Ask::Heard(e) => self.heard(e),
@@ -585,9 +593,15 @@ impl Looks {
         }
         match disk::open_watched(&path) {
             Ok((folder, volume)) => {
+                if let Some(old) = self.sites[i].volume.filter(|v| *v != volume.serial) {
+                    // Another drive has its letter now. The texts of the first one stay.
+                    if !self.sites.iter().enumerate().any(|(n, s)| n != i && s.volume == Some(old) && s.state == At::Watched) {
+                        (self.tell)(Said::Volume(old, false));
+                    }
+                }
                 self.numbers += 1;
                 let what = For::Files { deep: self.sites[i].deep };
-                let watched = self.watcher.watch(self.numbers, folder, what);
+                let watched = !(self.removable)(&folder) && self.watcher.watch(self.numbers, folder, what);
                 let s = &mut self.sites[i];
                 (s.watch, s.since, s.volume) = (self.numbers, Instant::now(), Some(volume.serial));
                 s.state = if watched { At::Watched } else { At::Later(Instant::now() + SELDOM) };
@@ -618,8 +632,9 @@ impl Looks {
         if certain && self.watch_above(i, &path) {
             return;
         }
+        let rarer = !certain && disk::is_remote(&path);
         let s = &mut self.sites[i];
-        s.state = At::Later(Instant::now() + (SELDOM * (1 << s.tries.min(8))).min(RAREST));
+        s.state = At::Later(Instant::now() + if rarer { (SELDOM * (1 << s.tries.min(8))).min(RAREST) } else { SELDOM });
         s.tries += 1;
     }
 
@@ -631,6 +646,9 @@ impl Looks {
                 return false;
             }
             if let Ok((folder, _)) = disk::open_watched(over) {
+                if (self.removable)(&folder) {
+                    return false;
+                }
                 self.numbers += 1;
                 let watched = self.watcher.watch(self.numbers, folder, For::Folders);
                 let s = &mut self.sites[i];
@@ -748,6 +766,7 @@ impl Looks {
                 }
             }
             Ok((e, id)) => self.saw(dir, roles, e, id, force),
+            Err(e) if is_missing(&e) && self.is_drive_out(&path) => {}
             Err(e) if is_missing(&e) => {
                 self.is_gone(&path);
                 let folded = fold(&path);
@@ -766,6 +785,20 @@ impl Looks {
             }
             Err(_) => self.is_gone(&path),
         }
+    }
+
+    /// Whether something is not there because its drive was taken out, where Windows did not tell of that: the places on it
+    /// are looked at first, so that nothing of theirs counts as deleted.
+    fn is_drive_out(&mut self, path: &[u16]) -> bool {
+        let folded = fold(path);
+        let mut out = false;
+        for s in self.sites.iter_mut().filter(|s| matches!(s.state, At::Later(_)) && is_under(&folded, &s.fold)) {
+            if s.volume.is_some_and(|v| !disk::is_there(&s.path, v)) {
+                s.state = At::New;
+                out = true;
+            }
+        }
+        out
     }
 
     /// A file is there.
@@ -1081,17 +1114,25 @@ mod tests {
     impl Bench {
         /// With `shots`, `films`, `captures`, `saved` and `added` in a folder of its own, of which `without` are not there.
         fn new(name: &str, without: &[&str]) -> Bench {
+            Bench::on(Bench::folders(name, without))
+        }
+
+        fn folders(name: &str, without: &[&str]) -> Temp {
             let t = Temp::new(name);
             for folder in ["shots", "films", "captures", "saved", "added", "elsewhere"].iter().filter(|f| !without.contains(f)) {
                 std::fs::create_dir(t.at(folder)).unwrap();
             }
-            Bench::on(t)
+            t
         }
 
         fn on(t: Temp) -> Bench {
+            Bench::with(t, |_| false)
+        }
+
+        fn with(t: Temp, removable: fn(&std::fs::File) -> bool) -> Bench {
             let (tell, said) = channel();
             let windows = vec![(w(&t.at("shots")), Role::Shots), (w(&t.at("films")), Role::Films), (w(&t.at("captures")), Role::Captures)];
-            let looker = Looker::new(&t.at("data"), Box::new(move || windows.clone()), move |s| drop(tell.send(s))).unwrap();
+            let looker = Looker::with(&t.at("data"), Box::new(move || windows.clone()), removable, move |s| drop(tell.send(s))).unwrap();
             let mut b = Bench { t, looker, said, found: HashMap::new(), volumes: vec![], whole: None, of: 0 };
             b.follow(true);
             b
@@ -1370,6 +1411,28 @@ mod tests {
         b.write(r"shots\b.png");
         std::fs::write(format!("{}:Zone.Identifier", b.t.at(r"shots\b.png").display()), "[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
         b.until("the mark", |b| b.found.get(r"shots\b.png").is_some_and(|f| f.downloaded));
+    }
+
+    #[test]
+    fn a_drive_that_may_be_taken_out_is_read_when_the_window_opens() {
+        let mut b = Bench::with(Bench::folders("removable", &["captures"]), |_| true);
+        b.settled();
+        b.write(r"shots\a.png");
+        std::fs::create_dir(b.t.at("captures")).unwrap();
+        b.write(r"captures\c.png");
+        b.write(r"added\d.png");
+        // Its own files are told of all the same.
+        b.made(SHOT, Class::Shot);
+        b.has(SHOT, Folder::Saved);
+        std::thread::sleep(Duration::from_millis(5_200));
+        while let Ok(s) = b.said.try_recv() {
+            b.take(s);
+        }
+        assert_eq!(b.found.len(), 1, "nothing is watched");
+        b.looker.ask(Ask::Shown);
+        b.has(r"shots\a.png", Folder::WindowsShots);
+        b.has(r"captures\c.png", Folder::Captures);
+        b.has(r"added\d.png", Folder::Added);
     }
 
     /// SAFE-1502, for all folders at once.

@@ -119,6 +119,8 @@ pub(super) fn follow() {
         let path = |p: &str| p.encode_utf16().collect();
         Choice { search: a.session.settings().shots.clone(), saved: path(&values.folder), films: path(&values.record_folder) }
     });
+    #[cfg(feature = "desktop-tests")]
+    let choice = choice.map(crate::shots::stand_in::choice);
     if let Some(choice) = choice {
         order(Order::Follow(choice));
     }

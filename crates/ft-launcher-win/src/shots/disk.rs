@@ -23,9 +23,11 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED, FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_128, FILE_ID_DESCRIPTOR, FILE_ID_DESCRIPTOR_0,
     FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
-    GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_NONE, WIN32_FIND_DATAW,
+    BusType1394, BusTypeSd, BusTypeUsb, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_GUID, VOLUME_NAME_NONE, WIN32_FIND_DATAW,
 };
-use windows::Win32::System::WindowsProgramming::DRIVE_REMOTE;
+use windows::Win32::System::Ioctl::{PropertyStandardQuery, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY};
+use windows::Win32::System::WindowsProgramming::{DRIVE_CDROM, DRIVE_REMOTE, DRIVE_REMOVABLE};
+use windows::Win32::System::IO::DeviceIoControl;
 
 const EVERYONE: u32 = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0;
 const SEPARATOR: u16 = b'\\' as u16;
@@ -261,7 +263,8 @@ fn path_of(f: &File, kind: u32) -> Option<Vec<u16>> {
 
 /// Where the file with this number is now, if it is anywhere on the drive `near` is on.
 pub fn find(near: &[u16], id: FileId) -> io::Result<(Vec<u16>, Entry)> {
-    let (root, volume) = root(near)?;
+    // A drive that is not there says nothing of its files (REQ-1507).
+    let (root, volume) = root(near).map_err(|_| io::ErrorKind::NotConnected)?;
     let missing = || io::Error::from_raw_os_error(ERROR_FILE_NOT_FOUND.0 as i32);
     if volume.serial != id.volume || !volume.numbered {
         return Err(if volume.serial == id.volume { missing() } else { io::ErrorKind::NotConnected.into() });
@@ -323,6 +326,39 @@ pub fn is_remote(path: &[u16]) -> bool {
     let root: Vec<u16> = path.iter().take(2).copied().chain([SEPARATOR, 0]).collect();
     // SAFETY: the text ends with a NUL and outlives the call.
     unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+}
+
+/// Whether this open folder is on a drive the person may take out. While something on it is open, Windows does not let it
+/// go. A disk on a USB cable counts, although Windows calls it a fixed one.
+pub fn is_removable(folder: &File) -> bool {
+    let Some(device) = device_of(folder) else { return false };
+    let root: Vec<u16> = device.iter().copied().chain([SEPARATOR, 0]).collect();
+    // SAFETY: the text ends with a NUL and outlives the call.
+    let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+    let taken_out = |d: STORAGE_DEVICE_DESCRIPTOR| d.RemovableMedia != 0 || [BusTypeUsb, BusType1394, BusTypeSd].contains(&d.BusType);
+    [DRIVE_REMOVABLE, DRIVE_CDROM].contains(&kind) || storage(&device).is_some_and(taken_out)
+}
+
+/// The drive, whatever letter or folder leads to it. Those of other computers have none.
+fn device_of(f: &File) -> Option<Vec<u16>> {
+    let mut path = path_of(f, VOLUME_NAME_GUID.0)?;
+    let end = path.iter().position(|c| *c == u16::from(b'}'))?;
+    path.truncate(end + 1);
+    Some(path)
+}
+
+fn storage(device: &[u16]) -> Option<STORAGE_DEVICE_DESCRIPTOR> {
+    // Nothing on the drive is asked for, which everybody may.
+    let f = open(device, 0, 0).ok()?;
+    let query = STORAGE_PROPERTY_QUERY { PropertyId: StorageDeviceProperty, QueryType: PropertyStandardQuery, ..Default::default() };
+    let (mut found, mut bytes) = (STORAGE_DEVICE_DESCRIPTOR::default(), 0);
+    // SAFETY: the handle is open for the call, and both structures are the ones this question has, with their sizes. What
+    // does not fit is left out. https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_storage_query_property
+    unsafe {
+        let (from, to) = ((&raw const query).cast(), (&raw mut found).cast());
+        DeviceIoControl(handle(&f), IOCTL_STORAGE_QUERY_PROPERTY, Some(from), size_of_val(&query) as u32, Some(to), size_of_val(&found) as u32, Some(&mut bytes), None).ok()?;
+    }
+    (bytes as usize >= size_of_val(&found)).then_some(found)
 }
 
 pub fn is_reachable(path: &[u16]) -> bool {
@@ -547,6 +583,23 @@ pub(super) mod tests {
         assert!(is_there(&path, id.volume) && !is_there(&path, other.volume));
         assert!(open_folder(&w(&t.at("none"))).is_err_and(|e| is_missing(&e)));
         assert!(!is_remote(&path) && is_remote(&wide(r"\\nas\x")));
+        // SAFETY: it only returns a number.
+        let letters = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+        if let Some(free) = (0..26u8).rev().find(|n| letters & (1 << n) == 0) {
+            let away = wide(&format!(r"{}:\a\b.png", char::from(b'A' + free)));
+            assert!(stat(&away).is_err_and(|e| is_missing(&e)));
+            assert!(find(&away, id).is_err_and(|e| !is_missing(&e)), "its drive is not there");
+        }
+    }
+
+    #[test]
+    fn what_a_drive_is_connected_by_is_known() {
+        let t = Temp::new("drive");
+        let f = open_folder(&w(&t.0)).unwrap().0;
+        let device = device_of(&f).unwrap();
+        assert!(String::from_utf16_lossy(&device).starts_with(r"\\?\Volume{"));
+        let found = storage(&device).unwrap();
+        assert_eq!(is_removable(&f), found.RemovableMedia != 0 || [BusTypeUsb, BusType1394, BusTypeSd].contains(&found.BusType));
     }
 
     #[test]

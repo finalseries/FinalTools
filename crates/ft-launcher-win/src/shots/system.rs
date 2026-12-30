@@ -125,6 +125,10 @@ pub fn languages() -> Vec<String> {
 
 /// Where Windows puts screenshots and recordings (REQ-1503 ②).
 pub fn folders() -> Vec<(Vec<u16>, Role)> {
+    #[cfg(feature = "desktop-tests")]
+    if let Some(it) = stand_in::folder() {
+        return stand_in::places(&it);
+    }
     use windows::Win32::UI::Shell::{FOLDERID_AppCaptures, FOLDERID_Screenshots, FOLDERID_Videos, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
     let folder = |id: &GUID| {
         // SAFETY: the shell gives a string of its own, which is taken over whole.
@@ -145,6 +149,51 @@ pub fn folders() -> Vec<(Vec<u16>, Role)> {
         out.extend(films.into_iter().map(|p| (p, Role::Films)));
     }
     out
+}
+
+/// Builds for desktop tests only: `FT_SHOTS_PLACES` names a folder that has all the places in it, so that a run neither
+/// reads nor shows the pictures of whoever runs it. No other build knows it.
+#[cfg(feature = "desktop-tests")]
+pub mod stand_in {
+    use std::ffi::{OsStr, OsString};
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+    use super::super::look::is_under;
+    use super::super::work::Choice;
+    use super::*;
+
+    /// Empty where it cannot be used: then there is no place at all, rather than the real ones.
+    pub fn folder() -> Option<Vec<u16>> {
+        std::env::var_os("FT_SHOTS_PLACES").map(|p| full(&p))
+    }
+
+    fn full(path: &OsStr) -> Vec<u16> {
+        std::path::absolute(path).map_or(Vec::new(), |p| disk::tidy(&p.as_os_str().encode_wide().collect::<Vec<_>>()))
+    }
+
+    pub fn places(it: &[u16]) -> Vec<(Vec<u16>, Role)> {
+        let all = [("Screenshots", Role::Shots), ("Screen Recordings", Role::Films), ("Captures", Role::Captures)];
+        all.into_iter().filter(|_| !it.is_empty()).map(|(name, role)| (disk::join(it, &name.encode_utf16().collect::<Vec<_>>()), role)).collect()
+    }
+
+    /// The folders of the settings, of which only those in it count.
+    pub fn choice(mut c: Choice) -> Choice {
+        if let Some(it) = folder() {
+            keep(&it, &mut c);
+        }
+        c
+    }
+
+    pub fn keep(it: &[u16], c: &mut Choice) {
+        let it = disk::fold(it);
+        let is_in = |p: &OsStr| !it.is_empty() && is_under(&disk::fold(&full(p)), &it);
+        for p in [&mut c.saved, &mut c.films] {
+            if !is_in(&OsString::from_wide(p)) {
+                p.clear();
+            }
+        }
+        c.search.added.retain(|p| is_in(OsStr::new(p)));
+    }
 }
 
 /// The calendar and time zone of this computer.
@@ -186,6 +235,22 @@ mod tests {
         let hours = (Clock.start(Day { year: 2027, month: 1, day: 1 }) - Clock.start(Day { year: 2026, month: 12, day: 31 })) / 3_600_000;
         assert_eq!(hours, 24);
         assert!(Clock.start(Day { year: 1500, month: 1, day: 1 }) <= 0, "out of what Windows knows");
+    }
+
+    #[cfg(feature = "desktop-tests")]
+    #[test]
+    fn only_what_is_in_the_folder_of_a_test_counts() {
+        let w = |s: &str| s.encode_utf16().collect::<Vec<_>>();
+        let it = w(r"C:\run");
+        let places: Vec<_> = stand_in::places(&it).into_iter().map(|p| String::from_utf16_lossy(&p.0)).collect();
+        assert_eq!(places, [r"C:\run\Screenshots", r"C:\run\Screen Recordings", r"C:\run\Captures"]);
+        let mut c = super::super::work::Choice { saved: w(r"c:\RUN\saved"), films: w(r"C:\run\..\Users"), ..Default::default() };
+        c.search.added = vec![r"C:\runs".into(), r"C:\run\added\".into(), String::new()];
+        let mut none = c.clone();
+        stand_in::keep(&it, &mut c);
+        assert_eq!((c.saved, c.films, c.search.added), (w(r"c:\RUN\saved"), vec![], vec![r"C:\run\added\".to_string()]));
+        stand_in::keep(&[], &mut none);
+        assert!(stand_in::places(&[]).is_empty() && none.saved.is_empty() && none.search.added.is_empty());
     }
 
     #[test]
