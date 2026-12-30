@@ -10,6 +10,7 @@ pub mod composio;
 mod backup_disk;
 pub mod copy;
 pub mod dialogs;
+pub mod files;
 pub mod front;
 pub mod guard;
 pub mod hotkeys;

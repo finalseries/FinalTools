@@ -463,25 +463,107 @@ pub fn put_in_place(new: &Path, old: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// As long as it is there, this thread gives way to everything else the computer does, on the drive too (PERF-1405).
-/// Not to be held together with a lock: a search would wait for it, and it may have to wait for every other program.
-pub struct GivingWay(());
+/// As long as it is there, this thread gives way to everything else the computer does (PERF-1405). Not to be held
+/// together with a lock: a search would wait for it, and it may have to wait for every other program.
+pub struct GivingWay(Way);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// For the processor, and what it reads is the first that Windows drops from its cache.
+    Processor,
+    /// For the drive too. Windows then reads next to nothing for it while another program uses the drive, so this is
+    /// for hard disks only, where every read is felt by the others.
+    Drive,
+}
 
 impl GivingWay {
-    pub fn begin() -> GivingWay {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
-        // SAFETY: only this thread is changed. Without it the work is done all the same.
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
-        GivingWay(())
+    pub fn begin(way: Way) -> GivingWay {
+        use windows::Win32::System::Threading::{
+            MEMORY_PRIORITY_VERY_LOW, THREAD_MODE_BACKGROUND_BEGIN, THREAD_PRIORITY_LOWEST,
+        };
+        match way {
+            Way::Processor => set_priority(THREAD_PRIORITY_LOWEST, Some(MEMORY_PRIORITY_VERY_LOW)),
+            Way::Drive => set_priority(THREAD_MODE_BACKGROUND_BEGIN, None),
+        }
+        GivingWay(way)
     }
 }
 
 impl Drop for GivingWay {
     fn drop(&mut self) {
-        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
-        // SAFETY: as above.
-        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+        use windows::Win32::System::Threading::{
+            MEMORY_PRIORITY_NORMAL, THREAD_MODE_BACKGROUND_END, THREAD_PRIORITY_NORMAL,
+        };
+        match self.0 {
+            Way::Processor => set_priority(THREAD_PRIORITY_NORMAL, Some(MEMORY_PRIORITY_NORMAL)),
+            Way::Drive => set_priority(THREAD_MODE_BACKGROUND_END, None),
+        }
     }
+}
+
+fn set_priority(
+    p: windows::Win32::System::Threading::THREAD_PRIORITY,
+    memory: Option<windows::Win32::System::Threading::MEMORY_PRIORITY>,
+) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadInformation, SetThreadPriority, ThreadMemoryPriority, MEMORY_PRIORITY_INFORMATION,
+    };
+    // SAFETY: only this thread is changed, and the structure outlives the call that reads it. Without them the work is
+    // done all the same.
+    // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadinformation
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), p);
+        if let Some(memory) = memory {
+            let info = MEMORY_PRIORITY_INFORMATION { MemoryPriority: memory };
+            let size = size_of_val(&info) as u32;
+            let _ = SetThreadInformation(GetCurrentThread(), ThreadMemoryPriority, (&raw const info).cast(), size);
+        }
+    }
+}
+
+/// Whether the drive says that it has to move to another place before it can read there. `drive` is `C:`.
+pub fn hard_disk(drive: &str) -> bool {
+    use windows::Win32::System::Ioctl::{
+        PropertyStandardQuery, StorageDeviceSeekPenaltyProperty, DEVICE_SEEK_PENALTY_DESCRIPTOR,
+        IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+    };
+    // Asked for nothing but itself, a drive can be opened without special rights.
+    let open = OpenOptions::new().access_mode(0).share_mode(EVERYONE).open(format!(r"\\.\{drive}"));
+    let Ok(f) = open else { return false };
+    let ask = STORAGE_PROPERTY_QUERY {
+        PropertyId: StorageDeviceSeekPenaltyProperty,
+        QueryType: PropertyStandardQuery,
+        ..Default::default()
+    };
+    let (mut said, mut len) = (DEVICE_SEEK_PENALTY_DESCRIPTOR::default(), 0);
+    // SAFETY: the handle is open; the call reads and writes at most the sizes of the two structures.
+    // https://learn.microsoft.com/en-us/windows/win32/api/winioctl/ni-winioctl-ioctl_storage_query_property
+    let done = unsafe {
+        DeviceIoControl(
+            handle(&f),
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            Some((&raw const ask).cast()),
+            size_of_val(&ask) as u32,
+            Some((&raw mut said).cast()),
+            size_of_val(&said) as u32,
+            Some(&mut len),
+            None,
+        )
+    };
+    done.is_ok() && len as usize == size_of_val(&said) && said.IncursSeekPenalty != 0
+}
+
+/// Lets go of the memory that was freed and is still held for the next use.
+pub fn give_back() {
+    use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
+    use windows::Win32::System::SystemServices::{
+        HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
+    };
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
+    // SAFETY: the structure outlives the call that reads it; without a heap it is about all of this program.
+    // https://learn.microsoft.com/en-us/windows/win32/api/heapapi/nf-heapapi-heapsetinformation
+    let _ =
+        unsafe { HeapSetInformation(None, HeapOptimizeResources, Some((&raw const info).cast()), size_of_val(&info)) };
 }
 
 /// The bytes of memory this program has for itself.

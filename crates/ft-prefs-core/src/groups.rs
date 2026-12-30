@@ -280,6 +280,7 @@ mod tests {
     fn round_trip_over_accepted_values() {
         use ft_actions_core::settings::BringIn;
         use ft_common::summon::SummonPosition;
+        use ft_launcher_core::settings::{FileRange, FileSearch};
         let values = [
             Value::Launcher(Settings::default()),
             Value::Launcher(Settings {
@@ -289,6 +290,7 @@ mod tests {
                 search_local_apps: false,
                 show_recents: false,
                 show_notes: false,
+                files: FileSearch { range: FileRange::Off, added: vec![r"D:\工作".into()], ..FileSearch::default() },
                 pinned_limit: 1,
                 recents_limit: 50,
             }),

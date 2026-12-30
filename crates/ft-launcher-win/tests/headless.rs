@@ -146,7 +146,7 @@ fn src13_packaged_calculator_has_name_and_icon() {
     let entry = b.build().entries[0].clone();
     assert!(entry.location.is_none(), "O-09: a packaged app has no file to point at");
     let (tx, rx) = icons::spawn(0, 0);
-    tx.send(icons::IconRequest { key: entry.key.clone(), source: icons::source_of(&entry), px: 48 }).unwrap();
+    tx.send(icons::IconRequest { of: icons::IconOf::Entry(entry.key.clone()), source: icons::source_of(&entry), px: 48 }).unwrap();
     let ready = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let pixels = ready.pixels.expect("an icon");
     assert_eq!(pixels.len(), 48 * 48 * 4);
@@ -158,8 +158,8 @@ fn src13_packaged_calculator_has_name_and_icon() {
 fn a_missing_file_has_no_icon_and_gets_the_placeholder() {
     let t = Temp::new("icon");
     let (tx, rx) = icons::spawn(0, 0);
-    let key = ft_launcher_core::catalog::EntryKey::new("x");
-    tx.send(icons::IconRequest { key, source: t.0.join("gone.exe").display().to_string(), px: 32 }).unwrap();
+    let of = icons::IconOf::Entry(ft_launcher_core::catalog::EntryKey::new("x"));
+    tx.send(icons::IconRequest { of, source: t.0.join("gone.exe").display().to_string(), px: 32 }).unwrap();
     assert!(rx.recv_timeout(Duration::from_secs(10)).unwrap().pixels.is_none());
 }
 
