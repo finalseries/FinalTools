@@ -201,7 +201,17 @@ impl Files {
     /// looked at now, this fails, to be tried again.
     fn sweep(&self, used: &HashSet<Digest>, chosen: &HashSet<Digest>) -> io::Result<()> {
         let dir = self.dir.join(PICTURES);
-        let unreadable: Vec<_> = self.unusable.iter().map(|path| plain(path)).collect();
+        let mut texts = Vec::new();
+        let mut unknown = false;
+        // Only a chosen picture can go while there are unusable notes. Their files may have changed since the last try.
+        if !chosen.is_empty() {
+            for path in &self.unusable {
+                match plain(path) {
+                    Ok(bytes) => texts.push(String::from_utf8(bytes)),
+                    Err(_) => unknown = true,
+                }
+            }
+        }
         let mut result = Ok(());
         for name in names(&dir).map_err(|_| io::Error::other("the pictures cannot be listed"))? {
             let whole = name.strip_suffix(TEMP).unwrap_or(&name);
@@ -209,15 +219,20 @@ impl Files {
                 continue;
             };
             if whole == name {
-                if used.contains(&digest) || (!unreadable.is_empty() && !chosen.contains(&digest)) {
+                if used.contains(&digest)
+                    || (!self.unusable.is_empty() && !chosen.contains(&digest))
+                {
                     continue;
                 }
                 let own = digest.to_string();
-                let named = |text: &Vec<u8>| text.windows(own.len()).any(|w| w == own.as_bytes());
-                if unreadable.iter().flatten().any(named) {
+                // Even a file with invalid UTF-8 can name a picture. Search the exact bytes in that case.
+                if texts.iter().any(|text| match text {
+                    Ok(s) => s.contains(&own),
+                    Err(e) => e.as_bytes().windows(own.len()).any(|w| w == own.as_bytes()),
+                }) {
                     continue;
                 }
-                if unreadable.iter().any(Result::is_err) {
+                if unknown {
                     result = Err(io::Error::other("whether a picture is used is not known"));
                     continue;
                 }
@@ -391,7 +406,12 @@ fn plain(path: &Path) -> io::Result<Vec<u8>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         read => read?,
     };
-    bytes.retain(|b| *b != 0);
+    if bytes.contains(&0) {
+        bytes.retain(|b| *b != 0);
+    }
+    if !bytes.contains(&b'\\') {
+        return Ok(bytes);
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut rest = &bytes[..];
     while let Some(byte) = rest.first() {

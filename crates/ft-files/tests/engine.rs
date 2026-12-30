@@ -46,6 +46,7 @@ struct Run {
     engine: Option<Engine>,
     from: Receiver<FromFiles>,
     asked: u64,
+    choices: u32,
     status: Option<Status>,
 }
 
@@ -74,7 +75,7 @@ impl Run {
             follow,
             tell: Box::new(move |m| drop(tell.send(m))),
         };
-        Run { engine: Some(Engine::start(setup).unwrap()), from, asked: 0, status: None }
+        Run { engine: Some(Engine::start(setup).unwrap()), from, asked: 0, choices: 0, status: None }
     }
     fn search(&mut self, text: &str) -> (Vec<File>, u64) {
         self.asked += 1;
@@ -146,8 +147,9 @@ impl Run {
     fn current(&mut self) -> Status {
         self.waits_for(|s| s.state == State::Current)
     }
-    fn set(&self, s: Settings) {
-        self.engine.as_ref().unwrap().settings(s);
+    fn set(&mut self, s: Settings) {
+        self.choices += 1;
+        self.engine.as_ref().unwrap().settings(self.choices, s);
     }
     fn quit(mut self) {
         drop(self.engine.take());
@@ -398,8 +400,14 @@ fn another_choice_is_in_force_at_once() {
     for tier in Tier::ALL {
         s.tier = tier;
         run.set(s.clone());
+        let choice = run.choices;
+        run.waits_for(|s| s.choice == choice);
         run.finds(&room, "report", &[r"docs\report one.txt", r"more\report three.txt"]);
     }
+    // Also when nothing else about it is new.
+    run.set(s.clone());
+    let choice = run.choices;
+    run.waits_for(|s| s.choice == choice);
     s.excluded.clear();
     s.added.clear();
     run.set(s.clone());
@@ -510,4 +518,20 @@ fn only_one_program_uses_the_folder() {
     let run = Run::new(&room, settings(Range::Personal), true);
     assert!(ft_files::win::Disk::open(Path::new(&room.0.join(r"index\names"))).is_err());
     run.quit();
+}
+
+/// REQ-1406 and REQ-1408: in less than a second, and from any Windows account.
+#[test]
+fn says_what_the_choices_need_to_know() {
+    // A drive that sleeps is up after this.
+    let first = ft_files::win::look().unwrap();
+    let began = Instant::now();
+    let c = ft_files::win::look().unwrap();
+    assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
+    assert!(c.memory >= 1 << 30, "{c:?}");
+    assert_eq!(first.searched, c.searched);
+    assert_eq!(c.searched, ft_files::win::fixed_drives());
+    // A drive may not say it.
+    assert!(c.names.is_none_or(|n| (n > 0) != c.searched.is_empty()), "{c:?}");
+    assert!(c.left_out.iter().all(|(d, _)| !c.searched.contains(d)), "{c:?}");
 }

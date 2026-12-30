@@ -208,6 +208,7 @@ pub(crate) mod tests {
             lines: false,
             gauges: false,
             strip: false,
+            settings: false,
             hosted: false,
             icon: None,
             app: None,

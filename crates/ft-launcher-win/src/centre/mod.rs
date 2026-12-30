@@ -17,6 +17,7 @@ pub mod apps;
 pub mod command_hotkeys;
 pub mod commands;
 mod cost;
+pub mod files;
 pub mod general;
 mod graphics;
 mod grow;
@@ -25,6 +26,7 @@ pub mod hotkeys;
 mod kit;
 mod launcher;
 pub mod more;
+mod own;
 pub mod page;
 pub mod plugins;
 pub mod screenshot;
@@ -62,6 +64,7 @@ pub(crate) use grow::{wanted as animates, Step, AHEAD as FRAME_AHEAD};
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
 pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
 pub use fields::{Change, Done};
+pub use files::{FilesEdit, FilesHooks, FilesNow};
 pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow, HotkeysSwitch};
 pub use page::{Current, PageId, Section, Side};
@@ -85,6 +88,12 @@ const WM_CENTRE_MORE: u32 = WM_APP + 31;
 const GUIDE_TIMER: usize = 0x4654_4755;
 /// The timer that has the 我的扩展 page of the plug-ins look again at what runs, on while it shows.
 const RUNNING_TIMER: usize = 0x4654_5055;
+/// A plug-in's own settings open, and it starts for them, once the person has stayed with it on 我的扩展 for this long: not for
+/// each they go past with the arrows.
+const OWN_TIMER: usize = 0x4654_5056;
+const OWN_MS: u32 = 200;
+/// The slot of the recorder that is a hotkey of a plug-in's own: no row of the hotkey table has it.
+const OWN_KEYS: Slot = Slot::Plugin(u8::MAX);
 const RUNNING_EVERY_MS: u32 = 2000;
 /// The timer of what is measured on 外观 ([`cost`]), on until it is done.
 const COST_TIMER: usize = 0x4654_434F;
@@ -224,8 +233,10 @@ thread_local! {
     static FOLDED: Cell<bool> = const { Cell::new(false) };
     /// Counts the times this module put a text in the box: the store's box and the other pages' hold their own.
     static BOXED: Cell<u32> = const { Cell::new(0) };
-    /// The plug-in to bring up in the input window once that is there ([`leads_to`]).
-    static OPENS: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The plug-in whose own settings open when [`OWN_TIMER`] is due.
+    static OWN_WAITS: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// The plug-in to bring up in the input window once that is there, and the text for it ([`leads_to`]).
+    static OPENS: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static MATCHER: RefCell<Option<Matcher>> = const { RefCell::new(None) };
     /// The close asked last is the way back to the input window, not the window's close button.
     static BACK: Cell<bool> = const { Cell::new(false) };
@@ -251,6 +262,8 @@ thread_local! {
     static HOTKEY_SAID: RefCell<Option<(Slot, String)>> = const { RefCell::new(None) };
     static QUIET: Cell<Option<QuietHooks>> = const { Cell::new(None) };
     static SHOWN_QUIET: RefCell<Option<QuietNow>> = const { RefCell::new(None) };
+    static FILES: Cell<Option<FilesHooks>> = const { Cell::new(None) };
+    static SHOWN_FILES: RefCell<Option<FilesNow>> = const { RefCell::new(None) };
     /// Each add the 免打扰 page sent to the hub since start (8.3): session-wide, kept outside the page, so a test can
     /// read it across a page change and with the window closed.
     static QUIET_COMMITS: Cell<u64> = const { Cell::new(0) };
@@ -366,6 +379,7 @@ fn shows(id: PageId) -> bool {
 /// Something the window draws changed: the next frame asks for the scene again. The window's input method follows
 /// the recorder.
 fn dirty() {
+    own_watch();
     SCENE.with(|s| *s.borrow_mut() = None);
     sync_input_method();
     redraw();
@@ -473,6 +487,14 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         }
         WM_TIMER if wp.0 == GUIDE_TIMER => {
             guide_look();
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == OWN_TIMER => {
+            own_forget();
+            if shows(PageId::PluginsInstalled) {
+                plugins::own_due();
+                dirty();
+            }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == RUNNING_TIMER => {
@@ -611,6 +633,9 @@ fn on_told(told: Told) {
             close_asked();
         }
         Told::Ui(Event::Leave) => {
+            if page == PageId::PluginsInstalled && plugins::step_back() {
+                return;
+            }
             if let Some((up, _)) = TRAIL.with(|t| t.borrow().last().copied()) {
                 return switch_to(up);
             }
@@ -665,7 +690,7 @@ fn on_told(told: Told) {
 
 /// The page the person went to in the column; 我的扩展 shows the first plug-in the box's text found, if it found any.
 fn go_to(id: PageId) {
-    let first = SEARCHED.with(|s| plugins::found(&s.borrow())).into_iter().next().filter(|_| id == PageId::PluginsInstalled);
+    let first = SEARCHED.with(|s| plugins::first_found(&s.borrow())).filter(|_| id == PageId::PluginsInstalled);
     match first {
         Some(plugin) => leads_to(plugins::Way::Manage(plugin)),
         None => switch_to(id),
@@ -762,6 +787,7 @@ fn page_event(page: PageId, event: &Event) {
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => {
             let _ = more::event(event);
         }
+        PageId::Files => files_event(event),
         PageId::Screenshot => screenshot::event(event),
         PageId::Guide => match guide::said(event) {
             guide::GuideSaid::Nothing => {}
@@ -776,6 +802,10 @@ fn page_event(page: PageId, event: &Event) {
             _ => {}
         },
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
+            if matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Press(..) | Event::Menu { .. } | Event::Focus(_)) {
+                cancel_recording("focus lost");
+                hotkeys_say(OWN_KEYS, None);
+            }
             if let Some(way) = plugins::leads(event) {
                 leads_to(way);
             } else if !plugins::event(event) && matches!(event, Event::Escape(_)) {
@@ -830,7 +860,12 @@ fn leads_to(way: plugins::Way) {
         }
         // Whatever this one was opened from.
         plugins::Way::Open(id) => {
-            OPENS.with(|o| *o.borrow_mut() = Some(id));
+            OPENS.with(|o| *o.borrow_mut() = Some((id, String::new())));
+            BACK.with(|b| b.set(true));
+            close_asked();
+        }
+        plugins::Way::OpenWith(id, input) => {
+            OPENS.with(|o| *o.borrow_mut() = Some((id, input)));
             BACK.with(|b| b.set(true));
             close_asked();
         }
@@ -939,6 +974,11 @@ fn build_scene() -> Scene {
                 quiet::items(&now, &mut items);
             }
         }
+        PageId::Files => {
+            if let Some(now) = SHOWN_FILES.with(|f| f.borrow().clone()) {
+                files::items(&now, &mut items);
+            }
+        }
         PageId::Commands => {
             let page = commands::drawn(recording, said.filter(|(slot, _)| matches!(slot, Slot::Command(_))).map(|(_, text)| text));
             (roster, items, drawn.sheet) = (Some(page.roster), page.items, page.sheet);
@@ -954,7 +994,8 @@ fn build_scene() -> Scene {
             items = std::mem::take(&mut drawn.items);
         }
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
-            drawn = plugins::drawn();
+            let own = Some(OWN_KEYS);
+            drawn = plugins::drawn(recording == own, said.filter(|(slot, _)| Some(*slot) == own).map(|(_, text)| text));
             items = std::mem::take(&mut drawn.items);
         }
     }
@@ -966,7 +1007,9 @@ fn build_scene() -> Scene {
     };
     let text = if page == PageId::PluginStore { plugins::query() } else { SEARCHED.with(|s| s.borrow().clone()) };
     // These say themselves what they are about.
-    let named = !page.is_store() && page != PageId::Commands;
+    let named = !page.is_store() && page != PageId::Commands && drawn.bar.as_ref().is_none_or(|b| b.back.is_none());
+    // 我的扩展 has a place for each plug-in, and for each page of its settings.
+    let place = if page == PageId::PluginsInstalled { plugins::place() << 16 } else { 0 };
     Scene {
         chip: chip.to_string(),
         back: page == PageId::PluginPage,
@@ -980,10 +1023,12 @@ fn build_scene() -> Scene {
         home: (side == Side::Settings).then(|| Side::Manage.title().to_string()),
         in_settings: page.side() == Some(Side::Settings),
         person: account::person(page == PageId::Account),
-        page: VISIT.with(|v| v.get()),
+        page: VISIT.with(|v| v.get()) ^ place,
         title: if named { page.title().to_string() } else { String::new() },
         items,
         focus: FOCUS.with(|f| f.get()),
+        bar: drawn.bar,
+        comes: drawn.comes,
     }
 }
 
@@ -1034,6 +1079,7 @@ fn listed(id: PageId) -> bool {
         PageId::Hotkeys => HOTKEYS.with(|h| h.get().is_some()),
         PageId::Commands => commands::installed(),
         PageId::Quiet => QUIET.with(|q| q.get().is_some()),
+        PageId::Files => FILES.with(|f| f.get().is_some()),
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
     }
 }
@@ -1060,7 +1106,7 @@ fn found() -> Vec<(PageId, &'static str)> {
         let mut m = m.borrow_mut();
         let m = m.get_or_insert_with(Matcher::new);
         // 我的扩展 is found by what is listed under it, too.
-        let plugins = !plugins::found(&text).is_empty();
+        let plugins = plugins::first_found(&text).is_some();
         pages.filter_map(|p| p.found(&q, m).or((plugins && p == PageId::PluginsInstalled).then_some("")).map(|note| (p, note))).collect()
     })
 }
@@ -1253,8 +1299,8 @@ fn gone_back() {
     if let Some(hooks) = HOOKS.with(|h| h.get()) {
         (hooks.back)();
     }
-    if let Some(id) = opens {
-        plugins::act(plugins::PluginsAct::Open(id));
+    if let Some((id, input)) = opens {
+        plugins::act(plugins::PluginsAct::Open(id, input));
     }
     if let Some(hwnd) = stays {
         hide_now();
@@ -1450,11 +1496,13 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     let appearance = appearance_now();
     let hotkeys = hotkeys_now();
     let quiet = quiet_now();
+    let files = files_now();
     let ready = match id {
         PageId::General => general.is_some(),
         PageId::Appearance => appearance.is_some(),
         PageId::Hotkeys => hotkeys.is_some(),
         PageId::Quiet => quiet.is_some(),
+        PageId::Files => files.is_some(),
         PageId::Commands => commands::installed(),
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
@@ -1493,6 +1541,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     SHOWN_APPEARANCE.with(|s| s.set(appearance));
     SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
     SHOWN_QUIET.with(|s| *s.borrow_mut() = quiet);
+    SHOWN_FILES.with(|s| *s.borrow_mut() = files);
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
     match id {
@@ -1505,6 +1554,12 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         }
         PageId::Screenshot | PageId::Guide => screenshot::enter(),
         PageId::Quiet => quiet::enter(),
+        PageId::Files => {
+            files::enter();
+            if let Some(hooks) = FILES.with(|f| f.get()) {
+                (hooks.look)();
+            }
+        }
         PageId::Commands => {
             command_hotkeys::enter();
             commands::enter();
@@ -1531,6 +1586,25 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         guide_look();
     }
     true
+}
+
+/// Whose own settings are to open, if the person stays with it.
+fn own_watch() {
+    let waits = plugins::own_wanted().filter(|_| shows(PageId::PluginsInstalled));
+    if OWN_WAITS.with(|o| o.replace(waits.clone())) != waits {
+        watch(OWN_TIMER, OWN_MS, waits.is_some());
+    }
+}
+
+/// Nothing opens any more for having been looked at.
+fn own_forget() {
+    OWN_WAITS.with(|o| o.borrow_mut().take());
+    watch(OWN_TIMER, OWN_MS, false);
+}
+
+/// The keys pressed next are for the setting of a plug-in that asked ([`plugins::recorded`]).
+pub(super) fn own_record() {
+    hotkeys_arm(OWN_KEYS);
 }
 
 /// The timer that has 快速设置 looked at again, on while the page shows.
@@ -1626,6 +1700,7 @@ fn hide_now() {
     apps::leave();
     guide_watch(false);
     measure_no_more();
+    own_forget();
     watch(RUNNING_TIMER, RUNNING_EVERY_MS, false);
     // Sketch 3.2: the window's going ends a recording, on every path.
     if end_hotkeys_page() {
@@ -1706,6 +1781,7 @@ pub fn language_changed() {
     appearance::say("");
     appearance::say_picture("");
     quiet::language_changed();
+    files::language_changed();
     command_hotkeys::language_changed();
     commands::language_changed();
     screenshot::language_changed();
@@ -1842,6 +1918,57 @@ pub fn plugins_changed() {
     } else if matches!(page, PageId::Guide | PageId::Apps) {
         dirty();
     }
+}
+
+/// Installs the 搜索文件 page's hooks; from then on the window lists 搜索文件. Called once, before the message loop.
+pub fn install_files(hooks: FilesHooks) {
+    FILES.with(|f| f.set(Some(hooks)));
+}
+
+fn files_now() -> Option<FilesNow> {
+    FILES.with(|f| f.get()).and_then(|h| (h.current)())
+}
+
+/// The file search is another way than the 搜索文件 page shows, if it is shown.
+pub fn files_changed() {
+    if shows(PageId::Files) {
+        if let Some(now) = files_now() {
+            SHOWN_FILES.with(|f| *f.borrow_mut() = Some(now));
+        }
+        dirty();
+    }
+}
+
+fn files_event(event: &Event) {
+    let Some((hooks, now)) = FILES.with(|f| f.get()).zip(SHOWN_FILES.with(|f| f.borrow().clone())) else { return };
+    match files::said(event, &now) {
+        files::FilesSaid::Nothing => dirty(),
+        files::FilesSaid::Edit(edit) => files_edit(hooks, edit),
+        files::FilesSaid::Rebuild => (hooks.rebuild)(),
+        files::FilesSaid::Pick(list) => {
+            let Some(owner) = window() else { return };
+            let Some(path) = crate::dialogs::pick_folder(owner, files::text::PICK.s()) else { return };
+            // It may be another way than before the dialog.
+            let Some(now) = files_now().filter(|_| shows(PageId::Files)) else { return };
+            match files::picked(list, path, &now) {
+                Ok(path) => files_edit(hooks, FilesEdit::Add(list, path)),
+                Err(why) => {
+                    files::say(Some(list), why);
+                    dirty();
+                }
+            }
+        }
+    }
+}
+
+fn files_edit(hooks: FilesHooks, edit: FilesEdit) {
+    let list = edit.list();
+    let made = (hooks.apply)(edit.clone());
+    if let (Ok(()), Some(now)) = (&made, files_now()) {
+        files::done(&edit, &now);
+    }
+    files::say(list, made.err().unwrap_or_default());
+    files_changed();
 }
 
 /// Installs the 免打扰 page's hooks; from then on the window lists 免打扰. Called once, before the message loop.
@@ -2226,6 +2353,9 @@ fn rearm(slot: Slot) {
 /// wildcard.
 fn hotkeys_apply(edit: HotkeysEdit) {
     // PR 8: the 新增 row's recording adds a row.
+    if let HotkeysEdit::Record(OWN_KEYS, hk) = edit {
+        return plugins::recorded(hk, hotkeys_now().is_some_and(|n| n.holds(hk)));
+    }
     if let HotkeysEdit::Record(Slot::Plugin(i), hk) = edit {
         return screenshot::record(i, hk);
     }
@@ -2927,7 +3057,7 @@ pub fn test_lines() -> String {
                 headings += 1;
             }
             Item::Switch { id, on, .. } => out.push_str(&format!("settings_switch_{id}\t{}\n", u8::from(*on))),
-            Item::Choice { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
+            Item::Choice { id, selected, .. } | Item::Offers { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
             Item::Field { id, value, .. } => out.push_str(&format!("settings_field_{id}\t{}\n", esc(value))),
             Item::Hotkey { id, text, .. } => out.push_str(&format!("settings_hotkey_{id}\t{}\n", esc(text))),
             Item::List { id, rows, selected, .. } => out.push_str(&format!("settings_list_{id}\t{}\t{}\n", selected.map_or(-1, |s| s as i64), rows.len())),
@@ -3210,6 +3340,57 @@ mod tests {
         .unwrap();
     }
 
+    /// 14's REQ-1401 and REQ-1429: 搜索文件 is there with its hooks, the computer is looked at when it is entered, and what the
+    /// person does reaches the app.
+    #[test]
+    fn the_file_search_is_chosen_on_its_page() {
+        std::thread::spawn(|| {
+            use ft_files_core::tier::Tier;
+            use ft_launcher_core::settings::{FileRange, FileSearch};
+            thread_local! {
+                static NOW: RefCell<FilesNow> = RefCell::new(FilesNow { choice: FileSearch::default(), health: crate::files::Health::Off, computer: None });
+                static REBUILT: Cell<u32> = const { Cell::new(0) };
+            }
+            let apply = |edit| {
+                NOW.with(|n| {
+                    let mut n = n.borrow_mut();
+                    let next = files::edited(&n.choice, &edit, Tier::Plain).ok_or("不变")?;
+                    n.choice = next;
+                    Ok(())
+                })
+            };
+            let look = || NOW.with(|n| n.borrow_mut().computer = Some(files::unknown()));
+            shown_on(PageId::Launcher);
+            go(PageId::Files);
+            assert_eq!(shown_page(), Some(PageId::Launcher), "not without its hooks");
+            install_files(FilesHooks { current: || Some(NOW.with(|n| n.borrow().clone())), apply, rebuild: || REBUILT.with(|r| r.set(r.get() + 1)), look });
+            go(PageId::Files);
+            assert_eq!(build_scene().title, "搜索文件");
+            told(Event::Click(files::ID_START));
+            assert_eq!(NOW.with(|n| n.borrow().choice.range), FileRange::Unasked, "it is not known yet what is recommended");
+            files_changed();
+            told(Event::Click(files::ID_START));
+            told(Event::Choose(files::ID_TIER, 2));
+            assert_eq!(NOW.with(|n| (n.borrow().choice.range, n.borrow().choice.tier)), (FileRange::All, Tier::Drive));
+            told(Event::Click(files::ID_REBUILD));
+            assert_eq!(REBUILT.with(|r| r.get()), 1);
+            told(Event::Choose(files::ID_TIER, 2));
+            assert!(format!("{:?}", build_scene().items).contains("不变"), "why it was not done");
+            // What was added is selected: the list is longer than what shows of it.
+            let hooks = FILES.with(|f| f.get()).unwrap();
+            let at = || {
+                let is = |i: &Item| if let Item::List { rows, selected, .. } = i { Some((selected.as_ref().copied()?, rows.len())) } else { None };
+                build_scene().items.iter().find_map(is)
+            };
+            assert_eq!(at(), None);
+            files_edit(hooks, FilesEdit::Add(files::List::Secondary, "素材库".into()));
+            let (row, rows) = at().expect("a selected row");
+            assert!(row == rows - 1 && rows > 6, "{row} of {rows}");
+        })
+        .join()
+        .unwrap();
+    }
+
     /// The store has a box of its own beside the column; a plug-in's page leads back to it as it was left, and it stays marked
     /// in the column meanwhile.
     #[test]
@@ -3276,7 +3457,7 @@ mod tests {
             FROM_INPUT.with(|f| f.set(false));
             leads_to(plugins::Way::Open("echo".into()));
             assert_eq!(shown_page(), None);
-            assert_eq!(ACTS.with(|x| x.borrow().clone()), [(plugins::PluginsAct::Open("echo".into()), 1)], "once the input window is there");
+            assert_eq!(ACTS.with(|x| x.borrow().clone()), [(plugins::PluginsAct::Open("echo".into(), String::new()), 1)], "once the input window is there");
             shown_on(PageId::PluginsInstalled);
             told(Event::Leave);
             assert_eq!(ACTS.with(|x| x.borrow().len()), 1);

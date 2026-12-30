@@ -93,6 +93,11 @@ fn even(after: Duration, screen: Duration) -> Duration {
 pub(crate) struct Again(Rc<Cell<Option<Instant>>>);
 
 impl Again {
+    #[cfg(test)]
+    pub fn waits(&self) -> bool {
+        self.0.get().is_some()
+    }
+
     /// Draws the view once more in a moment, or sooner where that was asked for already. A hidden window is not drawn, so
     /// nothing goes on there until it is shown.
     pub fn after<V: 'static>(&self, after: Duration, window: &Window, cx: &Context<V>) {
@@ -131,6 +136,11 @@ impl Move {
         Move { eased: true, ..self }
     }
 
+    /// Where it is while nothing moves.
+    fn still(self) -> (f32, bool) {
+        (if self.again { 0.0 } else { 1.0 }, false)
+    }
+
     /// How far it is after `gone`, from 0 to 1, and whether it goes on.
     fn at(self, gone: Duration) -> (f32, bool) {
         let part = gone.as_secs_f32() / self.lasts.as_secs_f32().max(f32::EPSILON);
@@ -139,7 +149,8 @@ impl Move {
     }
 }
 
-/// An element that moves from when it is first drawn, as often as [`set`] lets it.
+/// An element that moves from when it is first drawn, as often as [`set`] lets it. Where the person wants nothing to move it is
+/// at its end at once, or stands at its start if it would go on and on.
 #[derive(IntoElement)]
 pub(crate) struct Moving<E: IntoElement + 'static> {
     id: ElementId,
@@ -161,7 +172,10 @@ impl<E: IntoElement + 'static> RenderOnce for Moving<E> {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let now = cx.background_executor().now();
         let began = *window.use_keyed_state(self.id, cx, |_, _| now).read(cx);
-        let (part, goes_on) = self.how.at(now.saturating_duration_since(began));
+        let (part, goes_on) = match cx.reduce_motion() {
+            true => self.how.still(),
+            false => self.how.at(now.saturating_duration_since(began)),
+        };
         if goes_on {
             frame(window);
         }
@@ -235,6 +249,7 @@ mod tests {
         let once = Move::once(ms(200));
         assert_eq!([0, 100, 200, 900].map(|t| once.at(ms(t))), [(0.0, true), (0.5, true), (1.0, false), (1.0, false)]);
         assert_eq!(Move::again(ms(200)).at(ms(300)), (0.5, true));
+        assert_eq!((once.still(), Move::again(ms(200)).still()), ((1.0, false), (0.0, false)));
         assert!(once.eased().at(ms(50)).0 > 0.5 && once.eased().at(ms(200)) == (1.0, false));
     }
 }

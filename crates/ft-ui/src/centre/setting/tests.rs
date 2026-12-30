@@ -1,0 +1,383 @@
+//! The rows of a settings page as they are drawn and pressed, in GPUI's test window.
+
+use super::*;
+use std::cell::{Cell, RefCell};
+
+use ft_plugin_core::blocks::{Click, Node};
+use gpui::{Modifiers, TestAppContext, VisualTestContext};
+
+const SWITCH: Id = 1;
+const SEGMENTS: Id = 2;
+const MENU: Id = 3;
+const LIST: Id = 4;
+const LOOKS: Id = 5;
+const SECRET: Id = 6;
+const KEYS: Id = 7;
+const CLEAR: Id = 8;
+const TEST: Id = 9;
+const LINK: Id = 10;
+const INFO: Id = 11;
+const BACK: Id = 99;
+const LEAD: Id = 98;
+
+struct Page {
+    items: RefCell<Vec<Item>>,
+    title: Cell<&'static str>,
+    search: Cell<&'static str>,
+    bar: RefCell<Option<Bar>>,
+    sheet: RefCell<Option<Sheet>>,
+    visit: Cell<u32>,
+    comes: Cell<Comes>,
+    told: RefCell<Vec<Event>>,
+}
+
+impl CentreHost for Page {
+    fn scene(&self) -> Rc<Scene> {
+        Rc::new(Scene { items: self.items.borrow().clone(), title: self.title.get().into(), search: self.search.get().into(), lead: vec![Button::new(LEAD, "检查更新")], bar: self.bar.borrow().clone(), sheet: self.sheet.borrow().clone(), page: self.visit.get(), comes: self.comes.get(), ..Scene::default() })
+    }
+
+    fn event(&self, event: Event) {
+        self.told.borrow_mut().push(event);
+    }
+
+    fn logo(&self, _: u32) -> Option<Picture> {
+        Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255])
+    }
+}
+
+impl Page {
+    /// What was told since, but for where the keyboard is.
+    fn told(&self) -> Vec<Event> {
+        let told = std::mem::take(&mut *self.told.borrow_mut());
+        told.into_iter().filter(|e| !matches!(e, Event::Focus(_) | Event::Blur(_))).collect()
+    }
+}
+
+fn row(id: Id, set: Set) -> Setting {
+    Setting { id, title: format!("第 {id} 行"), set, ..Setting::default() }
+}
+
+fn group(rows: Vec<Setting>) -> Item {
+    Item::Group(Group { rows, ..Group::default() })
+}
+
+fn words(words: &[&str]) -> Vec<String> {
+    words.iter().map(|w| w.to_string()).collect()
+}
+
+/// A strip with a button on it, as wide as it is given.
+fn strip() -> Stage {
+    let tree = Layout::new(60, Node::text("一行", Default::default()).click(Click::Open));
+    Stage { place: Place::AboveInput, view: View::Layout { tree: Arc::new(tree), images: Arc::new([]), tint: Some((0.4, 0.5)) } }
+}
+
+fn gauge() -> Stage {
+    let ring = ft_plugin_core::protocol::Ring { value: 64, ..Default::default() };
+    let gauge = Gauge { plugin: "echo".into(), icon: None, rings: vec![ring], text: String::new(), badge: String::new(), glow: None, card: None, halo: None, others: Vec::new(), moving: None };
+    Stage { place: Place::InputRow, view: View::Gauge(Box::new(gauge)) }
+}
+
+fn secret() -> Set {
+    let field = Item::Field { id: SECRET, label: String::new(), value: String::new(), epoch: 0, placeholder: "key-…".into(), hint: String::new(), wide: false, limit: None };
+    Set::Field { field: Box::new(field), masked: true, clears: true, buttons: Vec::new() }
+}
+
+/// One of each kind.
+fn each() -> Vec<Setting> {
+    vec![
+        row(SWITCH, Set::Switch(true)),
+        row(SEGMENTS, Set::Segments(words(&["1", "2", "3"]), Some(1))),
+        row(MENU, Set::Menu("书房".into())),
+        row(LIST, Set::Listed(words(&["甲", "乙"]), Some(0))),
+        row(LOOKS, Set::Styles(vec![("一".into(), Some(gauge())), ("二".into(), None)], Some(0))),
+        row(SECRET, secret()),
+        row(KEYS, Set::Hotkey { keys: words(&["Ctrl", "K"]), says: "未设置".into(), recording: false }),
+        row(CLEAR, Set::Button { label: String::new(), danger: true, busy: false }),
+        row(TEST, Set::Button { label: "检查".into(), danger: false, busy: false }),
+        row(LINK, Set::Link("已填入".into(), Level::Warning)),
+        row(INFO, Set::Info("3 次".into(), Level::Info)),
+    ]
+}
+
+fn shown(cx: &mut TestAppContext, items: Vec<Item>) -> (Rc<Page>, gpui::Entity<Centre>, VisualTestContext) {
+    cx.update(|cx| {
+        crate::theme::install(cx);
+        crate::text_field::bind_keys(cx);
+    });
+    let host = Rc::new(Page { items: RefCell::new(items), title: Cell::new("我的扩展"), search: Cell::default(), bar: RefCell::default(), sheet: RefCell::default(), visit: Cell::new(1), comes: Cell::default(), told: RefCell::default() });
+    let for_view = host.clone() as Rc<dyn CentreHost>;
+    let window = cx.add_window(move |window, cx| Centre::new(for_view, window, cx));
+    let view = window.root(cx).expect("the window's view");
+    let mut cx = VisualTestContext::from_window(window.into(), cx);
+    cx.simulate_resize(gpui::size(px(1000.0), px(1200.0)));
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    (host, view, cx)
+}
+
+fn again(view: &gpui::Entity<Centre>, cx: &mut VisualTestContext) {
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+}
+
+fn at(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+    cx.debug_bounds(selector).unwrap_or_else(|| panic!("{selector} is not drawn"))
+}
+
+fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    let place = at(cx, selector).center();
+    cx.simulate_click(place, Modifiers::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn each_kind_of_row_tells_what_was_pressed(cx: &mut TestAppContext) {
+    let (host, _view, mut cx) = shown(cx, vec![group(each())]);
+    let pressed: [(&'static str, Event); 9] = [
+        ("ft-item-1", Event::Click(SWITCH)),
+        ("ft-option-2-2", Event::Choose(SEGMENTS, 2)),
+        ("ft-option-4-1", Event::Choose(LIST, 1)),
+        ("ft-option-5-1", Event::Choose(LOOKS, 1)),
+        ("ft-cross-6", Event::Press(SECRET, 0)),
+        ("ft-item-7", Event::Click(KEYS)),
+        ("ft-item-8", Event::Click(CLEAR)),
+        ("ft-item-9", Event::Click(TEST)),
+        ("ft-item-10", Event::Click(LINK)),
+    ];
+    for (selector, event) in pressed {
+        click(&mut cx, selector);
+        assert_eq!(host.told(), [event], "{selector}");
+    }
+    click(&mut cx, "ft-cross-7");
+    assert_eq!(host.told(), [Event::Press(KEYS, 0)], "and not the row under it");
+    click(&mut cx, "ft-item-3");
+    assert!(matches!(host.told()[..], [Event::Menu { id: MENU, row: 0, .. }]));
+}
+
+#[gpui::test]
+fn what_is_off_is_drawn_and_not_pressed(cx: &mut TestAppContext) {
+    let off = each().into_iter().map(|r| Setting { off: true, ..r }).collect();
+    let (host, _view, mut cx) = shown(cx, vec![group(off)]);
+    for selector in ["ft-option-2-2", "ft-option-4-1", "ft-option-5-1", "ft-item-9"] {
+        click(&mut cx, selector);
+    }
+    for gone in ["ft-item-1", "ft-item-3", "ft-item-7", "ft-item-8", "ft-item-10", "ft-cross-6", "ft-cross-7"] {
+        assert!(cx.debug_bounds(gone).is_none(), "{gone}");
+    }
+    assert_eq!(at(&mut cx, "ft-seen-6").size.width, px(FIELD_WIDTH), "its text stays in sight");
+    click(&mut cx, "ft-seen-6");
+    cx.simulate_input("typed");
+    assert_eq!(host.told(), []);
+}
+
+/// GPUI makes a click of Enter and of Space on what has the keyboard: the menu opens under the row, as if it was pressed there.
+#[gpui::test]
+fn a_menu_opens_from_the_keyboard(cx: &mut TestAppContext) {
+    for key in ["enter", "space"] {
+        let (host, _view, mut cx) = shown(cx, vec![group(vec![row(MENU, Set::Menu("书房".into()))])]);
+        let place = at(&mut cx, "ft-item-3");
+        let opened = (0..12).find_map(|_| {
+            cx.simulate_keystrokes("tab");
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(key).expect("a key") });
+            cx.run_until_parked();
+            host.told().into_iter().find_map(|e| if let Event::Menu { id: MENU, row: 0, at } = e { Some(at) } else { None })
+        });
+        let scale = cx.update(|window, _| window.scale_factor());
+        assert_eq!(opened, Some(super::roster::menu_at(place.bottom_left(), scale)), "{key}");
+    }
+}
+
+/// The keyboard goes through the rows from the first to the last, and Space presses.
+#[gpui::test]
+fn the_keyboard_reaches_every_row(cx: &mut TestAppContext) {
+    let (host, _view, mut cx) = shown(cx, vec![group(vec![row(SWITCH, Set::Switch(false)), row(SEGMENTS, Set::Segments(words(&["1", "2"]), None)), row(LINK, Set::Link(String::new(), Level::Info))])]);
+    let mut told = Vec::new();
+    for _ in 0..24 {
+        cx.simulate_keystrokes("tab space");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse("space").expect("a key") });
+        cx.run_until_parked();
+        told.extend(host.told());
+    }
+    let first = |e: &Event| told.iter().position(|t| t == e).unwrap_or_else(|| panic!("{e:?} is not reached"));
+    let order = [Event::Click(SWITCH), Event::Choose(SEGMENTS, 0), Event::Choose(SEGMENTS, 1), Event::Click(LINK)].map(|e| first(&e));
+    assert!(order.is_sorted(), "{order:?}");
+}
+
+#[gpui::test]
+fn a_secret_shows_no_letter_of_itself(cx: &mut TestAppContext) {
+    let (host, view, mut cx) = shown(cx, vec![group(vec![row(SECRET, secret())])]);
+    assert!(view.update(&mut cx, |v, cx| v.fields[&SECRET].field.read(cx).is_masked()));
+    let cross = at(&mut cx, "ft-cross-6");
+    cx.simulate_click(point(cross.left() - px(60.0), cross.center().y), Modifiers::default());
+    cx.simulate_input("key-1");
+    assert_eq!(host.told().last(), Some(&Event::Typed(SECRET, "key-1".into())));
+}
+
+/// The row that led to another page is gone with the keyboard on it: Esc still leads back, and Tab on.
+#[gpui::test]
+fn the_keyboard_is_not_lost_with_the_row_that_had_it(cx: &mut TestAppContext) {
+    let (host, view, mut cx) = shown(cx, vec![group(vec![row(LINK, Set::Link(String::new(), Level::Info))])]);
+    host.search.set("搜索");
+    again(&view, &mut cx);
+    click(&mut cx, "ft-item-10");
+    *host.items.borrow_mut() = vec![group(vec![row(SWITCH, Set::Switch(true))])];
+    host.visit.set(2);
+    again(&view, &mut cx);
+    host.told();
+    cx.simulate_keystrokes("escape");
+    assert_eq!(host.told(), [Event::Leave]);
+    cx.simulate_keystrokes("tab");
+    assert!(cx.update(|window, cx| window.focused(cx)).is_some_and(|f| view.update(&mut cx, |v, _| v.nowhere != f)));
+}
+
+/// A row that becomes a secret, or is one no more, has a field that shows as much.
+#[gpui::test]
+fn a_field_is_masked_as_its_row_says(cx: &mut TestAppContext) {
+    let (host, view, mut cx) = shown(cx, vec![group(vec![row(SECRET, secret())])]);
+    for on in [false, true] {
+        let Set::Field { field, .. } = secret() else { panic!("no field") };
+        *host.items.borrow_mut() = vec![group(vec![row(SECRET, Set::Field { field, masked: on, clears: false, buttons: Vec::new() })])];
+        again(&view, &mut cx);
+        assert_eq!(view.update(&mut cx, |v, cx| v.fields[&SECRET].field.read(cx).is_masked()), on);
+    }
+}
+
+/// The stage lies over the rows' card, as wide as it, and nothing on it is pressed.
+#[gpui::test]
+fn a_stage_is_looked_at_only(cx: &mut TestAppContext) {
+    for stage in [strip(), gauge()] {
+        let with = Item::Group(Group { stage: Some(stage), rows: vec![row(LINK, Set::Link(String::new(), Level::Info))], note: "注".into(), warns: "不行".into(), ..Group::default() });
+        let (host, _view, mut cx) = shown(cx, vec![with]);
+        let (stage, link, warns) = (at(&mut cx, "ft-stage"), at(&mut cx, "ft-item-10"), at(&mut cx, "ft-group-warns"));
+        assert!(stage.bottom() <= link.top() && link.bottom() <= warns.top() && stage.left() < link.left() && stage.right() > link.right());
+        click(&mut cx, "ft-stage");
+        cx.simulate_click(point(stage.left() + px(60.0), stage.top() + px(40.0)), Modifiers::default());
+        assert_eq!(host.told(), []);
+    }
+}
+
+/// What moves is drawn again in time while it is in sight, and not once it is scrolled away or where nothing moves.
+#[gpui::test]
+fn what_moves_is_drawn_again_while_it_is_in_sight(cx: &mut TestAppContext) {
+    let picture = Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap();
+    let own = crate::moving::Moving { light: picture, dark: None, fps: 10 };
+    let around = {
+        let Stage { place, view: View::Gauge(g) } = gauge() else { unreachable!() };
+        Stage { place, view: View::Gauge(Box::new(Gauge { moving: Some(own.clone()), ..*g })) }
+    };
+    for stage in [around, Stage { place: Place::Plain, view: View::Moving(own) }] {
+        let with = Item::Group(Group { stage: Some(stage), rows: (0..60).map(|i| row(LINK + i, Set::Link(String::new(), Level::Info))).collect(), ..Group::default() });
+        let (_host, view, mut cx) = shown(cx, vec![with]);
+        let due = |cx: &mut VisualTestContext| view.update(cx, |v, _| v.rows.again.waits());
+        let later = |cx: &mut VisualTestContext| {
+            std::thread::sleep(Duration::from_millis(120));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        };
+        assert!(due(&mut cx));
+        later(&mut cx);
+        assert!(due(&mut cx), "and again");
+        view.update(&mut cx, |v, cx| {
+            v.scroll.set_offset(point(px(0.0), px(-900.0)));
+            cx.notify();
+        });
+        later(&mut cx);
+        later(&mut cx);
+        assert!(!due(&mut cx), "scrolled away");
+        view.update(&mut cx, |v, cx| {
+            v.scroll.set_offset(point(px(0.0), px(0.0)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(due(&mut cx));
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        later(&mut cx);
+        later(&mut cx);
+        assert!(!due(&mut cx), "nothing moves");
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+    }
+}
+
+/// Options too long to stand beside the row's name stand under it, inside the card.
+#[gpui::test]
+fn long_options_do_not_leave_the_card(cx: &mut TestAppContext) {
+    let long = words(&["跟随系统的设置", "只在播放的时候", "从来不显示它们", "一直显示在上面"]);
+    let (_host, _view, mut cx) = shown(cx, vec![group(vec![row(SEGMENTS, Set::Segments(long, Some(0))), row(LINK, Set::Link(String::new(), Level::Info))])]);
+    let (first, last, link) = (at(&mut cx, "ft-option-2-0"), at(&mut cx, "ft-option-2-3"), at(&mut cx, "ft-item-10"));
+    assert!(first.left() < link.left() + px(40.0) && last.right() < link.right(), "{first:?} {last:?} {link:?}");
+    assert_eq!(first.size.width, last.size.width);
+}
+
+/// Options that are wider together than the card share it, and the last one is pressed as the others are.
+#[gpui::test]
+fn the_longest_options_share_the_card(cx: &mut TestAppContext) {
+    let long = "这一项的名称比别的都要长得多得多，一行放不下五个".to_string();
+    let (host, view, mut cx) = shown(cx, vec![group(vec![row(SEGMENTS, Set::Segments(vec![long; 5], Some(0))), row(LINK, Set::Link(String::new(), Level::Info))])]);
+    for wide in [1000.0, MIN_SIZE.0] {
+        cx.simulate_resize(gpui::size(px(wide), px(600.0)));
+        again(&view, &mut cx);
+        let (first, last, link) = (at(&mut cx, "ft-option-2-0"), at(&mut cx, "ft-option-2-4"), at(&mut cx, "ft-item-10"));
+        assert!(first.left() >= link.left() && last.right() <= link.right() && last.size.height == first.size.height, "{first:?} {last:?} {link:?}");
+        click(&mut cx, "ft-option-2-4");
+        assert_eq!(host.told(), [Event::Choose(SEGMENTS, 4)]);
+    }
+}
+
+/// A page below the first has a way back: its button, Alt+Left and the mouse's own.
+#[gpui::test]
+fn a_page_below_the_first_leads_back(cx: &mut TestAppContext) {
+    let (host, view, mut cx) = shown(cx, vec![group(each())]);
+    *host.bar.borrow_mut() = Some(Bar { back: Some((BACK, "echo".into())), title: "密钥".into(), picture: None });
+    host.title.set("");
+    host.visit.set(2);
+    host.comes.set(Comes::Right);
+    again(&view, &mut cx);
+    assert!(cx.debug_bounds("ft-bar").is_some());
+    click(&mut cx, "ft-item-99");
+    assert_eq!(host.told(), [Event::Click(BACK)]);
+    cx.simulate_keystrokes("alt-left");
+    assert_eq!(host.told(), [Event::Click(BACK)]);
+    let place = at(&mut cx, "ft-item-1").center();
+    cx.simulate_mouse_down(place, MouseButton::Navigate(NavigationDirection::Back), Modifiers::default());
+    assert_eq!(host.told(), [Event::Click(BACK)]);
+    // Not from under a question.
+    *host.sheet.borrow_mut() = Some(Sheet::Ask { picture: None, icon: None, title: "清空".into(), note: String::new(), texts: Vec::new(), buttons: vec![Button::new(LEAD, "取消")] });
+    again(&view, &mut cx);
+    cx.simulate_keystrokes("alt-left");
+    cx.simulate_mouse_down(place, MouseButton::Navigate(NavigationDirection::Back), Modifiers::default());
+    assert_eq!(host.told(), []);
+}
+
+/// The title and the buttons beside it stay where they are while the page is scrolled, and what the page is about takes the
+/// title's place once its own head is gone.
+#[gpui::test]
+fn the_title_stays_over_a_page_that_is_scrolled(cx: &mut TestAppContext) {
+    let (host, view, mut cx) = shown(cx, vec![group(each()), group(each().into_iter().map(|r| Setting { id: r.id + 50, ..r }).filter(|r| !matches!(r.set, Set::Field { .. })).collect())]);
+    cx.simulate_resize(gpui::size(px(1000.0), px(500.0)));
+    let first = at(&mut cx, "ft-item-1");
+    *host.bar.borrow_mut() = Some(Bar { back: None, title: "Echo".into(), picture: None });
+    again(&view, &mut cx);
+    let (bar, row) = (at(&mut cx, "ft-bar"), at(&mut cx, "ft-item-1"));
+    assert!(cx.debug_bounds("ft-bar-name").is_none() && bar.bottom() <= row.top());
+    assert!((row.top() - first.top()).abs() < px(6.0), "the page stands where it stands without one: {row:?} {first:?}");
+    view.update(&mut cx, |v, cx| {
+        v.scroll.set_offset(point(px(0.0), px(-200.0)));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let name = at(&mut cx, "ft-bar-name");
+    assert_eq!(at(&mut cx, "ft-bar"), bar);
+    assert!(name.top() >= bar.top() && name.bottom() <= bar.bottom());
+    click(&mut cx, "ft-item-98");
+    assert_eq!(host.told(), [Event::Click(LEAD)], "under the name, and still there to press");
+}
+
+/// A knob goes once for each change, from where it stood, and a page that comes begins with its own.
+#[test]
+fn a_knob_moves_from_where_it_was() {
+    let mut rows = Rows::default();
+    assert_eq!([rows.turned(1, 0), rows.turned(1, 0), rows.turned(1, 1), rows.turned(1, 1), rows.turned(1, 0)], [(0, 0), (0, 0), (0, 1), (0, 1), (1, 2)]);
+    rows.page_turned();
+    assert_eq!(rows.turned(1, 1), (1, 0));
+}

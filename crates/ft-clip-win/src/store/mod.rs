@@ -5,7 +5,7 @@
 //!   under a temporary name and renamed (an image's thumbnail too), then the record appended. A step that fails
 //!   undoes the change: a partial append is cut back to the length the log had and the blob files the change
 //!   made are deleted, so the history and the files are as before and the outcome is `StoreFailed` (REQ-246).
-//!   After the append, kills run first in, first out. A fresh inline clear can share its two flushes.
+//!   After the append, kills run first in, first out. Consecutive inline Adds in a fresh clear share two flushes.
 //! - **At start** ([`FileStore::open`]), before the store is handed out: one read of the log and one listing
 //!   of `blobs\`; the log cut back to its clean end; the kills still owed; the sweep; thumbnails rebuilt where
 //!   missing; a compaction when due. A new log gets a random sync mark. A log whose head cannot be read is set
@@ -352,26 +352,38 @@ impl FileStore {
     /// After a change: the kills it called for, then a compaction when due.
     fn settle(&mut self, sync: Sync, record: &Record, kills: Vec<Kill>) {
         // An Add can itself carry the only intent for an earlier eviction. Never zero it ahead of that debt.
-        // With an empty queue, the durable Clear names every target and the ledger gives distinct whole Adds.
         if self.queue.is_empty()
-            && matches!(record, Record::Remove { cause: Cause::Clear, ids } if ids.len() == kills.len())
-            && kills.len() > 1
-            && kills.iter().all(|k| {
-                k.blobs.is_empty()
-                    && matches!(k.records.as_slice(), [s] if s.header.kind == RecordKind::Add && *s == Span::whole(s.at, s.header))
-            })
+            && matches!(record, Record::Remove { cause: Cause::Clear, ids } if ids.iter().copied().eq(kills.iter().map(|k| k.id)))
         {
-            let adds = kills.iter().map(|k| k.records[0]);
-            if self.disk.clear_inline(sync, adds).is_err() {
-                // Either phase may have reached any subset of the file. Retry all of it in FIFO order later.
-                self.queue.extend(kills);
-            }
+            self.queue = kills.into();
+            self.drain_clear(sync);
         } else {
             self.queue.extend(kills);
             self.drain();
         }
         if self.queue.is_empty() && compaction_due(self.disk.log_len(), self.ledger.live_bytes(), false) {
             let _ = self.compact();
+        }
+    }
+
+    /// The durable Clear names this entire queue. Only share flushes within a consecutive run at its front.
+    fn drain_clear(&mut self, sync: Sync) {
+        while !self.queue.is_empty() {
+            let run = self.queue.iter().take_while(|k| {
+                k.blobs.is_empty()
+                    && matches!(k.records.as_slice(), [s] if s.header.kind == RecordKind::Add
+                        && s.header.id == k.id.0 && *s == Span::whole(s.at, s.header))
+            }).count();
+            if run > 1 {
+                let adds = self.queue.iter().take(run).map(|k| k.records[0]);
+                if self.disk.clear_inline(sync, adds).is_err() {
+                    // Either phase may have reached any subset. Keep the run and everything behind it for ordinary retries.
+                    break;
+                }
+                self.queue.drain(..run);
+            } else if !self.drain_one() {
+                break;
+            }
         }
     }
 
@@ -496,11 +508,28 @@ impl FileStore {
     }
 
     /// An image item's pixels, valid: the file present, of its length, its head matching the item and its rows
-    /// matching their checksum (REQ-243). For a take and a preview.
+    /// matching their checksum (REQ-243).
     pub fn image(&self, id: ItemId) -> Result<ImageBody, Unavailable> {
         let (width, height) = self.image_size(id)?;
         let bytes = std::fs::read(self.disk.blob_path(&BlobName::new(id, BlobKind::Pixels).file_name())).map_err(|_| Unavailable)?;
         image_from_file(BlobKind::Pixels, &bytes, id, width, height).ok_or(Unavailable)
+    }
+
+    /// The picture fitted to the preview pane, with its original dimensions (REQ-263). Only release the
+    /// scaled pixels after checking the entire file, including the end in case it grew while being read.
+    pub fn image_preview(&self, id: ItemId, pane: (u32, u32)) -> Result<(ImageBody, u32, u32), Unavailable> {
+        let (w, h) = self.image_size(id)?;
+        let (mut file, mut check) = self.open_pixels(id, w, h)?;
+        let shown = thumb::read_scaled(w, h, pane, |buf| {
+            file.read_exact(buf).map_err(|_| Unavailable)?;
+            check.update(buf);
+            Ok(())
+        })?;
+        let eof = matches!(file.read_exact(&mut [0]), Err(e) if e.kind() == io::ErrorKind::UnexpectedEof);
+        if !eof || !check.matches() {
+            return Err(Unavailable);
+        }
+        Ok((shown, w, h))
     }
 
     /// Checks an image's pixel file as it streams, without holding the picture (REQ-243); remembers the answer.
@@ -572,21 +601,29 @@ impl FileStore {
         }
     }
 
+    /// Check dimensions before computing file lengths or allocating pixels. An older copy can exceed today's
+    /// setting, but never the largest size the store can admit (REQ-240).
+    fn open_pixels(&self, id: ItemId, width: u32, height: u32) -> Result<(File, PixelCheck), Unavailable> {
+        let bytes = (u64::from(width) * u64::from(height)).checked_mul(4).ok_or(Unavailable)?;
+        if !ClipSettings::IMAGE_LIMIT.contains(&bytes) {
+            return Err(Unavailable);
+        }
+        let name = BlobName::new(id, BlobKind::Pixels).file_name();
+        let mut f = File::open(self.disk.blob_path(&name)).map_err(|_| Unavailable)?;
+        let mut head = [0u8; PIXEL_HEAD_LEN];
+        f.read_exact(&mut head).map_err(|_| Unavailable)?;
+        let h = PixelHead::decode(BlobKind::Pixels, &head).ok_or(Unavailable)?;
+        if h.id != id || h.width != width || h.height != height || f.metadata().map(|m| m.len()).ok() != Some(h.file_len()) {
+            return Err(Unavailable);
+        }
+        Ok((f, PixelCheck::new(h)))
+    }
+
     /// Streams the rows of `id`'s pixel file through [`PixelCheck`], handing each piece to `each` with its offset
     /// in the rows; true when the head matches, every row is there, `each` accepted every piece and the
     /// checksum holds.
     fn pixels_match(&self, id: ItemId, width: u32, height: u32, mut each: impl FnMut(u64, &[u8]) -> bool) -> bool {
-        let name = BlobName::new(id, BlobKind::Pixels).file_name();
-        let Ok(mut f) = File::open(self.disk.blob_path(&name)) else { return false };
-        let mut head = [0u8; PIXEL_HEAD_LEN];
-        if f.read_exact(&mut head).is_err() {
-            return false;
-        }
-        let Some(h) = PixelHead::decode(BlobKind::Pixels, &head) else { return false };
-        if h.id != id || h.width != width || h.height != height || f.metadata().map(|m| m.len()).ok() != Some(h.file_len()) {
-            return false;
-        }
-        let mut check = PixelCheck::new(h);
+        let Ok((mut f, mut check)) = self.open_pixels(id, width, height) else { return false };
         let mut buf = vec![0u8; READ_CHUNK];
         let mut at = 0u64;
         loop {

@@ -252,6 +252,10 @@ pub fn remove_failed(why: &str) -> String {
     trf!("移除失败：{why}", "The extension couldn’t be removed: {why}")
 }
 
+pub fn remove(name: &str) -> String {
+    trf!("移除「{name}」？", "Remove “{name}”?")
+}
+
 pub fn confirm_remove(name: &str) -> String {
     trf!("确定移除「{name}」？它的文件和设置都会删除。", "Remove “{name}”? Its files and settings will be deleted.")
 }

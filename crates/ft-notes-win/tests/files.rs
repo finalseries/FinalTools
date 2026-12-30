@@ -636,6 +636,69 @@ fn req_1123_copies_that_nothing_uses_go() {
     assert!(mine.exists(), "not a file of the program");
 }
 
+#[test]
+fn sweep_without_a_choice_keeps_whole_pictures_but_clears_our_temps() {
+    let dir = Scratch::new("sweep-temp");
+    fs::write(path(&dir, 1), "{").unwrap();
+    let _held = hold(&path(&dir, 1));
+    let (mut files, _) = Files::open(&dir);
+    let picture = add(&files, 1);
+    let pictures = dir.join("pictures");
+    let temp = pictures.join(format!("{}.png.tmp", picture.sha256));
+    let other = pictures.join("mine.png.tmp");
+    fs::write(&temp, "half").unwrap();
+    fs::write(&other, "mine").unwrap();
+
+    files
+        .run(&Job::Sweep {
+            used: HashSet::new(),
+            chosen: HashSet::new(),
+        })
+        .unwrap();
+    assert!(read_picture(&dir, &picture).is_some());
+    assert!(!temp.exists());
+    assert!(other.exists());
+}
+
+#[test]
+fn sweep_finds_names_in_damaged_bytes_even_when_another_note_is_locked() {
+    let dir = Scratch::new("sweep-bytes");
+    let damaged = path(&dir, 1);
+    let locked = path(&dir, 2);
+    fs::write(&damaged, "{").unwrap();
+    fs::write(&locked, "{").unwrap();
+    let (mut files, _) = Files::open(&dir);
+    let named = add(&files, 1);
+    let used = add(&files, 2);
+    let unchosen = add(&files, 3);
+    let sweep = Job::Sweep {
+        used: HashSet::from([used.sha256]),
+        chosen: HashSet::from([named.sha256, used.sha256]),
+    };
+    let held = hold(&locked);
+    let name = named.sha256.to_string();
+    let escaped = format!("\\u{:04x}{}", name.as_bytes()[0], &name[1..]);
+    // A match settles the question even if another file cannot be checked.
+    for bytes in [
+        format!("0{name}f").into_bytes(),
+        [b"\xff".as_slice(), name.as_bytes()].concat(),
+        escaped.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+    ] {
+        fs::write(&damaged, bytes).unwrap();
+        files.run(&sweep).unwrap();
+        assert!(read_picture(&dir, &named).is_some());
+    }
+    // A partial name cannot settle it. Retry after the lock is released.
+    fs::write(&damaged, &name[1..]).unwrap();
+    assert!(files.run(&sweep).is_err());
+    assert!(read_picture(&dir, &named).is_some());
+    drop(held);
+    files.run(&sweep).unwrap();
+    assert!(read_picture(&dir, &named).is_none());
+    assert!(read_picture(&dir, &used).is_some());
+    assert!(read_picture(&dir, &unchosen).is_some());
+}
+
 // ---- The thread ----
 
 struct Running {

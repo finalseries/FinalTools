@@ -1,0 +1,16 @@
+{"id":"r","title":"T","detail":"d","off":true,"kind":"switch","on":true}
+{"id":"r","title":"T","kind":"segments","options":[{"id":"1","title":"1"},{"id":"2","title":"2"}],"chosen":"2"}
+{"id":"r","title":"T","kind":"choice","options":[{"id":"a","title":"A"}],"chosen":"a","listed":true}
+{"id":"r","title":"T","kind":"styles","options":[{"id":"a","title":"A","preview":{"place":"above_input","look":"layout","layout":{"height":40,"root":{"kind":"empty"}}}},{"id":"b","title":"B","preview":{"place":"input_row","look":"gauge","gauge":{"icon":0,"rings":[{"value":7}],"text":""},"icon":0}},{"id":"c","title":"C","preview":{"look":"picture","index":0,"dark":0}}],"chosen":"a"}
+{"id":"r","title":"T","kind":"text","value":"v","hint":"h"}
+{"id":"r","title":"T","kind":"secret","filled":true,"hint":"h"}
+{"id":"r","title":"T","kind":"hotkey","value":"ctrl+alt+p"}
+{"id":"r","title":"T","kind":"button","label":"L","danger":true,"busy":true,"confirm":{"text":"t","action":"a"}}
+{"id":"r","title":"T","kind":"link","page":"p","value":"v","level":"warning"}
+{"id":"r","title":"T","kind":"info","value":"v","level":"error"}
+{"id":"r","title":"T","kind":"panel","input":"i"}
+{"value":{"on":true}}
+{"value":{"chosen":"a"}}
+{"value":{"text":"t"}}
+{"value":"pressed"}
+{"id":"r","title":"T","kind":"styles","options":[{"id":"a","title":"A","preview":{"place":"plain","look":"gauge","gauge":{"icon":0,"rings":[],"text":""},"moving":{"index":0,"dark":0,"frames":{"count":24,"fps":12}}}},{"id":"b","title":"B","preview":{"place":"plain","look":"moving","index":0,"frames":{"count":2,"fps":30}}},{"id":"c","title":"C","preview":{"place":"plain","look":"layout","layout":{"height":40,"root":{"kind":"moving","index":0,"frames":{"count":60,"fps":1}}}}}],"chosen":"a"}

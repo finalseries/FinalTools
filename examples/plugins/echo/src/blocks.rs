@@ -287,3 +287,11 @@ fn examples_fit_and_controls_change_the_next_tree() {
         assert_eq!(player.levels[1], 731);
     }
 }
+/// A strip whose picture moves.
+pub(super) fn moving(host: &Host) {
+    let comet = crate::comet::comet();
+    let picture = Kind::Moving(ft_plugin_guest::core::moving::Moving { index: 0, dark: Some(1), frames: comet.frames });
+    let root = Node::new(Kind::Row(Stack { children: vec![Node::new(picture).fixed(48).high(48), Node::text("自带动画", Style::Strong).fill()], gap: 12, pad: [0, 14, 0, 14], ..Stack::default() }));
+    host.blocks(Layout::new(64, root), &[comet.light, comet.dark]);
+}
+

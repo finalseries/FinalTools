@@ -23,7 +23,7 @@ use crate::files::{is_enough, wanted, FileItem, FilePath, FileRow, FileUse, File
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
-use crate::search::{ranked, search, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet};
+use crate::search::{ranked, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet, SessionSearch};
 use crate::settings::{Hotkey, InputRetention, PinLook, Settings};
 use ft_common::lang::{current, with, Lang, Text};
 use ft_common::summon::SummonPosition;
@@ -1083,7 +1083,7 @@ pub struct Session {
     user: UserData,
     catalog: Arc<CatalogSnapshot>,
     missing: HashSet<EntryKey>,
-    set: SearchSet,
+    set: SessionSearch,
     matcher: Matcher,
     monitors: Vec<MonitorInfo>,
     visible: bool,
@@ -1116,6 +1116,8 @@ pub struct Session {
     swallow_release: bool,
     /// The last confirm step's number.
     steps: u64,
+    /// Hash state after the saved pin order. Only command and take_places can change that list.
+    saved_pin_hash: Option<DefaultHasher>,
     /// What is pinned and shows of it, hashed, after the last event, and how often that has changed.
     pins_seen: u64,
     pins_stamp: u64,
@@ -1256,7 +1258,7 @@ impl Session {
         let lang = current();
         let catalog = Arc::new(CatalogSnapshot::default());
         let missing = HashSet::new();
-        let set = SearchSet::new(&catalog, &user, &missing);
+        let set = SessionSearch::new(&catalog, &user, &missing);
         Session {
             settings,
             user,
@@ -1285,6 +1287,7 @@ impl Session {
             asking: None,
             swallow_release: false,
             steps: 0,
+            saved_pin_hash: None,
             pins_seen: 0,
             pins_stamp: 0,
             attaches: true,
@@ -1361,6 +1364,7 @@ impl Session {
                 continue;
             }
             came = true;
+            self.saved_pin_hash = None;
             match self.user.pinned.contains(&own) {
                 true => _ = self.user.pinned.remove(at),
                 false => self.user.pinned[at] = own,
@@ -1406,8 +1410,13 @@ impl Session {
         self.pins_stamp
     }
     fn stamp_pins(&mut self) {
-        let mut h = DefaultHasher::new();
-        self.user.pinned.hash(&mut h);
+        let saved = self.saved_pin_hash.get_or_insert_with(|| {
+            let mut h = DefaultHasher::new();
+            self.user.pinned.hash(&mut h);
+            h
+        });
+        // A query or a change of which entries are available can change just the visible part.
+        let mut h = saved.clone();
         self.view.picks().take(self.view.pins.len()).for_each(|(_, p)| p.pin_key().hash(&mut h));
         let seen = h.finish();
         if std::mem::replace(&mut self.pins_seen, seen) != seen {
@@ -1531,7 +1540,7 @@ impl Session {
         let Some(q) = Query::parse(text) else {
             return all.iter().map(|i| i.key.clone()).collect();
         };
-        let hits = search(&q, &self.set, &self.user.history, true, &mut self.matcher);
+        let hits = self.set.search(&q, &self.user.history, true, &mut self.matcher);
         let named = search_named(&q, &all, &self.user.history, &mut self.matcher);
         ranked(hits, named, Vec::new())
             .into_iter()
@@ -2953,6 +2962,8 @@ impl Session {
     /// The in-process commands; a settings module calls the same ones. A command about an entry that is not
     /// there does nothing.
     fn command(&mut self, c: Command, out: &mut Vec<Effect>) {
+        // Removing items and replacing command data can also change pins.
+        self.saved_pin_hash = None;
         let pin_change = matches!(c, Command::Pin(_) | Command::Unpin(_));
         let mut set_changed = false;
         let exists = |s: &Self, k: &EntryKey| s.set.get(k).is_some();
@@ -3078,7 +3089,7 @@ impl Session {
     }
 
     fn rebuild_set(&mut self) {
-        self.set = SearchSet::new(&self.catalog, &self.user, &self.missing);
+        self.set = SessionSearch::new(&self.catalog, &self.user, &self.missing);
     }
 
     fn visible_lines(&self) -> usize {
@@ -3118,7 +3129,7 @@ impl Session {
         let cx = Context { attached, typed: &self.text, window: self.front.window.as_ref() };
         match Query::parse(&self.text) {
             Some(q) => {
-                let mut hits = search(&q, &self.set, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
+                let mut hits = self.set.search(&q, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
                 // 04-preferences' REQ-425: a disabled entry is in no result.
                 hits.retain(|h| !self.disabled.contains(&h.entry.key));
                 // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
@@ -3681,6 +3692,82 @@ mod tests {
         assert!(s.view.notes.is_empty());
     }
 
+    fn check_stamp(s: &Session, expected: u64) {
+        let mut full = DefaultHasher::new();
+        s.user.pinned.hash(&mut full);
+        for n in 0..s.view.pins.len() {
+            s.pin_key(n).hash(&mut full);
+        }
+        assert_eq!(s.pins_seen, full.finish());
+        assert_eq!(s.pins_stamp(), expected);
+    }
+
+    #[test]
+    fn pin_stamp_tracks_saved_order_and_visible_keys_independently() {
+        for extra in [0, 2048] {
+            let mut s = catalog_session(&[r"C:\one", r"C:\two", r"C:\three", r"C:\four"]);
+            let [a, b, c, d] = [r"C:\one", r"C:\two", r"C:\three", r"C:\four"].map(EntryKey::for_user_item);
+            s.user.record_open(Some("one"), &a);
+            s.handle(0, Event::Hotkey { focused: false, at: AT });
+            check_stamp(&s, 1);
+            let mut pinned = vec![a.clone(), b.clone(), c.clone(), d.clone()];
+            pinned.extend((0..extra).map(|i| EntryKey::new(format!("missing{i}"))));
+            let replace = Command::ReplaceCommandData { user_items: s.user.user_items.clone(), aliases: BTreeMap::new(), pinned };
+            let limit = Settings { pinned_limit: 2, ..s.settings.clone() };
+            let mut stamp = 1;
+            for (event, changed) in [
+                (Event::Command(Command::Pin(a.clone())), true),
+                (Event::Command(Command::Pin(a.clone())), false),
+                (Event::Command(Command::Unpin(a.clone())), true),
+                (Event::Command(replace), true),
+                (Event::SettingsChanged(limit), true),
+                (Event::DisabledEntries([a.clone()].into()), true),
+                (Event::DisabledEntries(BTreeSet::new()), true),
+                (Event::TextChanged("one".into()), true),
+                (Event::KeyMade { key: Key::Up, composing: false, held: true, made: 1 }, false),
+                (Event::Command(Command::ClearHistory), false),
+                (Event::TextChanged(String::new()), true),
+            ] {
+                s.handle(1, event);
+                stamp += u64::from(changed);
+                check_stamp(&s, stamp);
+            }
+            // Swapping two pins past the limit leaves both drag endpoints in place.
+            let drag = |stamp| Event::PinDragged { key: a.clone(), to: b.clone(), stamp };
+            s.handle(2, Event::Command(Command::MovePinned { key: d.clone(), to: 2 }));
+            check_stamp(&s, stamp + 1);
+            assert!(s.handle(3, drag(stamp)).is_empty());
+            check_stamp(&s, stamp + 1);
+            s.handle(4, drag(stamp + 1));
+            check_stamp(&s, stamp + 2);
+            assert_eq!(&s.user.pinned[..2], &[b, a]);
+            s.handle(5, Event::Command(Command::RemoveUserItem(c)));
+            check_stamp(&s, stamp + 3);
+            s.handle(6, Event::Command(Command::RemoveUserItems([d].into())));
+            check_stamp(&s, stamp + 4);
+        }
+    }
+
+    #[test]
+    fn resolving_a_hidden_plugin_place_updates_the_saved_pin_hash() {
+        let key = plugin_key("test");
+        let plugin = Extension { key: key.clone(), display: "Test".into(), aliases: &[], glyph: 'T', leads: &[] };
+        for already_pinned in [false, true] {
+            let mut s = catalog_session(&[]);
+            s.user.pinned.push(EntryKey::new(format!("{PIN_PLACE}test")));
+            if already_pinned {
+                s.user.pinned.push(key.clone());
+            }
+            s.handle(0, Event::TextChanged("other".into()));
+            check_stamp(&s, 1);
+            assert!(s.replace_plugins(vec![plugin.clone()]));
+            assert_eq!(s.user.pinned, std::slice::from_ref(&key));
+            check_stamp(&s, 2);
+            assert!(!s.replace_plugins(Vec::new()));
+            check_stamp(&s, 2);
+        }
+    }
+
     // Compare the complete view with the old refresh, including the second selection for a hand pin.
     fn check_pin(s: &mut Session, event: Event) {
         let was = s.view.selected;
@@ -3827,6 +3914,7 @@ mod tests {
     fn check_index(s: &Session, catalog: &CatalogSnapshot) {
         let expected = SearchSet::new(catalog, &s.user, &s.missing);
         assert_eq!(s.entries().items.len(), expected.items.len());
+        s.set.check_masks();
         for (item, want) in s.entries().items.iter().zip(&expected.items) {
             assert_eq!(item.entry, want.entry);
             assert!(std::ptr::eq(s.entries().get(&want.entry.key).unwrap(), item));
@@ -3836,6 +3924,38 @@ mod tests {
                 assert_eq!(alias.name, expected.name);
             }
         }
+    }
+
+    #[test]
+    fn imported_and_edited_aliases_follow_their_item_through_removal_and_catalog_changes() {
+        let mut s = catalog_session(&[r"C:\old"]);
+        let key = EntryKey::for_user_item(r"C:\book");
+        let items = [r"C:\first", r"C:\book"].map(|path| UserItem { path: path.into(), is_dir: false });
+        s.handle(0, Event::Command(Command::ReplaceCommandData {
+            user_items: items.into(), aliases: [(key.clone(), vec!["合同".into()])].into(), pinned: vec![],
+        }));
+        let check = |s: &mut Session, text: &str, count| {
+            s.handle(1, Event::TextChanged(text.into()));
+            let q = Query::parse(text).unwrap();
+            let hits = crate::search::search(&q, s.entries(), &s.user.history, true, &mut Matcher::new());
+            assert_eq!(hits.len(), count, "{text}");
+            assert!(s.view().rows.iter().map(|r| (&r.entry.key, &r.alias)).eq(hits.iter().map(|h| (&h.entry.key, &h.alias))));
+        };
+        s.handle(1, Event::Hotkey { focused: false, at: AT });
+        check(&mut s, "hetong", 1);
+        s.handle(2, Event::Command(Command::RenameAlias { key: key.clone(), old: "合同".into(), new: "行-A".into() }));
+        check(&mut s, "hetong", 0);
+        check(&mut s, "hang-a", 1);
+        s.handle(3, Event::Command(Command::RemoveUserItems([EntryKey::for_user_item(r"C:\first")].into())));
+        check(&mut s, "h-a", 1);
+        check_refresh(&mut s, &[user_entry(r"C:\合同", false, true)]);
+        check(&mut s, "hetong", 1);
+        check(&mut s, "hang-a", 1);
+        s.handle(4, Event::Command(Command::RemoveAlias { key, alias: "行-A".into() }));
+        check(&mut s, "hang-a", 0);
+        check_refresh(&mut s, &[]);
+        check(&mut s, "hetong", 0);
+        check(&mut s, "book", 1);
     }
 
     #[test]

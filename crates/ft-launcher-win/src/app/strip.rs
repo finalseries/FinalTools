@@ -598,7 +598,7 @@ pub(super) fn drain() {
             StripEvent::Opened(id) => {
                 close_list();
                 if with(|a| !panel_or_step(a)).unwrap_or(false) {
-                    gui::open_plugin(&id);
+                    gui::open_plugin(&id, "");
                 }
             }
             StripEvent::ListToggled => {

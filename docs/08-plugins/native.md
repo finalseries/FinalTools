@@ -43,6 +43,7 @@ section 4 reuses.
 | `gauges` | | `false` by default. `true`: shows something in the input row while it runs, unless the person turns that off (2026-12-25) |
 | `strip` | | `false` by default. `true`: shows a strip over the input window while it runs, on the same terms (2026-12-26) |
 | `hosted` | | `false` by default. `true` with `panel` `false`: its window stands in FinalTools' panel, and it is opened and closed as one (2026-12-26) |
+| `settings` | | `false` by default. `true`: its own settings are shown in 我的扩展 (section 3, 2026-12-30). A host from before it passes it over |
 
 | `account` | | Absent by default. `send`: the plug-in sends files with the person's FinalTools account (section 3, 2026-12-29). A host that does not know the value lends nothing |
 
@@ -80,7 +81,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 
 | Host to plug-in, new | |
 | --- | --- |
-| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, host }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `host`: the number of the host's process, the only one the SDK lets come to the front with a `front` |
+| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, host }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `host`: the number of the host's process, the only one the SDK lets come to the front with a `front` |
 | `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
 | `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
 | `theme { dark }` | The person changed the theme |
@@ -140,9 +141,108 @@ the site makes for this one use and which ends after an hour at most.
 - **What it does not do.** As with an app's tools (`apps.md`, section 1), this keeps an honest plug-in to what it said. A plug-in runs as
   the person (section 5), so it is no fence against another kind.
 
+**The settings** (2026-12-30). A plug-in with `"settings": true` in its manifest has its own settings in 管理中心, 我的扩展, on the page
+of the plug-in. It says which rows there are; FinalTools draws them, moves between the pages, opens the menus, records the keys and asks
+to have a removal confirmed. The model is `ft-plugin-core`'s `settings`, and `examples/plugins/echo/src/settings.rs` has one row of each kind.
+
+| Message | |
+| --- | --- |
+| `settings_open { session, record }` | The person looks at them. `record` and the payload are as with `open`: the process may have been started for this alone. The answer is `settings` |
+| `set { session, id, value }` | The person set row `id`. `value` is `{"on": true}`, `{"chosen": "id"}`, `{"text": "…"}` or `"pressed"`, whole and final. The answer is `settings`, with `trouble { row, text }` when it did not come about |
+| `settings_close { session }` | They look at it no more |
+| `settings { session, page }`, from the plug-in | Every page, whole, each time. The payload is the pictures of the previews. Also unasked, when something else changed them. One of an earlier `session` is passed over |
+
+- **Beside the panel, not in it.** The settings have an opening of their own, so they never end a panel's work or take its saves: a
+  plug-in that starts something at each `open` starts nothing for its settings. There is one process for both. A plug-in that keeps to its panel
+  otherwise is started for its settings and ends when both are closed.
+- **What comes back is what holds.** A switch turns the moment it is pressed. The page that follows says whether it stayed so.
+- **`save`** is answered while the panel or the settings are open, on the same terms.
+- **A secret** is told to the plug-in once, when it was typed. The page says from then on only that there is one (`filled`).
+- **What a FinalTools does not know** is left out and the page stays whole: a row of a later one says that FinalTools has to be updated for
+  it, a preview is not there. A page that breaks a limit ends the plug-in, as a tree does, and the log names the row.
+
+In the SDK that is `Plugin::settings`, which makes the page, and `Plugin::changed`, which does what was set and says in a sentence why it could not be.
+`settings_open` comes before the first page, with the record. What takes long goes to a thread; the row says `busy` until that sends
+`Remote::settings`. Where `Remote::takes_settings()` is false the plug-in keeps its settings in its panel, and where it is true they are not in both.
+
+```rust
+fn settings(&mut self, _host: &mut Host) -> Page {
+    Page::new()
+        .group(
+            Group::new()
+                .preview(Preview::gauge(self.gauge(), None))
+                .toggle("rings", "在输入栏显示圆环", self.rings)
+                .segments("days", "提前几天提醒", &[(1, "1"), (2, "2"), (3, "3")], self.days)
+                .enabled(self.rings)
+                .note("越接近重置时间，提醒越明显。"),
+        )
+        .group(Group::new().link("account", "账号", "account", &self.name))
+        .page("account", "账号", vec![Group::new().secret("key", "密钥", self.has_key(), "sk-…")])
+}
+
+fn changed(&mut self, id: &str, value: Value, host: &mut Host) -> Result<(), String> {
+    match (id, value) {
+        ("rings", Value::On(on)) => self.rings = on,
+        ("days", Value::Chosen(days)) => self.days = days.parse().map_err(|_| "没有这个选项")?,
+        ("key", Value::Text(key)) => self.use_key(key)?,
+        _ => {}
+    }
+    self.keep(host);
+    Ok(())
+}
+```
+
+Which row for what, and what the person sees:
+
+| In the SDK | Drawn as | For |
+| --- | --- | --- |
+| `toggle` | a switch at the end of the row | on or off. The rows it governs follow it with `.enabled(self.on)`: they stay in sight, and cannot be set |
+| `segments` | two to five short options in one trough, the chosen one marked | a few that are read at a glance: days, sizes |
+| `choice` | what is chosen, with a menu behind it | more options, or longer ones |
+| `list` | a line for each option, with a mark | options the person compares. Alone in its group its title stands over the card |
+| `styles` | a tile for each, drawn as the option will look | a look. The tile is what the plug-in would show with it: a gauge, a strip, a picture |
+| `text`, `secret` | a field | told when the person is done with it: Enter, or by leaving the field, the page or the plug-in. Esc puts it back |
+| `hotkey` | its keys, recorded with a press on the row | see below |
+| `button`, `danger` | a button; `danger` asks first, in the plug-in's own words | something done now |
+| `link` | the row leads to a `page`, one level down | what would make the first page long. `value` says how it stands without going there |
+| `info` | a value | something to read |
+| `panel` | the row opens the plug-in's panel, with `input` typed | what needs a drawing of its own: the panel may be a `window`, with everything that is on it the plug-in's |
+
+- **A group is a card**: what belongs together, with a title over it and one sentence under it for what the titles do not say. A
+  `preview` at the top of the card shows what its rows come to, where it will be: `Preview::gauge` in the input row,
+  `Preview::layout` over it, `Preview::picture` by itself. It is drawn by what draws it in earnest, and changes with the page.
+- **Hotkeys** are `ctrl`, `alt`, `shift` and `win`, in this order, and a key, joined with `+`: `ctrl+alt+p`. The keys are `a` to `z`, `0` to `9`,
+  `f1` to `f24`, `space`, `tab`, `enter`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`, `left` and `right`.
+  FinalTools refuses one without Ctrl, Alt or Win, one it has itself and one another row has. That another program
+  has it only the plug-in finds out: it says so as the error of `changed`. An empty text means none.
+- **They open** once the person has stayed with the plug-in for a fifth of a second. The program's own rows (background, input row, keywords, the
+  store, removal) stand under the plug-in's.
+
+**A picture of its own that moves** (2026-12-30). For an effect that no other plug-in has, a plug-in sends the frames and FinalTools
+plays them. Nothing in them is run. The model is `ft-plugin-core`'s `moving`; `examples/plugins/echo/src/comet.rs` draws one.
+
+| | |
+| --- | --- |
+| The file | One PNG with the frames side by side, all of one width, on a transparent ground. A second one for the dark theme, or none |
+| `frames { count, fps }` | 2 to 60 frames, 1 to 30 in a second. They go by over and over, so the last leads back to the first |
+| How large | A frame is at most 256 pixels wide and high, and all of them together 2 million pixels. Around a gauge the file is at most 512 KiB, in a strip or on a settings page it counts with the other pictures |
+
+| Where | In the SDK | Drawn |
+| --- | --- | --- |
+| Around a gauge | `Remote::moving_gauges` | 48 units wide over the middle of the gauge, so send frames of 96 pixels for a 200 % screen. The rings reach 18 units from the middle: what is to be outside them begins there. It takes the place of the glow or the halo; send the `glow` as well, for its words keep that colour |
+| In a strip | `blocks::Kind::Moving` | as large as the block's box lets it be, with nothing cut off |
+| On the settings page | `Preview::around`, `Style::around`, `Preview::moving` | as at the first two, or by itself |
+
+- **It stands still** on its first frame where the system does not animate what is inside windows, and under high contrast. There a gauge shows
+  its glow's sign instead, if it has one. So the first frame has to say what the whole says.
+- **It costs nothing out of sight.** FinalTools draws it only while its window is up and, on the settings page, while it is scrolled into view.
+- **What does not fit** (a width the count does not divide, a frame too large, no PNG) is not shown, a gauge has its glow then, and the log says why.
+- **A FinalTools from before it** says no `moving`. The SDK sends that one the gauges alone, a strip has nothing in the block's place, and a look is best
+  not offered: ask `Remote::takes_moving()`.
+
 **With no panel open**, a plug-in's notices, gauges and strip still pass. A tree or a picture is dropped, and a request is answered at once
 with `missing`, `failed` or `unreachable`, as is every request still open when a panel closes. A `pass` is the exception: asked for with no panel open, it is seen to. A background plug-in can
-`save` only with its panel open; what it gathers without one it writes in its own folder. A `reveal` that is not for the
+`save` only with its panel or its settings open; what it gathers without one it writes in its own folder. A `reveal` that is not for the
 event being handled is passed over, since a thread may be late with one; it no longer stops the plug-in. What was read before
 `open` was handed over is not for that panel either.
 
@@ -339,3 +439,29 @@ left two seconds after its panel closed.
 - Results of a plug-in in the main list while typing.
 - A signature by a certificate authority on the `.exe` files. FinalTools itself has none today.
 - Other systems than 64-bit Windows.
+
+## 13. Something new to see: which way
+
+Settled with the owner on 2026-12-30. A plug-in that wants to show something takes the first of these that does it.
+
+| | What it takes | Example |
+| --- | --- | --- |
+| 1. Ready-made parts | nothing of FinalTools: rows, blocks, gauges, the glows | a switch, a list, a strip with a progress bar |
+| 2. A moving picture of its own (section 3) | a PNG | a reminder effect of its own around a gauge |
+| 3. A new part for all | a change to FinalTools, by the rules below | a colour wheel, a further glow |
+| 4. A window of its own (`Kind::Window`, `panel.md`) | the plug-in draws and takes the input itself. The row `panel` of its settings opens it | an editor of lyrics, a graph that is dragged |
+
+A part is added for all plug-ins only so:
+
+1. **Two plug-ins need it**, or one needs it and nothing else does it. What only looks different is a moving picture.
+2. **It is named for what it is for**, not for how it looks or whose it is: `segments`, not `pill`; never the name of a plug-in.
+3. **What it says is data.** No colour, size or duration that the theme has, no script. Its limits are constants in `ft-plugin-core`, checked there before
+   anything is drawn, with a test that goes over each.
+4. **It is written down first**, here or in `panel.md` or `design.md`: what it is for, its fields, what the person can do with it, and what an older FinalTools shows.
+5. **The echo example has one**, and it was looked at there in the light and the dark theme, under high contrast, with the system's animation off,
+   at 100 % and 200 %, and by keyboard alone if it can be used.
+6. **A plug-in can ask for it.** `Hello` gets a flag with `#[serde(default)]` and the SDK a `takes_…()`. A FinalTools that does not know it leaves the part out,
+   or shows the row with 更新 FinalTools 后才能改这一项, and never ends the plug-in for it. Where the part stands in for an older one, both are sent.
+7. **Nothing of it is taken back.** Plug-ins people have are not built again. A new field is optional and means, when it is absent, what was so
+   before. A field or a value is never taken out and never comes to mean something else; one that was wrong stays, and a new one is added beside it.
+   `crates/ft-plugin-core/tests/released*.jsonl` gets a line for it, and no line there is changed.

@@ -6,5 +6,6 @@
   "author": "FinalTools",
   "description": "把拖进来的文件的名称、大小和读到的字节数列出来。测试用。",
   "keywords": ["echo", "回声"],
-  "entry": "echo-plugin.exe"
+  "entry": "echo-plugin.exe",
+  "settings": true
 }

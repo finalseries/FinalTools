@@ -3,13 +3,14 @@
 //! cards ([`crate::plugin_panel`]) are drawn here too. A mark across a ring says what it is to be compared with.
 
 use std::f32::consts::TAU;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{GaugeCard, GaugeOther, Glow, Level, Ring, MAX_RINGS};
 use gpui::{canvas, div, fill, img, point, prelude::*, px, size, Bounds, BoxShadow, Div, FontWeight, Hsla, ImageSource, LineCap, PathBuilder, PathStyle, Pixels, Point, SharedString, StrokeOptions, TextRun, Window};
 
 use crate::glass::{Glassy, ROW_RADIUS};
 use crate::glow;
+use crate::moving::Moving;
 use crate::picture::Picture;
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
@@ -26,6 +27,8 @@ pub(crate) const FAINT: f32 = 0.4;
 /// The badge, and how far left of and above the middle its nearest corner is: outside the rings, of which nothing is covered,
 /// and no nearer to the row's upper edge than it has to be.
 const BADGE: f32 = 12.0;
+/// How wide what moves around a gauge is: as far as the middle of the gap on each side.
+const AROUND: f32 = SIDE + GAP;
 const BADGE_OFF: (f32, f32) = (12.0, 10.0);
 
 /// One gauge, with the plug-in it is of.
@@ -44,6 +47,23 @@ pub struct Gauge {
     pub halo: Option<Level>,
     /// Those that stand over it while the pointer is on it, the nearest first.
     pub others: Vec<GaugeOther>,
+    /// A picture of the plug-in's own around it, in place of the glow and the halo.
+    pub moving: Option<Moving>,
+}
+
+impl Gauge {
+    /// What moves around it. The system's own colours are the glow's to have.
+    fn around(&self, t: &Theme) -> Option<&Moving> {
+        self.moving.as_ref().filter(|_| !t.high_contrast || self.glow.is_none())
+    }
+}
+
+/// Between two pictures of a gauge, or none if nothing of it moves.
+pub(crate) fn pace(gauge: &Gauge, t: &Theme, still: bool) -> Option<Duration> {
+    match gauge.around(t) {
+        Some(moving) => moving.pace(still, t),
+        None => glow::pace(gauge.glow, still).or(glow::halo_pace(gauge.halo, still)),
+    }
 }
 
 /// The pictures the person has stuck on the screen, while there are any: a pin with their number, in a gauge's place.
@@ -158,20 +178,21 @@ fn badge(says: &str, (left, up): (f32, f32), t: &Theme) -> Div {
 
 /// `still`: nothing moves. `badge_seen`: how much of the badge is there as it comes.
 pub(crate) fn draw(gauge: &Gauge, t: &Theme, scale: f32, still: bool, badge_seen: f32) -> Div {
-    face(gauge.icon.as_ref(), &gauge.rings, (&gauge.badge, badge_seen), (gauge.glow, gauge.halo), t, scale, still)
+    face(gauge.icon.as_ref(), &gauge.rings, (&gauge.badge, badge_seen), (gauge.glow, gauge.halo, gauge.around(t)), t, scale, still)
 }
 
 /// One that stands over `gauge`: around the same icon.
 pub(crate) fn draw_other(gauge: &Gauge, other: &GaugeOther, t: &Theme, scale: f32, still: bool) -> Div {
-    face(gauge.icon.as_ref(), &other.rings, (&other.badge, 1.0), (other.glow, other.halo), t, scale, still)
+    face(gauge.icon.as_ref(), &other.rings, (&other.badge, 1.0), (other.glow, other.halo, None), t, scale, still)
 }
 
-fn face(icon: Option<&Picture>, of: &[Ring], (says, seen): (&str, f32), (glow, halo): (Option<Glow>, Option<Level>), t: &Theme, scale: f32, still: bool) -> Div {
+fn face(icon: Option<&Picture>, of: &[Ring], (says, seen): (&str, f32), (glow, halo, moving): (Option<Glow>, Option<Level>, Option<&Moving>), t: &Theme, scale: f32, still: bool) -> Div {
     let side = ICONS[of.len().clamp(1, MAX_RINGS) - 1];
     let icon = icon.map(|p| p.drawn_at((side * scale).round() as u32));
     let parts = of.iter().map(|r| Part::of(r, t)).collect();
-    let around = glow.map_or(Vec::new(), |g| glow::around(g, t, still));
-    let halo = halo.filter(|_| glow.is_none()).map(|level| glow::halo(level, SIDE / 2.0, t, still));
+    let around = glow.filter(|_| moving.is_none()).map_or(Vec::new(), |g| glow::around(g, t, still));
+    let moving = moving.map(|m| m.draw(still, t).absolute().size(px(AROUND)).top(px((SIDE - AROUND) / 2.0)).left(px((SIDE - AROUND) / 2.0)));
+    let halo = halo.filter(|_| glow.is_none() && moving.is_none()).map(|level| glow::halo(level, SIDE / 2.0, t, still));
     let badge = (!says.is_empty()).then(|| badge(says, BADGE_OFF, t).opacity(seen));
     div()
         .relative()
@@ -183,6 +204,7 @@ fn face(icon: Option<&Picture>, of: &[Ring], (says, seen): (&str, f32), (glow, h
         .child(rings(parts, SIDE, LINES, BETWEEN, t))
         .children(icon.map(|p| img(ImageSource::Render(p.0)).size(px(side)).when(of.is_empty(), |i| i.opacity(FAINT))))
         .children(around)
+        .children(moving)
         .children(halo)
         .children(badge)
 }
@@ -412,6 +434,24 @@ fn arc(bounds: Bounds<Pixels>, radius: f32, line: f32, (from, to): (f32, f32), c
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// It takes the glow's place, but for the system's own colours, which are the glow's.
+    #[test]
+    fn what_moves_stands_in_for_the_glow() {
+        use ft_plugin_core::protocol::GlowLook;
+        let theme = |high_contrast| Theme { high_contrast, ..crate::theme::tests_theme() };
+        let own = Moving { light: Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap(), dark: None, fps: 5 };
+        let glow = Glow { step: 3, left: 1, of: 1, look: GlowLook::Fuse };
+        let of = |glow, moving| Gauge { glow, moving, halo: Some(Level::Info), ..Gauge::default() };
+        let both = of(Some(glow), Some(own.clone()));
+        assert_eq!((both.around(&theme(false)), both.around(&theme(true))), (Some(&own), None));
+        assert_eq!(pace(&both, &theme(false), false), Some(Duration::from_millis(200)));
+        assert_eq!(pace(&both, &theme(true), false), glow::pace(Some(glow), false));
+        let alone = of(None, Some(own.clone()));
+        assert_eq!((alone.around(&theme(true)), pace(&alone, &theme(true), false)), (Some(&own), None), "its first frame");
+        assert_eq!(pace(&of(None, None), &theme(false), false), glow::halo_pace(Some(Level::Info), false));
+        assert_eq!(pace(&both, &theme(false), true), None);
+    }
 
     /// Wherever the mark is, and however little there is.
     #[test]

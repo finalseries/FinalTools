@@ -1454,8 +1454,32 @@ fn create_windows() -> Option<Handles> {
 
 /// Paths of the user items, for the existence check the indexer makes (REQ-32).
 fn user_item_paths() -> Vec<(EntryKey, String)> {
-    with(|a| a.session.user().user_items.iter().map(|u| (EntryKey::for_user_item(&u.path), u.path.clone())).collect())
-        .unwrap_or_default()
+    with(|a| {
+        let session = &a.session;
+        let indexed = session.entries().items.get(session.catalog().entries.len()..).unwrap_or_default();
+        paths_for_indexer(&session.user().user_items, indexed)
+    })
+    .unwrap_or_default()
+}
+
+fn paths_for_indexer(items: &[UserItem], indexed: &[ft_launcher_core::search::SearchItem]) -> Vec<(EntryKey, String)> {
+    // SearchSet puts user items after the catalog in stored order, but skips duplicate keys.
+    // Keep every stored path and its spelling even when the index is incomplete or out of date.
+    if indexed.len() != items.len() {
+        return items.iter().map(|u| (EntryKey::for_user_item(&u.path), u.path.clone())).collect();
+    }
+    items
+        .iter()
+        .zip(indexed)
+        .map(|(u, indexed)| {
+            let key = if indexed.entry.location.as_deref() == Some(u.path.as_str()) {
+                indexed.entry.key.clone()
+            } else {
+                EntryKey::for_user_item(&u.path)
+            };
+            (key, u.path.clone())
+        })
+        .collect()
 }
 
 /// One event through the session, then its effects, in order. A panic while the session handles the event,
@@ -1932,7 +1956,7 @@ fn apply(effect: Effect) {
                 match key.as_str().strip_prefix(PIN_PLACE) {
                     Some("") => hold_or_show(plugins::HOW_TO_PIN.s()),
                     Some(waits) => plugins::fetch(waits),
-                    None => gui::open_plugin(id),
+                    None => gui::open_plugin(id, ""),
                 }
             }
         }
@@ -3097,6 +3121,29 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indexer_paths_keep_stored_order_and_spelling_even_with_stale_or_hidden_keys() {
+        use ft_launcher_core::{search::SearchSet, user::UserData};
+
+        let item = |path: &str| UserItem { path: path.into(), is_dir: false };
+        let index = |items: &[UserItem]| {
+            let user = UserData { user_items: items.to_vec(), ..Default::default() };
+            SearchSet::new(&CatalogSnapshot::default(), &user, &HashSet::new())
+        };
+        let check = |items: &[UserItem], set: &SearchSet| {
+            let expected: Vec<_> = items.iter().map(|u| (EntryKey::for_user_item(&u.path), u.path.clone())).collect();
+            assert_eq!(paths_for_indexer(items, &set.items), expected);
+        };
+        let mut stored = vec![item(r"C:\Work\报表.txt"), item(r"D:\other.txt")];
+        let original = index(&stored);
+        check(&stored, &original);
+        check(&[item("c:/work/报表.TXT"), item(r"D:\replacement.txt")], &original);
+        stored.insert(1, item("c:/work/报表.TXT"));
+        let deduped = index(&stored);
+        assert_eq!(deduped.items.len(), 2);
+        check(&stored, &deduped);
+    }
 
     #[test]
     fn a_notice_opens_its_page_after_a_change_of_the_language() {

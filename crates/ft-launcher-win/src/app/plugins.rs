@@ -96,7 +96,7 @@ use crate::centre::plugins::{BrokenNow, GettingNow, IndexNow, InstalledNow, Last
 use crate::composio::Apps;
 use crate::util::log;
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::sync::mpsc;
@@ -105,7 +105,9 @@ use ft_launcher_core::catalog::EntryKey;
 pub(super) use ft_launcher_core::session::plugin_key as pin_key;
 use ft_launcher_core::session::{Extension, PIN_PLACE, PLUGIN_PREFIX};
 use ft_plugin_core::manifest::{AccountUse, App, Plugin};
+use ft_plugin_core::settings::Value;
 use ft_plugin_core::strip::Act;
+use ft_plugin_core::moving::{Frames, Moving};
 use ft_plugin_core::protocol::{AccountState, AppState, FileId, FileOutcome, Header, HttpOutcome, Level, Method, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome, MAX_GAUGES};
 use ft_plugin_core::ui::{self as pui, Kind, Node, TextStyle, Tree};
 use ft_plugin_core::url::Url;
@@ -126,6 +128,7 @@ mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
 pub mod mock;
 mod native;
+mod own;
 mod together;
 
 use kept::Keeper;
@@ -178,6 +181,18 @@ pub trait Running: Send {
     }
     /// The panel closed: the last call. The plug-in is over once it is not at work with it any more.
     fn close(&mut self) -> Result<Vec<Action>, Fault>;
+    /// The person looks at its settings: which time, with the record kept for it ([`own`]).
+    fn open_settings(&mut self, _session: u32, _record: Option<ft_plugin_host::Record>) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    /// They set a row of them.
+    fn set(&mut self, _id: &str, _value: Value) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    /// They look at them no more.
+    fn close_settings(&mut self) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
     /// Whether it is not done with what it was told last.
     fn at_work(&self) -> bool {
         false
@@ -1243,6 +1258,12 @@ enum Call {
     Open { gen: u64, books: Arc<Books> },
     /// The panel closed, and the process goes on.
     Leave,
+    /// The person looks at the plug-in's settings, with a panel open or not ([`own`]).
+    OwnOpen { session: u32 },
+    /// They set a row of them.
+    Set { id: String, value: Value },
+    /// They look at them no more.
+    OwnClose,
     /// The panel closed, if there was one, and the process is to end.
     Close,
     /// Not the plug-in's to hear: it did something ([`Start::wake`]).
@@ -1386,6 +1407,8 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
             Action::Gauges(_) | Action::Strip(_) => None,
+            // Taken out before, as those.
+            Action::Settings { .. } => None,
             // Nobody asked it: that is [`farewell`]'s, whose plug-in has no panel.
             Action::Removal { .. } => None,
             Action::Close => Some(Step::Close),
@@ -1396,6 +1419,45 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
 /// The icon of a gauge or the picture of a strip, when it is one a plug-in may send and no larger than there is use for.
 fn small_picture(bytes: &[u8], most: u32) -> Option<Picture> {
     Picture::sent_size(bytes).filter(|(w, h)| (*w).max(*h) <= most).and_then(|_| Picture::from_sent(bytes))
+}
+
+/// Pictures as a plug-in sent them last, with how they are cut if they move, and as they are drawn. The same again is not made
+/// again.
+#[derive(Default)]
+struct Made(Vec<(Vec<u8>, Option<Frames>, Option<Picture>)>);
+
+impl Made {
+    /// As many as this and no more.
+    fn keep(&mut self, count: usize) {
+        self.0.resize_with(count, Default::default);
+    }
+
+    /// The `k`th, of plug-in `id`: one within `most`, or that moves.
+    fn picture(&mut self, k: usize, bytes: &[u8], (most, frames): (u32, Option<Frames>), id: &str) -> Option<Picture> {
+        let kept = &mut self.0[k];
+        if kept.0 != bytes || kept.1 != frames {
+            let made = frames.map_or_else(|| small_picture(bytes, most), |f| Picture::moving(bytes, f));
+            if let (None, Some(f)) = (&made, frames.filter(|_| !bytes.is_empty())) {
+                log(&format!("plugin {id}: a moving picture is not shown: {:?} pixels, to be {} frames", Picture::sent_size(bytes), f.count));
+            }
+            *kept = (bytes.to_vec(), frames, made);
+        }
+        kept.2.clone()
+    }
+
+    /// All of `payload`, each as long as `lengths` says; those that `moving` names move.
+    fn all(&mut self, payload: &[u8], lengths: &[u32], moving: &[Moving], id: &str) -> Vec<Option<Picture>> {
+        self.keep(lengths.len());
+        let mut rest = payload;
+        let mut next = |(k, &len): (usize, &u32)| {
+            // The host checked that they are as long as the payload.
+            let (part, after) = rest.split_at((len as usize).min(rest.len()));
+            rest = after;
+            let frames = moving.iter().find(|m| m.pictures().any(|i| i == k)).map(|m| m.frames);
+            self.picture(k, part, (MAX_STRIP_SIDE, frames), id)
+        };
+        lengths.iter().enumerate().map(&mut next).collect()
+    }
 }
 
 /// What comes back to the window's thread.
@@ -1442,6 +1504,10 @@ struct Status {
     gauges: Mutex<Option<Vec<Gauge>>>,
     /// And over the input window, as it sent it last: nothing there any more is news too.
     strip: Mutex<Option<Option<Shown>>>,
+    /// The person looks at its settings: it goes on for them, panel or not.
+    edited: AtomicBool,
+    /// The page of those from now on.
+    own: own::Sent,
     /// How many calls it was sent.
     sent: AtomicU64,
     /// How many of them it was done with when it last had nothing to do, and one; 0 while it is at work.
@@ -1450,7 +1516,11 @@ struct Status {
 
 impl Status {
     fn stays(&self) -> bool {
-        self.stays.load(Ordering::Acquire)
+        self.stays.load(Ordering::Acquire) || self.is_edited()
+    }
+
+    fn is_edited(&self) -> bool {
+        self.edited.load(Ordering::Acquire)
     }
 
     /// Whether it may run with no panel open.
@@ -1583,6 +1653,9 @@ struct PluginLoop {
     live: Arc<AtomicU64>,
     /// The newest generation of this plug-in ([`Plugins::newest`]).
     newest: Arc<AtomicU64>,
+    /// The newest time its settings were opened, and one ([`Plugins::edited`]).
+    edited: Arc<AtomicU64>,
+    own: own::OwnLoop,
     running: Option<Box<dyn Running>>,
     latest: Latest,
     waiting: VecDeque<Call>,
@@ -1602,8 +1675,9 @@ struct PluginLoop {
     /// What it ended for, for the window.
     fault: Option<Fault>,
     ended: bool,
-    /// The picture of its strip, as it was sent and as it is drawn.
-    strip_picture: Vec<(Vec<u8>, Option<Picture>)>,
+    /// The pictures of its strip, and those that move around its gauges, two for each.
+    strip_pictures: Made,
+    around: Made,
     _alive: Alive,
 }
 
@@ -1615,7 +1689,7 @@ impl PluginLoop {
         }
         if let Some(opener) = self.opener.take() {
             // Closed before it started: it is not started at all.
-            if self.stop.is_stopped() || !self.is_live() && !self.status.goes_on() {
+            if self.stop.is_stopped() || !self.is_live() && !self.goes_on() {
                 return self.finish();
             }
             let looks = self.looks.take();
@@ -1675,6 +1749,7 @@ impl PluginLoop {
             n += 1;
         }
         let closing = matches!(call, Call::Close);
+        let own_closes = matches!(call, Call::OwnClose);
         // Stopped before its `Close` began (the store withdrew it during the close's grace): the close is not begun.
         if closing && self.stop.is_stopped() {
             log(&format!("plugin {}: stopped before its close began; not told", self.id));
@@ -1684,8 +1759,8 @@ impl PluginLoop {
         // the end of the panel or the next one's start is handed on any more, and nothing is told back; what the call
         // held goes. A plug-in that goes on still hears what is not the panel's, and one with windows of its own what was
         // typed as it was chosen.
-        let hears = self.status.goes_on() && no_panels(&call) || self.status.alone && matches!(call, Call::Input(_));
-        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. }) && !hears;
+        let hears = self.goes_on() && no_panels(&call) || self.status.alone && matches!(call, Call::Input(_));
+        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. } | Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose) && !hears;
         if of_the_panel && !self.is_live() {
             return Turn::Did;
         }
@@ -1752,6 +1827,15 @@ impl PluginLoop {
                 (self.gen, self.latest) = (0, Latest::default());
                 running.leave()
             }
+            Call::OwnOpen { session } => {
+                self.own.session = Some(session);
+                running.open_settings(session, self.keeper.as_mut().map(|k| k.load()))
+            }
+            Call::Set { id, value } => running.set(&id, value),
+            Call::OwnClose => {
+                self.own.session = None;
+                running.close_settings()
+            }
             Call::Close => {
                 self.closing = true;
                 running.close()
@@ -1760,7 +1844,13 @@ impl PluginLoop {
             Call::Look | Call::Taken | Call::Heard => Ok(Vec::new()),
         };
         drop(taken);
-        self.came(n, result)
+        let turn = self.came(n, result);
+        // Its last window may have gone just as these did: then nothing keeps it. One with a panel is the window's to end.
+        let idle = self.status.alone && !self.status.stays() && !self.status.windows.load(Ordering::Acquire);
+        if own_closes && idle && !self.closing && !self.ended && !self.close_itself() {
+            return self.finish();
+        }
+        turn
     }
 
     /// A call as it came: the ones for the loop itself carried out, the others waiting for the plug-in.
@@ -1784,6 +1874,11 @@ impl PluginLoop {
     /// How the service stands that the plug-in is an app of.
     fn service(&self) -> Option<AppState> {
         self.app.as_ref().map(|(app, apps)| apps.state(&app.service))
+    }
+
+    /// Whether it may run with no panel: the settings may still have to be told what was typed last.
+    fn goes_on(&self) -> bool {
+        self.status.goes_on() || self.own.session.is_some()
     }
 
     fn is_live(&self) -> bool {
@@ -1831,7 +1926,14 @@ impl PluginLoop {
         // They are the plug-in's, whatever panel is open. Of several the last, before any icon is decoded.
         let newest = actions.extract_if(.., |a| matches!(a, Action::Gauges(_))).last();
         if let Some(Action::Gauges(gauges)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
-            let gauges = gauges.into_iter().map(|(g, icon)| Gauge { plugin: self.id.to_string(), icon: small_picture(&icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow, card: g.card, halo: g.halo, others: g.others }).collect();
+            self.around.keep(2 * gauges.len());
+            let gauges = gauges.into_iter().enumerate().map(|(k, (g, sent))| {
+                let mut moving = |k, bytes: &[u8]| self.around.picture(k, bytes, (0, g.moving.map(|m| m.frames)), &self.id);
+                let (light, dark) = (moving(2 * k, &sent.light), moving(2 * k + 1, &sent.dark));
+                let moving = light.zip(g.moving).map(|(light, m)| ft_ui::moving::Moving { light, dark, fps: m.frames.fps });
+                Gauge { plugin: self.id.to_string(), icon: small_picture(&sent.icon, MAX_GAUGE_SIDE), rings: g.rings, text: g.text, badge: g.badge, glow: g.glow, card: g.card, halo: g.halo, others: g.others, moving }
+            });
+            let gauges = gauges.collect();
             if self.status.gauges.lock().unwrap_or_else(PoisonError::into_inner).replace(gauges).is_none() {
                 (self.wake)();
             }
@@ -1840,18 +1942,9 @@ impl PluginLoop {
         if let Some(Action::Strip(strip)) = newest.filter(|_| self.status.run != 0 && !self.closing) {
             let came = Instant::now();
             let shown = strip.map(|(strip, bytes)| {
-                // The same picture again, as with every other thing that changes, is not made again.
                 let lengths = strip.layout.as_ref().map_or(std::slice::from_ref(&strip.picture), |l| l.images.as_slice());
-                self.strip_picture.resize_with(lengths.len(), Default::default);
-                let mut payload = &bytes[..];
-                for (cache, &len) in self.strip_picture.iter_mut().zip(lengths) {
-                    let (part, rest) = payload.split_at(len as usize);
-                    payload = rest;
-                    if cache.0 != part {
-                        *cache = (part.to_vec(), small_picture(part, MAX_STRIP_SIDE));
-                    }
-                }
-                let images: Arc<[_]> = self.strip_picture.iter().map(|(_, p)| p.clone()).collect();
+                let moving = strip.layout.as_ref().map_or(Vec::new(), |l| l.moving());
+                let images: Arc<[_]> = self.strip_pictures.all(&bytes, lengths, &moving, &self.id).into();
                 let picture = images.first().cloned().flatten();
                 // A mask supplies opacity only, including when it is the first picture in the frame.
                 let mut mask = false;
@@ -1865,10 +1958,17 @@ impl PluginLoop {
                 (self.wake)();
             }
         }
-        let s = steps(running, actions, &mut self.latest, &self.books, &self.id, self.app.as_ref().map(|(app, _)| app), &keeping(&self.keeper, &self.stop, &self.newest, self.gen));
+        let newest = actions.extract_if(.., |a| matches!(a, Action::Settings { .. })).last();
+        if let Some(Action::Settings { session, page, pictures }) = newest.filter(|_| !self.closing) {
+            let page = Arc::new(self.own.page(page, &pictures, &self.id));
+            if self.status.own.lock().unwrap_or_else(PoisonError::into_inner).replace((session, page)).is_none() {
+                (self.wake)();
+            }
+        }
+        let s = steps(running, actions, &mut self.latest, &self.books, &self.id, self.app.as_ref().map(|(app, _)| app), &keeping(&self.keeper, &self.stop, (&self.newest, self.gen), (&self.edited, self.own.session)));
         if self.closing {
             // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
-        } else if !self.is_live() && self.status.goes_on() {
+        } else if !self.is_live() && self.goes_on() {
             let done = self.status.alone && s.iter().any(|s| matches!(s, Step::Close));
             if done {
                 self.status.windows.store(false, Ordering::Release);
@@ -1976,17 +2076,20 @@ impl PluginLoop {
 
 /// Saves the record of the plug-in of generation `gen`, on its own thread: a panel closed the moment after loses
 /// nothing. Not once the plug-in was stopped (the store may be taking it out) or opened again, whether or not that
-/// panel is still there: it may have read the record already, and saved one of its own since.
-fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, newest: &'a AtomicU64, gen: u64) -> impl Fn(&[u8]) -> SaveOutcome + 'a {
+/// panel is still there: it may have read the record already, and saved one of its own since. While its settings are open
+/// for the time `session`, and that is the last they were opened, it saves for those. Both are looked at when the record's
+/// turn on the disk has come.
+fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, (newest, gen): (&'a AtomicU64, u64), (edited, session): (&'a AtomicU64, Option<u32>)) -> impl Fn(&[u8]) -> SaveOutcome + 'a {
     move |bytes| {
-        let wanted = || !stop.is_stopped() && newest.load(Ordering::Acquire) == gen;
+        let editing = || session.is_some_and(|s| edited.load(Ordering::Acquire) == u64::from(s) + 1);
+        let wanted = || !stop.is_stopped() && (editing() || newest.load(Ordering::Acquire) == gen);
         keeper.as_ref().map_or(SaveOutcome::Failed, |k| k.save(bytes, &wanted))
     }
 }
 
 /// Whether a plug-in without a panel is to hear this too.
 fn no_panels(call: &Call) -> bool {
-    matches!(call, Call::Theme(_) | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+    matches!(call, Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Theme(_) | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
 }
 
 /// How the person's account stands for `plugin`; none for one that does not use it.
@@ -2418,6 +2521,8 @@ pub struct Outcome {
     pub closed: bool,
     /// The installed plug-ins were read again: the rows for the typed text may be others.
     pub rows_changed: bool,
+    /// The settings that 我的扩展 shows of a plug-in changed ([`own`]).
+    pub own_changed: bool,
     /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_app`]).
     pub connect: bool,
     /// This window of the plug-in's was pressed: the input window is to come to the front, if that is what is seen in it then.
@@ -2427,7 +2532,7 @@ pub struct Outcome {
 impl Outcome {
     /// What both did.
     fn and(self, o: Outcome) -> Outcome {
-        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
+        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, own_changed: self.own_changed || o.own_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
     }
 }
 
@@ -2457,6 +2562,12 @@ pub struct Plugins {
     closing: Vec<(String, Stop)>,
     /// The plug-ins that run with no panel open, or are to.
     background: background::Background,
+    /// The settings of a plug-in's own that 我的扩展 shows.
+    own: Option<own::Own>,
+    /// They are over, or started again: the pages do not know yet.
+    own_news: bool,
+    /// How many times any were opened.
+    sessions: u32,
     dark: bool,
     open: Option<Open>,
     /// Among the plug-in rows shown for the typed text, the selected one; `None` while the session's own selection
@@ -2482,6 +2593,8 @@ pub struct Plugins {
     live: Arc<AtomicU64>,
     /// The newest generation of each plug-in opened so far, by its id; it stays when the panel closes.
     newest: HashMap<String, Arc<AtomicU64>>,
+    /// The same of the times its settings were opened, each and one; 0 once another process of it was started for something else.
+    edited: HashMap<String, Arc<AtomicU64>>,
     /// Generations given out.
     gens: u64,
     /// I/O jobs sent and not come back.
@@ -2532,6 +2645,9 @@ impl Plugins {
             withheld: Vec::new(),
             closing: Vec::new(),
             background: background::Background::default(),
+            own: None,
+            own_news: false,
+            sessions: 0,
             dark: false,
             open: None,
             selected: None,
@@ -2547,6 +2663,7 @@ impl Plugins {
             http: None,
             live: Arc::new(AtomicU64::new(0)),
             newest: HashMap::new(),
+            edited: HashMap::new(),
             gens: 0,
             pending: 0,
             alive: Arc::new(AtomicUsize::new(0)),
@@ -2835,9 +2952,9 @@ impl Plugins {
         self.open_index(index, &input).then_some(input)
     }
 
-    /// Opens plug-in `id` with nothing typed for it, as its row does.
-    pub fn open_named(&mut self, id: &str) -> bool {
-        self.runtime.plugins().iter().position(|p| p.id == id).is_some_and(|index| self.open_index(index, ""))
+    /// Opens plug-in `id` with this typed for it.
+    pub fn open_named(&mut self, id: &str, input: &str) -> bool {
+        self.runtime.plugins().iter().position(|p| p.id == id).is_some_and(|index| self.open_index(index, input))
     }
 
     /// The plug-ins' own icons, by id.
@@ -2853,7 +2970,8 @@ impl Plugins {
             log(&format!("plugin {id}: being changed by the store; not opened until the plug-ins are read again"));
             return false;
         }
-        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || !plugin.opens_panel());
+        // One with settings of its own has a single process for them and its panel.
+        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || plugin.settings || !plugin.opens_panel());
         self.gens += 1;
         let gen = self.gens;
         // Before this panel's plug-in reads its record: a save of an earlier one is on disk by then or not done.
@@ -2913,6 +3031,7 @@ impl Plugins {
         let keeper = self.runtime.keeper(&id);
         let app = self.runtime.plugins().get(index)?.app.clone().zip(self.system.services.as_ref().map(|s| s.apps.clone()));
         let newest = self.newest.entry(id.clone()).or_default().clone();
+        let edited = self.edited.entry(id.clone()).or_default().clone();
         let stop = Stop::default();
         self.closing.retain(still_there);
         let before = self.closing.iter().filter(|(w, _)| *w == id).map(|(_, stop)| stop.clone()).collect();
@@ -2938,6 +3057,8 @@ impl Plugins {
             wake: self.wake.clone(),
             live: self.live.clone(),
             newest,
+            edited,
+            own: own::OwnLoop::default(),
             running: None,
             latest: Latest::default(),
             waiting: VecDeque::new(),
@@ -2949,7 +3070,8 @@ impl Plugins {
             closing: false,
             fault: None,
             ended: false,
-            strip_picture: Default::default(),
+            strip_pictures: Made::default(),
+            around: Made::default(),
             _alive: Alive(self.alive.clone()),
         };
         self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block)).then_some((calls, stop))
@@ -3344,7 +3466,12 @@ impl Plugins {
             outcome = outcome.and(o);
         }
         any |= self.background.take_shows();
+        // Also when the process they were in is over, which the pages say.
+        if self.take_own() | std::mem::take(&mut self.own_news) {
+            (any, outcome.own_changed) = (true, true);
+        }
         if outcome.closed {
+            self.end_idle();
             self.tend();
         }
         any.then_some(outcome)
@@ -3797,6 +3924,7 @@ mod panel_tests {
             lines: false,
             gauges: false,
             strip: false,
+            settings: false,
             hosted: false,
             icon: None,
             app: None,
@@ -6164,14 +6292,25 @@ mod panel_tests {
         p.close();
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"kept".to_vec()));
 
-        let (stop, newest, some) = (Stop::default(), AtomicU64::new(3), Some(keeper.clone()));
-        assert_eq!(keeping(&some, &stop, &newest, 3)(b"closed since"), SaveOutcome::Saved);
+        let (stop, newest, edited, some) = (Stop::default(), AtomicU64::new(3), AtomicU64::new(0), Some(keeper.clone()));
+        assert_eq!(keeping(&some, &stop, (&newest, 3), (&edited, None))(b"closed since"), SaveOutcome::Saved);
         newest.store(4, Ordering::SeqCst);
-        assert_eq!(keeping(&some, &stop, &newest, 3)(b"another panel"), SaveOutcome::Failed);
+        assert_eq!(keeping(&some, &stop, (&newest, 3), (&edited, None))(b"another panel"), SaveOutcome::Failed);
         newest.store(3, Ordering::SeqCst);
         stop.stop();
-        assert_eq!(keeping(&some, &stop, &newest, 3)(b"stopped"), SaveOutcome::Failed);
+        assert_eq!(keeping(&some, &stop, (&newest, 3), (&edited, None))(b"stopped"), SaveOutcome::Failed);
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"closed since".to_vec()));
+        // For its settings only as long as they were not opened again, nor another process of it started: looked at as it is saved.
+        let (stop, for_settings) = (Stop::default(), Some(7));
+        let save = keeping(&some, &stop, (&newest, 0), (&edited, for_settings));
+        assert_eq!(save(b"not open"), SaveOutcome::Failed);
+        edited.store(8, Ordering::SeqCst);
+        assert_eq!(save(b"set"), SaveOutcome::Saved);
+        for other in [9, 0] {
+            edited.store(other, Ordering::SeqCst);
+            assert_eq!(save(b"late"), SaveOutcome::Failed, "{other}");
+        }
+        assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"set".to_vec()));
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -6191,7 +6330,7 @@ mod panel_tests {
         p.close();
         run_dry(&mut p, &tasks, &mut |_, _| {});
         assert_eq!(p.live.load(Ordering::SeqCst), 0, "no panel is open");
-        assert_eq!(keeping(&Some(keeper.clone()), &Stop::default(), &newest, first)(b"older"), SaveOutcome::Failed);
+        assert_eq!(keeping(&Some(keeper.clone()), &Stop::default(), (&newest, first), (&AtomicU64::new(0), None))(b"older"), SaveOutcome::Failed);
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"newer".to_vec()));
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -9245,7 +9384,7 @@ fn allow(id: &str, place: &str) {
     installed_changed();
 }
 
-/// The 插件 pages were left (another page, or the window closed): an index fetch under way sends no further request
+/// The 插件 pages were left (another page, or the window closed): the settings they showed close, and an index fetch under way sends no further request
 /// and its result is dropped. A package being fetched for an install the person confirmed goes on (turning
 /// 允许连接扩展商店 off stops it: [`store_switch_apply`]).
 pub(super) fn leave() {
@@ -9258,6 +9397,7 @@ pub(super) fn leave() {
         }
         l.pictures.leave(l.index.as_ref());
     });
+    super::with(|a| a.plugins.close_own());
 }
 
 /// At exit: a transfer's result is dropped and its thread given [`STOP_WITHIN`] to end.
@@ -9296,6 +9436,8 @@ const STOP_WITHIN: Duration = Duration::from_secs(2);
 fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
     let index = l.index.as_ref().map(|i| i.plugins.as_slice()).unwrap_or(&[]);
     let (mut loaded, mut broken) = (Vec::new(), Vec::new());
+    // Index a long disabled list only after enough plug-ins load to make repeated scans costly.
+    let mut disabled_ids = None;
     for f in &l.found {
         match &f.plugin {
             Ok(p) => {
@@ -9308,9 +9450,16 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                     description: p.description.clone(),
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
-                    enabled: l.disabled.as_ref().map(|d| !d.contains(&f.id)),
+                    enabled: l.disabled.as_ref().map(|d| {
+                        if d.len() < 64 || loaded.len() < 32 {
+                            return !d.contains(&f.id);
+                        }
+                        let ids = disabled_ids.get_or_insert_with(|| d.iter().collect::<HashSet<_>>());
+                        !ids.contains(&f.id)
+                    }),
                     background: p.background,
                     stays: l.record.in_background(&f.id, f.mark.as_deref()),
+                    settings: p.settings,
                     in_row: (p.gauges || p.strip).then(|| l.record.in_input_row(&f.id, f.mark.as_deref())),
                     // Asked of the window when a page is shown ([`current`]).
                     running: false,
@@ -9374,6 +9523,7 @@ fn now_of(l: &Live) -> PluginsNow {
         alerts,
         outcomes: l.outcomes.clone(),
         // Asked of the window, as what runs ([`current`]).
+        own: None,
         icons: HashMap::new(),
         pictures: l.pictures.have.clone(),
     }
@@ -9382,8 +9532,13 @@ fn now_of(l: &Live) -> PluginsNow {
 /// The pages: the values as they stand; `None` before [`start`].
 pub(super) fn current() -> Option<PluginsNow> {
     let mut now = with_live(|l| now_of(l))?;
-    let (running, icons) = super::with(|a| (a.plugins.running(), a.plugins.icons())).unwrap_or_default();
-    now.icons = icons;
+    let (running, icons, own) = super::with(|a| {
+        let p = &a.plugins;
+        // One that runs only for the page that shows its settings is not said to run.
+        (p.running().into_iter().filter(|(id, _)| !p.runs_for_own(id)).collect::<Vec<_>>(), p.icons(), p.own_now())
+    })
+    .unwrap_or_default();
+    (now.icons, now.own) = (icons, own);
     for p in &mut now.installed {
         if let Some((_, memory)) = running.iter().find(|(id, _)| *id == p.id) {
             (p.running, p.memory) = (true, *memory);
@@ -9438,11 +9593,11 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
         PluginsAct::Renew => start_index(),
         PluginsAct::Look(of) => look(of),
-        PluginsAct::Open(id) => {
+        PluginsAct::Open(id, input) => {
             #[cfg(not(test))]
-            super::gui::open_plugin(&id);
+            super::gui::open_plugin(&id, &input);
             #[cfg(test)]
-            log(&format!("plugins: {id} asked to open"));
+            log(&format!("plugins: {id} asked to open with {} bytes", input.len()));
         }
         PluginsAct::Source(id) => show_source(&id),
         PluginsAct::Install { id, version } => getting::get(&id, version),
@@ -9464,6 +9619,15 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Enable(id, on) => set_enabled(&StdFs, &id, on),
         PluginsAct::Background(id, on) => set_background(&id, on),
         PluginsAct::InRow(id, on) => set_gauges(&id, on),
+        PluginsAct::Own { id, again } => {
+            super::with(|a| match &id {
+                Some(id) => a.plugins.open_own(id, again),
+                None => a.plugins.close_own(),
+            });
+        }
+        PluginsAct::Set { id, row, value } => {
+            super::with(|a| a.plugins.set_own(&id, &row, value));
+        }
         PluginsAct::End(id) => {
             // Such as that it runs and is to be closed first.
             with_live(|l| l.unsaid(Some(&id)));
@@ -9508,7 +9672,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), leaving: None, alerts: Vec::new(), outcomes: Vec::new(), icons: HashMap::new(), pictures: HashMap::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), leaving: None, alerts: Vec::new(), outcomes: Vec::new(), own: None, icons: HashMap::new(), pictures: HashMap::new() })
 }
 
 /// The source of the plug-in the index lists under `id`, in the person's browser.
@@ -9635,6 +9799,7 @@ mod tests {
             lines: false,
             gauges: false,
             strip: false,
+            settings: false,
             hosted: false,
             icon: None,
             app: None,
@@ -9947,6 +10112,26 @@ mod tests {
             auto: auto::Unasked::default(),
             together: together::Together::default(),
             farewell: None,
+        }
+    }
+
+    #[test]
+    fn installed_rows_follow_the_current_disabled_list_even_when_many_are_off() {
+        let dir = std::env::temp_dir().join(format!("ft-plugins-enabled-{}", std::process::id()));
+        let mut live = live_at(&dir, R, Index { generated: 0, plugins: Vec::new() });
+        std::fs::remove_dir(&dir).unwrap();
+        for i in 0..160 {
+            let id = format!("plug-{i}");
+            let plugin = if i % 7 == 0 { Err("broken".into()) } else { Ok(panel_tests::plugin(&id, &["edit"])) };
+            live.found.push(Found { id, plugin, removal: None, outdated: false, outdated_version: None, mark: None, kept: None, place: None });
+        }
+        let disabled = |start| (start..160).step_by(2).map(|i| format!("plug-{i}")).collect::<Vec<_>>();
+        for ids in [Some(disabled(0)), Some(disabled(1)), Some(vec!["plug-159".into()]), None, Some(Vec::new())] {
+            live.disabled = ids;
+            let (loaded, broken) = installed_now(&live);
+            assert_eq!(broken.len(), 23);
+            let expected = live.found.iter().filter(|f| f.plugin.is_ok()).map(|f| (&f.id, live.disabled.as_ref().map(|d| !d.contains(&f.id))));
+            assert!(loaded.iter().map(|p| (&p.id, p.enabled)).eq(expected));
         }
     }
 

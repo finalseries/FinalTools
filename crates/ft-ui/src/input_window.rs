@@ -24,7 +24,6 @@ use gpui::{
 use crate::bar::{self, FIELD_FONT, GAP};
 use crate::footer::{self, Footer};
 use crate::gauge::{self, Gauge, Stickers};
-use crate::glow;
 use crate::glass::{self, Backdrop, Glassy};
 use crate::listing::{self, Extent, Pointer, Wheel};
 use crate::pace::{self, Again};
@@ -77,7 +76,7 @@ const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
 const GLYPH_SIZE: f32 = 17.0;
 /// What the empty box says while it is the launcher's own; an open plug-in's box says nothing.
-const PLACEHOLDER: Text = Text::new("搜索应用和动作", "Search apps and actions");
+pub(crate) const PLACEHOLDER: Text = Text::new("搜索应用和动作", "Search apps and actions");
 
 /// A text and the characters to mark in it (01's REQ-51), by character index.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1438,7 +1437,7 @@ impl Render for InputWindow {
             (None, Some(says), _) => Some(bar::hint(&t, "", &says, None, spare.max(0.0))),
             (None, None, named) => named.map(|(key, name, detail)| bar::hint(&t, key, &name, detail.as_deref(), widest.min(spare).max(0.0))),
         };
-        let moving = gauges.iter().filter_map(|g| glow::pace(g.glow, scene.still).or(glow::halo_pace(g.halo, scene.still))).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still)));
+        let moving = gauges.iter().filter_map(|g| gauge::pace(g, &t, scene.still)).chain(scene.panel.as_ref().and_then(|p| glows(&p.tree.root, scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.sound_pace(scene.still))).chain(scene.panel.as_ref().and_then(|_| self.panel.talk_pace(scene.still)));
         // Its words go in time also where the window has no effect for them.
         let done = match &scene.footer.renewal {
             Some(footer::Renewal::Done { at, .. }) => Some(*at),

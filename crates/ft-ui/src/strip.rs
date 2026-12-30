@@ -82,11 +82,16 @@ pub struct Shown {
     pub came: Instant,
 }
 
+/// A picture's colour, as light or dark as it takes to be seen.
+pub(crate) fn tinted((h, s): (f32, f32), t: &Theme) -> Hsla {
+    hsla(h, s.clamp(0.35, 0.75), if t.dark { 0.66 } else { 0.42 }, 1.0)
+}
+
 impl Shown {
     /// The colour of its bars: the picture's, as light or dark as it takes to be seen.
     fn colour(&self, t: &Theme) -> Hsla {
         match self.tint.filter(|_| !t.high_contrast) {
-            Some((h, s)) => hsla(h, s.clamp(0.35, 0.75), if t.dark { 0.66 } else { 0.42 }, 1.0),
+            Some(tint) => tinted(tint, t),
             None => t.selected_background.into(),
         }
     }
@@ -281,6 +286,8 @@ pub struct StripWindow {
     over: Option<SharedString>,
     /// When it is drawn next by itself, and the timer until then. A sooner one takes its place, and that ends it.
     due: Option<(Instant, Task<()>)>,
+    /// The next frame of a picture that moves.
+    again: crate::pace::Again,
     /// What the progress is of. Of another one nothing is held or put elsewhere any more.
     about: About,
     backdrop: Backdrop,
@@ -311,6 +318,7 @@ impl StripWindow {
             glides: Default::default(),
             over: None,
             due: None,
+            again: Default::default(),
             about: Default::default(),
             backdrop: Backdrop::default(),
         }
@@ -561,10 +569,15 @@ impl Render for StripWindow {
             serial: 0,
             bar_visible: false,
             lines_visible: false,
+            still,
+            moves: None,
         };
         let content = scene.node(&tree.root, false, false);
         let edge = scene.edge();
         let mut next = reset;
+        if let Some(after) = scene.moves {
+            self.again.after(after, window, cx);
+        }
         if let Some(p) = tree.progress.filter(|p| p.moves && (p.of == 0 || at < p.of) && self.slides.held("").is_none()) {
             let line = tree
                 .lines

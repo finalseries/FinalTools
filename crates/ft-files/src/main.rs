@@ -6,11 +6,14 @@ use std::sync::{Arc, Mutex, Once};
 use std::time::Duration;
 
 use ft_files::engine::{Engine, Places, Setup, Times};
-use ft_files_core::wire::{answer, receive, FromFiles, State, Status, ToFiles, VERSION};
+use ft_files_core::wire::{answer, receive, send, FromFiles, State, Status, ToFiles, VERSION};
 
 fn main() {
     // A thread that is gone would leave the search half alive: FinalTools starts the program again.
     std::panic::set_hook(Box::new(|_| std::process::exit(3)));
+    if std::env::args_os().nth(1).is_some_and(|a| a == "look") {
+        std::process::exit(ft_files::win::look().and_then(|c| send(&mut io::stdout(), &c)).is_err().into());
+    }
     std::process::exit(match run(io::stdin().lock(), io::stdout()) {
         Ok(()) => 0,
         Err(_) => 1,
@@ -51,9 +54,9 @@ fn run(mut from: impl Read, to: impl Write + Send + 'static) -> io::Result<()> {
     let mut engine = match Engine::start(setup) {
         Ok(engine) => engine,
         Err(_) => {
-            let state = State::NoFolder;
+            let (choice, state) = (0, State::NoFolder);
             let (names, memory, disk, denied, not_followed, full) = (0, 0, 0, 0, vec![], false);
-            say(FromFiles::Status(Status { state, names, memory, disk, denied, not_followed, full }));
+            say(FromFiles::Status(Status { choice, state, names, memory, disk, denied, not_followed, full }));
             // There until FinalTools ends it: started again, it would find the same.
             while receive::<ToFiles>(&mut from).is_ok() {}
             return Ok(());
@@ -61,7 +64,7 @@ fn run(mut from: impl Read, to: impl Write + Send + 'static) -> io::Result<()> {
     };
     loop {
         match receive(&mut from) {
-            Ok(ToFiles::Settings { settings }) => engine.settings(settings),
+            Ok(ToFiles::Settings { choice, settings }) => engine.settings(choice, settings),
             Ok(ToFiles::Search { id, text, limit }) => engine.search(id, text, limit as usize),
             Ok(ToFiles::Rebuild {}) => engine.rebuild(),
             Ok(ToFiles::Look { id, path }) => engine.look(id, path),

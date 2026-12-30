@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
+use ft_plugin_core::settings::Value;
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::Event;
 use ft_plugin_host::{Action, Dropped, End, Ender, Host, Launch, Limits, Record, Step};
@@ -152,7 +153,7 @@ impl Native {
     /// [`Running::open`].
     pub fn start(exe: &Path, data_dir: &Path, dark: bool, limits: Limits, stop: Stop, wake: Wake) -> Result<Native, Fault> {
         std::fs::create_dir_all(data_dir).map_err(|e| Fault::Launch(format!("its folder could not be made: {e}")))?;
-        let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark };
+        let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark, settings: true };
         let host = stop.start(|| Host::start(&launch, limits, move || wake()))?;
         Ok(Native { host, stop, answered: false, ended: None, quitting: false, over: false, unfinished: false })
     }
@@ -279,6 +280,22 @@ impl Running for Native {
         self.quitting = true;
         self.host.close();
         self.host.quit();
+        self.more()
+    }
+    fn open_settings(&mut self, session: u32, record: Option<Record>) -> Result<Vec<Action>, Fault> {
+        self.host.open_settings(session, record);
+        self.more()
+    }
+    /// A row the page has no more comes to the page as it is, before anything else.
+    fn set(&mut self, id: &str, value: Value) -> Result<Vec<Action>, Fault> {
+        self.may_come_forward();
+        let now = self.host.set(id, value);
+        let mut actions = self.more()?;
+        actions.splice(..0, now);
+        Ok(actions)
+    }
+    fn close_settings(&mut self) -> Result<Vec<Action>, Fault> {
+        self.host.close_settings();
         self.more()
     }
     fn at_work(&self) -> bool {

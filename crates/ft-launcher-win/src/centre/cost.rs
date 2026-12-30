@@ -55,7 +55,15 @@ struct State {
     /// The one that is measured, and how far that is.
     under: Option<(FrameRate, Step)>,
     found: [Option<Cost>; FrameRate::ALL.len()],
-    missed: bool,
+    missed: Option<Missed>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Missed {
+    /// The window was not to be seen.
+    Hidden,
+    /// The person has the system's animations off, so nothing moves.
+    Still,
 }
 
 thread_local! {
@@ -70,14 +78,22 @@ pub fn drawn() {
 }
 
 pub fn begin(rate: FrameRate) {
+    if super::animates() {
+        return start(rate);
+    }
+    stop();
+    STATE.with(|s| s.set(State { missed: Some(Missed::Still), ..s.get() }));
+}
+
+fn start(rate: FrameRate) {
     GRAPHICS.with(|g| g.replace(Some(Graphics::begin())));
-    STATE.with(|s| s.set(State { under: Some((rate, Step::Soon(0))), missed: false, ..s.get() }));
+    STATE.with(|s| s.set(State { under: Some((rate, Step::Soon(0))), missed: None, ..s.get() }));
 }
 
 /// The page is left: what was under way is dropped, what was found stays.
 pub fn stop() {
     GRAPHICS.with(|g| g.take());
-    STATE.with(|s| s.set(State { under: None, missed: false, ..s.get() }));
+    STATE.with(|s| s.set(State { under: None, missed: None, ..s.get() }));
 }
 
 pub fn is_under_way() -> bool {
@@ -95,7 +111,7 @@ pub fn look() -> bool {
         Step::Counts(from) if from.at.elapsed() < LASTS => Some(step),
         Step::Counts(from) => {
             let cost = cost(from, From::now(), std::thread::available_parallelism().map_or(1, |n| n.get()));
-            s.missed = cost.is_none();
+            s.missed = cost.is_none().then_some(Missed::Hidden);
             GRAPHICS.with(|g| g.borrow().iter().for_each(Graphics::ask));
             cost.map(|cost| Step::Asked(cost, 0))
         }
@@ -141,7 +157,9 @@ pub fn says() -> String {
     let mut lines: Vec<String> = FrameRate::ALL.iter().zip(s.found).filter_map(|(rate, found)| Some(line(*rate, found?))).collect();
     if s.under.is_some() {
         lines.push(tr!("正在测量，需要几秒…", "Measuring. This takes a few seconds…").to_string());
-    } else if s.missed {
+    } else if s.missed == Some(Missed::Still) {
+        lines.push(tr!("Windows 的动画效果已关闭，没有动画可以测量。", "Animation effects are off in Windows, so there’s nothing to measure.").to_string());
+    } else if s.missed == Some(Missed::Hidden) {
         lines.push(tr!("没有测到。请让这个窗口显示在屏幕上，再测一次。", "Couldn’t measure. Keep this window visible, then try again.").to_string());
     } else if lines.is_empty() {
         lines.push(tr!("选择一项，或点「测量」，查看在这台电脑上的消耗。", "Select an option or choose Measure to see what it uses on this PC.").to_string());
@@ -195,7 +213,7 @@ mod tests {
     #[test]
     fn it_is_measured_after_a_moment_and_kept_when_the_page_is_left() {
         assert!(look(), "nothing is under way");
-        begin(FrameRate::Sixty);
+        start(FrameRate::Sixty);
         // Without the graphics card's counters, which are the computer's: it is waited for and then done without.
         GRAPHICS.with(|g| g.take());
         assert!(!look() && !look(), "it has only begun");
@@ -208,7 +226,7 @@ mod tests {
         assert!(look() && !is_under_way());
         assert!(STATE.with(|s| s.get()).found[1].is_some_and(|c| c.a_second > 60.0));
         assert!(!says().contains("显卡") && !says().contains("GPU"), "what is not known is not said: {}", says());
-        begin(FrameRate::Thirty);
+        start(FrameRate::Thirty);
         stop();
         let s = STATE.with(|s| s.get());
         assert!(s.under.is_none() && s.found[1].is_some() && s.found[0].is_none());

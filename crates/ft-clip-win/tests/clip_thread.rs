@@ -824,6 +824,29 @@ isolated! {
         assert!(k.engine().take(k.id("a"), TakeMode::CopyOnly).result.is_ok());
     }
 
+    /// A same-length corruption is invisible to the summary until preview discovers it (REQ-243, REQ-263).
+    fn a_preview_that_finds_damaged_pixels_marks_the_summary_unavailable() {
+        use ft_clip_core::store::blob::{BlobKind, BlobName};
+        use ft_clip_win::store::{clipboard_dir, scaled};
+
+        let mut k = Kit::new();
+        let image = picture(23, 320, 180);
+        k.copy_image("I", &image);
+        let id = k.id("I");
+        let Preview::Image { shown, width, height } = k.engine().preview(id, (80, 80)) else { panic!("no preview") };
+        assert_eq!((width, height, shown.width(), shown.height()), (320, 180, 80, 45));
+        assert_eq!(shown.pixels(), scaled(&image, 80, 45).pixels());
+
+        let path = clipboard_dir(k.data.path()).join("blobs").join(BlobName::new(id, BlobKind::Pixels).file_name());
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(path, bytes).unwrap();
+        assert!(matches!(k.engine().summaries(vec![id]).as_slice(), [RowSummary::Image(_)]));
+        assert!(matches!(k.engine().preview(id, (80, 80)), Preview::Unavailable));
+        assert!(matches!(k.engine().summaries(vec![id]).as_slice(), [RowSummary::Unavailable]));
+        assert_eq!(k.normal(), strings(&["I"]));
+    }
+
     // ---- images: delayed rendering (S1) ---------------------------------------------------------------------
 
     /// A taken image is a delayed `CF_BITMAP`; what a program reads back is the stored picture, pixel-exact with

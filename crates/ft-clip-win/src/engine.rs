@@ -32,7 +32,6 @@ use ft_clip_core::history::{file_take, Change, Clear, History, Readouts, Refusal
 use ft_clip_core::model::{Entry, ItemId, Kind, SourceId, Time};
 use ft_clip_core::content::PathKind;
 use ft_clip_core::search::names::{char_count, files_row, search_names, shown, text_row, RowText};
-use ft_clip_core::session::layout::fit;
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_core::store::record::Cause;
 use ft_common::placement::PointPx;
@@ -43,7 +42,7 @@ pub use crate::io::{attempt_at, UpdateOutcome, WriteOutcome, READ_DEADLINE_MS, W
 use crate::io::Io;
 use crate::paths::{self, KIND_DEADLINE};
 use crate::source::{self, Names, FINALTOOLS};
-use crate::store::{clipboard_dir, scaled, FileStore, OpenReport, Options};
+use crate::store::{clipboard_dir, FileStore, OpenReport, Options};
 use crate::tap::Tap;
 
 /// The wall clock the history's times come from.
@@ -621,30 +620,29 @@ impl Core {
     }
 
     fn preview(&mut self, id: ItemId, pane: (u32, u32)) -> Preview {
-        match self.store.content(id) {
-            Ok(Content::Text(t)) => Preview::Text { text: shown(t.units()), chars: char_count(t.units()) },
-            Ok(Content::Image(image)) => {
-                let (w, h) = (image.width(), image.height());
-                let (sw, sh) = fit(w, h, pane.0, pane.1);
-                Preview::Image { shown: scaled(&image, sw, sh), width: w, height: h }
-            }
-            Ok(Content::Files(f)) => {
+        match self.store.kind(id) {
+            Some(Kind::Text) => match self.store.text(id) {
+                Ok(t) => Preview::Text { text: shown(t.units()), chars: char_count(t.units()) },
+                // REQ-243: found now, so it goes, as a delete removes it.
+                Err(_) => {
+                    let _ = self.with_store(|h, s, now| h.text_damaged(id, now, s));
+                    Preview::Damaged
+                }
+            },
+            Some(Kind::Image) => match self.store.image_preview(id, pane) {
+                Ok((shown, width, height)) => Preview::Image { shown, width, height },
+                Err(_) => {
+                    self.store.check_image(id);
+                    Preview::Unavailable
+                }
+            },
+            Some(Kind::Files) => {
+                let Ok(f) = self.store.files(id) else { return Preview::Unavailable };
                 let names: Vec<String> = f.paths().iter().map(|p| p.path.clone()).collect();
                 let exist = paths::exist(&names);
                 Preview::Files(f.paths().iter().cloned().zip(exist).collect())
             }
-            Err(_) => match self.store.kind(id) {
-                // REQ-243: found now, so it goes, as a delete removes it.
-                Some(Kind::Text) => {
-                    let _ = self.with_store(|h, s, now| h.text_damaged(id, now, s));
-                    Preview::Damaged
-                }
-                Some(Kind::Image) => {
-                    self.store.check_image(id);
-                    Preview::Unavailable
-                }
-                _ => Preview::Unavailable,
-            },
+            None => Preview::Unavailable,
         }
     }
 
