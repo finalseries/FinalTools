@@ -134,6 +134,8 @@ impl Background {
             State::Runs { calls, status, .. } => {
                 // Before it is told: it does not end in between.
                 status.edited.store(true, Ordering::Release);
+                // One of an earlier time that nobody took: the new one would come after it without a wake.
+                status.own.lock().unwrap_or_else(PoisonError::into_inner).take();
                 if calls.send(Call::OwnOpen { session }).is_ok() {
                     return Process::Runs(self.list[at].run);
                 }
@@ -266,6 +268,7 @@ impl Plugins {
         let State::Runs { calls, status, .. } = &self.background.list[at].state else { return };
         let goes_on = panel || keeps(status);
         status.edited.store(false, Ordering::Release);
+        status.own.lock().unwrap_or_else(PoisonError::into_inner).take();
         if goes_on {
             let _ = calls.send(Call::OwnClose);
             return;
@@ -288,6 +291,10 @@ impl Plugins {
         self.background.runs += 1;
         let run = self.background.runs;
         let alone = !plugin.opens_panel();
+        if !for_own {
+            // One that was there for its settings and is on its way out saves nothing over what this one reads.
+            self.edited.entry(plugin.id.clone()).or_default().store(0, Ordering::Release);
+        }
         let status = Arc::new(Status { run, alone, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(for_own), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
         let what = if for_own { " for its settings" } else if plugin.background { " in the background" } else { "" };
@@ -1121,6 +1128,33 @@ mod tests {
         assert!(!stop.is_gone(Duration::ZERO));
         p.open_own("another", false);
         soon("another plug-in's page is shown", || stop.is_gone(Duration::ZERO));
+        drop(p);
+        gone(&data);
+    }
+
+    /// A page that came after the person had looked away is not left lying: the next one would come without a wake, and nobody
+    /// would fetch it. And one on its way out for a panel's process saves nothing any more.
+    #[test]
+    fn a_page_nobody_took_does_not_keep_the_next_from_being_seen() {
+        let data = echo("own-stale", r#","settings":true,"background":true"#);
+        let mut p = begun(&data, Limits::default());
+        p.open_own("echo", false);
+        seen(&mut p, |p| shown(p).is_some());
+        let status = p.background.list.iter().find_map(|r| if let State::Runs { status, .. } = &r.state { Some(status.clone()) } else { None }).unwrap();
+        let lies = || status.own.lock().unwrap().is_some();
+        p.set_own("echo", "rings", Value::On(true));
+        soon("a page nobody has taken yet", lies);
+        p.close_own();
+        assert!(!lies(), "it goes with them");
+        *status.own.lock().unwrap() = Some((0, Arc::new(OwnPage::new(Arc::default(), Vec::new()))));
+        p.open_own("echo", false);
+        assert!(status.own.lock().unwrap().as_ref().is_none_or(|(session, _)| *session != 0), "one that came later goes as they open");
+        seen(&mut p, |p| shown(p).is_some());
+        assert_ne!(p.edited["echo"].load(Ordering::SeqCst), 0);
+        p.close_own();
+        let index = p.runtime.plugins().iter().position(|p| p.id == "echo").unwrap();
+        p.start_background(index, 0, &Arc::default(), 0, false).unwrap();
+        assert_eq!(p.edited["echo"].load(Ordering::SeqCst), 0, "another process is there for something else");
         drop(p);
         gone(&data);
     }

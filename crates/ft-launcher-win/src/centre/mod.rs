@@ -475,10 +475,11 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == OWN_TIMER => {
-            OWN_WAITS.with(|o| o.borrow_mut().take());
-            watch(OWN_TIMER, OWN_MS, false);
-            plugins::own_due();
-            dirty();
+            own_forget();
+            if shows(PageId::PluginsInstalled) {
+                plugins::own_due();
+                dirty();
+            }
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == RUNNING_TIMER => {
@@ -1554,6 +1555,12 @@ fn own_watch() {
     }
 }
 
+/// Nothing opens any more for having been looked at.
+fn own_forget() {
+    OWN_WAITS.with(|o| o.borrow_mut().take());
+    watch(OWN_TIMER, OWN_MS, false);
+}
+
 /// The keys pressed next are for the setting of a plug-in that asked ([`plugins::recorded`]).
 pub(super) fn own_record() {
     hotkeys_arm(OWN_KEYS);
@@ -1639,6 +1646,7 @@ fn hide_now() {
     plugins::leave();
     apps::leave();
     guide_watch(false);
+    own_forget();
     watch(RUNNING_TIMER, RUNNING_EVERY_MS, false);
     // Sketch 3.2: the window's going ends a recording, on every path.
     if end_hotkeys_page() {

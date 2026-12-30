@@ -1926,8 +1926,7 @@ impl PluginLoop {
                 (self.wake)();
             }
         }
-        let editing = self.own.session.is_some_and(|s| self.edited.load(Ordering::Acquire) == u64::from(s) + 1);
-        let s = steps(running, actions, &mut self.latest, &self.books, &self.id, self.app.as_ref().map(|(app, _)| app), &keeping(&self.keeper, &self.stop, &self.newest, self.gen, editing));
+        let s = steps(running, actions, &mut self.latest, &self.books, &self.id, self.app.as_ref().map(|(app, _)| app), &keeping(&self.keeper, &self.stop, (&self.newest, self.gen), (&self.edited, self.own.session)));
         if self.closing {
             // The panel is gone: the window has no use for what still comes, and nothing would hold it back.
         } else if !self.is_live() && self.goes_on() {
@@ -2039,10 +2038,12 @@ impl PluginLoop {
 /// Saves the record of the plug-in of generation `gen`, on its own thread: a panel closed the moment after loses
 /// nothing. Not once the plug-in was stopped (the store may be taking it out) or opened again, whether or not that
 /// panel is still there: it may have read the record already, and saved one of its own since. While its settings are open
-/// (`editing`, as they were opened last) it saves for those.
-fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, newest: &'a AtomicU64, gen: u64, editing: bool) -> impl Fn(&[u8]) -> SaveOutcome + 'a {
+/// for the time `session`, and that is the last they were opened, it saves for those. Both are looked at when the record's
+/// turn on the disk has come.
+fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, (newest, gen): (&'a AtomicU64, u64), (edited, session): (&'a AtomicU64, Option<u32>)) -> impl Fn(&[u8]) -> SaveOutcome + 'a {
     move |bytes| {
-        let wanted = || !stop.is_stopped() && (editing || newest.load(Ordering::Acquire) == gen);
+        let editing = || session.is_some_and(|s| edited.load(Ordering::Acquire) == u64::from(s) + 1);
+        let wanted = || !stop.is_stopped() && (editing() || newest.load(Ordering::Acquire) == gen);
         keeper.as_ref().map_or(SaveOutcome::Failed, |k| k.save(bytes, &wanted))
     }
 }
@@ -6251,14 +6252,25 @@ mod panel_tests {
         p.close();
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"kept".to_vec()));
 
-        let (stop, newest, some) = (Stop::default(), AtomicU64::new(3), Some(keeper.clone()));
-        assert_eq!(keeping(&some, &stop, &newest, 3, false)(b"closed since"), SaveOutcome::Saved);
+        let (stop, newest, edited, some) = (Stop::default(), AtomicU64::new(3), AtomicU64::new(0), Some(keeper.clone()));
+        assert_eq!(keeping(&some, &stop, (&newest, 3), (&edited, None))(b"closed since"), SaveOutcome::Saved);
         newest.store(4, Ordering::SeqCst);
-        assert_eq!(keeping(&some, &stop, &newest, 3, false)(b"another panel"), SaveOutcome::Failed);
+        assert_eq!(keeping(&some, &stop, (&newest, 3), (&edited, None))(b"another panel"), SaveOutcome::Failed);
         newest.store(3, Ordering::SeqCst);
         stop.stop();
-        assert_eq!(keeping(&some, &stop, &newest, 3, false)(b"stopped"), SaveOutcome::Failed);
+        assert_eq!(keeping(&some, &stop, (&newest, 3), (&edited, None))(b"stopped"), SaveOutcome::Failed);
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"closed since".to_vec()));
+        // For its settings only as long as they were not opened again, nor another process of it started: looked at as it is saved.
+        let (stop, for_settings) = (Stop::default(), Some(7));
+        let save = keeping(&some, &stop, (&newest, 0), (&edited, for_settings));
+        assert_eq!(save(b"not open"), SaveOutcome::Failed);
+        edited.store(8, Ordering::SeqCst);
+        assert_eq!(save(b"set"), SaveOutcome::Saved);
+        for other in [9, 0] {
+            edited.store(other, Ordering::SeqCst);
+            assert_eq!(save(b"late"), SaveOutcome::Failed, "{other}");
+        }
+        assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"set".to_vec()));
         let _ = std::fs::remove_dir_all(&data);
     }
 
@@ -6278,7 +6290,7 @@ mod panel_tests {
         p.close();
         run_dry(&mut p, &tasks, &mut |_, _| {});
         assert_eq!(p.live.load(Ordering::SeqCst), 0, "no panel is open");
-        assert_eq!(keeping(&Some(keeper.clone()), &Stop::default(), &newest, first, false)(b"older"), SaveOutcome::Failed);
+        assert_eq!(keeping(&Some(keeper.clone()), &Stop::default(), (&newest, first), (&AtomicU64::new(0), None))(b"older"), SaveOutcome::Failed);
         assert_eq!(keeper.load(), ft_plugin_host::Record::Data(b"newer".to_vec()));
         let _ = std::fs::remove_dir_all(&data);
     }

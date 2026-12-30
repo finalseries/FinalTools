@@ -165,6 +165,24 @@ fn what_is_off_is_drawn_and_not_pressed(cx: &mut TestAppContext) {
     assert_eq!(host.told(), []);
 }
 
+/// GPUI makes a click of Enter and of Space on what has the keyboard: the menu opens under the row, as if it was pressed there.
+#[gpui::test]
+fn a_menu_opens_from_the_keyboard(cx: &mut TestAppContext) {
+    for key in ["enter", "space"] {
+        let (host, _view, mut cx) = shown(cx, vec![group(vec![row(MENU, Set::Menu("书房".into()))])]);
+        let place = at(&mut cx, "ft-item-3");
+        let opened = (0..12).find_map(|_| {
+            cx.simulate_keystrokes("tab");
+            cx.simulate_keystrokes(key);
+            cx.simulate_event(gpui::KeyUpEvent { keystroke: gpui::Keystroke::parse(key).expect("a key") });
+            cx.run_until_parked();
+            host.told().into_iter().find_map(|e| if let Event::Menu { id: MENU, row: 0, at } = e { Some(at) } else { None })
+        });
+        let scale = cx.update(|window, _| window.scale_factor());
+        assert_eq!(opened, Some(super::roster::menu_at(place.bottom_left(), scale)), "{key}");
+    }
+}
+
 /// The keyboard goes through the rows from the first to the last, and Space presses.
 #[gpui::test]
 fn the_keyboard_reaches_every_row(cx: &mut TestAppContext) {
