@@ -5,9 +5,11 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use windows::core::BOOL;
+use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{GetDC, GetDeviceCaps, ReleaseDC, VREFRESH};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromWindow, DEVMODEW, ENUM_CURRENT_SETTINGS, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+};
 use windows::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS};
 
 /// How long the window takes to grow, and to shrink: leaving is the shorter, since the person is done with it.
@@ -156,17 +158,23 @@ fn follows(due: Instant, now: Instant, every: Duration) -> bool {
     now >= due + every / 2
 }
 
-/// How long a picture stays on the screen the window is on.
+/// How long a picture stays on the screen the window is on. The window's own device context would tell of the main screen's rate
+/// wherever the window is, so the screen itself is asked.
 fn refresh(hwnd: HWND) -> Duration {
-    // SAFETY: a query of our own window's device context, given back at once.
-    let hertz = unsafe {
-        let dc = GetDC(Some(hwnd));
-        let hertz = GetDeviceCaps(Some(dc), VREFRESH);
-        ReleaseDC(Some(hwnd), dc);
-        hertz
+    let mut screen = MONITORINFOEXW::default();
+    screen.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: documented queries into locals of the sizes they name; the name is read only where the first has filled it in.
+    let read = unsafe {
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), std::ptr::from_mut(&mut screen).cast()).as_bool()
+            && EnumDisplaySettingsW(PCWSTR(screen.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool()
     };
-    // 0 and 1 stand for the hardware's own, which is not said.
-    Duration::from_secs(1) / u32::try_from(hertz).ok().filter(|h| *h > 1).unwrap_or(60)
+    stays(if read { mode.dmDisplayFrequency } else { 0 })
+}
+
+/// How long a picture stays at so many a second. 0 and 1 stand for the hardware's own, which is not said.
+fn stays(hertz: u32) -> Duration {
+    Duration::from_secs(1) / if hertz > 1 { hertz } else { 60 }
 }
 
 /// Whether the system animates what is inside windows: the person's own switch, 动画效果 in Windows' settings.
@@ -201,6 +209,12 @@ mod tests {
         assert!(Step::takes(hwnd));
         std::thread::sleep(refresh(hwnd));
         assert!(step.again());
+    }
+
+    #[test]
+    fn a_screen_that_does_not_say_its_rate_is_taken_for_60() {
+        assert_eq!([0, 1, 60].map(stays), [Duration::from_secs(1) / 60; 3]);
+        assert_eq!(stays(144), Duration::from_secs(1) / 144);
     }
 
     #[test]
