@@ -1,16 +1,19 @@
 //! The rows of 15-shots in the input window, and what is done with one of them. What finds them is [`super::shots`].
 
 use std::cell::RefCell;
+use std::sync::{Arc, OnceLock};
 
 use ft_actions_core::action::{Failure, Outcome};
 use ft_actions_core::offer::CopyPath;
-use ft_clip_core::content::ImageBody;
+use ft_clip_core::content::{Alpha, ImageBody};
 use ft_clip_core::model::{ItemId, Time};
 use ft_launcher_core::files::{FilePath, FileUse};
 use ft_launcher_core::settings::ReadPictures;
 use ft_launcher_core::shots::{ShotItem, ShotPart};
 use ft_launcher_core::session::{LaunchRequest, View};
 use ft_shots_core::index::Hit;
+use ft_shots_core::record::Own;
+use ft_shots_core::wire::Source;
 use ft_shots_core::{Class, Place};
 use ft_ui::input_window::THUMB;
 
@@ -136,24 +139,16 @@ pub(super) fn read_pictures(on: bool) {
     apply_settings(s);
 }
 
-/// What the extension is to pin once the work before it is done.
-enum Pinned {
-    /// What is on the clipboard then.
-    Clipboard,
-    File(Vec<u16>),
-}
+/// What the extension is to pin once it is known where that is: the work on the action thread puts it in.
+type Found = Arc<OnceLock<(Source, Option<Own>)>>;
 
 thread_local! {
-    /// By the ticket of the work before, with the window in front at the summon.
-    static TO_PIN: RefCell<Vec<(u64, Pinned, u64)>> = const { RefCell::new(Vec::new()) };
+    /// By the ticket of that work, with the window in front at the summon.
+    static TO_PIN: RefCell<Vec<(u64, Found, u64)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Does what [`Effect::UseShot`] asks for.
 pub(super) fn use_it(ticket: u64, place: Place, item: ShotItem) {
-    let to_pin = |what| {
-        let window = with(|a| a.hidden_origin).flatten().map_or(0, |w| w.0 as u64);
-        TO_PIN.with(|t| t.borrow_mut().push((ticket, what, window)));
-    };
     match (place, item) {
         (Place::File(path), ShotItem::Open) => work(ticket, move |_| opened(path, FileUse::Open)),
         (Place::File(path), ShotItem::OpenLocation) => work(ticket, move |_| opened(path, FileUse::OpenLocation)),
@@ -161,20 +156,29 @@ pub(super) fn use_it(ticket: u64, place: Place, item: ShotItem) {
             let copy = CopyPath::of(String::from_utf16_lossy(&path));
             work(ticket, move |run| run_action(&Action::Content(ContentAction::CopyPath(copy)), run, || true));
         }
-        (Place::File(path), ShotItem::CopyPicture) => work(ticket, move |run| match picture_of(&path) {
-            Some(picture) => run.copy_picture(picture),
-            None => unread(&path),
-        }),
-        (Place::File(path), ShotItem::Pin) => {
-            to_pin(Pinned::File(path.clone()));
-            work(ticket, move |_| if is_there(&path) { Outcome::Done } else { Outcome::Failed(Failure::Missing) });
+        (Place::File(path), ShotItem::CopyPicture) => {
+            let whole = shots::whole(&path);
+            work(ticket, move |run| {
+                let picture = whole.get(run.deadline).and_then(|w| ImageBody::new(w.width, w.height, w.pixels, Alpha::Declared));
+                picture.map_or_else(|| unread(&path), |p| run.copy_picture(p))
+            });
+        }
+        (place, ShotItem::Pin) => {
+            let window = with(|a| a.hidden_origin).flatten().map_or(0, |w| w.0 as u64);
+            let found = Found::default();
+            TO_PIN.with(|t| t.borrow_mut().push((ticket, found.clone(), window)));
+            let origin = shots::origin(place);
+            work(ticket, move |run| {
+                let Some((source, own)) = origin.get(run.deadline) else { return Outcome::Failed(Failure::Refused) };
+                let (Source::File { path } | Source::Pixels { path }) = &source;
+                if !is_there(path) {
+                    return Outcome::Failed(Failure::Missing);
+                }
+                let _ = found.set((source, own));
+                Outcome::Done
+            });
         }
         (Place::Clip(id), ShotItem::CopyPicture) => work(ticket, move |run| run.take(ItemId(id))),
-        // The extension pins what is on the clipboard, so the picture goes there first.
-        (Place::Clip(id), ShotItem::Pin) => {
-            to_pin(Pinned::Clipboard);
-            work(ticket, move |run| run.take(ItemId(id)));
-        }
         // The session offers none of these.
         (Place::Clip(_), ShotItem::Open | ShotItem::OpenLocation | ShotItem::CopyPath) => action_finished(ticket, Outcome::Failed(Failure::Refused)),
     }
@@ -192,15 +196,10 @@ pub(super) fn then_pin(ticket: u64, outcome: Outcome) -> Outcome {
         let mut t = t.borrow_mut();
         t.iter().position(|p| p.0 == ticket).map(|k| t.swap_remove(k))
     });
-    let Some((_, what, window)) = next.filter(|_| outcome == Outcome::Done) else { return outcome };
-    match what {
-        Pinned::File(path) if pin_file(&path, window) => outcome,
-        Pinned::File(_) => Outcome::Failed(Failure::Refused),
-        Pinned::Clipboard => {
-            let Some(settings) = with(|a| a.screenshot.values.clone()) else { return Outcome::Failed(Failure::Refused) };
-            shot::invoke(ft_shot_core::wire::Action::PinClipboard, window, settings);
-            outcome
-        }
+    let Some((_, found, window)) = next.filter(|_| outcome == Outcome::Done) else { return outcome };
+    match found.get() {
+        Some((source, own)) if shot::pin(source.clone(), own.as_ref(), window) => outcome,
+        _ => Outcome::Failed(Failure::Refused),
     }
 }
 
@@ -220,18 +219,6 @@ fn is_there(path: &[u16]) -> bool {
 
 fn unread(path: &[u16]) -> Outcome {
     Outcome::Failed(if is_there(path) { Failure::Refused } else { Failure::Missing })
-}
-
-/// All pixels of a picture file. This program decodes none itself (15's SAFE-1506), and the picture reader has no request
-/// for a whole picture yet: until it does, the copy fails and says so.
-fn picture_of(_path: &[u16]) -> Option<ImageBody> {
-    None
-}
-
-/// Has the extension pin this file, `window` being the one in front at the summon. It has no request with a path yet: until it
-/// does, this fails and says so.
-fn pin_file(_path: &[u16], _window: u64) -> bool {
-    false
 }
 
 #[cfg(test)]

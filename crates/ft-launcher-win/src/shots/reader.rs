@@ -6,24 +6,33 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::time::{Duration, Instant};
 
-use ft_shots_core::wire::{self, frame, receive, receive_pixels, FromReader, ToReader};
+use ft_shots_core::wire::{self, frame, receive, receive_picture, receive_pixels, FromReader, ToReader};
 use ft_win_common::child;
 
 use super::work::Order;
 
-/// There are two, so that a picture that takes long never holds up a thumbnail.
+/// One each, so that a picture that takes long never holds up a thumbnail, or one the person copies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Which {
     Texts,
     Thumbs,
+    Copies,
 }
 
 pub enum Answer {
-    /// All but a thumbnail.
+    /// All that has no pixels.
     Said(FromReader),
     Thumb { id: u64, width: u32, height: u32, pixels: Vec<u8> },
+    Picture { id: u64, whole: Whole },
     /// It can say no more.
     Ended,
+}
+
+/// All of a picture: BGRA, straight alpha, top row first.
+pub struct Whole {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 /// The running program. It ends when this is dropped.
@@ -189,10 +198,11 @@ pub fn launch() -> Launch {
     })
 }
 
-/// The next answer, a thumbnail with its pixels.
+/// The next answer, a picture with its pixels.
 pub fn read(from: &mut impl io::Read) -> io::Result<Answer> {
     Ok(match receive(from)? {
         FromReader::Thumb { id, width, height } => Answer::Thumb { id, width, height, pixels: receive_pixels(from, width, height)? },
+        FromReader::Picture { id, width, height } => Answer::Picture { id, whole: Whole { width, height, pixels: receive_picture(from, width, height)? } },
         said => Answer::Said(said),
     })
 }
@@ -220,7 +230,7 @@ impl Program for Held {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_shots_core::wire::{send, send_thumb};
+    use ft_shots_core::wire::{send, send_picture, send_thumb};
     use std::sync::mpsc::channel;
 
     /// The other end of a real pipe, played by the test.
@@ -233,6 +243,7 @@ mod tests {
         let reads = std::thread::spawn(move || while read(&mut from).is_ok_and(|a| hear.say(a)) {});
         send(&mut out, &FromReader::Ready { version: wire::VERSION }).unwrap();
         send_thumb(&mut out, 8, (300, 200), &vec![7; 300 * 200 * 4]).unwrap();
+        send_picture(&mut out, 5, (3000, 2), &vec![6; 3000 * 2 * 4]).unwrap();
         send(&mut out, &FromReader::Failed { id: 9 }).unwrap();
         // Cut in the middle: nothing more of it can be used.
         io::Write::write_all(&mut out, &[200, 0, 0, 0, b'{']).unwrap();
@@ -244,6 +255,7 @@ mod tests {
         });
         assert!(matches!(said.next(), Some(Answer::Said(FromReader::Ready { version: wire::VERSION }))));
         assert!(matches!(said.next(), Some(Answer::Thumb { id: 8, width: 300, height: 200, pixels }) if pixels == vec![7; 240_000]));
+        assert!(matches!(said.next(), Some(Answer::Picture { id: 5, whole: Whole { width: 3000, height: 2, pixels } }) if pixels == vec![6; 24_000]));
         assert!(matches!(said.next(), Some(Answer::Said(FromReader::Failed { id: 9 }))));
         assert!(matches!(said.next(), Some(Answer::Ended)));
         assert!(said.next().is_none());

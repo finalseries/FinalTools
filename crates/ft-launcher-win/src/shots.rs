@@ -26,7 +26,7 @@ use ft_shots_core::texts::Texts;
 use ft_win_common::child::interrupt;
 
 pub(crate) use clips::History;
-pub(crate) use reader::launch;
+pub(crate) use reader::{launch, Whole};
 pub(crate) use system::capturing;
 pub(crate) use work::{Choice, News, Order};
 

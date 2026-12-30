@@ -2,8 +2,9 @@
 //! ([`crate::shots`]), and what that says comes back here.
 
 use super::*;
-use crate::shots::{Choice, History, News, Order, Shots, ShotsNow};
+use crate::shots::{Choice, History, News, Order, Shots, ShotsNow, Whole};
 use ft_shots_core::record::Own;
+use ft_shots_core::wire::Source;
 use ft_shots_core::{Class, Place};
 use ft_ui::picture::Picture;
 
@@ -204,6 +205,30 @@ pub(super) fn thumb(place: &Place, width: u32, height: u32) -> Option<Picture> {
             None
         })
     })
+}
+
+/// What comes of an order that has an answer. For another thread, which waits for it.
+pub(super) struct Awaited<T>(Receiver<T>);
+
+impl<T> Awaited<T> {
+    /// `None` when there is none, or it comes too late.
+    pub fn get(self, until: Instant) -> Option<T> {
+        self.0.recv_timeout(until.saturating_duration_since(Instant::now())).ok()
+    }
+}
+
+/// All pixels of this picture file.
+pub(super) fn whole(path: &[u16]) -> Awaited<Whole> {
+    let (to, answer) = std::sync::mpsc::channel();
+    order(Order::Whole(path.to_vec(), to));
+    Awaited(answer)
+}
+
+/// Where this picture is, and the record of it if FinalTools made it.
+pub(super) fn origin(place: Place) -> Awaited<(Source, Option<Own>)> {
+    let (to, answer) = std::sync::mpsc::channel();
+    order(Order::Origin(place, to));
+    Awaited(answer)
 }
 
 /// It has something to say, or the settings are to be followed.

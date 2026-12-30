@@ -18,7 +18,7 @@ use ft_ui::picture::Picture;
 
 use super::clips::{Clips, Image};
 use super::look::{Ask, Change, Said, Wanted};
-use super::reader::{Answer, Launch, Line, Which, MANY};
+use super::reader::{Answer, Launch, Line, Which, Whole, MANY};
 use super::system::Calm;
 use super::{ShotsNow, State, Why};
 use crate::util::{guarded, log};
@@ -45,6 +45,10 @@ pub enum Order {
     History(Box<dyn Clips>),
     HistoryChanged,
     Thumb { place: Place, width: u32, height: u32 },
+    /// A picture file is to be copied. The answer is dropped when it cannot be read.
+    Whole(Vec<u16>, Sender<Whole>),
+    /// A picture is to be pinned: where it is, and what FinalTools said of it when it made it.
+    Origin(Place, Sender<(Source, Option<Own>)>),
     /// The input window opened, or was hidden.
     Shown(bool),
     ReadAgain,
@@ -81,6 +85,8 @@ pub struct World {
 /// REQ-1529. The reader says so itself after 30 seconds; it is ended when it does not.
 const LIMIT: Duration = Duration::from_secs(33);
 const THUMB_LIMIT: Duration = Duration::from_secs(10);
+/// What copies a picture has 3 seconds for all of it.
+const COPY_LIMIT: Duration = Duration::from_secs(3);
 /// Of the thumbnails that were asked for, so many wait: those that were asked for last.
 const THUMBS: usize = 32;
 /// So many of the pictures to be read are planned at once.
@@ -145,6 +151,8 @@ pub struct Worker {
 
     thumbs: Vec<(Place, u32, u32)>,
     drawing: Option<(u64, Place, u32, u32)>,
+    copies_line: Line,
+    copying: Option<(u64, Sender<Whole>)>,
 
     clear: Option<Instant>,
     sweep: Option<Instant>,
@@ -162,6 +170,14 @@ fn utf16(path: &std::path::Path) -> Vec<u16> {
 fn now_ms() -> Time {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as Time)
+}
+
+/// Where the pixels are. `None` for an item of a history that is not there yet.
+fn source_of(place: &Place, clips: Option<&dyn Clips>) -> Option<Source> {
+    match place {
+        Place::File(path) => Some(Source::File { path: path.clone() }),
+        Place::Clip(id) => clips.map(|c| Source::Pixels { path: utf16(&c.pixels(*id)) }),
+    }
 }
 
 /// REQ-1526: Simplified Chinese, else Traditional Chinese, else the first of the languages of Windows that can be used.
@@ -198,7 +214,8 @@ impl Worker {
             find: None,
             fresh: VecDeque::new(),
             texts_line: Line::new(Which::Texts, orders.clone()),
-            thumbs_line: Line::new(Which::Thumbs, orders),
+            thumbs_line: Line::new(Which::Thumbs, orders.clone()),
+            copies_line: Line::new(Which::Copies, orders),
             asked: 0,
             busy: None,
             again: None,
@@ -213,6 +230,7 @@ impl Worker {
             full: None,
             thumbs: Vec::new(),
             drawing: None,
+            copying: None,
             clear: None,
             sweep: None,
             look: None,
@@ -247,6 +265,7 @@ impl Worker {
     fn stop(&mut self) {
         self.texts_line.stop();
         self.thumbs_line.stop();
+        self.copies_line.stop();
     }
 
     fn is_on(&self) -> bool {
@@ -300,6 +319,13 @@ impl Worker {
                     if self.thumbs.len() > THUMBS {
                         self.thumbs.remove(0);
                     }
+                }
+            }
+            Order::Whole(path, to) => self.copy(path, to, now),
+            Order::Origin(place, to) => {
+                let own = self.index.own(&place);
+                if let Some(source) = self.source(&place) {
+                    let _ = to.send((source, own));
                 }
             }
             Order::Shown(true) => {
@@ -527,7 +553,7 @@ impl Worker {
     /// When there is something to do again.
     pub fn next(&self) -> Option<Instant> {
         let times = [self.clear, self.sweep, self.look, self.changed, self.count, self.full];
-        times.into_iter().flatten().chain(self.texts_line.next()).chain(self.thumbs_line.next()).min()
+        times.into_iter().flatten().chain(self.texts_line.next()).chain(self.thumbs_line.next()).chain(self.copies_line.next()).min()
     }
 
     pub fn tick(&mut self, now: Instant) {
@@ -549,6 +575,10 @@ impl Worker {
         if self.texts_line.is_late(now) {
             self.read_failed(true, now);
         }
+        if self.copies_line.is_late(now) {
+            self.copy_failed(now);
+        }
+        self.copies_line.tick(now);
         self.thumbs_line.tick(now);
         self.texts_line.tick(now);
         self.draw(now);
@@ -679,11 +709,7 @@ impl Worker {
             return State::Waiting(why.unwrap_or(Why::Battery));
         };
         let Some((key, place)) = plan.remove(next) else { return State::Done };
-        let source = match &place {
-            Place::File(path) => Some(Source::File { path: path.clone() }),
-            Place::Clip(id) => self.clips.as_ref().map(|c| Source::Pixels { path: utf16(&c.pixels(*id)) }),
-        };
-        let Some(source) = source else { return State::Reading };
+        let Some(source) = source_of(&place, self.clips.as_deref()) else { return State::Reading };
         self.asked += 1;
         let ask = ToReader::Read { id: self.asked, source, language: language.clone() };
         if self.texts_line.ask(&mut self.world.launch, &ask, LIMIT, now) {
@@ -737,7 +763,11 @@ impl Worker {
     }
 
     fn heard(&mut self, which: Which, run: u64, answer: Answer, now: Instant) {
-        let line = if which == Which::Texts { &mut self.texts_line } else { &mut self.thumbs_line };
+        let line = match which {
+            Which::Texts => &mut self.texts_line,
+            Which::Thumbs => &mut self.thumbs_line,
+            Which::Copies => &mut self.copies_line,
+        };
         if !line.is_of(run) {
             return;
         }
@@ -745,6 +775,7 @@ impl Worker {
             (_, Answer::Said(FromReader::Ready { version: VERSION })) => line.ready = true,
             (Which::Texts, Answer::Ended | Answer::Said(FromReader::Ready { .. })) => self.read_failed(false, now),
             (Which::Thumbs, Answer::Ended | Answer::Said(FromReader::Ready { .. })) => self.thumb_failed(now),
+            (Which::Copies, Answer::Ended | Answer::Said(FromReader::Ready { .. })) => self.copy_failed(now),
             (Which::Texts, Answer::Said(FromReader::Languages { list })) => {
                 line.answered(now);
                 self.asks_languages = false;
@@ -768,8 +799,41 @@ impl Worker {
                 line.answered(now);
                 self.drawn(None);
             }
+            (Which::Copies, Answer::Picture { id, whole }) if self.copying.as_ref().is_some_and(|c| c.0 == id) => {
+                line.answered(now);
+                if let Some((_, to)) = self.copying.take() {
+                    let _ = to.send(whole);
+                }
+            }
+            (Which::Copies, Answer::Said(FromReader::Failed { id })) if self.copying.as_ref().is_some_and(|c| c.0 == id) => {
+                line.answered(now);
+                self.copying = None;
+            }
             _ => {}
         }
+    }
+
+    // ---- copied and pinned
+
+    fn source(&self, place: &Place) -> Option<Source> {
+        source_of(place, self.clips.as_deref())
+    }
+
+    /// The person waits for it: whatever is copied still, or failed before, does not hold it up.
+    fn copy(&mut self, path: Vec<u16>, to: Sender<Whole>, now: Instant) {
+        if self.copies_line.is_busy() {
+            self.copies_line.stop();
+        }
+        self.copies_line.forgive();
+        self.asked += 1;
+        let ask = ToReader::Picture { id: self.asked, source: Source::File { path } };
+        let asked = self.copies_line.ask(&mut self.world.launch, &ask, COPY_LIMIT, now);
+        self.copying = asked.then_some((self.asked, to));
+    }
+
+    fn copy_failed(&mut self, now: Instant) {
+        self.copies_line.failed(now);
+        self.copying = None;
     }
 
     // ---- thumbnails
@@ -1129,6 +1193,66 @@ mod tests {
         b.whole((1..=4).map(|n| shot(n, n as Time)).collect());
         assert!(b.read(&p).is_none());
         assert_eq!(b.state().0, State::Done);
+    }
+
+    #[test]
+    fn a_picture_is_copied_at_once_and_what_is_pinned_keeps_its_record() {
+        let mut b = Bench::new();
+        let texts = b.with_languages();
+        let own = Own { class: Class::Shot, at: 1, program: Some("Edge".into()), length_ms: None, file: None };
+        let mut made = shot(2, 2);
+        if let Change::Put(facts) = &mut made {
+            facts.own = Some(own.clone());
+        }
+        b.whole(vec![shot(1, 1), made]);
+        b.reads(&texts, 2);
+        let copy = |b: &mut Bench, n| {
+            let (to, whole) = channel();
+            b.take(Order::Whole(path(n), to));
+            whole
+        };
+        let asked = |p: &Played| match p.sent.try_recv() {
+            Ok(ToReader::Picture { id, source: Source::File { path } }) => (id, path),
+            _ => panic!("no picture is asked for"),
+        };
+        let whole = |id| Answer::Picture { id, whole: Whole { width: 1, height: 1, pixels: vec![id as u8; 4] } };
+        // Also while another is read, and the last one asked for ends the one before.
+        let first = copy(&mut b, 1);
+        let p = b.reader();
+        let id = asked(&p).0;
+        let second = copy(&mut b, 2);
+        assert!(p.dropped.load(SeqCst) && first.try_recv().is_err());
+        p.hear.as_ref().unwrap().say(whole(id));
+        let p = b.reader();
+        let (id, which) = asked(&p);
+        assert!(which == path(2) && second.try_recv().is_err(), "the answer of an ended one does not count");
+        p.hear.as_ref().unwrap().say(whole(id));
+        b.go(Duration::ZERO);
+        assert_eq!(second.try_recv().unwrap().pixels, [id as u8; 4]);
+        // One that cannot be read, or takes too long: whoever waits hears of it.
+        let third = copy(&mut b, 1);
+        let id = asked(&p).0;
+        b.says(&p, FromReader::Failed { id });
+        assert!(matches!(third.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        let late = copy(&mut b, 1);
+        b.go(COPY_LIMIT);
+        assert!(matches!(late.try_recv(), Err(std::sync::mpsc::TryRecvError::Disconnected)));
+        assert!(p.dropped.load(SeqCst));
+        // It is tried again at once.
+        copy(&mut b, 1);
+        b.reader();
+
+        let copies = Copies::default();
+        copies.0.lock().unwrap().0 = vec![(5, 5, None)];
+        b.take(Order::History(Box::new(copies)));
+        let mut origin = |place| {
+            let (to, origin) = channel();
+            b.take(Order::Origin(place, to));
+            origin.try_recv().ok()
+        };
+        assert!(origin(Place::File(path(2))) == Some((Source::File { path: path(2) }, Some(own))));
+        assert!(origin(Place::File(path(1))) == Some((Source::File { path: path(1) }, None)));
+        assert!(origin(Place::Clip(5)) == Some((Source::Pixels { path: "5.pixels".encode_utf16().collect() }, None)));
     }
 
     #[test]
