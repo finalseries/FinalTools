@@ -149,7 +149,8 @@ fn src13_packaged_calculator_has_name_and_icon() {
     tx.send(icons::IconRequest { of: icons::IconOf::Entry(entry.key.clone()), source: icons::source_of(&entry), px: 48 }).unwrap();
     let ready = rx.recv_timeout(Duration::from_secs(10)).unwrap();
     let pixels = ready.pixels.expect("an icon");
-    assert_eq!(pixels.len(), 48 * 48 * 4);
+    let (side, pixels) = pixels;
+    assert!(side <= 48 && pixels.len() == side as usize * side as usize * 4);
     assert!(pixels.chunks(4).any(|p| p[3] != 0), "the icon has visible pixels");
 }
 

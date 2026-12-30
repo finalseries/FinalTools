@@ -279,8 +279,14 @@ pub fn get_counted(url: &str, user_agent: &str, limit: usize, redirects: &Redire
             if cancel.load(Ordering::SeqCst) {
                 return Err(FetchError::Cancelled);
             }
-            if body.len() + chunk.len() > limit {
+            let needed = body.len() + chunk.len();
+            if needed > limit {
                 return Err(FetchError::TooLarge);
+            }
+            // Only when this chunk needs more space and doubling would overshoot the caller's limit.
+            // If the reservation fails, let the usual append try its own growth policy.
+            if needed > body.capacity() && body.capacity() > limit / 2 {
+                let _ = body.try_reserve_exact(limit - body.len());
             }
             body.extend_from_slice(chunk);
             came(chunk.len());
@@ -471,6 +477,29 @@ mod tests {
         assert_eq!(*asked.lock().unwrap(), Vec::<String>::new());
         // `get` keeps WinHTTP's own following.
         assert_eq!(get(&format!("{base}/a"), agent, 10).unwrap().body, b"body");
+    }
+
+    #[test]
+    fn counted_body_grows_only_as_needed_up_to_the_limit() {
+        // More than two reads, with a final size that doubling would overshoot.
+        const BODY: &[u8] = &[0x5a; 2 * CHUNK as usize + 1];
+        let (base, _) = serve(vec![("/body", 200, String::new(), BODY)]);
+        let url = format!("{base}/body");
+        let direct = Redirects { allow: &|_| false, max: 0 };
+        let stop = AtomicBool::new(false);
+        let count = std::cell::Cell::new(0);
+        let fetch = |limit| get_counted(&url, "FinalTools/0.0.0", limit, &direct, &stop, &|n| count.set(count.get() + n));
+
+        let body = fetch(BODY.len()).unwrap().body;
+        assert_eq!(body, BODY);
+        assert_eq!(count.get(), BODY.len());
+        assert_eq!(body.capacity(), BODY.len());
+
+        // A generous upper bound alone must not cause a large allocation.
+        let limit = 3 * BODY.len();
+        let short = fetch(limit).unwrap().body;
+        assert_eq!(short, BODY);
+        assert!(short.capacity() < limit);
     }
 
     /// A stop that comes while a hop is under way (here the server sets it as it answers the first request with a
