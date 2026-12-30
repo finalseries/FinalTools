@@ -164,7 +164,7 @@ pub fn says() -> String {
     } else if s.missed == Some(Missed::Hidden) {
         lines.push(tr!("没有测到。请让这个窗口显示在屏幕上，再测一次。", "Couldn’t measure. Keep this window visible, then try again.").to_string());
     } else if lines.is_empty() {
-        lines.push(tr!("选择一项，或点「测量」，查看在这台电脑上的消耗。", "Select an option or choose Measure to see what it uses on this PC.").to_string());
+        lines.push(tr!("选择一项，或点「测量」，几秒后显示结果。", "Select an option or choose Measure. Results take a few seconds.").to_string());
     }
     lines.join("\n")
 }

@@ -10,7 +10,7 @@ use ft_files_core::rules::same;
 use ft_launcher_core::settings::{ReadPictures, ShotSearch};
 use ft_prefs_core::groups::{is_folder, SHOT_FOLDERS};
 
-use super::kit::{self, Event, Id, Item, Row};
+use super::kit::{self, Event, Id, Item, Row, Says as _, Set};
 use crate::shots::{ShotsNow, State, Why};
 
 pub const ID_ON: Id = 1440;
@@ -20,6 +20,9 @@ pub const ID_LANGUAGE: Id = 1443;
 pub const ID_LIST: Id = 1444;
 pub const ID_ADD: Id = 1445;
 pub const ID_REMOVE: Id = 1446;
+const ID_STATE: Id = 1447;
+/// The first of the places that are searched, which cannot be changed here.
+const ID_PLACE: Id = 1450;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum ShotsEdit {
@@ -130,18 +133,18 @@ pub mod text {
     pub const GONE: Text = Text::new("所选的语言现在没有安装。", "The selected language isn’t installed now.");
     pub const ADDED: Text = Text::new("另外搜索的文件夹", "Folders to search as well");
     pub const ADDED_NOTE: Text = Text::new("这些文件夹和子文件夹里的图片也会搜索。不能确定是截图的，归为图片；不能确定是录屏的影片不显示。", "Images in these folders and their subfolders are searched too. What isn’t known to be a screenshot counts as an image, and videos that aren’t known to be recordings don’t show.");
+    pub const SUBFOLDERS: Text = Text::new("除了另外添加的，都不包含子文件夹。", "Subfolders are included only for the folders you add.");
+    pub const PROGRESS: Text = Text::new("识别进度", "Progress");
     pub const BAD_FOLDER: Text = Text::new("不能搜索这个文件夹。请选择磁盘或共享位置里的文件夹。", "This folder can’t be searched. Choose a folder on a drive or in a shared location.");
     pub const TOO_MANY: Text = Text::new("最多添加 100 个文件夹。请先移除不需要的。", "You can add up to 100 folders. Remove one you don’t need first.");
 
-    /// Where it searches (15's REQ-1503).
-    pub fn places() -> [&'static str; 6] {
+    /// Where it searches (15's REQ-1503), each with what it is.
+    pub fn places() -> [(&'static str, &'static str); 4] {
         [
-            tr!("用 FinalTools 截的图和录的影片，不论存在哪里。", "Screenshots and recordings made with FinalTools, wherever they are saved."),
-            tr!("Windows 的「屏幕截图」文件夹、「视频」里 Windows 截图工具存放录屏的文件夹，以及游戏栏的「Captures」文件夹。", "The Windows Screenshots folder, the folder in Videos where Snipping Tool saves recordings, and the Captures folder of Game Bar."),
-            tr!("截图扩展的「保存文件夹」和「录屏文件夹」里，名称符合 FinalTools 命名格式的文件。", "Files named the way FinalTools names them, in the folders set under “Save to” and “Save recordings to” of the screenshot extension."),
-            tr!("剪贴板历史里的图片。", "Images in the clipboard history."),
-            tr!("下面另外添加的文件夹。", "The folders you add below."),
-            tr!("除了另外添加的，都不包含子文件夹。", "Subfolders are included only for the folders you add."),
+            (tr!("用 FinalTools 截的图和录的影片", "Made with FinalTools"), tr!("不论存在哪里都找得到。", "Screenshots and recordings, wherever they are saved.")),
+            (tr!("Windows 截图和录屏的文件夹", "The folders of Windows"), tr!("「屏幕截图」文件夹、「视频」里 Windows 截图工具存放录屏的文件夹，以及游戏栏的「Captures」文件夹。", "The Screenshots folder, the folder in Videos where Snipping Tool saves recordings, and the Captures folder of Game Bar.")),
+            (tr!("截图扩展的「保存文件夹」和「录屏文件夹」", "“Save to” and “Save recordings to” of the screenshot extension"), tr!("只有名称符合 FinalTools 命名格式的文件。", "Only files named the way FinalTools names them.")),
+            (tr!("剪贴板历史里的图片", "Images in the clipboard history"), tr!("在剪贴板历史里删除后就找不到了。", "One you delete there is no longer found.")),
         ]
     }
 
@@ -280,26 +283,25 @@ fn is_chinese(tag: &str) -> bool {
     tag.split('-').next().is_some_and(|l| l.eq_ignore_ascii_case("zh"))
 }
 
-/// What is to be known of the language: the one in use, and what it does not recognize (15's REQ-1526).
-fn about_language(now: &ShotsNow) -> Vec<Item> {
-    let Some(list) = &now.languages else { return vec![kit::note(text::LOOKING.s())] };
+/// What is to be known of the language, the one in use, and what it does not recognize (15's REQ-1526).
+fn about_language(now: &ShotsNow) -> (String, String) {
+    let Some(list) = &now.languages else { return (text::LOOKING.s().into(), String::new()) };
+    let general = text::LANGUAGE_NOTE.s();
     if list.is_empty() {
-        return vec![kit::warn(text::NO_LANGUAGE.s())];
+        return (general.into(), text::NO_LANGUAGE.s().into());
     }
-    let of = |tag: &str| list.iter().find(|l| l.tag.eq_ignore_ascii_case(tag));
-    let mut out = Vec::new();
-    if now.choice.language.as_deref().is_some_and(|t| of(t).is_none()) {
-        out.push(kit::warn(text::GONE.s()));
-    }
-    if let Some(l) = &now.language_in_use {
-        out.push(kit::note(&text::in_use(&l.name)));
+    let is_there = |tag: &str| list.iter().any(|l| l.tag.eq_ignore_ascii_case(tag));
+    let in_use = now.language_in_use.as_ref();
+    let mut warns = Vec::new();
+    if now.choice.language.as_deref().is_some_and(|t| !is_there(t)) {
+        warns.push(text::GONE.s());
     }
     if !list.iter().any(|l| is_chinese(&l.tag)) {
-        out.push(kit::warn(text::NO_CHINESE.s()));
-    } else if now.language_in_use.as_ref().is_some_and(|l| !is_chinese(&l.tag)) {
-        out.push(kit::warn(text::NOT_CHINESE.s()));
+        warns.push(text::NO_CHINESE.s());
+    } else if in_use.is_some_and(|l| !is_chinese(&l.tag)) {
+        warns.push(text::NOT_CHINESE.s());
     }
-    out
+    (in_use.map_or_else(|| general.into(), |l| format!("{}\n{general}", text::in_use(&l.name))), warns.join("\n"))
 }
 
 /// How the recognition is, in a line.
@@ -325,35 +327,27 @@ pub fn items(now: &ShotsNow, out: &mut Vec<Item>) {
     let c = &now.choice;
     PAGE.with(|p| {
         let p = p.borrow();
-        out.extend([kit::text(text::ABOUT.s()), Item::Gap]);
-        out.push(kit::switch(ID_ON, text::ON.s(), c.on));
-        out.push(kit::note(&if c.on { text::found(now.counts) } else { text::OFF.s().to_string() }));
-        out.push(kit::warn(&p.said[0]));
+        let found = if c.on { text::found(now.counts) } else { text::OFF.s().to_string() };
+        let search = kit::row(ID_ON, text::ON.s(), Set::Switch(c.on)).detail(&found).warns(&p.said[0]);
+        out.push(Item::Group(kit::noted(kit::group("", [search]), text::ABOUT.s())));
 
-        out.push(kit::heading(text::PLACES.s()));
-        out.extend(text::places().map(kit::note));
-
-        out.push(kit::heading(text::READ_TITLE.s()));
-        out.push(kit::switch_if(ID_READ, text::READ.s(), reads(c), c.on));
-        out.extend([text::READ_NOTE, text::LOCAL, text::KEPT].map(|t| kit::note(t.s())));
-        out.push(kit::text(&state(now)));
-        out.push(kit::buttons([kit::button_if(ID_AGAIN, text::AGAIN.s(), c.on && reads(c))]));
-        out.push(kit::note(text::AGAIN_NOTE.s()));
         let (options, selected) = languages(now);
-        out.push(kit::choice_if(ID_LANGUAGE, text::LANGUAGE.s(), &options, Some(selected), c.on && now.languages.is_some()));
-        out.extend(about_language(now));
-        out.push(kit::note(text::LANGUAGE_NOTE.s()));
+        let (about, warns) = about_language(now);
+        let reading = [
+            kit::row(ID_READ, text::READ.s(), Set::Switch(reads(c))).detail(text::READ_NOTE.s()).enabled(c.on),
+            kit::row(ID_STATE, text::PROGRESS.s(), kit::info("")).detail(&state(now)),
+            kit::row(ID_LANGUAGE, text::LANGUAGE.s(), Set::Popup(options.into_iter().map(Into::into).collect(), Some(selected))).detail(&about).warns(&warns).enabled(c.on && now.languages.is_some()),
+            kit::row(ID_AGAIN, text::AGAIN.s(), kit::act(text::AGAIN.s())).detail(text::AGAIN_NOTE.s()).enabled(c.on && reads(c)),
+        ];
+        out.push(Item::Group(kit::noted(kit::group(text::READ_TITLE.s(), reading), &format!("{}\n{}", text::LOCAL.s(), text::KEPT.s()))));
 
-        out.push(kit::heading(text::ADDED.s()));
-        out.push(kit::note(text::ADDED_NOTE.s()));
         let row = p.selected.as_ref().and_then(|s| c.added.iter().position(|a| a == s));
-        let visible = c.added.len().clamp(2, 6) as u8;
-        out.push(kit::list(ID_LIST, c.added.iter().map(Row::plain).collect(), row, visible, super::files::text::EMPTY.s()));
-        out.push(kit::buttons([
-            kit::button_if(ID_ADD, super::files::text::ADD.s(), c.on),
-            kit::button_if(ID_REMOVE, super::files::text::REMOVE.s(), c.on && row.is_some()),
-        ]));
-        out.push(kit::warn(&p.said[1]));
+        let shown = c.added.len().clamp(1, 6) as u8;
+        let list = Box::new(kit::list(ID_LIST, c.added.iter().map(Row::plain).collect(), row, shown, super::files::text::EMPTY.s()));
+        let buttons = vec![kit::button_if(ID_ADD, super::files::text::ADD.s(), c.on), kit::button_if(ID_REMOVE, super::files::text::REMOVE.s(), c.on && row.is_some())];
+        let places = text::places().into_iter().zip(ID_PLACE..).map(|((place, what), id)| kit::row(id, place, kit::info("")).detail(what));
+        let added = kit::row(ID_LIST, text::ADDED.s(), Set::List { list, buttons }).detail(text::ADDED_NOTE.s()).warns(&p.said[1]).enabled(c.on);
+        out.push(Item::Group(kit::noted(kit::group(text::PLACES.s(), places.chain([added])), text::SUBFOLDERS.s())));
     });
 }
 
@@ -389,16 +383,16 @@ pub(super) mod tests {
     fn page(now: &ShotsNow) -> Vec<Item> {
         let mut out = Vec::new();
         items(now, &mut out);
-        out
+        kit::plain(out)
     }
 
     fn says(items: &[Item], what: &str) -> bool {
-        items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == what))
+        items.iter().any(|i| matches!(i, Item::Text { text, .. } if text.lines().any(|l| l == what)))
     }
 
     fn warnings(items: &[Item]) -> Vec<&str> {
         let warning = |i| if let &Item::Text { ref text, tone: Tone::Warning } = i { Some(text.as_str()) } else { None };
-        items.iter().filter_map(warning).filter(|t| !t.is_empty()).collect()
+        items.iter().filter_map(warning).flat_map(str::lines).collect()
     }
 
     /// Whether each thing that can be changed can be now, by its id.
@@ -420,7 +414,7 @@ pub(super) mod tests {
                 for n in [now(), reading(), off] {
                     let p = page(&n);
                     let texts = [text::ABOUT, text::READ_NOTE, text::LOCAL, text::KEPT, text::AGAIN_NOTE, text::LANGUAGE_NOTE, text::ADDED_NOTE].map(|t| t.s());
-                    for t in texts.into_iter().chain(text::places()) {
+                    for t in texts.into_iter().chain(text::places().into_iter().flat_map(|p| [p.0, p.1])) {
                         assert!(says(&p, t), "{t}");
                     }
                     assert_eq!(warnings(&p), [""; 0]);
@@ -439,7 +433,7 @@ pub(super) mod tests {
         assert!(enabled(&page(&n)).iter().all(|(_, on)| *on));
         n.choice.on = false;
         let p = page(&n);
-        assert_eq!(enabled(&p), [(ID_ON, true), (ID_READ, false), (ID_AGAIN, false), (ID_LANGUAGE, false), (ID_ADD, false), (ID_REMOVE, false)]);
+        assert_eq!(enabled(&p), [(ID_ON, true), (ID_READ, false), (ID_LANGUAGE, false), (ID_AGAIN, false), (ID_ADD, false), (ID_REMOVE, false)]);
         assert!(says(&p, text::OFF.s()) && !format!("{p:?}").contains("182"));
         assert!(p.iter().any(|i| matches!(i, Item::Switch { id: ID_READ, on: true, .. })) && format!("{p:?}").contains("素材"));
         for event in [Event::Click(ID_READ), Event::Click(ID_AGAIN), Event::Choose(ID_LANGUAGE, 1), Event::Click(ID_ADD), Event::Click(ID_REMOVE)] {

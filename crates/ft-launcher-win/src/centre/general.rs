@@ -18,7 +18,7 @@ use ft_prefs_core::startup::{Approval, StartupState};
 use ft_update_core::record::Switches;
 use ft_update_core::text as update_text;
 
-use super::kit::{self, Event, Id, Item};
+use super::kit::{self, Event, Group, Id, Item, Says, Set};
 use crate::startup::StartupError;
 
 pub const ID_AUTOSTART: Id = 120;
@@ -155,6 +155,10 @@ pub mod text {
     /// Each in its own.
     pub const CHINESE: &str = "简体中文";
     pub const ENGLISH: &str = "English";
+    pub const AUTOSTART_NOTE: Text = Text::new("登录 Windows 后在后台运行，不显示窗口。", "Runs in the background after you sign in, without showing a window.");
+    pub const TRAY_NOTE: Text = Text::new("左键单击图标显示输入窗，右键打开菜单。", "Click the icon to show the launcher, or right-click it for a menu.");
+    /// Over the switches of the program's own updates.
+    pub const UPDATES: Text = Text::new("软件更新", "Software updates");
     pub const DISABLED: Text = Text::new("已被系统禁用。请在任务管理器的「启动应用」中启用。", "Turned off by Windows. To turn it on, go to Startup apps in Task Manager.");
     pub const OTHER_PATH: Text = Text::new("开机启动的是另一个位置的 FinalTools。", "A copy of FinalTools in another location starts with Windows.");
     pub const DISABLED_OTHER_PATH: Text = Text::new("已被系统禁用，请在任务管理器的「启动应用」中启用。开机启动的是另一个位置的 FinalTools。", "Turned off by Windows. To turn it on, go to Startup apps in Task Manager. The copy of FinalTools set to start with Windows is in another location.");
@@ -299,33 +303,34 @@ fn update_click(edit: UpdateEdit) {
 }
 
 pub fn items(now: &GeneralNow, out: &mut Vec<Item>) {
-    out.push(kit::switch(ID_AUTOSTART, tr!("开机启动", "Start with Windows"), note(now).0));
-    out.push(kit::warn(&line(now)));
-    out.push(kit::switch(ID_TRAY, tr!("托盘图标", "Tray icon"), now.tray));
-    let options = UiLanguage::ALL.map(|l| match l {
+    let languages = UiLanguage::ALL.map(|l| match l {
         UiLanguage::System => tr!("跟随系统", "Same as Windows"),
         UiLanguage::Chinese => text::CHINESE,
         UiLanguage::English => text::ENGLISH,
     });
-    out.push(kit::choice(ID_LANGUAGE, text::LANGUAGE.s(), &options, UiLanguage::ALL.iter().position(|l| *l == now.language)));
+    let program = [
+        kit::row(ID_AUTOSTART, tr!("开机启动", "Start with Windows"), Set::Switch(note(now).0)).detail(text::AUTOSTART_NOTE.s()).warns(&line(now)),
+        kit::row(ID_TRAY, tr!("托盘图标", "Tray icon"), Set::Switch(now.tray)).detail(text::TRAY_NOTE.s()),
+        kit::row(ID_LANGUAGE, text::LANGUAGE.s(), kit::pick(&languages, UiLanguage::ALL.iter().position(|l| *l == now.language))),
+    ];
+    out.push(Item::Group(kit::group("", program)));
     STATE.with(|s| {
         let s = s.borrow();
         if let Some(switches) = s.switches {
-            out.push(Item::Gap);
-            out.push(kit::switch(ID_AUTO_CHECK, update_text::AUTO_CHECK.s(), switches.auto_check));
-            out.push(kit::switch(ID_AUTO_INSTALL, update_text::INSTALL_ON_EXIT.s(), switches.install_on_exit));
-            out.push(kit::note(update_text::SWITCHES_NOTE.s()));
-            out.push(kit::warn(&s.update_line));
+            let rows = [
+                kit::row(ID_AUTO_CHECK, update_text::AUTO_CHECK.s(), Set::Switch(switches.auto_check)),
+                kit::row(ID_AUTO_INSTALL, update_text::INSTALL_ON_EXIT.s(), Set::Switch(switches.install_on_exit)),
+            ];
+            out.push(Item::Group(Group { warns: s.update_line.clone(), note: update_text::SWITCHES_NOTE.to_string(), ..kit::group(text::UPDATES.s(), rows) }));
         }
         if let Some(switches) = s.store {
-            out.push(Item::Gap);
-            out.push(kit::switch(ID_STORE, ft_plugin_store::text::SWITCH.s(), switches.allowed));
-            out.push(kit::note(ft_plugin_store::text::SWITCH_NOTE.s()));
+            let mut rows = vec![kit::row(ID_STORE, ft_plugin_store::text::SWITCH.s(), Set::Switch(switches.allowed))];
+            let mut note = ft_plugin_store::text::SWITCH_NOTE.to_string();
             if switches.allowed {
-                out.push(kit::switch(ID_PLUGIN_UPDATE, ft_plugin_store::text::AUTO_UPDATE.s(), switches.auto_update));
-                out.push(kit::note(ft_plugin_store::text::AUTO_UPDATE_NOTE.s()));
+                rows.push(kit::row(ID_PLUGIN_UPDATE, ft_plugin_store::text::AUTO_UPDATE.s(), Set::Switch(switches.auto_update)));
+                note = format!("{note}\n{}", ft_plugin_store::text::AUTO_UPDATE_NOTE.s());
             }
-            out.push(kit::warn(&s.store_line));
+            out.push(Item::Group(Group { warns: s.store_line.clone(), note, ..kit::group(ft_plugin_store::text::STORE_TITLE.s(), rows) }));
         }
     });
 }
@@ -365,6 +370,7 @@ mod tests {
         let shown = || {
             let mut out = Vec::new();
             items(&now, &mut out);
+            let out = kit::plain(out);
             [ID_STORE, ID_PLUGIN_UPDATE].map(|want| out.iter().find_map(|i| matches!(i, Item::Switch { id, .. } if *id == want).then(|| matches!(i, Item::Switch { on: true, .. }))))
         };
         assert_eq!(shown(), [Some(true), Some(true)]);
@@ -383,7 +389,7 @@ mod tests {
         let row = |now: &GeneralNow| {
             let mut out = Vec::new();
             items(now, &mut out);
-            out.into_iter().find(|i| matches!(i, Item::Choice { id: ID_LANGUAGE, .. })).expect("the row")
+            kit::plain(out).into_iter().find(|i| matches!(i, Item::Choice { id: ID_LANGUAGE, .. })).expect("the row")
         };
         let mut now = with(None);
         for (lang, title, first) in [(Lang::Zh, "界面语言 / Language", "跟随系统"), (Lang::En, "Language / 界面语言", "Same as Windows")] {

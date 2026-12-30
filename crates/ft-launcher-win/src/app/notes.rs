@@ -750,7 +750,7 @@ fn exported(done: &Exported) {
         dirty();
     } else if here && is_seen() {
         say(&text);
-    } else if !settings::more::notes_exported(&text) {
+    } else if !settings::more::notes_exported(if good { Ok(text.clone()) } else { Err(text.clone()) }) {
         // Neither shows any more.
         place_notice(&text);
     }

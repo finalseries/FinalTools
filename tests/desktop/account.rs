@@ -42,10 +42,6 @@ fn value(address: &str, name: &str) -> String {
     address.split(['?', '&']).find_map(|p| p.strip_prefix(name)?.strip_prefix('=')).unwrap_or_default().to_string()
 }
 
-fn heading(m: &std::collections::BTreeMap<String, String>, text: &str) -> bool {
-    m.iter().any(|(k, v)| k.starts_with("heading_") && v == text)
-}
-
 #[test]
 fn a01_the_person_signs_in_with_the_browser_stays_so_and_signs_out() {
     let _one = serial();
@@ -60,10 +56,10 @@ fn a01_the_person_signs_in_with_the_browser_stays_so_and_signs_out() {
     let l = setup.start_test_build();
     let centre = open_page(&l, &setup, "输入窗");
     to_account(&l, &setup, centre);
-    query(&l, &setup, "signed out", |m| heading(m, "未登录"));
+    query(&l, &setup, "signed out", |m| says(m, "未登录"));
     assert_eq!(server.paths(), Vec::<String>::new(), "nothing is asked before the person signs in");
     click(&l, SIGN_IN);
-    query(&l, &setup, "waiting for the browser", |m| heading(m, "请在浏览器里继续"));
+    query(&l, &setup, "waiting for the browser", |m| says(m, "请在浏览器里继续"));
     let page = page_opened(&l);
     assert!(page.starts_with(&format!("{site}/app-login?app=finaltools&")), "{page}");
     // As the browser comes back once the person allowed it.
@@ -79,7 +75,7 @@ fn a01_the_person_signs_in_with_the_browser_stays_so_and_signs_out() {
     }
     let answer = String::from_utf8_lossy(&said);
     assert!(answer.contains(&format!("Location: {site}/app-login?done=ok\r\n")), "{answer}");
-    query(&l, &setup, "signed in", |m| heading(m, "夜羽"));
+    query(&l, &setup, "signed in", |m| says(m, "夜羽"));
     close_settings(&l);
     let log = l.log_text();
     assert!(!log.contains(TOKEN) && !log.contains("yac_"), "no credential in the log");
@@ -90,9 +86,9 @@ fn a01_the_person_signs_in_with_the_browser_stays_so_and_signs_out() {
     let l = setup.start_test_build();
     let centre = open_page(&l, &setup, "输入窗");
     to_account(&l, &setup, centre);
-    query(&l, &setup, "the new name", |m| heading(m, "新名"));
+    query(&l, &setup, "the new name", |m| says(m, "新名"));
     click(&l, SIGN_OUT);
-    query(&l, &setup, "signed out again", |m| heading(m, "未登录"));
+    query(&l, &setup, "signed out again", |m| says(m, "未登录"));
     assert!(wait_until(WAIT, || server.paths().contains(&out)), "the site is told: {:?}", server.paths());
     assert!(!setup.data.join("account.bin").exists(), "nothing of it is left");
     close_settings(&l);
@@ -115,10 +111,10 @@ fn a02_the_site_itself_signs_the_person_in() {
     click(&l, SIGN_IN);
     std::fs::write(std::env::var("FT_ACCOUNT_PAGE").expect("FT_ACCOUNT_PAGE"), page_opened(&l)).unwrap();
     assert!(wait_until(Duration::from_secs(60), || setup.data.join("account.bin").exists()), "allowed\n{}", l.log_text());
-    query(&l, &setup, "signed in", |m| says(m, "已用 yohaneowo.com 账号登录。FinalTools 读取你的名称和头像，并让你允许的扩展用这个账号发文件；设置、剪贴板记录和扩展都留在这台电脑。"));
+    query(&l, &setup, "signed in", |m| says(m, "已用 yohaneowo.com 账号登录。"));
     std::thread::sleep(Duration::from_secs(2));
     click(&l, SIGN_OUT);
-    query(&l, &setup, "signed out", |m| heading(m, "未登录"));
+    query(&l, &setup, "signed out", |m| says(m, "未登录"));
     // The launcher asks for 15 s at most, and says in its log how it ended.
     assert!(wait_until(Duration::from_secs(20), || l.log_text().contains("told of the sign-out")), "{}", l.log_text());
     assert!(l.log_text().contains("the site was told of the sign-out"), "{}", l.log_text());

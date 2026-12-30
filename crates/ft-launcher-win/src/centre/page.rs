@@ -12,7 +12,7 @@ use ft_common::name::IndexedName;
 use ft_common::text::Query;
 use ft_launcher_core::settings::Settings;
 
-use super::{appearance, apps, files, guide, hotkeys, more, plugins, quiet, shots};
+use super::{appearance, apps, files, guide, hotkeys, more, quiet, shots};
 
 /// A side of the centre. The column shows one at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -217,20 +217,24 @@ impl PageId {
         match self {
             PageId::General => vec![tr!("开机启动", "Start with Windows"), tr!("托盘图标", "Tray icon"), ft_update_core::text::AUTO_CHECK.s(), ft_update_core::text::INSTALL_ON_EXIT.s(), ft_plugin_store::text::SWITCH.s()],
             PageId::Launcher => super::launcher::LABELS.map(Text::s).to_vec(),
-            PageId::Appearance => vec![appearance::text::THEME.s(), appearance::text::ACCENT.s(), appearance::text::CUSTOM.s(), appearance::text::PINS.s(), tr!("深色", "Dark"), tr!("浅色", "Light")],
-            PageId::Hotkeys => vec![hotkeys::text::SUMMON.s(), hotkeys::text::HISTORY.s(), hotkeys::text::TAKE_BACK.s()],
+            PageId::Appearance => vec![appearance::text::THEME.s(), appearance::text::ACCENT.s(), appearance::text::CUSTOM.s(), appearance::text::LOOK.s(), appearance::text::PINS.s(), appearance::text::FRAMES.s(), appearance::text::COST.s(), tr!("深色", "Dark"), tr!("浅色", "Light")],
+            PageId::Hotkeys => vec![hotkeys::text::SUMMON.s(), hotkeys::text::CLIPBOARD.s(), hotkeys::text::HISTORY_ROW.s(), hotkeys::text::TAKE_BACK.s(), hotkeys::text::WIN_TAP.s(), hotkeys::text::FULLSCREEN_WIN_TAP.s()],
             PageId::Quiet => vec![quiet::text::FULLSCREEN.s(), quiet::text::LIST.s()],
-            PageId::Data => vec![more::text::DIR.s(), more::text::EXPORT.s(), more::text::IMPORT.s(), more::text::RESTORE.s(), more::text::CLEAR_USAGE.s(), more::text::CLEAR_CLIPBOARD.s(), more::text::EXPORT_NOTES.s(), more::text::CLEAR_LOG.s(), more::text::VERBOSE.s()],
-            PageId::About => vec![tr!("版本", "Version"), tr!("检查更新", "Check for Updates"), tr!("许可证", "License"), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
+            PageId::Data => {
+                use more::text as t;
+                // The last four are what a row's button does: they find the page, not a row.
+                [t::DIR, t::USAGE, t::CLIPBOARD, t::NOTES, t::SETTINGS_DATA, t::VERBOSE, t::LOG, t::HOLDS, t::EXPORT, t::IMPORT, t::RESTORE, t::BACKUP, t::CLEAR_USAGE, t::CLEAR_CLIPBOARD, t::CLEAR_LOG, t::EXPORT_NOTES].map(Text::s).to_vec()
+            }
+            PageId::About => vec![more::text::VERSION.s(), ft_update_core::text::CHECK.s(), more::text::LICENCE.s(), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
             PageId::Commands => vec![tr!("绑定快捷键", "Assign a Shortcut"), tr!("别名", "Alias"), tr!("启用或停用", "Turn On or Off"), tr!("固定", "Pin")],
-            PageId::Engines => vec![],
+            PageId::Engines => vec![more::text::DEFAULTS.s()],
             PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s()],
             PageId::Account | PageId::PluginPage => vec![],
-            PageId::Clipboard => vec![more::text::RECORD.s(), tr!("最大条数", "Maximum items"), tr!("保留时间", "Days to keep"), more::text::TAKE.s()],
-            PageId::Screenshot => [tr!("默认截图程序", "Default screenshot app"), plugins::SHOT_SWITCH.s()].into_iter().chain(ft_shot_core::settings::Key::ALL.iter().map(|k| k.label())).collect(),
+            PageId::Clipboard => [more::text::RECORD.s(), more::text::TAKE.s()].into_iter().chain(ft_prefs_core::clipfields::ClipField::ALL.iter().map(|f| f.label())).collect(),
+            PageId::Screenshot => super::screenshot::words(),
             PageId::Apps => vec![apps::text::JOIN.s(), apps::text::COMPOSIO, apps::text::PART.s()],
             PageId::PluginStore => vec![tr!("安装扩展", "Install Extensions"), ft_plugin_store::text::STORE_TITLE.s()],
-            PageId::Guide => vec![hotkeys::text::SUMMON.s(), guide::text::DEFAULT.s(), guide::text::PLUGINS.s(), tr!("引导", "Guide")],
+            PageId::Guide => vec![hotkeys::text::SUMMON.s(), super::screenshot::label(0), guide::text::DEFAULT.s(), guide::text::PLUGINS.s(), tr!("引导", "Guide")],
             PageId::Files => files::words(),
             PageId::Shots => shots::words(),
             PageId::PluginsInstalled => vec![ft_plugin_store::text::CHECK_UPDATES.s(), ft_plugin_store::text::KEYWORDS.s()],
