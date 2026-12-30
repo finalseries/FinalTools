@@ -387,6 +387,18 @@ pub fn say(list: Option<List>, text: &str) {
     });
 }
 
+/// The edit is made: a name that was typed for it goes from its box.
+pub fn done(edit: &FilesEdit) {
+    if let FilesEdit::Add(List::Secondary, path) = edit {
+        STATE.with(|s| {
+            let mut s = s.borrow_mut();
+            if typed(s.name.text()).as_ref() == Ok(path) {
+                s.name.show("");
+            }
+        });
+    }
+}
+
 /// What the person did on the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FilesSaid {
@@ -443,10 +455,7 @@ fn on_list(event: &Event, now: &FilesNow, on: bool) -> FilesSaid {
             Event::Escape(id) if *id == ids.name => STATE.with(|s| s.borrow_mut().name.show("")),
             Event::Click(id) | Event::Enter(id) if on && (*id == ids.enter || *id == ids.name) => {
                 return match typed(&STATE.with(|s| s.borrow().name.text().to_string())) {
-                    Ok(name) => {
-                        STATE.with(|s| s.borrow_mut().name.show(""));
-                        FilesSaid::Edit(FilesEdit::Add(list, name))
-                    }
+                    Ok(name) => FilesSaid::Edit(FilesEdit::Add(list, name)),
                     Err(why) => {
                         say(Some(list), why);
                         FilesSaid::Nothing
@@ -724,6 +733,11 @@ mod tests {
         said(&Event::Typed(ids.name, " build/out/ ".into()), &n);
         let FilesSaid::Edit(edit) = said(&Event::Enter(ids.name), &n) else { panic!() };
         assert_eq!(edit, FilesEdit::Add(List::Secondary, r"build\out".into()));
+        let name = || STATE.with(|s| s.borrow().name.text().to_string());
+        done(&FilesEdit::Add(List::Secondary, "another".into()));
+        assert_eq!(name(), " build/out/ ", "until it is saved");
+        done(&edit);
+        assert_eq!(name(), "");
         // What is there already, or is not, leaves the list the one that FinalTools comes with.
         let first = crate::files::secondary()[0].to_uppercase();
         assert_eq!(edited(&n.choice, &FilesEdit::Add(List::Secondary, first), Tier::Plain), None);

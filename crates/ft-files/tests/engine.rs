@@ -515,10 +515,13 @@ fn only_one_program_uses_the_folder() {
 /// REQ-1406 and REQ-1408: in less than a second, and from any Windows account.
 #[test]
 fn says_what_the_choices_need_to_know() {
+    // A drive that sleeps is up after this.
+    let first = ft_files::win::look().unwrap();
     let began = Instant::now();
     let c = ft_files::win::look().unwrap();
     assert!(began.elapsed() < Duration::from_secs(1), "{:?}", began.elapsed());
     assert!(c.memory >= 1 << 30, "{c:?}");
+    assert_eq!(first.searched, c.searched);
     assert_eq!(c.searched, ft_files::win::fixed_drives());
     // A drive may not say it.
     assert!(c.names.is_none_or(|n| (n > 0) != c.searched.is_empty()), "{c:?}");

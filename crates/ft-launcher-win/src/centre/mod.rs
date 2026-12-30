@@ -1874,7 +1874,11 @@ fn files_event(event: &Event) {
 
 fn files_edit(hooks: FilesHooks, edit: FilesEdit) {
     let list = edit.list();
-    files::say(list, (hooks.apply)(edit).err().unwrap_or_default());
+    let made = (hooks.apply)(edit.clone());
+    if made.is_ok() {
+        files::done(&edit);
+    }
+    files::say(list, made.err().unwrap_or_default());
     files_changed();
 }
 
