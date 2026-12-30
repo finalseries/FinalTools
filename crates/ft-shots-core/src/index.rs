@@ -8,8 +8,9 @@ use ft_common::matcher::{Form, Matcher};
 use ft_common::name::IndexedName;
 use ft_common::text::{fold_into, full_width_to_ascii, is_mark};
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 /// How many of each part show at first, after 显示更多, and without a category word.
@@ -81,6 +82,8 @@ pub struct Index {
     by_place: Vec<u32>,
     folders: HashSet<Arc<[u16]>>,
     programs: HashSet<Arc<str>>,
+    /// How many items went since names were last let go.
+    gone: u32,
     view: OnceLock<View>,
 }
 
@@ -232,37 +235,68 @@ fn near_a_file(group: &[(u32, Half)], at: &dyn Fn(usize) -> Time) -> Vec<bool> {
     near
 }
 
-/// Copies and the files they are, each in one pair at most, those nearest in time first.
+/// Copies and the files they are, each in one pair at most: as many pairs as there can be, and of those the nearest in
+/// time.
 ///
-/// The two nearest of all that are left have none of the others between them, so only neighbours are ever compared.
+/// Two pairs never have to cross: with their files changed about they are no further apart. So it is enough to go through
+/// the copies and the files in order.
 fn pairs(group: &[(u32, Half)], at: &dyn Fn(usize) -> Time) -> Vec<(u32, u32)> {
-    let n = group.len();
     let mut out = Vec::new();
-    let mut before: Vec<Option<usize>> = (0..n).map(|i| i.checked_sub(1)).collect();
-    let mut after: Vec<Option<usize>> = (0..n).map(|i| Some(i + 1).filter(|i| *i < n)).collect();
-    let mut left = vec![true; n];
-    let mut near = BinaryHeap::new();
-    let candidate = |a: usize, b: usize| {
-        let apart = at(a).abs_diff(at(b));
-        (group[a].1 != group[b].1 && apart <= SAME_MS as u64).then_some(std::cmp::Reverse((apart, a, b)))
-    };
-    near.extend((1..n).filter_map(|i| candidate(i - 1, i)));
-    while let Some(std::cmp::Reverse((_, a, b))) = near.pop() {
-        if !left[a] || !left[b] {
-            continue;
+    let mut start = 0;
+    for end in 1..=group.len() {
+        // Across a gap there are no pairs.
+        if end == group.len() || at(end).abs_diff(at(end - 1)) > SAME_MS as u64 {
+            pairs_among(start..end, group, at, &mut out);
+            start = end;
         }
-        (left[a], left[b]) = (false, false);
-        out.push(if group[a].1 == Half::Clip { (group[a].0, group[b].0) } else { (group[b].0, group[a].0) });
-        let (previous, next) = (before[a], after[b]);
-        if let Some(p) = previous {
-            after[p] = next;
-        }
-        if let Some(x) = next {
-            before[x] = previous;
-        }
-        near.extend(previous.zip(next).and_then(|(p, x)| candidate(p, x)));
     }
     out
+}
+
+fn pairs_among(range: Range<usize>, group: &[(u32, Half)], at: &dyn Fn(usize) -> Time, out: &mut Vec<(u32, u32)>) {
+    let of = |half| range.clone().filter(|i| group[*i].1 == half).collect::<Vec<_>>();
+    let (clips, files) = (of(Half::Clip), of(Half::File));
+    if clips.is_empty() || files.is_empty() {
+        return;
+    }
+    #[derive(Clone, Copy, PartialEq)]
+    enum Step {
+        Pair,
+        NoClip,
+        NoFile,
+    }
+    // The best with the clips so far and the first files: how many are left without a file, and how far apart the pairs are.
+    let mut best: Vec<(u32, u64)> = vec![(0, 0); files.len() + 1];
+    let mut steps = Vec::with_capacity(clips.len() * files.len());
+    for clip in &clips {
+        let mut before = best[0];
+        best[0].0 += 1;
+        for (f, file) in files.iter().enumerate() {
+            let apart = at(*clip).abs_diff(at(*file));
+            let pair = (apart <= SAME_MS as u64).then_some((before.0, before.1 + apart));
+            before = best[f + 1];
+            let (mut value, mut step) = ((before.0 + 1, before.1), Step::NoClip);
+            if best[f] < value {
+                (value, step) = (best[f], Step::NoFile);
+            }
+            if let Some(pair) = pair.filter(|p| *p <= value) {
+                (value, step) = (pair, Step::Pair);
+            }
+            best[f + 1] = value;
+            steps.push(step);
+        }
+    }
+    let (mut c, mut f) = (clips.len(), files.len());
+    while c > 0 && f > 0 {
+        match steps[(c - 1) * files.len() + f - 1] {
+            Step::Pair => {
+                (c, f) = (c - 1, f - 1);
+                out.push((group[clips[c]].0, group[files[f]].0));
+            }
+            Step::NoClip => c -= 1,
+            Step::NoFile => f -= 1,
+        }
+    }
 }
 
 impl Index {
@@ -288,7 +322,10 @@ impl Index {
             item.name = Some(facts.name.into());
         }
         match self.find_place(&facts.place) {
-            Ok(i) => self.items[self.by_place[i] as usize] = item,
+            Ok(i) => {
+                self.items[self.by_place[i] as usize] = item;
+                self.let_go();
+            }
             Err(i) => {
                 crate::room(&mut self.items);
                 crate::room(&mut self.by_place);
@@ -310,8 +347,14 @@ impl Index {
             }
         }
         self.items.swap_remove(n as usize);
-        // Names nothing has any more, once in a while.
-        if self.items.len().is_multiple_of(64) {
+        self.let_go();
+    }
+
+    /// Lets go of the names nothing has any more, once in a while.
+    fn let_go(&mut self) {
+        self.gone += 1;
+        if self.gone >= 64 || self.items.is_empty() {
+            self.gone = 0;
             self.folders.retain(|f| Arc::strong_count(f) > 1);
             self.programs.retain(|p| Arc::strong_count(p) > 1);
         }
@@ -330,11 +373,12 @@ impl Index {
     }
 
     /// The pictures whose text can be read, the newest first: no films, and nothing that is only in the cloud. Of a pair
-    /// (REQ-1511) only the file.
+    /// (REQ-1511) only the file, or the copy where the file is in the cloud.
     pub fn readable(&self) -> Vec<(TextKey, Place)> {
         let view = self.view();
         let pictures = view.order.iter().map(|n| *n as usize).filter(|n| view.class[*n] != Class::Film);
-        let here = pictures.map(|n| &self.items[n]).filter(|i| !i.online_only);
+        let copy = |n: usize| self.items.get(view.copy[n] as usize);
+        let here = pictures.filter_map(|n| Some(&self.items[n]).filter(|i| !i.online_only).or_else(|| copy(n)));
         here.map(|i| (i.text.into(), i.place.place())).collect()
     }
 
@@ -352,7 +396,7 @@ impl Index {
             main_total: 0,
             others: Vec::new(),
             others_total: 0,
-            needs_reading: asked == Asked::Shots && texts.is_none() && words.iter().any(|w| w.when.is_none()),
+            needs_reading: asked == Asked::Shots && texts.is_none() && !words.is_empty(),
         };
         let texts = texts.filter(|_| asked != Asked::Films && !words.is_empty()).map(|t| {
             t.load();
@@ -771,35 +815,66 @@ mod tests {
     }
 
     #[test]
-    fn neighbours_are_enough_to_find_the_nearest() {
+    fn as_many_pairs_as_there_can_be_and_the_nearest_of_those() {
+        // The two in the middle are the nearest, but then the others would be left alone.
+        let i = index([copied(1, 0), shot("a.png", 5_000), copied(2, 6_000), shot("b.png", 11_000)]);
+        assert_eq!(main(&i, "截图"), ["b.png", "a.png"]);
+
+        /// The most pairs and the least distance, tried out one by one.
+        fn best(clips: &[Time], files: &[Time], used: u32) -> (usize, u64) {
+            let Some((clip, rest)) = clips.split_first() else { return (0, 0) };
+            let mut most = best(rest, files, used);
+            for (f, file) in files.iter().enumerate().filter(|(f, _)| used & 1 << f == 0) {
+                let apart = clip.abs_diff(*file);
+                if apart <= SAME_MS as u64 {
+                    let (n, sum) = best(rest, files, used | 1 << f);
+                    if (n + 1, std::cmp::Reverse(sum + apart)) > (most.0, std::cmp::Reverse(most.1)) {
+                        most = (n + 1, sum + apart);
+                    }
+                }
+            }
+            most
+        }
         for seed in 0..300 {
             let mut next = numbers(seed);
-            // No two distances are the same, so there is one answer: times are different sums of powers of two.
-            let mut times: Vec<(Time, Half)> = (0..12)
-                .map(|n| ((next(40) * 1_000) as Time + (1 << n) / 8, if next(2) == 0 { Half::Clip } else { Half::File }))
-                .collect();
+            let mut times: Vec<(Time, Half)> = (0..10).map(|_| ((next(400) * 100) as Time, if next(2) == 0 { Half::Clip } else { Half::File })).collect();
             times.sort_by_key(|t| t.0);
             let group: Vec<(u32, Half)> = (0..).zip(&times).map(|(n, t)| (n, t.1)).collect();
             let at = |i: usize| times[i].0;
-            let mut all: Vec<(u64, u32, u32)> = Vec::new();
-            for (c, _) in group.iter().filter(|g| g.1 == Half::Clip) {
-                for (f, _) in group.iter().filter(|g| g.1 == Half::File) {
-                    all.push((at(*c as usize).abs_diff(at(*f as usize)), *c, *f));
-                }
-            }
-            all.sort_unstable();
-            let mut distances = Vec::new();
-            let mut used = HashSet::new();
-            for (apart, c, f) in all.into_iter().filter(|p| p.0 <= SAME_MS as u64) {
-                if !used.contains(&c) && !used.contains(&f) {
-                    used.extend([c, f]);
-                    distances.push(apart);
-                }
-            }
-            let mut got: Vec<u64> = pairs(&group, &at).iter().map(|(c, f)| at(*c as usize).abs_diff(at(*f as usize))).collect();
-            got.sort_unstable();
-            assert_eq!(got, distances, "{seed}");
+            let of = |half| times.iter().filter(|t| t.1 == half).map(|t| t.0).collect::<Vec<_>>();
+            let got = pairs(&group, &at);
+            let apart: u64 = got.iter().map(|(c, f)| at(*c as usize).abs_diff(at(*f as usize))).sum();
+            assert_eq!((got.len(), apart), best(&of(Half::Clip), &of(Half::File), 0), "{seed}");
+            assert!(got.iter().all(|(c, f)| group[*c as usize].1 == Half::Clip && group[*f as usize].1 == Half::File));
+            let once: HashSet<u32> = got.iter().flat_map(|(c, f)| [*c, *f]).collect();
+            assert_eq!(once.len(), 2 * got.len());
         }
+    }
+
+    #[test]
+    fn names_nothing_has_any_more_are_let_go() {
+        let mut i = index([shot("stays.png", 0)]);
+        for n in 0..1_000 {
+            let one = with(picture(&format!("{n}\\a.png"), 0), |f| f.program = Some(format!("p{n}")));
+            i.put(one.clone());
+            i.remove(&one.place);
+            // Another program in the place of the one before.
+            i.put(with(shot("stays.png", 0), |f| f.program = Some(format!("q{n}"))));
+        }
+        assert!(i.folders.len() < 200 && i.programs.len() < 200, "{} {}", i.folders.len(), i.programs.len());
+    }
+
+    #[test]
+    fn of_a_pair_the_copy_is_read_when_the_file_is_in_the_cloud() {
+        let file = shot("a.png", 0);
+        let mut i = index([copied(1, 0), file.clone()]);
+        assert!(i.readable() == [(file.text, file.place.clone())]);
+        i.put(with(file.clone(), |f| f.online_only = true));
+        let copy = copied(1, 0);
+        assert!(i.readable() == [(copy.text, copy.place.clone())]);
+        let (mut t, _) = texts(&[(&copy, "发票")]);
+        let found = find(&i, "截图 发票", Some(&mut t)).main;
+        assert!(found.len() == 1 && found[0].place == file.place, "what is shown is the file");
     }
 
     #[test]
@@ -997,7 +1072,8 @@ mod tests {
             ("截图", false),
             ("截图 发票", true),
             ("截图 a", true),
-            ("截图 今天", false),
+            // The word may be in the picture too (REQ-1516).
+            ("截图 今天", true),
             ("截图 今天 发票", true),
             ("录屏 发票", false),
             ("发票", false),

@@ -68,9 +68,12 @@ struct Loaded {
 }
 
 /// A drawer as it was read, and its texts folded, one after the other.
+#[derive(Default)]
 struct Open {
     plain: Vec<u8>,
     folded: String,
+    /// How many texts of it are still used. The memory of one without any is free.
+    used: usize,
 }
 
 struct Spot {
@@ -98,15 +101,32 @@ impl Loaded {
     fn add(&mut self, plain: Vec<u8>, is_here: impl Fn(&TextKey) -> bool) -> bool {
         let Some(list) = decode(&plain) else { return false };
         let mut folded = String::with_capacity(plain.len());
+        let open = self.boxes.iter().position(|b| b.used == 0).unwrap_or(self.boxes.len());
+        if open == self.boxes.len() {
+            self.boxes.push(Open::default());
+        }
         for kept in list.into_iter().filter(|k| is_here(&k.key)) {
             let Some(text) = kept.text else { continue };
             let from = folded.len();
             push_folded(&mut folded, text);
-            let spot = Spot { open: self.boxes.len(), text: kept.at..kept.at + text.len(), folded: from..folded.len() };
+            let spot = Spot { open, text: kept.at..kept.at + text.len(), folded: from..folded.len() };
+            self.remove(&kept.key);
             self.at.insert(kept.key, spot);
+            self.boxes[open].used += 1;
         }
-        self.boxes.push(Open { plain, folded });
+        let open = &mut self.boxes[open];
+        if open.used > 0 {
+            (open.plain, open.folded) = (plain, folded);
+        }
         true
+    }
+
+    fn remove(&mut self, key: &TextKey) {
+        let Some(open) = self.at.remove(key).and_then(|spot| self.boxes.get_mut(spot.open)) else { return };
+        open.used -= 1;
+        if open.used == 0 {
+            *open = Open::default();
+        }
     }
 
     fn of(&self, key: &TextKey) -> Option<Text<'_>> {
@@ -216,7 +236,7 @@ impl Texts {
             }
         }
         if let Some(loaded) = &mut self.loaded {
-            loaded.at.remove(&key);
+            loaded.remove(&key);
             loaded.add(encode(&[Kept { key, language, text, at: 0 }]), |_| true);
         }
         Ok(())
@@ -249,9 +269,8 @@ impl Texts {
                 self.again.retain(|n| *n != number);
                 self.note(number, &list);
                 let dead = |r: &Read| r.drawer == number && !alive(&r.key.into());
-                if let Some(loaded) = &mut self.loaded {
-                    self.read.iter().filter(|r| dead(r)).for_each(|r| _ = loaded.at.remove(&r.key.into()));
-                }
+                // What is deleted is not kept in memory either; the rest is read again by the next search.
+                self.loaded = None;
                 self.read.retain(|r| !dead(r));
             }
             None => {
@@ -263,6 +282,7 @@ impl Texts {
     }
 
     pub fn clear(&mut self) -> io::Result<()> {
+        self.loaded = None;
         let mut result = Ok(());
         for number in self.used.iter().map(|u| u.number).collect::<Vec<_>>() {
             match self.drawers.remove(number) {
@@ -340,9 +360,7 @@ impl Texts {
     fn forget(&mut self, number: u32) {
         self.again.retain(|n| *n != number);
         self.used.retain(|u| u.number != number);
-        if let Some(loaded) = &mut self.loaded {
-            self.read.iter().filter(|r| r.drawer == number).for_each(|r| _ = loaded.at.remove(&r.key.into()));
-        }
+        self.loaded = None;
         self.read.retain(|r| r.drawer != number);
     }
 
@@ -530,6 +548,29 @@ pub(crate) mod tests {
     fn get(t: &mut Texts, n: u64) -> Option<String> {
         t.load();
         t.of(&key(n)).map(|t| t.as_written().to_owned())
+    }
+
+    /// The texts there are in memory, wanted or not.
+    fn in_memory(t: &Texts) -> usize {
+        t.loaded.iter().flat_map(|l| &l.boxes).map(|b| b.plain.len() + b.folded.len()).sum()
+    }
+
+    #[test]
+    fn no_text_that_is_replaced_or_deleted_stays_in_memory() {
+        let mut t = Shelf::default().open();
+        (0..3).for_each(|n| put(&mut t, n));
+        t.load();
+        let few = in_memory(&t);
+        for n in 0..200 {
+            t.put(key(n % 3), HANS, Outcome::Text(text(n))).unwrap();
+            assert_eq!(get(&mut t, n % 3), Some(text(n)));
+        }
+        assert!(in_memory(&t) < 2 * few && t.loaded.as_ref().unwrap().boxes.len() < 8, "{} of {few}", in_memory(&t));
+        t.keep(&|k| *k == key(1)).unwrap();
+        t.load();
+        assert!(in_memory(&t) < few && get(&mut t, 1).is_some() && get(&mut t, 2).is_none());
+        t.clear().unwrap();
+        assert_eq!(in_memory(&t), 0);
     }
 
     #[test]

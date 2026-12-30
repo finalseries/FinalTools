@@ -52,6 +52,10 @@ use crate::tap::Tap;
 /// The wall clock the history's times come from.
 pub trait Clock: Send {
     fn now(&self) -> Time;
+    /// The time at a moment that is over.
+    fn at(&self, moment: Instant) -> Time {
+        self.now().plus(-i64::try_from(moment.elapsed().as_millis()).unwrap_or(i64::MAX))
+    }
 }
 
 /// The system's clock.
@@ -558,8 +562,8 @@ impl Store for Kept<'_> {
 struct Admitted {
     content: RefCell<Option<Content>>,
     source: SourceId,
-    /// Of an image, its writer and whether web content came with it.
-    wrote: Option<(Option<String>, bool)>,
+    /// Of an image, when it was copied, its writer and whether web content came with it.
+    wrote: Option<FirstCopy>,
 }
 
 impl Clipboard for Admitted {
@@ -584,8 +588,8 @@ impl Clipboard for Admitted {
     fn source(&self) -> SourceId {
         self.source
     }
-    fn first_copy(&self, at: Time) -> Option<FirstCopy> {
-        self.wrote.clone().map(|(writer, web)| FirstCopy { at, writer, web })
+    fn first_copy(&self, _: Time) -> Option<FirstCopy> {
+        self.wrote.clone()
     }
 }
 
@@ -843,7 +847,8 @@ impl Core {
 
     /// REQ-214 ⑤ and ⑥ for a copy the clipboard thread admitted.
     fn collect(&mut self, captured: Captured) -> Decision {
-        let Captured { mut content, origin, wrote } = captured;
+        let Captured { began, mut content, origin, wrote } = captured;
+        let at = self.clock.at(began);
         if let Content::Files(f) = &content {
             let list: Vec<String> = f.paths().iter().map(|p| p.path.clone()).collect();
             let kinds = paths::kinds(&list, KIND_DEADLINE);
@@ -857,7 +862,7 @@ impl Core {
             Origin::Foreground(None) => SourceId::UNKNOWN,
             Origin::FinalTools => self.intern(FINALTOOLS),
         };
-        let wrote = (content.kind() == Kind::Image).then(|| (wrote.process.and_then(source::file_name), wrote.web));
+        let wrote = (content.kind() == Kind::Image).then(|| FirstCopy { at, writer: wrote.process.and_then(source::file_name), web: wrote.web });
         let admitted = Admitted { content: RefCell::new(Some(content)), source, wrote };
         self.with_store(|h, s, now| h.collect(&admitted, now, s))
     }
@@ -951,6 +956,13 @@ mod tests {
     use super::*;
     use ft_clip_core::capture::Skip;
     use ft_clip_core::content::Alpha;
+
+    #[test]
+    fn a_moment_that_is_over_has_the_time_it_had() {
+        let Some(moment) = Instant::now().checked_sub(Duration::from_secs(12)) else { return };
+        let apart = SystemClock.now().0 - SystemClock.at(moment).0;
+        assert!((12_000..14_000).contains(&apart), "{apart}");
+    }
 
     #[test]
     fn admitted_moves_the_original_pixels_only_on_a_matching_read() {

@@ -40,20 +40,44 @@ const HTML_LOOKED_AT: usize = 64 * 1024;
 
 /// Whether the HTML that came with a picture says it is from a web page. Browsers put HTML that names the picture's
 /// address. But programs that are no browsers put HTML too, with the picture as a file of this computer: that says
-/// nothing of a page. HTML that names no picture counts as a page, since a doubtful image is no screenshot
-/// (15-shots' SAFE-1508).
+/// nothing of a page. HTML that names no picture counts as a page, and so does HTML too long to see all its pictures,
+/// since a doubtful image is no screenshot (15-shots' SAFE-1508).
 pub fn web_picture(html: &[u8]) -> bool {
-    let html = &html[..html.len().min(HTML_LOOKED_AT)];
+    let whole = html.len() <= HTML_LOOKED_AT;
+    let mut rest = &html[..html.len().min(HTML_LOOKED_AT)];
     let mut local = false;
-    for (at, _) in html.windows(4).enumerate().filter(|(_, w)| w.eq_ignore_ascii_case(b"<img")) {
-        let tag = &html[at + 4..];
-        let tag = &tag[..tag_end(tag)];
-        if !source_of(tag).is_some_and(local_file) {
-            return true;
+    while let Some(at) = rest.iter().position(|b| *b == b'<') {
+        rest = &rest[at + 1..];
+        if rest.starts_with(b"!--") {
+            // `<!-->` is a whole comment.
+            rest = &rest[1..];
+            rest = find(rest, b"-->").map_or(&[], |end| &rest[end + 3..]);
         }
-        local = true;
+        if !rest.first().is_some_and(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        let tag = &rest[..tag_end(rest)];
+        rest = &rest[tag.len()..];
+        let (name, inside) = tag.split_at(tag.iter().position(|b| b.is_ascii_whitespace() || *b == b'/').unwrap_or(tag.len()));
+        if name.eq_ignore_ascii_case(b"img") {
+            if !source_of(inside).is_some_and(local_file) {
+                return true;
+            }
+            local = true;
+        } else if TEXT_ALONE.iter().any(|t| name.eq_ignore_ascii_case(t)) {
+            // Up to the end tag; one of another name is part of the text.
+            let ends = |w: &[u8]| w.starts_with(b"</") && w[2..].eq_ignore_ascii_case(name);
+            rest = rest.windows(name.len() + 2).position(ends).map_or(&[], |end| &rest[end..]);
+        }
     }
-    !local
+    !local || !whole
+}
+
+/// The elements in which a `<` begins no tag.
+const TEXT_ALONE: [&[u8]; 6] = [b"script", b"style", b"textarea", b"title", b"xmp", b"iframe"];
+
+fn find(html: &[u8], what: &[u8]) -> Option<usize> {
+    html.windows(what.len()).position(|w| w == what)
 }
 
 /// The value of the `src` attribute, from its first character on.

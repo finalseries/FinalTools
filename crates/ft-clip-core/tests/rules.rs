@@ -334,6 +334,14 @@ fn html_with_a_picture_is_from_a_page_unless_the_picture_is_a_local_file() {
         r#"<img alt='a > b src=file:///C:/a.png' src="https://example.com/b.png">"#,
         "<img alt=none>",
         "<p>no picture</p>",
+        r#"<!-- <img src="file:///C:/a.png"> -->"#,
+        r#"<!-- > <img src="file:///C:/a.png">"#,
+        r#"<p title='<img src="file:///C:/a.png">'>a</p>"#,
+        r#"<script>"<img src='file:///C:/a.png'>"</script>"#,
+        r#"<STYLE></p><img src="file:///C:/a.png"></style>"#,
+        r#"<imgs src="file:///C:/a.png"> < img src="file:///C:/a.png">"#,
+        r#"<!--><img src="https://example.com/b.png">"#,
+        r#"<style></style><img src="file:///C:/a.png"><img src="https://example.com/b.png">"#,
         "",
         "<img",
         "<img src",
@@ -349,10 +357,16 @@ fn html_with_a_picture_is_from_a_page_unless_the_picture_is_a_local_file() {
         r#"<img src="\\server\share\a.png">"#,
         r#"<img alt="a > b" src="file:///C:/a.png">"#,
         r#"<img alt=a"src="file:///C:/a.png" / src=file:///C:/a.png>"#,
+        r#"<!-- <img src="https://example.com/b.png"> --><img src="file:///C:/a.png">"#,
+        r#"<!--[if gte vml 1]><v:shape/><![endif]--><![if !vml]><img src="file:///C:/a.png"><![endif]>"#,
+        r#"<title><img></title><img/src="file:///C:/a.png">"#,
         r#"<img src="file:///C:/a.png"><a href="https://example.com">https://example.com</a>"#,
     ] {
         assert!(!web_picture(html(local).as_bytes()), "{local}");
     }
+    // What is too far on to be looked at may be a picture of a page.
+    let local = |more: usize| html(&format!(r#"<img src="file:///C:/a.png">{}<img src="file:///C:/b.png">"#, " ".repeat(more)));
+    assert!(!web_picture(local(60_000).as_bytes()) && web_picture(local(70_000).as_bytes()));
     assert!(web_picture(&[0xFF, 0xFE, b'<', b'i', b'm', b'g', 0]), "bytes that are no text");
 }
 
