@@ -22,6 +22,10 @@
 //!
 //! **Spots.** A picture has places that are pressed as buttons are, with the pointer or with Enter ([`spots`]).
 //!
+//! **Rings.** The slices around a middle ([`rings`]) are one stop: Left and Right go round in a ring, Up outwards to the largest slice in
+//! the one the keyboard is on, Down inwards and to the middle at last. Enter or Space press it, and Backspace the middle where that leads
+//! back.
+//!
 //! **Forms.** Space or Enter turns a focused toggle and opens a focused select, whose options are a menu ([`menu`]). A text
 //! area has every key but Tab for itself: Enter is a new line there. Ctrl+Enter submits it on a panel without actions.
 //!
@@ -66,9 +70,13 @@ pub(crate) mod chat;
 mod dials;
 mod menu;
 mod parts;
+mod rings;
 mod sound;
 mod spots;
 mod ticket;
+
+#[cfg(test)]
+pub(crate) use rings::At as RingsAt;
 
 /// The panel's inner margin and the gap between a column's children.
 pub const PAD: f32 = 12.0;
@@ -195,7 +203,7 @@ pub enum PanelEvent {
 pub fn wanted_height(scene: &PanelScene) -> f32 {
     let actions = scene.tree.actions().map_or(0, |(_, all)| all.len());
     let least = if actions > 1 || has_select(&scene.tree.root) { MENU_ROOM } else { 0.0 };
-    height_with(scene, list_rows(scene)).max(least).max(if staying(&scene.tree.root).is_some() { scene.least } else { 0.0 })
+    panel_height(scene, list_rows(scene)).max(least).max(if staying(&scene.tree.root).is_some() { scene.least } else { 0.0 })
 }
 
 /// The cards that make the tree as high as the one before it: the first that are to. What is left goes to them alone, or the
@@ -209,9 +217,16 @@ fn staying(node: &Node) -> Option<&str> {
 }
 
 /// The same for what is there alone, with lists of at most `rows` rows.
-fn height_with(scene: &PanelScene, rows: usize) -> f32 {
+fn panel_height(scene: &PanelScene, rows: usize) -> f32 {
     let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
-    2.0 * PAD + node_height(&scene.tree.root, rows) + notice
+    2.0 * PAD + height_with(&scene.tree.root, Sizes { rows, rings: rings::high(scene) }) + notice
+}
+
+/// How high what grows with the panel is: how many rows a list shows at most, and the rings.
+#[derive(Clone, Copy)]
+struct Sizes {
+    rows: usize,
+    rings: f32,
 }
 
 /// The list at the side of a large panel and the column beside it: a tree that is a row of just these two. The list is as high as
@@ -235,7 +250,7 @@ fn list_rows(scene: &PanelScene) -> usize {
     }
     let Some(room) = scene.room.filter(|_| lists(&scene.tree.root) == 1) else { return LIST_ROWS };
     let most = (room / ROW_HEIGHT) as usize;
-    (LIST_ROWS..=most).rev().find(|rows| height_with(scene, *rows) <= room).unwrap_or(LIST_ROWS)
+    (LIST_ROWS..=most).rev().find(|rows| panel_height(scene, *rows) <= room).unwrap_or(LIST_ROWS)
 }
 
 fn has_select(node: &Node) -> bool {
@@ -251,13 +266,19 @@ fn in_place(children: &[Node]) -> impl Iterator<Item = &Node> {
     children.iter().filter(|c| !matches!(c.kind, Kind::Actions { .. } | Kind::Chat(_) | Kind::Ticket(_)))
 }
 
-fn node_height(node: &Node, list_rows: usize) -> f32 {
+/// In a panel that is not large.
+#[cfg(test)]
+fn node_height(node: &Node, rows: usize) -> f32 {
+    height_with(node, Sizes { rows, rings: rings::SMALL })
+}
+
+fn height_with(node: &Node, sizes: Sizes) -> f32 {
     match &node.kind {
         Kind::Column { children } => {
             let gaps = in_place(children).count().saturating_sub(1) as f32 * GAP;
-            in_place(children).map(|c| node_height(c, list_rows)).sum::<f32>() + gaps
+            in_place(children).map(|c| height_with(c, sizes)).sum::<f32>() + gaps
         }
-        Kind::Row { children } => children.iter().map(|c| node_height(c, list_rows)).fold(0.0, f32::max),
+        Kind::Row { children } => children.iter().map(|c| height_with(c, sizes)).fold(0.0, f32::max),
         Kind::Text { text, style } => {
             let lines = text.split('\n').count() as f32;
             lines
@@ -288,7 +309,8 @@ fn node_height(node: &Node, list_rows: usize) -> f32 {
             (rows * (TILE_HEIGHT + GAP) - GAP).max(0.0)
         }
         Kind::Dials { dials, rest, .. } => dials::height(dials, rest),
-        Kind::List { rows } => rows.len().clamp(1, list_rows) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
+        Kind::Rings(_) => sizes.rings,
+        Kind::List { rows } => rows.len().clamp(1, sizes.rows) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
         Kind::Window { height, .. } => *height as f32 - 2.0 * PAD,
         Kind::Slider { .. } => SLIDER_HEIGHT,
@@ -349,7 +371,7 @@ pub fn takes(accept: &[String], path: &Path) -> bool {
 }
 
 /// The ids the Tab key stops at, in the tree's order: enabled buttons, sliders, choices, toggles and selects, text fields and
-/// areas, lists with rows, galleries with tiles, and the spots of pictures as `picture/spot`.
+/// areas, lists with rows, galleries with tiles, rings, and the spots of pictures as `picture/spot`.
 pub fn focusable(tree: &Tree) -> Vec<String> {
     let mut out = Vec::new();
     collect_focusable(&tree.root, &mut out);
@@ -364,6 +386,7 @@ fn collect_focusable(node: &Node, out: &mut Vec<String>) {
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => out.push(node.id.clone()),
         Kind::Dials { dials, rest, .. } => out.extend(dials::buttons(&node.id, dials, rest)),
+        Kind::Rings(r) if rings::has_stops(r) => out.push(node.id.clone()),
         Kind::Picture { spots, .. } => out.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }
@@ -378,11 +401,12 @@ pub(crate) fn first_slider(node: &Node) -> Option<&str> {
     }
 }
 
-/// Between two pictures of what moves on the dials for as long as they are there, or none.
+/// Between two pictures of what moves on the dials and the rings for as long as they are there, or none.
 pub(crate) fn glows(node: &Node, still: bool) -> Option<std::time::Duration> {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().filter_map(|c| glows(c, still)).min(),
         Kind::Dials { dials, rest, .. } => dials::pace(dials, rest, still),
+        Kind::Rings(r) => rings::pace(r, still),
         _ => None,
     }
 }
@@ -531,7 +555,7 @@ pub(crate) struct Panel {
     drag: Option<Drag>,
     /// The spot of a picture that the left button went down on and still holds.
     pressed: Option<String>,
-    /// Focus handles of the buttons, the sliders, the choices, the toggles, the selects, the lists, the galleries, the
+    /// Focus handles of the buttons, the sliders, the choices, the toggles, the selects, the lists, the galleries, the rings, the
     /// spots and the dials' buttons.
     handles: HashMap<String, FocusHandle>,
     /// The input box's, which the menu gives the focus back to.
@@ -554,6 +578,10 @@ pub(crate) struct Panel {
     started: Instant,
     /// The rings of the dials, on their way to what the tree says.
     turns: HashMap<String, dials::Turn>,
+    /// The slices of rings on their way, and what of them is on.
+    rings: rings::States,
+    /// The list the pointer is over, and where, if there are rings of the same things.
+    over_list: Option<(String, Point<Pixels>)>,
     /// How loud what each slider is for is drawn.
     sounds: sound::Sounds,
     /// What a panel that is a talk has besides, and the window it is in.
@@ -583,6 +611,8 @@ impl Panel {
             images: Vec::new(),
             started: Instant::now(),
             turns: HashMap::new(),
+            rings: HashMap::new(),
+            over_list: None,
             sounds: sound::Sounds::default(),
             talk: chat::Talk::default(),
             around: chat::Around::default(),
@@ -667,6 +697,8 @@ impl Panel {
         self.menu = None;
         self.documents.clear();
         self.turns.clear();
+        self.rings.clear();
+        self.over_list = None;
         self.sounds.clear();
         self.scroll = ScrollHandle::new();
         self.beside = None;
@@ -799,7 +831,7 @@ impl Panel {
                 state.target = None;
             }
         }
-        // Buttons, sliders, choices, galleries, spots and lists share the handles.
+        // Buttons, sliders, choices, galleries, rings, spots and lists share the handles.
         let handled: Vec<String> = buttons.into_iter().chain(self.lists.keys().cloned()).collect();
         self.handles.retain(|id, _| handled.contains(id));
         self.pressed = self.pressed.take().filter(|key| handled.contains(key));
@@ -1069,6 +1101,9 @@ impl Panel {
             }
         }
         if let Some(id) = focused.as_deref() {
+            if self.ring_key(id, key, held, tree, host) {
+                return (Took::Handled, false);
+            }
             if matches!(key, "left" | "right" | "up" | "down" | "enter") && self.pick(id, key, tree, host) {
                 return (Took::Handled, false);
             }
@@ -1224,7 +1259,7 @@ impl Panel {
         self.drop_menu(window);
         let zone = only_zone(&scene.tree.root).map(str::to_string);
         let look = Look { one_zone: zone.is_some(), still, ..Look::of(t) };
-        let mut animate = false;
+        let mut animate = self.follow_rings(scene, &look, window, cx);
         let talk = self.talk(scene, host, &look, window, cx, &mut animate);
         let is_talk = talk.is_some();
         let ticket = self.ticket(scene, host, &look, window, cx, &mut animate);
@@ -1473,9 +1508,10 @@ impl Panel {
                 self.gallery(&node.id, tiles, *columns, chosen, scene, host, look, window, cx)
             }
             Kind::Dials { dials, rest, .. } => {
-                let more = if staying(&scene.tree.root) == Some(&node.id) { (scene.least - height_with(scene, LIST_ROWS)).max(0.0) } else { 0.0 };
+                let more = if staying(&scene.tree.root) == Some(&node.id) { (scene.least - panel_height(scene, LIST_ROWS)).max(0.0) } else { 0.0 };
                 self.dials(&node.id, (dials, rest), more, scene, host, look, window, cx, animate)
             }
+            Kind::Rings(rings) => self.ring_parts(&node.id, rings, scene, host, look, window, cx),
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
             Kind::Progress { value: None } if look.talk => {
                 *animate |= !look.still;
@@ -1776,6 +1812,8 @@ impl Panel {
     fn list(&mut self, id: &str, rows: &[ListRow], scene: &PanelScene, host: &Rc<dyn InputHost>, look: &Look, window: &mut Window, cx: &mut Context<InputWindow>) -> AnyElement {
         let handle = self.handles.get(id).cloned();
         let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
+        let with_rings = self.row_of_rings(&scene.tree, id);
+        let ringed = with_rings.clone().flatten();
         let Some(state) = self.lists.get_mut(id) else { return div().into_any_element() };
         let selected = state.row.as_ref().and_then(|r| rows.iter().position(|x| &x.id == r));
         if state.shown != selected {
@@ -1867,6 +1905,8 @@ impl Panel {
                             .cursor_pointer()
                             .rounded(px(glass::ROW_RADIUS))
                             .when(chosen, |d| d.child(glass::row_mark(&t)))
+                            // The slice of the same thing is on.
+                            .when(!chosen && ringed.as_ref() == Some(&row.id), |d| glass::lit(d, &t, look.hover))
                             .when(!chosen, |d| d.hover(|s| glass::lit(s, &t, look.hover)))
                             .on_click(move |_, window, cx| {
                                 let (list, row) = (list_id.clone(), row_id.clone());
@@ -1918,6 +1958,20 @@ impl Panel {
         if let Some(h) = &handle {
             frame = frame.track_focus(h);
         }
+        if with_rings.is_some() {
+            let over = id.to_string();
+            frame = frame
+                .on_mouse_move(cx.listener(move |this, e: &MouseMoveEvent, _, cx| {
+                    if this.panel.over_list(&over, Some(e.position)) {
+                        cx.notify();
+                    }
+                }))
+                .on_hover(cx.listener(move |this, over: &bool, _, cx| {
+                    if !over && this.panel.over_list("", None) {
+                        cx.notify();
+                    }
+                }));
+        }
         frame.child(body).child(listing::bar_of_scroll(scrolled, &t)).into_any_element()
     }
 
@@ -1927,6 +1981,8 @@ impl Panel {
             state.row = Some(row.to_string());
             state.target = target;
         }
+        // What comes to be under the pointer now is there by chance.
+        self.over_list = None;
         self.focus(list, window, cx);
     }
 }
@@ -2024,6 +2080,7 @@ fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec
         }
         Kind::Button { enabled: true, .. } | Kind::Choice { enabled: true, .. } | Kind::Toggle { enabled: true, .. } | Kind::Select { enabled: true, .. } => buttons.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => buttons.push(node.id.clone()),
+        Kind::Rings(r) if rings::has_stops(r) => buttons.push(node.id.clone()),
         Kind::Dials { dials, rest, .. } => buttons.extend(dials::buttons(&node.id, dials, rest)),
         Kind::Picture { spots, .. } => buttons.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
@@ -2206,6 +2263,29 @@ mod tests {
         let mut with_notice = scene(node("t", Kind::Text { text: "a\nb".into(), style: TextStyle::Hint }));
         with_notice.notice = Some(Notice { text: "x".into(), level: Level::Info });
         assert_eq!(wanted_height(&with_notice), 2.0 * PAD + 2.0 * SMALL_LINE + NOTICE_HEIGHT);
+    }
+
+    /// Alone in a large panel they have the room that everything else leaves, beside a list all of it.
+    #[test]
+    fn rings_are_as_high_as_there_is_room() {
+        let rings = |id: &str| node(id, Kind::Rings(Box::default()));
+        let scene = |children, room| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, room, least: 0.0 };
+        assert_eq!(wanted_height(&scene(vec![rings("r")], None)), 2.0 * PAD + rings::SMALL);
+        let text = || node("t", Kind::Text { text: "x".into(), style: TextStyle::Hint });
+        for (room, others) in [(552.0, 0.0), (552.0, SMALL_LINE + GAP), (400.0, SMALL_LINE + GAP)] {
+            let children = if others > 0.0 { vec![text(), rings("r")] } else { vec![rings("r")] };
+            let large = scene(children, Some(room));
+            assert_eq!((wanted_height(&large), rings::high(&large)), (room, room - 2.0 * PAD - others));
+        }
+        assert!(wanted_height(&scene(vec![rings("r")], Some(120.0))) > 240.0, "it scrolls");
+        assert_eq!(rings::high(&scene(vec![rings("r"), rings("s")], Some(552.0))), rings::SMALL, "two are as anywhere");
+        let rows = (0..40).map(|i| ListRow { id: format!("r{i}"), icon: None, title: String::new(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
+        let list = node("l", Kind::List { rows });
+        let beside = node("root", Kind::Row { children: vec![list, node("c", Kind::Column { children: vec![rings("r")] })] });
+        let mut large = PanelScene { tree: Rc::new(Tree { root: beside }), ..scene(vec![], Some(552.0)) };
+        assert_eq!(rings::high(&large), 552.0 - 2.0 * PAD);
+        large.notice = Some(Notice { text: "x".into(), level: Level::Info });
+        assert_eq!((rings::high(&large), wanted_height(&large)), (552.0 - 2.0 * PAD - NOTICE_HEIGHT, 552.0));
     }
 
     #[test]

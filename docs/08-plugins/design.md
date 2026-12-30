@@ -302,6 +302,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `document` | `text` (up to 32,768 characters), formatted as below | `link_clicked { id, link }`: the address |
 | `actions` | `actions: [{ id, label, shortcut, enabled, danger }]` (1 to 24; `shortcut` empty or as below, `enabled` default on, `danger` default off) | `acted { id, action }` |
 | `dials` | `dials: [{ id, icon?, rings, title, subtitle, value, unit, level, label, note, lines, buttons, foot, pale }]` (1 to 5): cards about things of which a part is left (below) | `row_button { list, row, button }` for a button, the dial as the row |
+| `rings` | `title`, `value`, `note` (in the middle, one line each), `slices: [{ id, within, share, label, value, hue, rest }]` (up to 600, in up to 6 rings), `chosen` (a slice's id, or empty), `back`, `busy` (both default off), `list` (the id of a `list`, or empty): what one thing is made of, and those parts again (below) | `slice_clicked { id, slice }`; `clicked { id }` for the middle, with `back` |
 | `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about), `spots: [{ id, x, y, width, height, round }]` (up to 32, default none: places on it that are buttons, in parts of its own width and height from its top left corner; `round`, default off, is the ellipse in that box) | `spot_clicked { id, spot }` |
 | `icon` | `picture`, as above: a logo or a sign in a row, in its own colours, so the plug-in sends the one for the theme | |
@@ -367,6 +368,21 @@ same `id` in the same component of the next tree turns its rings from the old nu
 `title` over that and the first line of `note` beside it, in the halo's colour. A press on one is `row_clicked`, with the component as the list, for the plug-in to say more
 about it, as by making it one of the large ones. Only for a host whose `hello` said `stacks`; one from before it shows none of them. `stays` on the component (default off)
 is for a tree about one of the dials before it, such as a question: the panel keeps the height it had, and the cards fill it.
+
+**Rings** show a whole and its parts, such as what fills a drive. `title`, `value` and `note` stand in the middle and say what the whole is. Each
+of the `slices` comes after the one it is in, which `within` names by its place in the list; without it, it is in the first ring. `share` is how
+much of the whole way round it takes, of 1,000,000: those in one are together no more than it, and what is left stays empty. They stand in their
+order, from the top and clockwise, so a plug-in puts the largest first. `hue`, 0 to 7, is one of the host's colours, best the same for a slice and all that is in it and
+another for the next; those further out are paler. `rest` is for many small things
+together: grey, and no button. More slices than there may be, one after another that is in it, more in one than there is of it, and a `chosen` or a `list` that is not there are a fault.
+While the pointer or the keyboard is on a slice the middle says its `label` and `value`; the plug-in is not told. `chosen` marks one. `list` names the list
+whose rows are the same things by the same ids: the pointer on one of the two shows the other as well, and on a slice without a row the row of what it is in. `back` makes the middle a button that leads out to what the whole is in, and `busy` says
+that it is still being counted.
+
+A slice that has the same `id` in the next tree goes from where it was to where it is. So a plug-in that opens a slice sends the tree of
+what is in it with the same ids, and it grows into the whole circle; the tree before it, sent again, is the way back. While it counts it sends a tree now and then, four a
+second at most, and they go on from one to the next. An id that is made of the path, or a number kept for it, stays the same; one that counts the slices does not. Only a host whose `hello` said `rings` draws them
+(`takes_rings()`); one from before it shows a line in their place, so for that one a plug-in sends the list alone.
 
 `arrows` is for the one choice a person makes again and again as they type, such as whom a question goes to. The first enabled
 choice that has it gets the keys, before a slider does. An older FinalTools leaves them to the caret, so such a plug-in has an

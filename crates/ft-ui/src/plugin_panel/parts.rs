@@ -157,6 +157,9 @@ impl Panel {
             }
             return true;
         }
+        if !m.control && !m.shift && matches!(key, "space" | "backspace") && self.ring_key(&id, key, held, tree, host) {
+            return true;
+        }
         if m.control || !matches!(key, "enter" | "space") {
             return false;
         }
