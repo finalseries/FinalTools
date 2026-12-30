@@ -28,3 +28,19 @@
   The folders added are 100 at most, each a full path on a drive or a share. A file changed by hand that breaks this, or
   names no language tag, resets the group as any other value that cannot be (04's REQ-408).
 - **The data page** counts the files in `<data>\shots` when it is opened and after each clear, as it does with the log.
+
+## The host side (part E)
+
+- **Three threads.** `shots` has the index and the texts and answers. `shots-files` asks the drives, which may take long, and has the
+  own records. `shots-watch` only waits for Windows, so that it can let go of a folder at once.
+- **A watched folder can be moved.** Windows refuses to rename a folder while one in it is open, as a watched one is. Each watched
+  folder has an opportunistic lock on it: Windows says when somebody needs the folder, it is closed, and the other program goes on. It is looked
+  for again a second later. Drives without such locks (FAT, most network folders) are not watched but read once a minute,
+  and when the input window opens.
+- **A folder is read once.** After that only the names Windows tells of are looked at. A folder that is not there is waited for by watching the
+  nearest one over it.
+- **Lost files.** A record knows its file by its number on the drive. Its SHA-256 is worked out later, in parts of 4 MB and never during a
+  recording. When a file is gone from its drive, files of the same size are compared with it.
+- **Texts of a drive that is not there are kept.** All others that no picture has are deleted 5 seconds after a change.
+- **Two readers.** A text can take half a minute; the thumbnails have a process of their own. Each ends 20 seconds after its last work. After six
+  failures in a row it is tried again every ten minutes.

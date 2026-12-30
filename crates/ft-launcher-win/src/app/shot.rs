@@ -309,6 +309,14 @@ impl<C: Child> Supervisor<C> {
         ) {
             self.awaiting_state.clear();
         }
+        // Text in pictures is not read meanwhile (15's REQ-1528).
+        match &event {
+            Event::Message(Ok(FromHelper::State(s))) => {
+                crate::shots::capturing(s.overlay, s.recording)
+            }
+            Event::Exited => crate::shots::capturing(false, false),
+            _ => {}
+        }
         let effects = self.monitor.handle(now, event);
         if exited {
             // Retire the old PID before a deferred StartHelper can publish its replacement.
@@ -661,6 +669,8 @@ fn start_worker<C: Child>(hwnd: HWND, clock: fn() -> u64) {
 }
 
 pub(super) fn update_save_options(settings: &ft_shot_core::settings::Settings) {
+    // The folders among them are searched.
+    super::shots::follow_soon();
     MAIL.with(|m| {
         if let Some(mail) = m.borrow().as_ref() {
             *mail.save_options.lock().unwrap() = Some(settings.into());
