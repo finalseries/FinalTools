@@ -106,6 +106,7 @@ fn shell(n: usize, program: &[u8], releases: &str) -> (EntryFile, (String, Vec<u
         lines: false,
         gauges: false,
         strip: false,
+        settings: false,
         hosted: false,
         icon: None,
         app: None,

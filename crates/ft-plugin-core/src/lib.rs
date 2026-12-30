@@ -8,6 +8,7 @@
 //! - [`protocol`]: the messages the host sends a plug-in and the messages a plug-in sends back.
 //! - [`process`]: how those follow each other on a pipe, and the few messages about the process itself.
 //! - [`blocks`]: layouts, local views and timed content.
+//! - [`settings`]: the page of a plug-in's own settings in 我的扩展.
 //! - [`strip`]: what a background plug-in shows over the input window.
 //! - [`theme`]: `theme.json`, a look for the windows (外观主题): data, with no program.
 //! - [`ui`]: the interface tree a plug-in describes, and the events its components raise.
@@ -26,6 +27,7 @@ pub mod document;
 pub mod manifest;
 pub mod process;
 pub mod protocol;
+pub mod settings;
 pub mod strip;
 pub mod theme;
 pub mod ui;

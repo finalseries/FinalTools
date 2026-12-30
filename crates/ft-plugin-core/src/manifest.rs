@@ -82,6 +82,10 @@ pub struct Manifest {
     /// Whether it shows a strip over the input window ([`crate::protocol::FromPlugin::Strip`]), on the same terms.
     #[serde(default, skip_serializing_if = "is_no")]
     pub strip: bool,
+    /// Whether it has settings of its own to show in 我的扩展 ([`crate::protocol::ToPlugin::SettingsOpen`]). A host from before
+    /// this passes it over.
+    #[serde(default, skip_serializing_if = "is_no")]
+    pub settings: bool,
     /// A `.png` in the plug-in's folder, for the store and the result rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,
@@ -161,6 +165,7 @@ pub struct Plugin {
     pub lines: bool,
     pub gauges: bool,
     pub strip: bool,
+    pub settings: bool,
     pub icon: Option<String>,
     pub app: Option<App>,
     pub account: Option<AccountUse>,
@@ -194,6 +199,7 @@ impl Plugin {
             lines: self.lines,
             gauges: self.gauges,
             strip: self.strip,
+            settings: self.settings,
             icon: self.icon.clone(),
             app: self.app.clone(),
             account: self.account,
@@ -436,6 +442,7 @@ pub fn check(m: &Manifest) -> Result<Plugin, Refusal> {
         lines: m.lines,
         gauges: m.gauges,
         strip: m.strip,
+        settings: m.settings,
         icon: m.icon.clone(),
         app: m.app.clone(),
         account: m.account,
@@ -489,6 +496,7 @@ mod tests {
             lines: true,
             gauges: true,
             strip: true,
+            settings: true,
             icon: Some("icon.png".into()),
             app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
             account: Some(AccountUse::Send),
@@ -567,7 +575,7 @@ mod tests {
         let p = decode(&encode(&good())).unwrap();
         assert_eq!(p.id, "echo");
         assert_eq!(p.version, Version { major: 0, minor: 1, patch: 0 });
-        assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip), (true, true, true, true, true, true, true));
+        assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip, p.settings), (true, true, true, true, true, true, true, true));
         assert_eq!(p.to_manifest(), good());
     }
 
@@ -575,7 +583,7 @@ mod tests {
     fn the_smallest_manifest_has_a_panel_no_background_and_no_icon() {
         let text = r#"{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe"}"#;
         let p = decode(text).unwrap();
-        assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip), (true, false, false, false, false, false, false));
+        assert_eq!((p.panel, p.hosted, p.background, p.large, p.lines, p.gauges, p.strip, p.settings), (true, false, false, false, false, false, false, false));
         assert_eq!(encode(&p.to_manifest()).matches("background").count(), 0, "what is as usual is not written");
         assert_eq!(encode(&p.to_manifest()).matches("large").count(), 0);
         assert_eq!(encode(&p.to_manifest()).matches("gauges").count(), 0);

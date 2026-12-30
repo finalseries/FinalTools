@@ -152,7 +152,7 @@ impl Native {
     /// [`Running::open`].
     pub fn start(exe: &Path, data_dir: &Path, dark: bool, limits: Limits, stop: Stop, wake: Wake) -> Result<Native, Fault> {
         std::fs::create_dir_all(data_dir).map_err(|e| Fault::Launch(format!("its folder could not be made: {e}")))?;
-        let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark };
+        let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark, settings: false };
         let host = stop.start(|| Host::start(&launch, limits, move || wake()))?;
         Ok(Native { host, stop, answered: false, ended: None, quitting: false, over: false, unfinished: false })
     }

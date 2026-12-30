@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{self, FileOutcome, WriteOutcome};
 use ft_plugin_core::process::ToProcess;
+use ft_plugin_core::settings::{Kind as Row, Page, Value};
 use ft_plugin_core::ui::{self, Event, Kind};
 use ft_plugin_core::wire;
 use ft_plugin_host::{Action, Dropped, End, Fault, Host, Launch, Limits, Record, Step, QUIT_GRACE};
@@ -56,7 +57,7 @@ impl Run {
     fn of(exe: &Path, name: &str, limits: Limits) -> Run {
         let folder = Folder::new(name);
         let (tx, woken) = channel();
-        let launch = Launch { exe: exe.into(), data_dir: folder.0.clone(), dark: true };
+        let launch = Launch { exe: exe.into(), data_dir: folder.0.clone(), dark: true, settings: true };
         let host = Host::start(&launch, limits, move || tx.send(()).unwrap_or(())).unwrap();
         Run { host, woken, folder }
     }
@@ -202,7 +203,7 @@ fn a_plug_in_told_to_quit_lets_go_of_what_it_holds_though_the_pipe_closes() {
         let folder = Folder::new(&format!("quit-{n}"));
         let mut child = Command::new(echo()).current_dir(&folder.0).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
         let mut frames = Vec::new();
-        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, host: 0 };
+        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, host: 0 };
         let open = protocol::ToPlugin::Open { api: ft_plugin_core::API, record: None, app: None, account: None };
         for frame in [wire::encode(&hello, &[]), wire::encode(&open, &[]), wire::encode(&ToProcess::Quit, &[])] {
             frames.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_le_bytes());
@@ -234,6 +235,36 @@ fn a_panel_opens_again_in_the_same_process() {
     run.host.open(Some(Record::Data(b"kept".to_vec())));
     run.done();
     assert_eq!((run.shown().as_str(), run.host.pid()), ("record of 4: kept", pid));
+}
+
+/// A process of its own for the settings alone: each change comes back with the page as it is, one that goes wrong with why, and
+/// what was set is there the next time.
+#[test]
+fn the_settings_are_set_with_no_panel_and_beside_one() {
+    let mut run = Run::of(echo(), "settings", Limits::default());
+    let page = |actions: Vec<Action>| match actions.into_iter().filter(|a| !matches!(a, Action::Gauges(_))).collect::<Vec<_>>().as_slice() {
+        [Action::Settings { page, .. }] => page.clone(),
+        other => panic!("{other:?}"),
+    };
+    let is_on = |p: &Page| matches!(p.row("rings").unwrap().kind, Row::Switch { on: true });
+    run.host.open_settings(1, Some(Record::Empty));
+    assert!(!is_on(&page(run.done())));
+    assert_eq!(run.host.set("rings", Value::On(true)), None);
+    assert!(is_on(&page(run.done())));
+    run.host.set("name", Value::Text(" ".into()));
+    assert_eq!(page(run.done()).trouble.as_ref().unwrap().row, "name");
+    run.host.open(Some(Record::Empty));
+    assert!(matches!(&run.done()[..], [Action::Ui(_)]));
+    run.host.set("days", Value::Chosen("7".into()));
+    page(run.done());
+    assert!(run.type_in("!settings 2").iter().filter(|a| matches!(a, Action::Settings { .. })).count() == 2, "unasked");
+    run.host.close_settings();
+    assert!(run.done().is_empty());
+    assert!(run.type_in("!settings").iter().all(|a| matches!(a, Action::Ui(_))), "nobody looks at them");
+    let kept = std::fs::read_to_string(run.folder.0.join("settings.txt")).unwrap();
+    assert!(kept.contains("rings=true\n") && kept.contains("days=7\n"), "{kept}");
+    run.host.quit();
+    assert_eq!(run.ended(), End::Quit);
 }
 
 #[test]
@@ -396,7 +427,7 @@ fn a_program_that_is_no_plug_in_or_does_not_answer_is_ended_before_it_opens() {
     assert_eq!(run.ended(), End::Fault(Fault::Start));
 
     let folder = Folder::new("none");
-    let missing = Launch { exe: folder.0.join("none.exe"), data_dir: folder.0.clone(), dark: false };
+    let missing = Launch { exe: folder.0.join("none.exe"), data_dir: folder.0.clone(), dark: false, settings: true };
     assert!(Host::start(&missing, Limits::default(), || {}).is_err());
 }
 
