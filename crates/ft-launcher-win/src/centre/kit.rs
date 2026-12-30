@@ -208,7 +208,12 @@ pub fn pick(options: &[&str], chosen: Option<usize>) -> Set {
 
 /// A text field at the row's end: `field` is one of [`FieldText`]'s, whose own label and hint are not drawn there.
 pub fn field(field: Item) -> Set {
-    Set::Field { field: Box::new(field), masked: false, clears: false, buttons: Vec::new() }
+    Set::Field { field: Box::new(field), masked: false, clears: false, short: false, buttons: Vec::new() }
+}
+
+/// The same for a number.
+pub fn number(field: Item) -> Set {
+    Set::Field { field: Box::new(field), masked: false, clears: false, short: true, buttons: Vec::new() }
 }
 
 /// A button at the row's end. One whose label ends in 「…」 asks more before it does anything.

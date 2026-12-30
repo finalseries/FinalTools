@@ -513,7 +513,7 @@ fn setting(k: Key, view: &View, defaults: Option<&Settings>) -> Setting {
             QUALITY.with(|q| {
                 let mut q = q.borrow_mut();
                 q.show_unless_typed(&s.quality.to_string());
-                kit::field(q.item(id, ""))
+                kit::number(q.item(id, ""))
             })
         }
         Key::Topmost => Set::Switch(s.topmost),

@@ -1640,7 +1640,7 @@ fn installed_items(l: &Live, p: &InstalledNow, own: Vec<Item>, items: &mut Vec<I
         buttons.push(kit::button_if(ids::DEFAULT_KEYWORDS, text::DEFAULT_KEYWORDS.s(), free));
     }
     let field = Box::new(l.keywords.hinting(ids::KEYWORDS, "", MAX_KEYWORDS_TEXT));
-    rows.push(row(ids::KEYWORDS_ROW, text::KEYWORDS, Set::Field { field, masked: false, clears: false, buttons }));
+    rows.push(row(ids::KEYWORDS_ROW, text::KEYWORDS, Set::Field { field, masked: false, clears: false, short: false, buttons }));
     items.push(Item::Gap);
     items.push(Item::Group(Group { rows, note: if ended { text::NOT_RUNNING.to_string() } else { String::new() }, warns: l.keywords_line.clone(), ..Group::default() }));
     remove_items(l, &p.id, &p.name, items);

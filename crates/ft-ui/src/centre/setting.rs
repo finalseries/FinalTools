@@ -48,6 +48,8 @@ const HEAD_GONE: (f32, f32) = (28.0, 52.0);
 const STAGE_WIDE: f32 = 560.0;
 const STAGE_ROW: f32 = 50.0;
 const STAGE_PICTURE: f32 = 220.0;
+/// Wide enough for a number of five or six digits.
+const SHORT_FIELD: f32 = 88.0;
 /// A colour to choose, and the room for the ring round the one chosen.
 const DOT: f32 = 18.0;
 const DOT_ROOM: f32 = 26.0;
@@ -106,8 +108,8 @@ pub enum Set {
     /// Each option drawn as it will be: [`Event::Choose`].
     Styles(Vec<(String, Option<Stage>)>, Option<usize>),
     /// An [`Item::Field`], with buttons after it. A `masked` one shows no letter of what it holds; `clears`: a cross takes
-    /// away what is there ([`Event::Press`]).
-    Field { field: Box<Item>, masked: bool, clears: bool, buttons: Vec<Button> },
+    /// away what is there ([`Event::Press`]). A `short` one is as wide as a number needs.
+    Field { field: Box<Item>, masked: bool, clears: bool, short: bool, buttons: Vec<Button> },
     /// [`Event::Click`] has the host record keys, and the cross, where they may be taken away, is [`Event::Press`]. `says`
     /// stands there while there are none.
     Hotkey { keys: Vec<String>, says: String, recording: bool, clears: bool },
@@ -417,9 +419,9 @@ impl Centre {
                 let tiles: Vec<AnyElement> = options.iter().enumerate().map(|(i, (name, stage))| self.style((id, i), (name, stage.as_ref()), (*chosen == Some(i), row.off), look, window, cx)).collect();
                 out.push(div().w_full().p(px(8.0 - INSET)).children(title).child(div().w_full().flex().flex_row().flex_wrap().gap(px(4.0)).children(tiles)).into_any_element());
             }
-            Set::Field { field, clears, buttons, .. } => {
+            Set::Field { field, clears, short, buttons, .. } => {
                 let Item::Field { id: field, .. } = **field else { return };
-                let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) };
+                let boxed = if row.off { self.field_seen(field, look, cx) } else { self.field_box(field, false, true, look, window, cx) }.map(|d| d.when(*short, |d| d.w(px(SHORT_FIELD))));
                 let buttons = self.buttons_as(buttons, Kind::Card, look, window, cx);
                 let cross = (*clears && !row.off).then(|| self.cross(id, look));
                 out.push(still(div()).flex_wrap().child(text(plain, None)).children(undo).children(buttons).children(boxed).children(cross).into_any_element());

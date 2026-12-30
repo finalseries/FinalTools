@@ -270,10 +270,10 @@ impl Own {
                 let looks = options.iter().enumerate().map(|(i, o)| (o.title.clone(), self.stages.get(&(row.id.clone(), i)).cloned())).collect();
                 Set::Styles(looks, place(options.iter().map(|o| o.id.as_str()).collect(), chosen))
             }
-            Kind::Text { hint, .. } => Set::Field { field: field(hint), masked: false, clears: false, buttons: Vec::new() },
+            Kind::Text { hint, .. } => Set::Field { field: field(hint), masked: false, clears: false, short: false, buttons: Vec::new() },
             Kind::Secret { filled, hint } => {
                 let filled = flipped.and_then(Value::text).map_or(*filled, |text| !text.is_empty());
-                Set::Field { field: field(if filled { text::FILLED.s() } else { hint }), masked: true, clears: filled, buttons: Vec::new() }
+                Set::Field { field: field(if filled { text::FILLED.s() } else { hint }), masked: true, clears: filled, short: false, buttons: Vec::new() }
             }
             Kind::Hotkey { value } => {
                 let value = flipped.and_then(Value::text).unwrap_or(value);

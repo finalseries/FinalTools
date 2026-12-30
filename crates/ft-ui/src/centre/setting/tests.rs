@@ -80,7 +80,7 @@ fn gauge() -> Stage {
 
 fn secret() -> Set {
     let field = Item::Field { id: SECRET, label: String::new(), value: String::new(), epoch: 0, placeholder: "key-…".into(), hint: String::new(), wide: false, limit: None };
-    Set::Field { field: Box::new(field), masked: true, clears: true, buttons: Vec::new() }
+    Set::Field { field: Box::new(field), masked: true, clears: true, short: false, buttons: Vec::new() }
 }
 
 /// One of each kind.
@@ -238,7 +238,7 @@ fn a_field_is_masked_as_its_row_says(cx: &mut TestAppContext) {
     let (host, view, mut cx) = shown(cx, vec![group(vec![row(SECRET, secret())])]);
     for on in [false, true] {
         let Set::Field { field, .. } = secret() else { panic!("no field") };
-        *host.items.borrow_mut() = vec![group(vec![row(SECRET, Set::Field { field, masked: on, clears: false, buttons: Vec::new() })])];
+        *host.items.borrow_mut() = vec![group(vec![row(SECRET, Set::Field { field, masked: on, clears: false, short: false, buttons: Vec::new() })])];
         again(&view, &mut cx);
         assert_eq!(view.update(&mut cx, |v, cx| v.fields[&SECRET].field.read(cx).is_masked()), on);
     }
