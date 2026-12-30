@@ -6,6 +6,7 @@
 use ft_common::lang::Text;
 use ft_common::trf;
 use super::*;
+use crate::centre::plugins::OwnPage;
 
 /// How long after each crash in a row a plug-in is started again. After one more it is left until the person starts it.
 const RESTART_AFTER: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(10), Duration::from_secs(60)];
@@ -51,6 +52,17 @@ struct Resident {
     state: State,
 }
 
+/// The process a plug-in has, for its settings ([`own`]).
+pub(super) enum Process {
+    /// They open in it.
+    Runs(u64),
+    /// It crashed, and is started again in a moment.
+    Waits,
+    /// The person ended it, or it is not started again on its own.
+    Ended,
+    None,
+}
+
 enum State {
     Runs { calls: Calls, stop: Stop, status: Arc<Status>, since: Instant },
     /// Crashed, and to be started again in a moment ([`Back::Due`]).
@@ -63,7 +75,7 @@ impl Resident {
     /// Whether it has nothing to do; `None` when it does not run.
     fn rests(&self) -> Option<bool> {
         let State::Runs { status, .. } = &self.state else { return None };
-        Some(status.stays() && status.is_idle() && !status.windows.load(Ordering::Acquire))
+        Some(status.stays() && !status.is_edited() && status.is_idle() && !status.windows.load(Ordering::Acquire))
     }
 }
 
@@ -115,6 +127,37 @@ impl Background {
         }
     }
 
+    /// The settings of plug-in `id` open for the time `session`, in the process it has.
+    pub(super) fn own_process(&mut self, id: &str, session: u32) -> Process {
+        let Some(at) = self.list.iter().position(|r| r.plugin.id == id) else { return Process::None };
+        match &self.list[at].state {
+            State::Runs { calls, status, .. } => {
+                // Before it is told: it does not end in between.
+                status.edited.store(true, Ordering::Release);
+                // One of an earlier time that nobody took: the new one would come after it without a wake.
+                status.own.lock().unwrap_or_else(PoisonError::into_inner).take();
+                if calls.send(Call::OwnOpen { session }).is_ok() {
+                    return Process::Runs(self.list[at].run);
+                }
+                self.list.remove(at);
+                Process::None
+            }
+            State::Waits => Process::Waits,
+            State::Down => Process::Ended,
+        }
+    }
+
+    /// The page process `run` sent for them since the last time.
+    pub(super) fn own_page(&self, run: u64) -> Option<(u32, Arc<OwnPage>)> {
+        let State::Runs { status, .. } = &self.list.iter().find(|r| r.run == run)?.state else { return None };
+        status.own.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// Whether plug-in `id` runs for its settings alone, as nobody but the page that shows them has to know.
+    pub(super) fn runs_for_own(&self, id: &str, open: u64) -> bool {
+        self.list.iter().any(|r| r.plugin.id == id && r.run != open && matches!(&r.state, State::Runs { status, .. } if status.is_edited() && !keeps(status)))
+    }
+
     /// The plug-ins whose processes run, but for the open panel's, by those.
     pub(super) fn others(&self, open: u64) -> Vec<(u64, String)> {
         self.list.iter().filter(|r| r.run != open && matches!(r.state, State::Runs { .. })).map(|r| (r.run, r.plugin.id.clone())).collect()
@@ -128,6 +171,11 @@ impl Background {
             }
         }
     }
+}
+
+/// Whether a process has something to go on for besides a panel and its settings.
+fn keeps(status: &Status) -> bool {
+    status.stays.load(Ordering::Acquire) || status.windows.load(Ordering::Acquire)
 }
 
 /// The first [`MAX_GAUGES`] of what `each` shows, with whose they are; those that have no room for any are left out.
@@ -199,17 +247,63 @@ impl Plugins {
         }
         // One that waited, was left stopped or has just ended: the person starts it, and its crashes count no more.
         self.background.list.retain(|r| r.plugin.id != id);
-        self.start_background(index, gen, books, 0)
+        let started = self.start_background(index, gen, books, 0, false);
+        // Settings that waited for it, or say that it is over, open in this one.
+        if started.is_some() {
+            self.own_again(&id);
+        }
+        started
     }
 
-    fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize) -> Option<(u64, Calls, Stop)> {
+    /// Plug-in `index`, which has no process, is started for its settings, open for the time `session`.
+    pub(super) fn start_for_own(&mut self, index: usize, session: u32) -> Option<u64> {
+        let id = self.runtime.plugins().get(index)?.id.clone();
+        self.background.list.retain(|r| r.plugin.id != id);
+        // What an earlier process of it still had to save may not be written over what this one reads.
+        self.gens += 1;
+        self.newest.entry(id).or_default().store(self.gens, Ordering::Release);
+        let (run, calls, _) = self.start_background(index, 0, &Arc::default(), 0, true)?;
+        calls.send(Call::OwnOpen { session }).ok().map(|()| run)
+    }
+
+    /// The settings that were open in process `run` are looked at no more. It ends unless it is kept, or has the open `panel` or
+    /// windows of its own.
+    pub(super) fn leave_own(&mut self, run: u64, panel: bool) {
+        let Some(at) = self.background.list.iter().position(|r| r.run == run) else { return };
+        let State::Runs { calls, status, .. } = &self.background.list[at].state else { return };
+        let goes_on = panel || keeps(status);
+        status.edited.store(false, Ordering::Release);
+        status.own.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if goes_on {
+            let _ = calls.send(Call::OwnClose);
+            return;
+        }
+        let r = self.background.list.remove(at);
+        self.let_end(&r.plugin.id, r.state);
+    }
+
+    /// A plug-in whose panel closed itself while its settings were open, and those since, has nothing left to run for.
+    pub(super) fn end_idle(&mut self) {
+        let open = self.open.as_ref().map_or(0, |o| o.run);
+        let idle = |r: &mut Resident| r.run != open && matches!(&r.state, State::Runs { status, .. } if !status.alone && !status.is_edited() && !keeps(status));
+        for r in self.background.list.extract_if(.., idle).collect::<Vec<_>>() {
+            self.let_end(&r.plugin.id, r.state);
+        }
+    }
+
+    fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize, for_own: bool) -> Option<(u64, Calls, Stop)> {
         let plugin = self.runtime.plugins().get(index)?.clone();
         self.background.runs += 1;
         let run = self.background.runs;
         let alone = !plugin.opens_panel();
-        let status = Arc::new(Status { run, alone, stays: AtomicBool::new(plugin.background), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
+        if !for_own {
+            // One that was there for its settings and is on its way out saves nothing over what this one reads.
+            self.edited.entry(plugin.id.clone()).or_default().store(0, Ordering::Release);
+        }
+        let status = Arc::new(Status { run, alone, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(for_own), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
-        log(&format!("plugin {}: started{}", plugin.id, if plugin.background { " in the background" } else { "" }));
+        let what = if for_own { " for its settings" } else if plugin.background { " in the background" } else { "" };
+        log(&format!("plugin {}: started{what}", plugin.id));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
         self.background.list.push(Resident { kept: plugin.background, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, state });
         Some((run, calls, stop))
@@ -230,7 +324,8 @@ impl Plugins {
             if let State::Runs { status, .. } = &r.state {
                 status.stays.store(kept, Ordering::Release);
             }
-            let ends = now.is_none() || r.kept && !kept && r.run != open;
+            let edited = matches!(&r.state, State::Runs { status, .. } if status.is_edited());
+            let ends = now.is_none() || r.kept && !kept && r.run != open && !edited;
             if ends {
                 ending.push((r.plugin.id.clone(), std::mem::replace(&mut r.state, State::Down)));
             } else if kept {
@@ -240,13 +335,16 @@ impl Plugins {
         });
         for (id, state) in ending {
             log(&format!("plugin {id}: no longer kept in the background"));
+            // One that is gone, or another by now, or that waited and is not started any more: the page asks for its settings
+            // again.
+            self.own_news |= self.own.take_if(|o| o.id == id).is_some();
             self.let_end(&id, state);
         }
         let shown = self.open_plugin().map(|p| p.id.clone());
         let missing = |p: &Plugin| p.background && !self.is_withheld(&p.id) && shown.as_ref() != Some(&p.id) && !self.background.list.iter().any(|r| r.plugin.id == p.id);
         let missing: Vec<usize> = self.runtime.plugins().iter().enumerate().filter(|(_, p)| missing(p)).map(|(i, _)| i).collect();
         for index in missing {
-            self.start_background(index, 0, &Arc::default(), 0);
+            self.start_background(index, 0, &Arc::default(), 0, false);
         }
     }
 
@@ -264,6 +362,7 @@ impl Plugins {
     pub(super) fn withdraw_background(&mut self, id: &str) {
         let Some(at) = self.background.list.iter().position(|r| r.plugin.id == id) else { return };
         let r = self.background.list.remove(at);
+        self.own.take_if(|o| o.id == id);
         if let Some(stop) = self.let_end(id, r.state) {
             stop.is_gone(CLOSE_GRACE);
         }
@@ -291,6 +390,8 @@ impl Plugins {
         if self.open.as_ref().is_some_and(|o| o.run == run && o.calls.is_some()) {
             outcome = self.fault(fault.clone().unwrap_or(Fault::Cancelled));
         }
+        let edited = self.own.as_ref().is_some_and(|o| o.run == run);
+        self.own_over(run, fault.as_ref());
         let Some(at) = self.background.list.iter().position(|r| r.run == run) else { return outcome };
         let r = &mut self.background.list[at];
         let State::Runs { stop, since, .. } = std::mem::replace(&mut r.state, State::Down) else { return outcome };
@@ -300,7 +401,7 @@ impl Plugins {
         let left = !r.kept && stop.exit_code() == Some(0);
         let why = fault.filter(|_| !left);
         log(&format!("plugin {id}: ended{}", why.as_ref().map(|f| format!("; {f:?}")).unwrap_or_default()));
-        let mut said = why.as_ref().filter(|_| !r.plugin.opens_panel() && (r.chosen || !r.kept)).map(|f| match f {
+        let mut said = why.as_ref().filter(|_| !r.plugin.opens_panel() && !edited && (r.chosen || !r.kept)).map(|f| match f {
             Fault::Launch(_) => NOT_STARTED,
             Fault::Time => TIMED_OUT,
             _ => EXITED,
@@ -359,7 +460,8 @@ impl Plugins {
         let r = self.background.list.remove(at);
         if let Some(index) = self.runtime.plugins().iter().position(|p| p.id == r.plugin.id) {
             log(&format!("plugin {}: started again after {} crash(es) in a row", r.plugin.id, r.crashes));
-            self.start_background(index, 0, &Arc::default(), r.crashes);
+            self.start_background(index, 0, &Arc::default(), r.crashes, false);
+            self.own_again(&r.plugin.id);
         }
     }
 
@@ -372,10 +474,12 @@ impl Plugins {
                 log(&format!("plugin {id}: ended by the person"));
                 let r = &mut self.background.list[at];
                 let state = std::mem::replace(&mut r.state, State::Down);
+                let run = r.run;
                 if !r.kept {
                     self.background.list.remove(at);
                 }
                 self.let_end(id, state);
+                self.own_over(run, None);
                 if open {
                     self.live.store(0, Ordering::Release);
                     self.open = None;
@@ -395,6 +499,11 @@ impl Plugins {
         Outcome { closed: open, ..Outcome::default() }
     }
 
+    /// Whether plug-in `id` runs only since 我的扩展 shows its settings.
+    pub fn runs_for_own(&self, id: &str) -> bool {
+        self.background.runs_for_own(id, self.open.as_ref().map_or(0, |o| o.run))
+    }
+
     /// The plug-ins that run, each with the memory that is its own.
     pub fn running(&self) -> Vec<(String, Option<u64>)> {
         let background = self.background.list.iter().filter_map(|r| match &r.state {
@@ -409,6 +518,7 @@ impl Plugins {
     /// more until [`Plugins::resume`]. Waits for none of them. Those left stopped stay so.
     pub fn quit_all(&mut self) -> Vec<Stop> {
         self.background.over = true;
+        self.own = None;
         let (down, list): (Vec<_>, Vec<_>) = std::mem::take(&mut self.background.list).into_iter().partition(|r| matches!(r.state, State::Down));
         self.background.list = down;
         if self.open.as_ref().is_some_and(|o| o.calls.is_some() && list.iter().any(|r| r.run == o.run)) {
@@ -438,6 +548,7 @@ impl Plugins {
 mod tests {
     use super::super::panel_tests::{app_scan, echo_program, echoed, gone, install_kind, native, node, notice, plugin, quiet, rescanned, run_dry, silent_program, temp_dir, threads_end, turn_at, until, Rng};
     use super::*;
+    use crate::centre::plugins::OwnNow;
 
     const KEPT: &str = r#","background":true"#;
     const OWN: &str = r#","panel":false"#;
@@ -968,6 +1079,161 @@ mod tests {
         run_dry(&mut p, &tasks, &mut |_, _| {});
     }
 
+    /// Looks at what came until `done`: a page is news that waits for the window and is in no queue.
+    fn seen(p: &mut Plugins, done: impl Fn(&Plugins) -> bool) {
+        let t = Instant::now();
+        while !done(p) {
+            assert!(t.elapsed() < Duration::from_secs(20), "{:?}", p.own_now());
+            std::thread::sleep(Duration::from_millis(5));
+            p.poll();
+        }
+    }
+
+    fn shown(p: &Plugins) -> Option<Arc<ft_plugin_core::settings::Page>> {
+        match p.own_now()?.1 {
+            OwnNow::Here(own) => Some(own.page.clone()),
+            _ => None,
+        }
+    }
+
+    fn is_on(p: &Plugins) -> bool {
+        matches!(shown(p).and_then(|page| page.row("rings").cloned()).map(|r| r.kind), Some(ft_plugin_core::settings::Kind::Switch { on: true }))
+    }
+
+    /// A process is there for the settings, which the panel comes and goes beside, and goes with the last of the two.
+    #[test]
+    fn settings_open_in_a_process_of_their_own_which_the_panel_shares() {
+        let data = echo("own-settings", r#","settings":true"#);
+        let mut p = begun(&data, Limits::default());
+        assert!(p.running().is_empty(), "nobody looks at them");
+        p.open_own("echo", false);
+        assert_eq!(p.own_now(), Some(("echo".into(), OwnNow::Coming)));
+        seen(&mut p, |p| shown(p).is_some());
+        assert!(p.runs_for_own("echo") && p.in_use("echo") && p.busy());
+        let stop = the(&p).0.clone();
+        p.open_own("echo", false);
+        p.set_own("echo", "rings", Value::On(true));
+        seen(&mut p, is_on);
+        open(&mut p, "echo hello");
+        assert!(echoed(&p) == "hello" && !p.runs_for_own("echo"), "it has a panel too");
+        p.close();
+        p.set_own("echo", "days", Value::Chosen("7".into()));
+        // What was set last is not lost with the page that goes right after.
+        p.close_own();
+        assert!(p.own_now().is_none());
+        soon("it had nothing else to run for", || stop.is_gone(Duration::ZERO));
+        assert!(p.running().is_empty());
+        let kept = std::fs::read_to_string(folder_in(&data).join("settings.txt")).unwrap();
+        assert!(kept.contains("rings=true\n") && kept.contains("days=7\n"), "{kept}");
+        // The other way about: opened for its panel, it stays for the settings.
+        open(&mut p, "echo");
+        let stop = the(&p).0.clone();
+        p.open_own("echo", false);
+        p.close();
+        seen(&mut p, is_on);
+        assert!(!stop.is_gone(Duration::ZERO));
+        p.open_own("another", false);
+        soon("another plug-in's page is shown", || stop.is_gone(Duration::ZERO));
+        drop(p);
+        gone(&data);
+    }
+
+    /// A page that came after the person had looked away is not left lying: the next one would come without a wake, and nobody
+    /// would fetch it. And one on its way out for a panel's process saves nothing any more.
+    #[test]
+    fn a_page_nobody_took_does_not_keep_the_next_from_being_seen() {
+        let data = echo("own-stale", r#","settings":true,"background":true"#);
+        let mut p = begun(&data, Limits::default());
+        p.open_own("echo", false);
+        seen(&mut p, |p| shown(p).is_some());
+        let status = p.background.list.iter().find_map(|r| if let State::Runs { status, .. } = &r.state { Some(status.clone()) } else { None }).unwrap();
+        let lies = || status.own.lock().unwrap().is_some();
+        p.set_own("echo", "rings", Value::On(true));
+        soon("a page nobody has taken yet", lies);
+        p.close_own();
+        assert!(!lies(), "it goes with them");
+        *status.own.lock().unwrap() = Some((0, Arc::new(OwnPage::new(Arc::default(), Vec::new()))));
+        p.open_own("echo", false);
+        assert!(status.own.lock().unwrap().as_ref().is_none_or(|(session, _)| *session != 0), "one that came later goes as they open");
+        seen(&mut p, |p| shown(p).is_some());
+        assert_ne!(p.edited["echo"].load(Ordering::SeqCst), 0);
+        p.close_own();
+        let index = p.runtime.plugins().iter().position(|p| p.id == "echo").unwrap();
+        p.start_background(index, 0, &Arc::default(), 0, false).unwrap();
+        assert_eq!(p.edited["echo"].load(Ordering::SeqCst), 0, "another process is there for something else");
+        drop(p);
+        gone(&data);
+    }
+
+    #[test]
+    fn settings_say_that_their_process_is_over() {
+        let data = echo("own-over", r#","settings":true,"background":true"#);
+        let mut p = begun(&data, Limits::default());
+        p.open_own("echo", false);
+        seen(&mut p, |p| shown(p).is_some());
+        assert!(!p.runs_for_own("echo"), "it is kept");
+        let first = the(&p).0.clone();
+        // It crashes, which they say, and they are there again with the next process.
+        p.background.waits = [Duration::from_millis(300); 3];
+        open(&mut p, "echo !exit");
+        seen(&mut p, |p| shown(p).is_none());
+        assert_eq!(p.own_now(), Some(("echo".into(), OwnNow::Gone(EXITED.to_string()))));
+        p.close();
+        seen(&mut p, |p| shown(p).is_some());
+        assert!(first.is_gone(Duration::ZERO));
+        // Looked at while it waits to be started again, and then the person opens its panel, which starts it now.
+        p.background.waits = [Duration::from_secs(60); 3];
+        open(&mut p, "echo !exit");
+        seen(&mut p, |p| shown(p).is_none());
+        p.close();
+        p.close_own();
+        p.open_own("echo", false);
+        assert_eq!(p.own_now(), Some(("echo".into(), OwnNow::Coming)));
+        open(&mut p, "echo hello");
+        seen(&mut p, |p| shown(p).is_some());
+        p.close();
+        p.end_plugin("echo");
+        assert!(matches!(p.own_now(), Some((_, OwnNow::Gone(_)))));
+        p.close_own();
+        p.open_own("echo", false);
+        assert!(matches!(p.own_now(), Some((_, OwnNow::Gone(_)))), "looking at them starts nothing the person ended");
+        p.open_own("echo", true);
+        seen(&mut p, |p| shown(p).is_some());
+        // The store takes it away, and the page asks again once it is back.
+        assert!(p.withdraw("echo").1 && p.own_now().is_none());
+        p.open_own("echo", false);
+        assert!(p.own_now().is_none(), "not from the list as it was read");
+        drop(p);
+        gone(&data);
+    }
+
+    /// One that waits to be started again is not any more once it is not kept: the page is told, and asks for its settings anew.
+    #[test]
+    fn settings_do_not_wait_for_one_that_is_kept_no_more() {
+        let data = echo("own-switch", r#","settings":true,"background":true"#);
+        let mut p = Plugins::scanned_with(app_scan(&data), quiet(), System::real());
+        assert!(p.rescan());
+        rescanned(&mut p);
+        p.background.waits = [Duration::from_secs(60); 3];
+        open(&mut p, "echo !exit");
+        seen(&mut p, |p| p.background.list.iter().any(|r| matches!(r.state, State::Waits)));
+        p.close();
+        p.open_own("echo", false);
+        assert_eq!(p.own_now(), Some(("echo".into(), OwnNow::Coming)));
+        let file = data.join(record::FILE);
+        let mut record = install::read_record(&StdFs, &file).unwrap().unwrap_or_default();
+        install::set_background(&StdFs, &data.join("plugins"), &mut record, "echo", false).unwrap();
+        install::write_record(&StdFs, &file, &record).unwrap();
+        p.own_news = false;
+        assert!(p.rescan());
+        rescanned(&mut p);
+        assert!(p.own_now().is_none() && p.background.list.is_empty());
+        p.open_own("echo", false);
+        seen(&mut p, |p| shown(p).is_some());
+        drop(p);
+        gone(&data);
+    }
+
     /// What the walk's processes did wrong or have open, by their numbers.
     #[derive(Default)]
     struct Seen {
@@ -981,6 +1247,8 @@ mod tests {
         rng: Rng,
         open: bool,
         alone: bool,
+        /// Which time its settings are open.
+        own: Option<u32>,
         saves: Vec<RequestId>,
         next: u32,
         seen: Arc<Mutex<Seen>>,
@@ -995,13 +1263,16 @@ mod tests {
             if self.rng.chance(30) {
                 out.push(Action::Notify { text: "n".into(), level: Level::Info });
             }
+            if let Some(session) = self.own {
+                out.push(Action::Settings { session, page: Arc::default(), pictures: Arc::from(&[][..]) });
+            }
+            if (self.open || self.own.is_some()) && self.rng.chance(20) {
+                self.next += 1;
+                self.saves.push(RequestId(self.next));
+                out.push(Action::Save { request: RequestId(self.next), bytes: vec![1] });
+            }
             if self.open {
                 out.push(Action::Ui(Tree { root: node("root", Kind::Divider) }));
-                if self.rng.chance(20) {
-                    self.next += 1;
-                    self.saves.push(RequestId(self.next));
-                    out.push(Action::Save { request: RequestId(self.next), bytes: vec![1] });
-                }
                 if self.rng.chance(5) {
                     self.open = false;
                     out.push(Action::Close);
@@ -1053,8 +1324,20 @@ mod tests {
             self.does()
         }
         fn close(&mut self) -> Result<Vec<Action>, Fault> {
-            self.open = false;
+            (self.open, self.own) = (false, None);
             Ok(Vec::new())
+        }
+        fn open_settings(&mut self, session: u32, _: Option<ft_plugin_host::Record>) -> Result<Vec<Action>, Fault> {
+            assert_eq!(self.own.replace(session), None, "opened over others");
+            self.does()
+        }
+        fn set(&mut self, _: &str, _: Value) -> Result<Vec<Action>, Fault> {
+            assert!(self.own.is_some(), "set with none open");
+            self.does()
+        }
+        fn close_settings(&mut self) -> Result<Vec<Action>, Fault> {
+            assert!(self.own.take().is_some(), "closed with none open");
+            self.does()
         }
         fn picture(&self, _: PictureId) -> Option<Vec<u8>> {
             None
@@ -1081,32 +1364,32 @@ mod tests {
                     seen.started += 1;
                     seen.started as u64
                 };
-                let mut w = Walker { rng: Rng(seed ^ (n << 32) | 1), open: false, alone, saves: Vec::new(), next: 0, seen };
+                let mut w = Walker { rng: Rng(seed ^ (n << 32) | 1), open: false, alone, own: None, saves: Vec::new(), next: 0, seen };
                 let first = if start.open { w.open(None)? } else { Vec::new() };
                 Ok((Box::new(w) as Box<dyn Running>, first))
             }))
         }
     }
 
-    /// Panels opened and closed, crashes, 结束, the switch, the store and the turns of every loop, in an order a seeded
+    /// Panels and settings opened and closed, crashes, 结束, the switch, the store and the turns of every loop, in an order a seeded
     /// generator picks. A process hears of one panel at a time, and of no more than it asked for; and once nothing is on its
-    /// way an open panel has an answer, and the plug-in runs once if it is to and not at all if it is not.
+    /// way an open panel and the settings that are open have an answer, and the plug-in runs once if it is to and not at all if it is not.
     #[test]
     fn no_interleaving_leaves_a_panel_waiting_or_a_process_too_many() {
-        for trial in 0..400u64 {
+        for trial in 0..600u64 {
             let seed = 0x9E37_79B9_7F4A_7C15 ^ (trial + 1).wrapping_mul(0x1000_0000_01B3);
-            let panel = trial % 4 != 0;
+            let (panel, settings) = (trial % 4 != 0, trial % 3 != 0);
             let seen: Arc<Mutex<Seen>> = Arc::default();
             let kept = Arc::new(AtomicBool::new(true));
             let runtime = {
                 let (seen, kept) = (seen.clone(), kept.clone());
-                move || Box::new(Walkers(vec![Plugin { panel, background: kept.load(Ordering::SeqCst), ..plugin("p", &["p"]) }], seed, seen.clone())) as Box<dyn Runtime>
+                move || Box::new(Walkers(vec![Plugin { panel, settings, background: kept.load(Ordering::SeqCst), ..plugin("p", &["p"]) }], seed, seen.clone())) as Box<dyn Runtime>
             };
             let (mut p, tasks) = Plugins::stepped(runtime(), System::real(), Some(Arc::new(runtime.clone())));
             let mut rng = Rng(seed);
             p.rescan();
             for _ in 0..60 {
-                match rng.below(10) {
+                match rng.below(if settings { 13 } else { 10 }) {
                     0 | 1 if !p.is_open() => {
                         p.open_row(0, "p text");
                     }
@@ -1132,6 +1415,9 @@ mod tests {
                         }
                     }
                     8 => p.set_dark(rng.chance(50)),
+                    10 => p.open_own("p", rng.chance(30)),
+                    11 => p.set_own("p", "row", Value::Pressed),
+                    12 if rng.chance(50) => p.close_own(),
                     _ => {
                         p.poll();
                     }
@@ -1140,16 +1426,23 @@ mod tests {
             run_dry(&mut p, &tasks, &mut |_, _| {});
             p.tend();
             run_dry(&mut p, &tasks, &mut |_, _| {});
+            p.poll();
             if let Some(o) = &p.open {
                 assert!(o.busy == 0 && (o.tree.is_some() || o.notice.is_some()), "trial {trial}: a panel waits for ever");
             }
             let running = { let s = seen.lock().unwrap(); s.started - s.ended };
             assert_eq!(running, p.running().len(), "trial {trial}: a process nobody knows of, or none where one is said to be");
             assert!(running <= 1, "trial {trial}: {running} at once");
+            let own = p.own_now().map(|(_, now)| now);
+            assert_ne!(own, Some(OwnNow::Coming), "trial {trial}: settings wait for ever");
+            assert!(!matches!(own, Some(OwnNow::Here(_))) || running == 1, "trial {trial}: settings of nobody");
             let to_run = p.runtime.plugins()[0].background;
             let left = p.background.list.iter().any(|r| matches!(r.state, State::Down));
             if to_run && !left && !p.is_open() {
                 assert_eq!(running, 1, "trial {trial}: it is to run");
+            }
+            if panel && !to_run && !p.is_open() && own.is_none() {
+                assert_eq!(running, 0, "trial {trial}: it runs for nothing");
             }
             p.quit_all();
             p.close();

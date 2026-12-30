@@ -252,7 +252,6 @@ impl TextField {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn placeholder(&self) -> &str {
         &self.placeholder
     }

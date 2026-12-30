@@ -99,12 +99,12 @@ pub struct PickRow {
     pub removes: bool,
 }
 
-fn cut(text: &str) -> Div {
+pub(super) fn cut(text: &str) -> Div {
     div().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().child(shared(text))
 }
 
 /// The keys of a hotkey, each on a key of its own.
-fn keycaps(keys: &[String], colour: Hsla, edge: Hsla) -> Div {
+pub(super) fn keycaps(keys: &[String], colour: Hsla, edge: Hsla) -> Div {
     div().flex_none().flex().flex_row().gap(px(3.0)).children(keys.iter().map(|k| {
         div()
             .h(px(19.0))
@@ -125,7 +125,7 @@ fn keycaps(keys: &[String], colour: Hsla, edge: Hsla) -> Div {
 }
 
 /// Where a menu asked for at `at` comes up, in physical pixels of the window.
-fn menu_at(at: Point<Pixels>, scale: f32) -> (i32, i32) {
+pub(super) fn menu_at(at: Point<Pixels>, scale: f32) -> (i32, i32) {
     ((f32::from(at.x) * scale).round() as i32, (f32::from(at.y) * scale).round() as i32)
 }
 

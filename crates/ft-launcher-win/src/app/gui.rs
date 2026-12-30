@@ -667,6 +667,9 @@ fn plugin_outcome(out: plugins::Outcome) {
         }
         plugin_resize();
     }
+    if out.own_changed {
+        settings::plugins_changed();
+    }
     if out.connect {
         connect_app();
     }
@@ -730,9 +733,9 @@ fn open_typed(open: impl FnOnce(&mut plugins::Plugins, &str) -> Option<String>) 
 
 /// 打开 in the management centre, which has given its place to the input window.
 #[cfg_attr(test, allow(dead_code))]
-pub(super) fn open_plugin(id: &str) {
+pub(super) fn open_plugin(id: &str, input: &str) {
     glide::hold();
-    let rest = with(|a| a.plugins.open_named(id)).unwrap_or(false).then(String::new);
+    let rest = with(|a| a.plugins.open_named(id, input)).unwrap_or(false).then(|| input.to_string());
     plugin_opened(rest);
 }
 
@@ -1032,7 +1035,7 @@ fn on_event(event: InputEvent, at: u32) {
         InputEvent::GaugeOver(on) => strip::over(on),
         InputEvent::GaugeClicked(id) => {
             if !open {
-                open_plugin(&id);
+                open_plugin(&id, "");
             }
         }
         // As 贴图管理 from its row.

@@ -1954,7 +1954,7 @@ fn apply(effect: Effect) {
                 match key.as_str().strip_prefix(PIN_PLACE) {
                     Some("") => hold_or_show(plugins::HOW_TO_PIN.s()),
                     Some(waits) => plugins::fetch(waits),
-                    None => gui::open_plugin(id),
+                    None => gui::open_plugin(id, ""),
                 }
             }
         }
