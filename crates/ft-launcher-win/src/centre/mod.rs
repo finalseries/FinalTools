@@ -2714,6 +2714,12 @@ fn quiet_say(text: &str) {
     }
 }
 
+/// The same for what an edit did.
+fn quiet_did(text: &str) {
+    quiet_say(text);
+    quiet::did(text);
+}
+
 /// What a refused or overtaken edit says; `None` for an applied or already-listed one, whose line the caller writes.
 fn quiet_refusal(done: &QuietDone) -> Option<String> {
     match done {
@@ -2750,7 +2756,7 @@ fn quiet_add(name: ft_prefs_core::prefs::ProgramName) -> bool {
             false
         }
         None => {
-            quiet_say(&if matches!(done, QuietDone::Already(_)) { quiet::text::already(&short) } else { quiet::text::added(&short) });
+            quiet_did(&if matches!(done, QuietDone::Already(_)) { quiet::text::already(&short) } else { quiet::text::added(&short) });
             true
         }
     }
@@ -2766,7 +2772,7 @@ fn quiet_remove() {
     let Some(done) = quiet_apply(QuietEdit::Remove(name)) else { return };
     match quiet_refusal(&done) {
         Some(why) => quiet_say(&why),
-        None => quiet_say(&quiet::text::removed(&short)),
+        None => quiet_did(&quiet::text::removed(&short)),
     }
 }
 
@@ -3424,7 +3430,7 @@ mod tests {
             let hooks = FILES.with(|f| f.get()).unwrap();
             let at = || {
                 let is = |i: &Item| if let Item::List { rows, selected, .. } = i { Some((selected.as_ref().copied()?, rows.len())) } else { None };
-                build_scene().items.iter().find_map(is)
+                kit::plain(build_scene().items).iter().find_map(is)
             };
             assert_eq!(at(), None);
             files_edit(hooks, FilesEdit::Add(files::List::Secondary, "素材库".into()));
