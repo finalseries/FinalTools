@@ -38,8 +38,12 @@ const SETTLES: Duration = Duration::from_secs(2);
 /// The longest a failing thread waits for its note.
 const WAITS: Duration = Duration::from_secs(2);
 /// The most notes one run keeps of what it went on after: a failure that comes again and again fills no disk. Beyond
-/// these the last one alone has a file, numbered so, in case the program ends with it.
+/// these the last one alone has a file, numbered so, in case the program ends with it. The main thread has one for itself,
+/// or another thread's could take its place while it is on its way out.
 const MOST: usize = 100;
+const LASTS: std::ops::Range<usize> = MOST..MOST + 2;
+/// The number of the exception that ends the program.
+const FAULT: usize = LASTS.end;
 /// What a note's name ends with, and that of one that is being written.
 const NOTE: &str = "txt";
 const PART: &str = "part";
@@ -62,6 +66,8 @@ struct Notes {
     panics: AtomicUsize,
     written: AtomicUsize,
     settle: Mutex<Sender<Waiting>>,
+    /// Those that are known to have gone on and could not be written again yet.
+    late: Mutex<Vec<(PathBuf, Crash)>>,
     /// The thread a panic of which ends the program, unless it is caught.
     main: ThreadId,
     faults: Thread,
@@ -158,6 +164,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         panics: AtomicUsize::new(0),
         written: AtomicUsize::new(0),
         settle: Mutex::new(settle),
+        late: Mutex::default(),
         main: std::thread::current().id(),
         faults: faults.thread().clone(),
     };
@@ -202,11 +209,11 @@ fn found(folder: &Path, kind: &'static str) -> impl Iterator<Item = PathBuf> {
     entries.map(|e| e.path()).filter(move |p| named(p, kind))
 }
 
-/// `<when the run began>-<process>-<number>`.
+/// `<when the run began>-<process>-<1 for the main thread>-<number>`.
 fn named(path: &Path, kind: &str) -> bool {
     let number = |n: &str| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit());
     let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or_default();
-    path.extension().is_some_and(|x| x == kind) && stem.split('-').count() == 3 && stem.split('-').all(number)
+    path.extension().is_some_and(|x| x == kind) && stem.split('-').count() == 4 && stem.split('-').all(number)
 }
 
 /// Whether what is in it begins as a note does.
@@ -271,10 +278,14 @@ pub struct Note {
 }
 
 /// The notes there are, oldest first. They stay until [`forget`]. One that says the program ended, and has a later one of
-/// the same run, is known to have gone on; else one of this very run waits, for this program is still here.
+/// the same run, is known to have gone on; the main thread's only when the later one is its own too, for it may still be on
+/// its way out. Else one of this very run waits: this program is still here.
 pub fn collect(data_dir: &Path) -> Vec<Note> {
+    if let Some(mut late) = NOTES.get().and_then(|n| n.late.lock().ok()) {
+        late.retain(|(path, crash)| went_on_now(path, crash).is_err());
+    }
     let names: Vec<PathBuf> = found(&data_dir.join(FOLDER), NOTE).collect();
-    let later = |p: &Path| names.iter().any(|other| run(other) == run(p) && turn(other).1 > turn(p).1);
+    let later = |p: &Path| names.iter().any(|other| run(other) == run(p) && turn(other).1 > turn(p).1 && (is_mains(other) || !is_mains(p)));
     let mut all: Vec<Note> = names
         .iter()
         .filter_map(|p| {
@@ -293,12 +304,17 @@ pub fn collect(data_dir: &Path) -> Vec<Note> {
 
 /// What the names of all notes of one run begin with.
 fn run(note: &Path) -> Option<&str> {
-    note.file_stem()?.to_str()?.rsplit_once('-').map(|(run, _)| run)
+    let mut dashes = note.file_stem()?.to_str()?.match_indices('-');
+    note.file_stem()?.to_str()?.get(..dashes.nth(1)?.0)
+}
+
+fn is_mains(note: &Path) -> bool {
+    note.file_stem().and_then(|n| n.to_str()).and_then(|n| n.split('-').nth(2)) == Some("1")
 }
 
 fn turn(note: &Path) -> (u64, u64) {
     let mut numbers = note.file_stem().and_then(|n| n.to_str()).unwrap_or_default().split('-').map(|n| n.parse().unwrap_or(0));
-    (numbers.next().unwrap_or(0), numbers.nth(1).unwrap_or(0))
+    (numbers.next().unwrap_or(0), numbers.nth(2).unwrap_or(0))
 }
 
 /// Removes the note of this name, which is kept elsewhere by now; false when it is still there. No other note ever has
@@ -315,11 +331,11 @@ pub fn forget(data_dir: &Path, name: &str) -> bool {
     }
 }
 
-/// The note with this number. Only the last one's place is taken again.
-fn write(notes: &Notes, crash: &Crash, number: usize) -> Option<PathBuf> {
+/// The note with this number. Only the last ones' places are taken again.
+fn write(notes: &Notes, crash: &Crash, mains: bool, number: usize) -> Option<PathBuf> {
     std::fs::create_dir_all(&notes.folder).ok()?;
-    let path = notes.folder.join(format!("{}{number}.{NOTE}", notes.run));
-    let part = notes.folder.join(format!("{}{}.{PART}", notes.run, notes.written.fetch_add(1, Ordering::Relaxed)));
+    let name = |number: usize, kind: &str| notes.folder.join(format!("{}{}-{number}.{kind}", notes.run, u8::from(mains)));
+    let (path, part) = (name(number, NOTE), name(notes.written.fetch_add(1, Ordering::Relaxed), PART));
     put(&part, &path, crash).is_ok().then_some(path)
 }
 
@@ -342,36 +358,45 @@ fn put(part: &Path, path: &Path, crash: &Crash) -> std::io::Result<()> {
     done
 }
 
-/// Whether it is the file for what comes after [`MOST`] others.
+/// Whether it is a file for what comes after [`MOST`] others.
 fn is_last(note: &Path) -> bool {
-    turn(note).1 == MOST as u64
+    LASTS.contains(&(turn(note).1 as usize))
 }
 
 /// The program still runs. A note that was taken or cleared meanwhile, by whichever program, stays away: the file is
 /// opened, never made, and nobody can remove or read it while it is open here. Anything but this very note in it, as
 /// through a link to another file, is not touched. The one beyond [`MOST`] goes, unless a later one has its place.
 fn went_on(path: &Path, crash: Crash) {
-    let before = crash.encode();
-    let text = Crash { outcome: Outcome::WentOn, ..crash }.encode();
-    let _ = patiently(|| {
-        let mut file = OpenOptions::new().access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0).share_mode(0).open(path)?;
-        let mut there = Vec::new();
-        (&file).take(READS).read_to_end(&mut there)?;
-        if there != before.as_bytes() {
-            return Ok(());
+    if patiently(|| went_on_now(path, &crash)).is_err() {
+        // Somebody has it open for longer: the next to look for notes writes it.
+        if let Some(mut late) = NOTES.get().and_then(|n| n.late.lock().ok()) {
+            late.push((path.to_path_buf(), crash));
         }
-        if is_last(path) {
-            let gone = FILE_DISPOSITION_INFO { DeleteFile: 1 };
-            // SAFETY: the file is open for this, and the size is that of what is handed over. It goes when it is closed.
-            return unsafe {
-                SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo, (&raw const gone).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32)
-            }
-            .map_err(|_| std::io::Error::last_os_error());
+    }
+}
+
+fn went_on_now(path: &Path, crash: &Crash) -> std::io::Result<()> {
+    let mut file = match OpenOptions::new().access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0).share_mode(0).open(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        file => file?,
+    };
+    let mut there = Vec::new();
+    (&file).take(READS).read_to_end(&mut there)?;
+    if there != crash.encode().as_bytes() {
+        return Ok(());
+    }
+    if is_last(path) {
+        let gone = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        // SAFETY: the file is open for this, and the size is that of what is handed over. It goes when it is closed.
+        return unsafe {
+            SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo, (&raw const gone).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32)
         }
-        file.rewind()?;
-        file.write_all(text.as_bytes())?;
-        file.set_len(text.len() as u64)
-    });
+        .map_err(|_| std::io::Error::last_os_error());
+    }
+    let text = Crash { outcome: Outcome::WentOn, ..crash.clone() }.encode();
+    file.rewind()?;
+    file.write_all(text.as_bytes())?;
+    file.set_len(text.len() as u64)
 }
 
 fn since_1970() -> Duration {
@@ -407,10 +432,11 @@ fn note_panic(at: Option<(&str, u32)>) {
     let own = module_at(note_panic as *const c_void).0;
     let place = at.map_or_else(|| calls.first().cloned().unwrap_or_else(|| Place::offset(&own, 0)), |(file, line)| Place::line(&own, file, line));
     let crash = crash(notes, Fault::Panic, place, calls);
-    let number = notes.panics.fetch_add(1, Ordering::Relaxed).min(MOST);
-    if let Some(path) = write(notes, &crash, number) {
+    let mains = std::thread::current().id() == notes.main;
+    let number = notes.panics.fetch_add(1, Ordering::Relaxed).min(MOST + usize::from(mains));
+    if let Some(path) = write(notes, &crash, mains, number) {
         let _ = OPEN.try_with(|o| o.replace(Some((path.clone(), crash.clone()))));
-        if std::thread::current().id() == notes.main {
+        if mains {
             return;
         }
         if let Ok(settle) = notes.settle.lock() {
@@ -460,7 +486,7 @@ fn note_fault() {
     let Some(notes) = NOTES.get() else { return };
     let calls = CALLS.iter().map(|c| c.load(Ordering::Relaxed)).take_while(|c| !c.is_null()).map(|c| place(c)).collect();
     let at = place(ADDRESS.load(Ordering::Relaxed));
-    write(notes, &crash(notes, Fault::Exception(CODE.load(Ordering::Relaxed)), at, calls), MOST + 1);
+    write(notes, &crash(notes, Fault::Exception(CODE.load(Ordering::Relaxed)), at, calls), false, FAULT);
     // It is this that the program ends with, so it had caught what came before.
     panics_went_on(notes);
 }
