@@ -1512,7 +1512,7 @@ made two days before, was the look to follow. Every settings page is now cards o
   8000 characters to the program for it whole (tried 2026-12-31 on Windows 11).
 - **The line** shows in the first input window a person calls up after the main program ended by its own failure, as long as
   that window is up, and in no other. That it was told is kept as soon as a frame had it. It has no place over an open
-  extension or a question, and then waits for the next window. With 意外退出后提示 off, what happened until then is
+  extension, a question, or an update that is under way, just in or failed, and then waits for the next window. With 意外退出后提示 off, what happened until then is
   not told later either.
 - **What no record is made of:** what ends a program without either hook running (Task Manager, a power cut, the end of
   the session), a failure before the data folder is known, and Windows' fast fail, which skips the filter on purpose.

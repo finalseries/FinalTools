@@ -101,7 +101,9 @@ impl Kept {
             (kept.records, kept.taken, kept.unsaved, kept.unread) = (records, taken, more, false);
         }
         notes::tidy(data_dir);
-        kept.take(notes::collect(data_dir), now);
+        if !kept.unread {
+            kept.take(notes::collect(data_dir), now);
+        }
         kept
     }
 
@@ -301,10 +303,15 @@ pub(super) fn called() {
     }
 }
 
+/// Beside what the bar has of an update: one under way, just in or failed goes first, as the person may wait for it.
+fn has_room(renewal: Option<&Renewal>) -> bool {
+    matches!(renewal, None | Some(Renewal::Offer { .. }))
+}
+
 /// The line's part of a frame.
 pub(super) fn draw(a: &App, scene: &mut ft_ui::input_window::Scene) {
     let free = a.surface.shown() == Some(Mode::Launcher) && !a.plugins.is_open() && a.session.confirm().is_none();
-    if !free || LINE.get() == Line::None {
+    if !free || !has_room(scene.footer.renewal.as_ref()) || LINE.get() == Line::None {
         return;
     }
     if LINE.replace(Line::Drawn) == Line::Waits {
@@ -446,6 +453,16 @@ mod tests {
         let late = Kept::open(&dir, NOW + 31 * 24 * 60 * 60);
         assert!(late.records.is_empty() && late.untold().is_none());
         assert!(!dir.join(notes::FOLDER).join(FILE).exists());
+    }
+
+    #[test]
+    fn an_update_under_way_or_failed_goes_before_the_line() {
+        let offer = Renewal::Offer { verb: String::new(), what: String::new(), restarts: true };
+        assert!(has_room(None) && has_room(Some(&offer)));
+        let says = String::new;
+        for first in [Renewal::Under { says: says(), part: None }, Renewal::Done { says: says(), at: 0.0 }, Renewal::Failed { says: says(), verb: None, why: says() }] {
+            assert!(!has_room(Some(&first)), "{first:?}");
+        }
     }
 
     #[test]
