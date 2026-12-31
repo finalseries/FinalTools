@@ -1473,8 +1473,8 @@ made two days before, was the look to follow. Every settings page is now cards o
 | The page | `crates/ft-launcher-win/src/centre/more.rs` | 崩溃记录 and 反馈问题 on 关于 |
 
 - **A failing program only writes a note**, a small text file in `crashes/`. The main program takes the notes into the
-  records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder, the
-  version, the era and the time in their command line (`--crash-notes`); started by anyone else, they note nothing.
+  records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder and the
+  version in their command line (`--crash-notes`); started by anyone else, they note nothing.
 - **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so a note does not decide it.
   Beside the notes of one run stands one more file, `<when the run began>-<process>.run`, made before the first note. That
   run alone writes it, and holds it open as long as it lives. It gets the numbers of the notes the run went on after:
@@ -1491,14 +1491,13 @@ made two days before, was the look to follow. Every settings page is now cards o
   yet (`taken`), so a note is neither lost nor counted twice, whatever fails in between. While the file is there and
   cannot be read, nothing is written and no note is taken; the next look tries again. A record is not said to be deleted
   while such a note is still there.
-- **Only a file named as a note or a run's file is** (a note: `<when the run began>-<process>-<1 for the main thread>-<number>-<era>-<when it was>`) that also begins as one is taken or removed;
+- **Only a file named as a note or a run's file is** (a note: `<when the run began>-<process>-<1 for the main thread>-<number>-<when it was>`) that also begins as one is taken or removed;
   anything else in `crashes/` stays. `records.json` is held to the same limits as a note when it is read,
   and one of a later version stays as it is until 清空日志.
-- **Which is the later** is told by the clock, to its last digit, and by the `era`, which is how often the clock was set back
-  before. Each program sees that by a clock that only goes forward. The main program starts from the last era there is, or
-  the next one when something of it is from the future, and tells it to the other two. Both stand in the name of a note.
-  Those of the last record also stand in the name of a small file, `<era>-<when it was>.last`, for a start at which
-  `records.json` cannot be read; it goes with the last record.
+- **Which is the later** is told by the clock, to its last digit, which stands in the name of a note. After the clock was set
+  back the record may keep what an earlier failure said, and the line may not come again for a later one; it still counts.
+  Nothing is done about that (the product owner, 2026-12-31): keeping count of such changes in three programs and beside
+  the records cost more than it was worth.
 - **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
   one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
   A filter that was there before is asked first: where it lets the program go on, nothing failed.

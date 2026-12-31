@@ -4,6 +4,9 @@
 //! A failing program writes one small [`Crash`] ([`Crash::encode`]) and nothing else; the main program takes these
 //! into its [`Record`]s later ([`take`]). A note never holds the text of an error: there is no field for one.
 
+use std::collections::hash_map::Entry;
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{tr, trf};
@@ -21,7 +24,7 @@ const HEAD: &str = "ft-crash 1";
 /// The longest name or position read from a note, in characters.
 const WORD: usize = 255;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Program {
     Main,
@@ -50,7 +53,7 @@ impl Program {
 }
 
 /// Whether the program ended, or caught the failure and went on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Outcome {
     Ended,
@@ -68,7 +71,7 @@ pub enum Fault {
 }
 
 /// A position in the code: a module's file name, and where in it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Place {
     module: String,
     at: String,
@@ -203,6 +206,11 @@ impl Crash {
     pub fn same(&self, other: &Crash) -> bool {
         (&self.version, self.program, self.outcome, &self.place) == (&other.version, other.program, other.outcome, &other.place)
     }
+
+    /// The same as a key.
+    fn what(&self) -> (String, Program, Outcome, Place) {
+        (self.version.clone(), self.program, self.outcome, self.place.clone())
+    }
 }
 
 /// A failure as it is kept: the last one at its place, and how often it came.
@@ -215,22 +223,18 @@ pub struct Record {
     /// Which of one second is the later ([`take`]).
     #[serde(default)]
     pub turn: (u64, u64),
-    /// How often the clock was set back before it, as far as the program that failed knew: what the clock said after that
-    /// is the later, though it is less.
-    #[serde(default)]
-    pub era: u32,
 }
 
 /// Takes `new` into the records, the newest first (REQ-455 ④). One that is too old already changes nothing, and one that
-/// comes late only counts: the record keeps what the last one said. The clock knows no more than the second; within one the
-/// greater `turn` is the later, and whatever the clock said, the one of the later `era` is.
-pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), era: u32, now: u64) {
+/// comes late only counts: the record keeps what the last one said. Which is the later the clock tells, to the second, and
+/// within one the greater `turn`. After the clock was set back that may be the wrong one, which is left so.
+pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
     tidy(records, now);
     if too_old(&new, now) {
         return;
     }
     let told = !(new.program == Program::Main && new.outcome == Outcome::Ended);
-    let mut record = Record { crash: new, times: 1, told, turn, era };
+    let mut record = Record { crash: new, times: 1, told, turn };
     if let Some(at) = records.iter().position(|r| r.crash.same(&record.crash)) {
         if rank(&records[at]) > rank(&record) {
             records[at].times = records[at].times.saturating_add(1);
@@ -246,17 +250,23 @@ pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), era: u32, n
 /// The records of a file, each held to what a note may hold, and those of one failure as one: whatever wrote them.
 pub fn checked(read: impl IntoIterator<Item = Record>, now: u64) -> Vec<Record> {
     let mut all: Vec<Record> = Vec::new();
+    // Where each is in `all`: a file may hold far more of them than this program ever writes.
+    let mut places = HashMap::new();
     // What is too old says nothing of the others any more.
     for r in read.into_iter().filter_map(Record::checked).filter(|r| !too_old(&r.crash, now)) {
-        match all.iter_mut().find(|a| a.crash.same(&r.crash)) {
-            Some(a) => {
+        match places.entry(r.crash.what()) {
+            Entry::Occupied(at) => {
+                let a = &mut all[*at.get()];
                 let (times, told) = (a.times.saturating_add(r.times), a.told && r.told);
                 if rank(&r) > rank(a) {
                     *a = r;
                 }
                 (a.times, a.told) = (times, told);
             }
-            None => all.push(r),
+            Entry::Vacant(free) => {
+                free.insert(all.len());
+                all.push(r);
+            }
         }
     }
     all
@@ -268,8 +278,8 @@ fn too_old(crash: &Crash, now: u64) -> bool {
 }
 
 /// The later one is the greater.
-fn rank(r: &Record) -> (u32, u64, (u64, u64)) {
-    (r.era, r.crash.at, r.turn)
+fn rank(r: &Record) -> (u64, (u64, u64)) {
+    (r.crash.at, r.turn)
 }
 
 /// Drops what is too old or too many.
@@ -468,12 +478,7 @@ mod tests {
     }
 
     fn take(records: &mut Vec<Record>, new: Crash, now: u64) {
-        super::take(records, new, (0, 0), 0, now);
-    }
-
-    /// Since the clock was set back once.
-    fn take_after(records: &mut Vec<Record>, new: Crash, now: u64) {
-        super::take(records, new, (0, 0), 1, now);
+        super::take(records, new, (0, 0), now);
     }
 
     fn record(c: Crash) -> Record {
@@ -496,12 +501,13 @@ mod tests {
         let of = |at, times, told| Record { times, told, ..record(crash(1, at)) };
         let all = checked([of(5, 2, true), record(crash(2, 6)), of(9, u32::MAX, false), of(7, 1, true)], 9);
         assert!(all.iter().map(|r| (r.crash.at, r.times, r.told)).eq([(9, u32::MAX, false), (6, 1, false)]), "{all:?}");
-        // One that is over, and the clock set back: as with a new one.
+        // One that is over: as with a new one.
         let late = 5 + KEPT_SECS + 1;
         assert!(checked([of(5, 2, false), of(late, 1, true)], late).iter().map(|r| (r.crash.at, r.times, r.told)).eq([(late, 1, true)]));
-        for both in [[(1000, 0), (500, 1)], [(500, 1), (1000, 0)]] {
-            assert_eq!(checked(both.map(|(at, era)| Record { era, ..of(at, 1, true) }), 2000)[0].crash.at, 500);
-        }
+        // As many as a file can hold take no time to speak of.
+        let (many, from) = ((0..20_000).chain(0..20_000).map(|line| record(crash(line, 5))), std::time::Instant::now());
+        let all = checked(many, 9);
+        assert!(all.len() == 20_000 && all.iter().all(|r| r.times == 2) && from.elapsed().as_secs() < 20);
     }
 
     #[test]
@@ -561,17 +567,6 @@ mod tests {
         assert_eq!(all, before, "too old");
         take(&mut all, Crash { calls: Vec::new(), ..crash(1, 20 * DAY) }, 40 * DAY);
         assert_eq!(all, [Record { times: 2, ..before[0].clone() }]);
-        // The clock was set back since: what comes now is the last one.
-        take_after(&mut all, crash(1, 30 * DAY), 30 * DAY);
-        assert_eq!((all[0].crash.at, all[0].times, all[0].told), (30 * DAY, 3, false));
-        // One of before that comes only now, whatever order they come in, and whether it is from the future or not.
-        for order in [[(500, 1), (1000, 0)], [(1000, 0), (500, 1)], [(500, 1), (450, 0)]] {
-            let mut all = Vec::new();
-            for (at, era) in order {
-                super::take(&mut all, crash(1, at), (0, 0), era, 550);
-            }
-            assert_eq!((all[0].crash.at, all[0].times), (500, 2), "{order:?}");
-        }
     }
 
     #[test]
@@ -579,7 +574,7 @@ mod tests {
         for turns in [[(7, 9), (7, 10)], [(7, 10), (7, 9)]] {
             let mut all = Vec::new();
             for turn in turns {
-                super::take(&mut all, Crash { fault: Fault::Exception(turn.1 as u32), ..crash(1, 500) }, turn, 0, 500);
+                super::take(&mut all, Crash { fault: Fault::Exception(turn.1 as u32), ..crash(1, 500) }, turn, 500);
             }
             assert_eq!((all.len(), all[0].times, all[0].crash.fault), (1, 2, Fault::Exception(10)));
         }
@@ -605,12 +600,12 @@ mod tests {
         calls[0].at = long;
         calls[1].at = "words".into();
         calls[2].at = "a.rs:1".into();
-        let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true, turn: (0, 0), era: 0 }.checked().unwrap();
+        let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true, turn: (0, 0) }.checked().unwrap();
         assert_eq!((read.crash.calls.len(), read.times), (FRAMES - 3, 1));
         assert!(read.crash.calls.iter().all(|c| c.module == "a.dll"));
         // The longest a note may hold still fits, with no call left to leave out.
         let most = Crash { version: "9".repeat(32), place: Place { module: "a.dll".into(), at: format!("{}.rs:{}", "a".repeat(WORD - 14), u32::MAX) }, windows: [u32::MAX; 4], ..crash(1, 1) };
-        let most = Record { crash: most, times: u32::MAX, told: true, turn: (0, 0), era: 0 }.checked().unwrap();
+        let most = Record { crash: most, times: u32::MAX, told: true, turn: (0, 0) }.checked().unwrap();
         for lang in [Lang::Zh, Lang::En] {
             with(lang, || assert!(address(&most.report()).len() <= ADDRESS));
         }
@@ -641,23 +636,6 @@ mod tests {
         assert!(all.is_empty());
         take(&mut all, crash(1, 5000), 10);
         assert_eq!(all.len(), 1, "the clock was set back");
-        let mut all = Vec::new();
-        for i in 0..20 {
-            take(&mut all, crash(i, 1000 + u64::from(i)), 2000);
-        }
-        take_after(&mut all, crash(99, 500), 500);
-        assert_eq!((all.len(), all[0].crash.at, all[0].told, all[KEPT - 1].crash.at), (KEPT, 500, false, 1001), "a new one has its place then too");
-        // The clock comes to that time again, which changes nothing about which was first.
-        for i in 0..19 {
-            take_after(&mut all, crash(200 + i, 1100 + u64::from(i)), 2000);
-        }
-        assert!(all.len() == KEPT && all[KEPT - 1].crash.same(&crash(99, 500)));
-        // One place again after the clock was set back, which is only taken when that has come to the first time again.
-        let mut all = Vec::new();
-        take(&mut all, crash(1, 1000), 1000);
-        take_after(&mut all, crash(2, 500), 500);
-        take_after(&mut all, crash(1, 600), 1001);
-        assert!(all.iter().map(|r| (r.crash.at, r.times)).eq([(600, 2), (500, 1)]), "{all:?}");
         let mut all = Vec::new();
         for i in 0..21 {
             take(&mut all, crash(i, 500), 500);
