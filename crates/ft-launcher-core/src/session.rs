@@ -1414,6 +1414,12 @@ impl Session {
         Session::build(settings, user, monitors, actions.with_settings_on())
     }
 
+    /// The width the person chose before this start. Nothing is moved for it, as [`Event::WidthChanged`] would: the window was
+    /// that wide when its place was remembered.
+    pub fn start_with_width(&mut self, width: LauncherWidth) {
+        self.width = width;
+    }
+
     fn build(settings: Settings, user: UserData, monitors: Vec<MonitorInfo>, actions: ActionSettings) -> Session {
         let lang = current();
         let catalog = Arc::new(CatalogSnapshot::default());

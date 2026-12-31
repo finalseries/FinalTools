@@ -11,7 +11,7 @@ fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
     if panel_shows(a) && a.plugins.is_large() || preview::shows(a) {
         return p.max_height.max(least);
     }
-    match a.plugins.panel_height(large_room(a, p)).filter(|_| panel_shows(a)) {
+    match a.plugins.panel_height(large_room(a, p), panel_wide(a)).filter(|_| panel_shows(a)) {
         Some(h) => {
             let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32 + FOOTER_HEIGHT_DIP;
             p.dpi.px(dip).min(p.max_height).max(least)
@@ -51,6 +51,21 @@ pub(super) fn below_strip(
 
 pub(super) fn strip_height(a: &App) -> Option<u32> {
     strip::wanted(a).map(|s| s.strip.height())
+}
+
+/// How wide the window is with the open plug-in's panel, in logical units: the launcher's width, or a large panel's own.
+pub(super) fn panel_wide(a: &App) -> f32 {
+    let large = a.plugins.is_large();
+    match a.session.placement().and_then(|p| Some((p, a.monitors.infos.get(p.monitor)?))) {
+        Some((p, m)) => width_with_panel(p, large, m),
+        None if large => LARGE_PANEL_SURFACE.width_dip as f32,
+        None => a.prefs.launcher_width.dip() as f32,
+    }
+}
+
+fn width_with_panel(p: &ft_launcher_core::placement::Placement, large: bool, m: &ft_launcher_core::placement::MonitorInfo) -> f32 {
+    let width = if large { enlarged(p, LARGE_PANEL_SURFACE, m).width } else { p.width };
+    width as f32 * 96.0 / p.dpi.0 as f32
 }
 
 /// How high a large panel may be under the input row of the window placed as `p`, in logical units. `None` for any other panel.
@@ -193,6 +208,18 @@ mod tests {
     fn monitor(left: i32, width: i32) -> MonitorInfo {
         let bounds = RectPx { left, top: 0, right: left + width, bottom: 1080 };
         MonitorInfo { primary: left == 0, bounds, work: RectPx { bottom: 1040, ..bounds }, dpi: Dpi(96) }
+    }
+
+    /// A large panel is as wide whatever the launcher is, and neither is wider than the screen has room for.
+    #[test]
+    fn a_panel_is_measured_for_the_window_it_is_in() {
+        let m = [monitor(0, 1920), monitor(1920, 800), MonitorInfo { dpi: Dpi(144), ..monitor(0, 1920) }];
+        for (width, dip) in [(LauncherWidth::Narrow, 640f32), (LauncherWidth::Medium, 760.0), (LauncherWidth::Wide, 860.0)] {
+            for (i, most) in [(0, f32::MAX), (1, 800.0), (2, f32::MAX)] {
+                let p = dragged(width, PointPx { x: 0, y: 0 }, i, &m);
+                assert_eq!((width_with_panel(&p, false, &m[i]), width_with_panel(&p, true, &m[i])), (dip.min(most), 980f32.min(most)), "{width:?} on {i}");
+            }
+        }
     }
 
     /// REQ-1435 and K-1422: the file beside the lines moves nothing that is remembered. Dragged with it, the launcher is where the

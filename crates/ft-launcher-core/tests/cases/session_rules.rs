@@ -933,3 +933,22 @@ fn a_new_width_is_there_at_once_and_keeps_the_place() {
     assert_eq!((fx, h.s.user().remembered_position), (vec![Effect::SaveUserData], Some(left)));
     assert_eq!((h.ev(Event::WidthChanged(LauncherWidth::Narrow)), h.s.user().remembered_position), (vec![], Some(left)));
 }
+
+/// The stored width is no change of it: a place that the screen of this start has no room for is WIN-07's, not moved over.
+#[test]
+fn the_width_of_the_last_time_leaves_the_remembered_place() {
+    let monitors = one_monitor();
+    let work = monitors[0].work;
+    let wide = |w: LauncherWidth| monitors[0].dpi.px(w.dip());
+    // Room for the default there, and not for the width that is stored.
+    let at = PointPx { x: work.right - wide(LauncherWidth::Medium), y: work.top + 40 };
+    let settings = Settings { summon_position: SummonPosition::Remembered, ..Settings::default() };
+    let user = UserData { remembered_position: Some(at), ..UserData::default() };
+    let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), settings, user, monitors.clone());
+    h.s.start_with_width(LauncherWidth::Wide);
+    assert_eq!(h.s.user().remembered_position, Some(at));
+    let fx = h.summon();
+    let p = *h.s.placement().unwrap();
+    assert_eq!((p.width, 2 * p.x + p.width), (wide(LauncherWidth::Wide), work.left + work.right), "in the middle of the main screen");
+    assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
+}

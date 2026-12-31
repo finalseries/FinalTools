@@ -86,7 +86,7 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
                 ft_ui::pace::set(p.frame_rate);
                 with(|a| a.prefs = p);
                 dispatch(Event::PinLookChanged(look));
-                set_width(width);
+                dispatch(Event::WidthChanged(width));
                 // K-402: every window of the program in the new palette before the page shows the answer.
                 refresh_palette();
                 return AppearanceDone::Applied(appearance_current().unwrap_or(now));

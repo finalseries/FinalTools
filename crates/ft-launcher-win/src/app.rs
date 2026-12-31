@@ -719,7 +719,7 @@ pub fn run(opts: Options) -> i32 {
     // 04's 停用的条目 (REQ-425): the session leaves them out from its first showing.
     let _ = session.handle(0, Event::DisabledEntries(disabled_set(&prefs)));
     let _ = session.handle(0, Event::PinLookChanged(prefs.pin_look));
-    let _ = session.handle(0, Event::WidthChanged(prefs.launcher_width));
+    session.start_with_width(prefs.launcher_width);
     ft_ui::pace::set(prefs.frame_rate);
     // Both registered here, before the window is named (S-01); what came of it is announced once the app exists.
     let mut table = HotkeyTable::start(settings.hotkey, clip_settings.hotkey, &mut crate::hotkeys::System { hwnd: h.hwnd });
@@ -1187,7 +1187,7 @@ fn apply_prefs(p: Prefs) {
     if !language_sync() {
         dispatch(Event::PinLookChanged(look));
     }
-    set_width(width);
+    dispatch(Event::WidthChanged(width));
     pr9::prefs_changed(verbose);
     // 04's REQ-425: the disabled entries as the file now holds them.
     if with(|a| *a.session.disabled_entries() != disabled).unwrap_or(false) {
@@ -1222,12 +1222,6 @@ fn apply_prefs(p: Prefs) {
     }
     refresh_palette();
     write_test_state();
-}
-
-/// 输入窗宽度: the window is so wide at once, and what is in it is measured for that.
-fn set_width(width: ft_launcher_core::settings::LauncherWidth) {
-    with(|a| a.plugins.set_wide(width.dip()));
-    dispatch(Event::WidthChanged(width));
 }
 
 /// The interface goes over to the language the settings ask for (04's REQ-442), every window that is open too. This
