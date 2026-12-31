@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant, SystemTime};
 
 use ft_files_core::kinds;
+use ft_files_core::name::fold;
 use ft_files_core::rules::Range;
 use ft_files_core::tier::Tier;
 use ft_files_core::wire::{receive, send, File, FromFiles, Settings, State, Status, ToFiles, VERSION};
@@ -79,7 +80,7 @@ impl Program {
     fn dates(&mut self) {
         for q in ["pdf", "jpg", "png", "zip"] {
             let hits = self.answer(q).1;
-            let is_meant = |h: &&File| kinds::of(h.name.as_bytes()).is_some_and(|k| kinds::is_meant(q, k));
+            let is_meant = |h: &&File| kinds::of(&fold(h.name.as_bytes())).is_some_and(|k| kinds::is_meant(q, k));
             let first: Vec<&File> = hits.iter().filter(|h| !h.is_folder).filter(is_meant).collect();
             // One without a date is wrong too, unless the drive has none for it either.
             let right = first.iter().filter(|h| on_the_drive(h).is_some_and(|at| at == h.changed)).count();

@@ -68,6 +68,8 @@ struct World {
     /// What the change journal says: folders with changes, and folders that were deleted.
     changed: BTreeSet<u64>,
     deleted: Vec<u64>,
+    /// The folders are read as by a version that kept no dates.
+    undated: bool,
 }
 
 /// Names the rules of [`choice`] have in their paths.
@@ -86,6 +88,7 @@ impl World {
             random: Random(seed),
             changed: BTreeSet::new(),
             deleted: vec![],
+            undated: false,
         };
         let users = w.make(1, "Users", true);
         let me = w.make(users, "me", true);
@@ -185,7 +188,9 @@ impl World {
         let mut l = Listing::default();
         for (n, c) in self.children(id) {
             l.push(c.folder, &c.name.encode_utf16().collect::<Vec<_>>(), c.folder.then_some(n));
-            l.date(c.date);
+            if !self.undated {
+                l.date(c.date);
+            }
         }
         l
     }
@@ -614,7 +619,7 @@ fn what_is_still_to_be_read_is_saved_every_time() {
 fn an_index_from_before_the_dates() {
     let c = choice(Range::All);
     let store = Memory::default();
-    let (w, mut ix) = small(&["C:\\new\\", r"C:\new\a.pdf", r"C:\new\b.pdf"], &c, &store);
+    let (mut w, mut ix) = small(&["C:\\new\\", r"C:\new\a.pdf", r"C:\new\b.pdf"], &c, &store);
     let ask = |ix: &Index| {
         let found = ix.search(&Query::parse("pdf").unwrap(), 9, 1, &store, &AtomicBool::new(false)).unwrap();
         found.hits.iter().map(|h| (to_text(&h.name), h.rank.date())).collect::<Vec<_>>()
@@ -629,19 +634,25 @@ fn an_index_from_before_the_dates() {
     let folder = again.folder(0, w.find(r"C:\new").unwrap()).unwrap();
     assert!(again.has_dates(folder) && !again.has_dates(again.folder(0, 1).unwrap()));
 
-    // One piece: its length, its sum, then the first mark, the rest, the folders with dates and the mark again.
+    // No name has a date in it. One piece: its length, its sum, then the first mark, the rest, how many words there are
+    // for the folders with dates, none here, and the mark again.
+    w.undated = true;
+    let mut file = vec![];
+    new_index(&w, &c, ix.tier(), &store).save(&mut file).unwrap();
+    w.undated = false;
     let mut old = file[12..].to_vec();
     assert_eq!(old.len(), u32::from_le_bytes(file[..4].try_into().unwrap()) as usize);
-    let words = 4 + 8 * ((folder as usize / 64) + 1);
-    old.drain(old.len() - 8 - words..old.len() - 8);
-    let end = old.len() - 8;
+    let end = old.len() - 12;
+    assert_eq!(old.drain(end..end + 4).collect::<Vec<_>>(), [0; 4]);
     old[..8].copy_from_slice(b"FTfiles1");
     old[end..].copy_from_slice(b"FTfiles1");
     let sum = ft_files_core::block::sum(&old).to_le_bytes();
     let old = [&(old.len() as u32).to_le_bytes()[..], &sum, &old].concat();
     let mut before = Index::load(&old[..], Rules::new(&c), ix.tier()).unwrap();
     assert_eq!((before.take_undated(), before.take_undated(), before.has_dates(folder)), (true, false, false));
-    assert_eq!(ask(&before).len(), 2);
+    let mut found = ask(&before);
+    found.sort();
+    assert_eq!(found, [("a.pdf".to_string(), None), ("b.pdf".to_string(), None)]);
     let all = ToRead(before.folders(0).collect());
     read(&mut before, &w, all);
     before.settle();
