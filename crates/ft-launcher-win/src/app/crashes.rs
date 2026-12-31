@@ -125,8 +125,9 @@ impl Kept {
         let taken: HashSet<_> = self.taken.iter().collect();
         let new: Vec<_> = new.into_iter().filter(|n| !taken.contains(&n.name)).collect();
         for n in new {
-            // Those before it may go first. When none can, the rest wait as files, in the order they came in.
-            if self.taken.len() >= TAKEN && !(self.save() && self.taken.len() < TAKEN) {
+            // Those before it may go first. When most cannot, the rest wait as files, in the order they came in: to write
+            // all of it again for a few each time would take too long.
+            if self.taken.len() >= TAKEN && !(self.save() && self.taken.len() <= TAKEN / 2) {
                 break;
             }
             crash::take(&mut self.records, n.crash, n.turn, now);
@@ -565,6 +566,15 @@ mod tests {
         // Once they can go, any number is taken at once.
         kept.take(many(3 * TAKEN), NOW);
         assert!(kept.taken.is_empty() && !kept.unsaved && kept.records[0].times == 3 * TAKEN as u32);
+        // With all but one of them held, one look does no more than fill the list again.
+        kept.taken = (0..TAKEN - 1).map(|i| format!("9-1-0-{i}-0.txt")).collect();
+        kept.taken.iter().for_each(|name| note(&dir, name, &crash(Program::Main, Outcome::Ended, 1, NOW)));
+        let held: Vec<_> = kept.taken.iter().map(|name| std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(dir.join(notes::FOLDER).join(name)).unwrap()).collect();
+        kept.take(many(3 * TAKEN), NOW);
+        assert!(kept.taken.len() == TAKEN - 1 && kept.records[0].times == 3 * TAKEN as u32 + 1, "{}", kept.records[0].times);
+        drop(held);
+        assert!(kept.save() && kept.taken.is_empty());
+        kept.records[0].times -= 1;
         // One that is in the records already is among the last of them.
         kept.taken.push(format!("1-1-0-{TAKEN}-0.txt"));
         kept.take(many(TAKEN + 1), NOW);

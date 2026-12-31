@@ -341,7 +341,7 @@ fn remove_note(path: &Path) -> std::io::Result<()> {
 pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..10 {
         match f() {
-            Err(e) if ![ErrorKind::NotFound, ErrorKind::InvalidData, ErrorKind::Unsupported].contains(&e.kind()) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if ![ErrorKind::NotFound, ErrorKind::InvalidData, ErrorKind::Unsupported, ErrorKind::FileTooLarge].contains(&e.kind()) => std::thread::sleep(Duration::from_millis(20)),
             done => return done,
         }
     }
@@ -522,6 +522,7 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
         return Ok(None);
     }
     let (mut said, mut begun, mut line) = (Said::default(), false, Vec::new());
+    let mut kept = HashSet::new();
     loop {
         line.clear();
         file.by_ref().take(LINE).read_until(b'\n', &mut line)?;
@@ -540,7 +541,7 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
         let (what, number) = [WELL, ENDED, BEYOND].iter().find_map(|w| Some((*w, text.strip_prefix(w)?))).unwrap_or(("", text));
         // What is broken may have said anything.
         let Ok(number) = number.parse() else { return Ok(None) };
-        said.kept += u64::from(what.is_empty());
+        said.kept += u64::from(what.is_empty() && kept.insert(number));
         let of = match what {
             WELL => {
                 said.well = said.well.max(number);
