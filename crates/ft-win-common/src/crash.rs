@@ -17,9 +17,11 @@ use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
-use windows::core::{w, PCWSTR};
+use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
+use windows::Win32::Storage::FileSystem::{
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, MoveFileExW, VerQueryValueW, MOVE_FILE_FLAGS, VS_FIXEDFILEINFO,
+};
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -165,15 +167,15 @@ fn named(path: &Path, kind: &str) -> bool {
     path.extension().is_some_and(|x| x == kind) && stem.split('-').count() == 3 && stem.split('-').all(number)
 }
 
-/// Whether what is in it begins as a note does, as far as it was written.
+/// Whether what is in it begins as a note does.
 fn is_note(path: &Path) -> std::io::Result<bool> {
     let mut begins = Vec::new();
     std::fs::File::open(path)?.take(BEGINS.len() as u64).read_to_end(&mut begins)?;
-    Ok(BEGINS.starts_with(&begins))
+    Ok(begins == BEGINS)
 }
 
 /// Another program may have the file open, for a moment.
-fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..10 {
         match f() {
             Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(20)),
@@ -210,10 +212,9 @@ fn read(path: &Path) -> Option<Crash> {
     small.then(|| std::fs::read_to_string(path).ok()).flatten().as_deref().and_then(Crash::decode)
 }
 
-/// Takes the notes there are, oldest first, and removes them. What does not read as one stays. A note that cannot be removed is not taken: it would
-/// come again. `running` is the program that asks while it runs: a note that says it ended waits, for it is still
+/// The notes there are and what each file is called, oldest first. They stay until [`forget`]. `running` is the program that asks while it runs: a note that says it ended waits, for it is still
 /// here, and the note will say so in a moment.
-pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<Crash> {
+pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<(String, Crash)> {
     let folder = data_dir.join(FOLDER);
     if running.is_none() {
         // Left by a program that ended while it wrote.
@@ -221,31 +222,60 @@ pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<Crash> {
             let _ = std::fs::remove_file(part);
         }
     }
-    let mut all: Vec<Crash> = found(&folder, NOTE)
+    let mut all: Vec<(String, Crash)> = found(&folder, NOTE)
         .filter_map(|p| {
             let crash = read(&p)?;
             let waits = crash.outcome == Outcome::Ended && Some(crash.program) == running;
-            (!waits && std::fs::remove_file(&p).is_ok()).then_some(crash)
+            let name = p.file_name()?.to_str()?.to_string();
+            (!waits).then_some((name, crash))
         })
         .collect();
-    all.sort_by_key(|c| c.at);
+    all.sort_by_key(|(_, c)| c.at);
     all
 }
 
-fn write(notes: &Notes, crash: &Crash) -> Option<PathBuf> {
-    let n = notes.written.fetch_add(1, Ordering::Relaxed);
-    if n >= MOST {
-        return None;
+/// Removes the note of this name, which is kept elsewhere by now; false when it is still there.
+pub fn forget(data_dir: &Path, name: &str) -> bool {
+    let path = data_dir.join(FOLDER).join(name);
+    let plain = Path::new(name).file_name().is_some_and(|n| n == name);
+    !plain || !named(&path, NOTE) || match is_note(&path) {
+        Ok(true) => std::fs::remove_file(&path).is_ok(),
+        Ok(false) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound,
     }
-    std::fs::create_dir_all(&notes.folder).ok()?;
-    let path = notes.folder.join(format!("{}-{}-{n}.{NOTE}", crash.at, std::process::id()));
-    put(&path, crash).then_some(path)
 }
 
-/// The note is there whole or not at all: another program may be reading.
-fn put(path: &Path, crash: &Crash) -> bool {
-    let whole = path.with_extension(PART);
-    std::fs::write(&whole, crash.encode()).and_then(|()| std::fs::rename(&whole, path)).is_ok()
+fn write(notes: &Notes, crash: &Crash) -> Option<PathBuf> {
+    loop {
+        let n = notes.written.fetch_add(1, Ordering::Relaxed);
+        if n >= MOST {
+            return None;
+        }
+        std::fs::create_dir_all(&notes.folder).ok()?;
+        let path = notes.folder.join(format!("{}-{}-{n}.{NOTE}", crash.at, std::process::id()));
+        match put(&path, crash) {
+            Ok(()) => return Some(path),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
+fn put(path: &Path, crash: &Crash) -> std::io::Result<()> {
+    let part = path.with_extension(PART);
+    let mut file = std::fs::File::create_new(&part)?;
+    let done = file.write_all(crash.encode().as_bytes());
+    drop(file);
+    let done = done.and_then(|()| {
+        let (from, to) = (HSTRING::from(part.as_os_str()), HSTRING::from(path.as_os_str()));
+        // SAFETY: both names live until the call is over. Without a flag it replaces nothing.
+        unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.map_err(|_| std::io::Error::last_os_error())
+    });
+    if done.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    done
 }
 
 /// The program still runs. A note that was taken or cleared meanwhile, by whichever program, stays away: the file is
@@ -398,12 +428,8 @@ pub fn windows_version() -> [u32; 4] {
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_the_note_itself_is_written_again() {
-        let dir = std::env::temp_dir().join(format!("ft-crash-again-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (note, other) = (dir.join("1-2-0.txt"), dir.join("other.txt"));
-        let crash = Crash {
+    fn one() -> Crash {
+        Crash {
             version: "1.2.3".into(),
             program: Program::Main,
             windows: [10, 0, 1, 1],
@@ -412,7 +438,33 @@ mod tests {
             fault: Fault::Panic,
             place: Place::offset("a.dll", 1),
             calls: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_note_takes_no_other_files_place() {
+        let dir = std::env::temp_dir().join(format!("ft-crash-put-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, part) = (dir.join("1-2-0.txt"), dir.join("1-2-0.part"));
+        let crash = one();
+        for there in [&part, &path] {
+            std::fs::write(there, "mine").unwrap();
+            assert_eq!(put(&path, &crash).unwrap_err().kind(), ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read_to_string(there).unwrap(), "mine");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            std::fs::remove_file(there).unwrap();
+        }
+        put(&path, &crash).unwrap();
+        assert!(read(&path) == Some(crash) && !part.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_the_note_itself_is_written_again() {
+        let dir = std::env::temp_dir().join(format!("ft-crash-again-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (note, other) = (dir.join("1-2-0.txt"), dir.join("other.txt"));
+        let crash = one();
         std::fs::write(&note, crash.encode()).unwrap();
         went_on(&note, crash.clone());
         assert_eq!(read(&note), Some(Crash { outcome: Outcome::WentOn, ..crash.clone() }));

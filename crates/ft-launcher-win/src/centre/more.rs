@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 use ft_actions_core::settings::ActionSettings;
 use ft_actions_core::terminal::Terminal;
 use ft_clip_core::settings::ClipSettings;
-use ft_common::crash::{Crash, Outcome, Program, Record};
+use ft_common::crash::{Crash, Outcome, Record};
 use ft_prefs_core::actionfields::draft::{self, Draft};
 use ft_prefs_core::actionfields::{self, ActionsEdit, RowOp, BRING_IN, TERMINALS};
 use ft_prefs_core::clipfields::{self, ClipEdit, ClipField, TAKE_MODES};
@@ -645,11 +645,11 @@ pub fn notes_exported(how: Went) -> bool {
     shows
 }
 
-/// The report of the last time the program quit unexpectedly shows; the title of its row, if there is one.
-pub fn open_crash() -> Option<String> {
+/// The report of this crash shows; the title of its row, if it is still there.
+pub fn open_crash(crash: &Crash) -> Option<String> {
     with_live(|l| {
         let Shown::About(_, _, now) = &l.shown else { return None };
-        let last = now.crashes.iter().find(|c| c.record.crash.program == Program::Main && c.record.crash.outcome == Outcome::Ended)?;
+        let last = now.crashes.iter().find(|c| c.record.crash.same(crash))?;
         l.crash = Some(last.record.crash.clone());
         Some(crash_title(last))
     })
@@ -1587,7 +1587,7 @@ mod tests {
     /// over, and apart from it what is only for this computer.
     #[test]
     fn the_about_page_shows_a_crash_record_as_it_is_reported() {
-        use ft_common::crash::{take, Fault, Place};
+        use ft_common::crash::{take, Fault, Place, Program};
         install(MoreHooks {
             about: || AboutNow { version: "1.2.3", licence: "MIT", notices: "a 1\n\ntext" },
             crashes: || CrashesNow { notice: true, crashes: CRASHES.with(|c| c.borrow().1.iter().map(|r| CrashNow { record: r.clone(), when: format!("at {}", r.crash.at) }).collect()) },
@@ -1606,7 +1606,6 @@ mod tests {
         });
         assert!(create(PageId::About));
         assert_eq!(row_of(ids::NO_CRASHES).title, text::NO_CRASHES.s());
-        assert_eq!(open_crash(), None);
         let crash = |program, outcome, at| Crash {
             version: "0.19.0".into(),
             program,
@@ -1617,16 +1616,18 @@ mod tests {
             place: Place::line("finaltools.exe", "app.rs", 7),
             calls: vec![Place::offset("secret-名.dll", 16)],
         };
+        let quit = crash(Program::Main, Outcome::Ended, 100);
+        assert_eq!(open_crash(&quit), None);
         CRASHES.with(|c| {
             let all = &mut c.borrow_mut().1;
-            take(all, crash(Program::Main, Outcome::Ended, 100), 100);
+            take(all, quit.clone(), 100);
             take(all, crash(Program::Main, Outcome::WentOn, 200), 200);
         });
         refresh();
         let id = |at: Id, what: Id| ids::CRASHES + ids::CRASH_IDS * at + what;
         assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != ids::NO_CRASHES && r.id != id(1, ids::REPORT_TEXT)));
-        // The line in the input window leads to the one that ended the program, though another is newer.
-        assert_eq!(open_crash(), Some(row_of(id(1, 0)).title));
+        // The line in the input window leads to the one it is about, though another is newer.
+        assert_eq!(open_crash(&quit), Some(row_of(id(1, 0)).title));
         let Set::Box(shown, _) = row_of(id(1, ids::REPORT_TEXT)).set else { panic!("the report") };
         assert!(!shown.contains("secret-名") && !shown.contains("at 100"), "{shown}");
         let here = row_of(id(1, ids::HERE_ONLY)).detail;

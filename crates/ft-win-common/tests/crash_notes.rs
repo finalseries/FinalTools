@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use ft_common::crash::{Crash, Fault, Outcome, Program};
-use ft_win_common::crash::{clear, collect, ends_well, install, install_as_told, tells, tells_line};
+use ft_win_common::crash::{clear, ends_well, forget, install, install_as_told, tells, tells_line};
 
 const HOW: &str = "FT_CRASH_HOW";
 const WHERE: &str = "FT_CRASH_WHERE";
@@ -16,6 +16,19 @@ fn folder(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+/// The notes there are, taken for good.
+fn collect(dir: &Path, running: Option<Program>) -> Vec<Crash> {
+    let all = ft_win_common::crash::collect(dir, running);
+    let again = ft_win_common::crash::collect(dir, running);
+    assert_eq!(all, again, "a note stays until it is forgotten");
+    all.into_iter()
+        .map(|(name, crash)| {
+            assert!(forget(dir, &name) && forget(dir, &name));
+            crash
+        })
+        .collect()
 }
 
 fn fails(how: &str, dir: &Path) -> bool {
@@ -166,17 +179,21 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     assert!(collect(&dir, None).is_empty());
     let notes = dir.join("crashes");
     std::fs::create_dir_all(&notes).unwrap();
-    std::fs::write(notes.join("1-2-0.part"), "ft-cr").unwrap();
+    std::fs::write(notes.join("1-2-0.part"), "ft-crash 1\nver").unwrap();
     // Even one that is named as a note is.
     let strangers = ["2026-12-31.txt", "2026-12-31.part", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt"];
     for name in strangers {
-        std::fs::write(notes.join(name), "hello").unwrap();
+        std::fs::write(notes.join(name), if name == "2026-12-31.part" { "f" } else { "hello" }).unwrap();
     }
     // A note of another version is left for the version that knows it, until all are cleared.
     std::fs::write(notes.join("1-2-1.txt"), "ft-crash 2\nnew").unwrap();
     assert!(collect(&dir, None).is_empty());
     assert!(notes.join("1-2-1.txt").exists() && !notes.join("1-2-0.part").exists());
     assert!(clear(&dir));
+    // Nothing outside the folder, and nothing that is no note, by whatever name.
+    std::fs::write(dir.join("1-2-1.txt"), "ft-crash 1\n").unwrap();
+    assert!(forget(&dir, r"..\1-2-1.txt") && forget(&dir, "../1-2-1.txt") && forget(&dir, "2026-12-31.txt"));
+    assert!(dir.join("1-2-1.txt").exists());
     let mut left: Vec<_> = std::fs::read_dir(&notes).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     left.sort();
     let mut all = strangers.to_vec();
