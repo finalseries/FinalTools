@@ -484,10 +484,15 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<(HashSet<u6
                 return Ok(None);
             }
             begun = true;
-        } else if let Some(n) = text.strip_prefix(WELL) {
-            well = well.max(n.parse().unwrap_or(0));
-        } else {
-            told.extend(text.parse().ok().filter(|n| wanted.contains(n)));
+            continue;
+        }
+        let ends = text.strip_prefix(WELL);
+        // What is broken may have said anything.
+        let Ok(number) = ends.unwrap_or(text).parse() else { return Ok(None) };
+        if ends.is_some() {
+            well = well.max(number);
+        } else if wanted.contains(&number) {
+            told.insert(number);
         }
     }
 }

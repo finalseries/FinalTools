@@ -178,6 +178,7 @@ pub mod text {
     pub const CRASH_NOTICE: Text = Text::new("意外退出后提示", "Tell me after it quits unexpectedly");
     pub const CRASH_NOTICE_NOTE: Text = Text::new("FinalTools 意外退出后，下次打开输入窗时用一行字说明。关闭后仍会记录。", "The next time you open the launcher, one line says so. Records are kept either way.");
     pub const NO_CRASHES: Text = Text::new("没有崩溃记录", "No crash records");
+    pub const CRASH_GONE: Text = Text::new("那份记录已经不在了。", "That record is no longer there.");
     pub const VIEW: Text = Text::new("查看", "View");
     pub const HIDE: Text = Text::new("收起", "Hide");
     pub const REPORT: Text = Text::new("报告…", "Report…");
@@ -653,16 +654,21 @@ pub fn notes_exported(how: Went) -> bool {
     shows
 }
 
-/// The report of this crash shows; its row, if it is still there.
-pub fn open_crash(crash: &Crash) -> Option<Id> {
-    with_live(|l| {
+/// The report of this crash shows, and its row comes back; when it is not there any more, that is said in the row above
+/// them all.
+pub fn open_crash(crash: &Crash) -> Id {
+    let there = with_live(|l| {
         let Shown::About(_, _, now) = &l.shown else { return None };
         let there = now.crashes.iter().find(|c| c.record.crash.same(crash))?;
         let id = l.crash_id(&there.record)?;
         l.crash = Some(there.record.crash.clone());
         Some(id)
     })
-    .flatten()
+    .flatten();
+    there.unwrap_or_else(|| {
+        went(ids::CRASH_NOTICE, Ok(text::CRASH_GONE.s().into()));
+        ids::CRASH_NOTICE
+    })
 }
 
 fn crash_title(c: &CrashNow) -> String {
@@ -1079,8 +1085,13 @@ fn command(id: Id, did: Did) -> bool {
                         ids::DELETE => {
                             let how = (h.crash_act)(CrashAct::Delete, record);
                             if how.is_ok() {
-                                // One that comes again is another, which the person did not open.
-                                let _ = with_live(|l| if l.shows_crash(record) { l.crash = None });
+                                // One that comes again is another, which the person did not open and no press was made on.
+                                let _ = with_live(|l| {
+                                    l.crashes_seen.0.retain(|(n, _)| *n != at);
+                                    if l.shows_crash(record) {
+                                        l.crash = None;
+                                    }
+                                });
                             }
                             refresh();
                             went(base, how);
@@ -1620,7 +1631,7 @@ mod tests {
 
     thread_local! {
         /// Beside what was asked, the records the hook has.
-        static CRASHES: RefCell<(Asked, Vec<Record>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+        static CRASHES: RefCell<(Asked, Vec<Record>, Option<Crash>)> = const { RefCell::new((Vec::new(), Vec::new(), None)) };
     }
 
     /// REQ-456 ② and ③: the page says when there is no record; one opened shows the very text that is copied and handed
@@ -1637,6 +1648,9 @@ mod tests {
                     c.0.push((act, r.report()));
                     if act == CrashAct::Delete {
                         c.1.retain(|k| k != r);
+                        if let Some(again) = c.2.take() {
+                            take(&mut c.1, again, (0, 0), 400);
+                        }
                     }
                 });
                 Ok(if act == CrashAct::Delete { String::new() } else { "好了".into() })
@@ -1657,7 +1671,7 @@ mod tests {
             calls: vec![Place::offset("secret-名.dll", 16)],
         };
         let quit = crash(Program::Main, Outcome::Ended, 100);
-        assert_eq!(open_crash(&quit), None);
+        assert!(open_crash(&quit) == ids::CRASH_NOTICE && row_of(ids::CRASH_NOTICE).detail.ends_with(text::CRASH_GONE.s()));
         CRASHES.with(|c| {
             let all = &mut c.borrow_mut().1;
             take(all, quit.clone(), (0, 0), 100);
@@ -1667,7 +1681,7 @@ mod tests {
         let id = |at: Id, what: Id| ids::CRASHES + ids::CRASH_IDS * at + what;
         assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != ids::NO_CRASHES && r.id != id(1, ids::REPORT_TEXT)));
         // The line in the input window leads to the one it is about, though another is newer.
-        assert_eq!(open_crash(&quit), Some(id(1, 0)));
+        assert_eq!(open_crash(&quit), id(1, 0));
         let Set::Box(shown, _) = row_of(id(1, ids::REPORT_TEXT)).set else { panic!("the report") };
         assert!(!shown.contains("secret-名") && !shown.contains("at 100"), "{shown}");
         let here = row_of(id(1, ids::HERE_ONLY)).detail;
@@ -1706,7 +1720,11 @@ mod tests {
         CRASHES.with(|c| take(&mut c.borrow_mut().1, quit.clone(), (0, 0), 400));
         refresh();
         assert!(row_of(id(4, 0)).title.contains("at 100") && groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(4, ids::REPORT_TEXT)));
-        assert!(event(&Event::Click(id(4, ids::DELETE))) && event(&Event::Click(id(2, ids::DELETE))));
+        // The very same comes again as it is deleted: a second press on the first is not about it.
+        CRASHES.with(|c| c.borrow_mut().2 = Some(quit.clone()));
+        assert!(event(&Event::Click(id(4, ids::VIEW))) && event(&Event::Click(id(4, ids::DELETE))) && !event(&Event::Click(id(4, ids::DELETE))));
+        assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(5, ids::REPORT_TEXT)));
+        assert!(event(&Event::Click(id(5, ids::DELETE))) && event(&Event::Click(id(2, ids::DELETE))));
         row_of(ids::NO_CRASHES);
         assert!(event(&Event::Click(ids::FEEDBACK)) && row_of(ids::FEEDBACK).detail.ends_with("\n开了"));
         forget();

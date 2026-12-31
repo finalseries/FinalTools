@@ -426,7 +426,7 @@ fn what_a_run_said_is_read_however_long_it_is() {
     assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some((HashSet::from([5]), 0)), "the end was cut off");
     std::fs::write(&run, b"ft-crash run 1\n\xff\nwell 1\n").unwrap();
     assert_eq!(said(&run, &wanted).unwrap(), None);
-    for other in ["", "ft-crash run 1", "ft-crash run 2\n5\n", &format!("ft-crash run 1\n{}\n", "5".repeat(40))] {
+    for other in ["", "ft-crash run 1", "ft-crash run 2\n5\n", "ft-crash run 1\nwell 1x\n", "ft-crash run 1\n5x\n", "ft-crash run 1\n\n", &format!("ft-crash run 1\n{}\n", "5".repeat(40))] {
         assert_eq!(is(other), None, "{other}");
     }
     std::fs::remove_file(&run).unwrap();

@@ -1933,7 +1933,7 @@ pub fn show_installed(id: &str) {
 /// 关于, if it is shown, has the record of this crash open and in sight (REQ-456).
 pub fn show_crash(crash: &ft_common::crash::Crash) {
     if shows(PageId::About) {
-        seek(more::open_crash(crash).map(Sought::Row));
+        seek(Some(Sought::Row(more::open_crash(crash))));
     }
 }
 
