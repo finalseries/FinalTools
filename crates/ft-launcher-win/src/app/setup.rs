@@ -418,7 +418,10 @@ pub(super) fn plugins(dir: &Path) -> Vec<String> {
 /// (`previews`), also where [`take_settings`] could not take it out of the file.
 pub(super) fn begin(dir: &Path, previews: bool) -> Vec<String> {
     let Some(mut was) = read(dir) else { return Vec::new() };
-    was.plugins.retain(|id| previews || id != PREVIEW);
+    if !previews && was.has_preview() {
+        was.plugins.retain(|id| id != PREVIEW);
+        write(dir, &was);
+    }
     let ids = was.to_fetch();
     if !ids.is_empty() && write(dir, &Choices { starts: was.starts.saturating_add(1).min(STARTS), ..was }) { ids } else { Vec::new() }
 }
@@ -758,6 +761,8 @@ mod tests {
         unblock(&file);
         assert_eq!(begin(&dir, false), ["tinyimg"]);
         assert!(!read(&dir).unwrap().has_preview());
+        std::fs::write(&file, "plugin\tpreview\n").unwrap();
+        assert!(begin(&dir, false).is_empty() && !file.exists(), "turned on again, it is not fetched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

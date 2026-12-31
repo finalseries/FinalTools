@@ -316,7 +316,8 @@ const
   FILE_TYPE_DISK = 1;
   FILE_SHARE_ALL = 7;
   OPEN_EXISTING = 3;
-  GENERIC_WRITE = $40000000;
+  OPEN_ALWAYS = 4;
+  FILE_APPEND_DATA = 4;
   ERROR_SHARING_VIOLATION = 32;
   ERROR_LOCK_VIOLATION = 33;
   FILE_FLAG_BACKUP_SEMANTICS = $02000000;
@@ -349,6 +350,8 @@ function GetFileType(Handle: THandle): DWORD;
   external 'GetFileType@kernel32.dll stdcall';
 function CreateFile(Name: String; Access, Share: DWORD; Security: NativeUInt; How, Flags: DWORD; Template: NativeUInt): THandle;
   external 'CreateFileW@kernel32.dll stdcall';
+function WriteFile(Handle: THandle; Bytes: AnsiString; Count: DWORD; var Done: DWORD; Overlapped: NativeUInt): BOOL;
+  external 'WriteFile@kernel32.dll stdcall';
 function GetFinalPathNameByHandle(Handle: THandle; Path: String; Size, Flags: DWORD): DWORD;
   external 'GetFinalPathNameByHandleW@kernel32.dll stdcall';
 function MsgWaitForMultipleObjects(Count: DWORD; var Handle: NativeUInt; All: BOOL; Milliseconds, Mask: DWORD): DWORD;
@@ -650,45 +653,35 @@ end;
 { One line for the window that runs this Setup silently (/TOLD=<file>): a word, a tab, what it is about. While that window
   reads the file it cannot be written, for a moment: without another try the line would be lost, and without the one that
   says where the program is, the window says that the installation did not complete. A file that cannot be written for
-  another reason is not waited for. Inno Setup does not say why a line could not be written, so the file is looked at
-  after it: `Free` counts how often it could be opened by then. That happens now and then when the window has just read
-  it, and each time when the drive is full. }
-function IsRead(const FileName: String; var Free: Integer): Boolean;
-var
-  Handle: THandle;
-  Code: Integer;
-begin
-  Handle := CreateFile(FileName, GENERIC_WRITE, FILE_SHARE_ALL, 0, OPEN_EXISTING, 0, 0);
-  Code := DLLGetLastError;
-  if Handle <> THandle(-1) then
-  begin
-    CloseHandle(Handle);
-    Free := Free + 1;
-    Result := Free < 10;
-  end
-  else
-    Result := (Code = ERROR_SHARING_VIOLATION) or (Code = ERROR_LOCK_VIOLATION);
-end;
-
+  another reason, such as a full drive, is not waited for. }
 procedure Tell(const Name, Value: String);
 var
-  Line: TArrayOfString;
-  Tries, Free: Integer;
+  Handle: THandle;
+  Line: AnsiString;
+  Done: DWORD;
+  Tries, Code: Integer;
 begin
-  Free := 0;
   if ExpandConstant('{param:TOLD|}') = '' then
     Exit;
-  SetArrayLength(Line, 1);
-  Line[0] := Name + #9 + Value;
+  Line := Utf8Encode(Name + #9 + Value + #13#10);
   for Tries := 1 to 100 do
   begin
-    if SaveStringsToUTF8FileWithoutBOM(ExpandConstant('{param:TOLD|}'), Line, True) then
-      Exit;
-    if not IsRead(ExpandConstant('{param:TOLD|}'), Free) then
+    Handle := CreateFile(ExpandConstant('{param:TOLD|}'), FILE_APPEND_DATA, FILE_SHARE_ALL, 0, OPEN_ALWAYS, 0, 0);
+    Code := DLLGetLastError;
+    if Handle <> THandle(-1) then
+    begin
+      Code := 0;
+      if not WriteFile(Handle, Line, Length(Line), Done, 0) then
+        Code := DLLGetLastError;
+      CloseHandle(Handle);
+      if Code = 0 then
+        Exit;
+    end;
+    if (Code <> ERROR_SHARING_VIOLATION) and (Code <> ERROR_LOCK_VIOLATION) then
       Break;
     Sleep(5);
   end;
-  Log('the window of this installation could not be told: ' + Name);
+  Log(Format('the window of this installation could not be told: %s (error %d)', [Name, Code]));
 end;
 
 { /NOSTART=1 on Setup's command line: FinalTools is not started at the end (an update installed as it exits). }
