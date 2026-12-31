@@ -46,6 +46,7 @@ section 4 reuses.
 | `hosted` | | `false` by default. `true` with `panel` `false`: its window stands in FinalTools' panel, and it is opened and closed as one (2026-12-26) |
 | `settings` | | `false` by default. `true`: its own settings are shown in 我的扩展 (section 3, 2026-12-30). A host from before it passes it over |
 | `previews` | | `false` by default. `true`: it shows the file that is selected among the results, in a window of its own beside them (section 3, 2026-12-31). A host from before it passes it over |
+| `answers` | | Absent by default. `{ attached?, typed? }`: it answers in the result list before it is opened (section 3, 2026-12-31). A host from before it passes it over |
 
 | `account` | | Absent by default. `send`: the plug-in sends files with the person's FinalTools account (section 3, 2026-12-29). A host that does not know the value lends nothing |
 
@@ -83,9 +84,10 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 
 | Host to plug-in, new | |
 | --- | --- |
-| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, host, stays }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `rings`: it takes `esc` as an action's shortcut and draws the component of that name (`design.md`, section 4). `host`: the number of the host's process, the only one the SDK lets come to the front with a `front`. `stays`: whether the plug-in is kept running, only for one with `may_stay`; absent from a host that keeps no such plug-in, and then the SDK sends neither `stay` nor `opened` |
+| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host, stays }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `rings`: it takes `esc` as an action's shortcut and draws the component of that name (`design.md`, section 4). `answers`: it asks the plug-in and shows what it says (below). `pastes`: it takes `paste` and draws a `text` of the style `display` (`design.md`); one from before it would end the plug-in for either. `host`: the number of the host's process, the only one the SDK lets come to the front with a `front`. `stays`: whether the plug-in is kept running, only for one with `may_stay`; absent from a host that keeps no such plug-in, and then the SDK sends neither `stay` nor `opened` |
 | `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
 | `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
+| `ask { ask, text, from }` | For one with `answers`: what it has to say to `text` (below). `from` is `attached`, `typed` or `keyword` |
 | `theme { dark }` | The person changed the theme |
 | `preview { number, folder }` | For one with `previews`: show this file beside the results. The payload is its full path in UTF-16, low byte first, for a name need not be text. The file before is of no use any more, and one that was not handed over yet is dropped |
 | `preview_over` | Nothing is to be seen there any more: what plays is stopped and the file let go of. The window may be kept for the next |
@@ -98,6 +100,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | `ready { api }` | Answer to `hello`. Another number ends it |
 | `done` | The last host message is handled. Sent by the SDK |
 | `preview { number, window, trouble }` | The window shows something of the file with this number, or there is none and `trouble` says why. The host puts it in its place, sizes and shows it. It is one that is never active (`WS_EX_NOACTIVATE`), since the keys stay the input box's; another is not shown. The window may be of a program the plug-in started, as long as that is in its job. Only to a host whose `hello` said `previews` |
+| `answer { ask, answer }` | What the plug-in says to the `ask` of that number, or nothing (below) |
 | `stay { on }` | The person turned running in the background on or off in the plug-in's own window. The `stays` after it answers it and all before it: of several in a row only the last counts, and one `stays` may answer them all. A plug-in whose last window closes before that is not told to end until it has it |
 | `opened` | A window of the plug-in's is up that no `open` asked for, as after a click on its icon in the taskbar. It is not at rest until its next `close` |
 | `removal { go }` | The answer to `removing`, whenever the person gave theirs: whether the plug-in is to be removed. It is the last thing: what was to be deleted is, and the person was told what could not be. The host then sends `quit`. Passed over where nothing was asked |
@@ -110,6 +113,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | `save`, `picture`, `notify` | Unchanged. The record stays encrypted for the Windows account |
 | `reveal` | Unchanged: once per event, so no plug-in throws windows at the person |
 | `connect` | Once per event, as `reveal` (`apps.md`) |
+| `paste` | New (2026-12-31). Once per event, as `reveal`: for one event there is one of `reveal`, `connect`, `sign_in` and `paste` (`design.md`, section 3) |
 
 | `pass`, `sign_in` | New, for a plug-in with an `account` in its manifest: below |
 
@@ -225,6 +229,43 @@ Which row for what, and what the person sees:
   has it only the plug-in finds out: it says so as the error of `changed`. An empty text means none.
 - **They open** once the person has stayed with the plug-in for a fifth of a second. The program's own rows (background, input row, keywords, the
   store, removal) stand under the plug-in's.
+
+**Answers in the result list** (2026-12-31). A plug-in with `answers` in its manifest is asked while the person types, and says in one row what
+it knows: a word and what it means. Enter on that row opens its panel. It is for what can be said at once in a line; everything
+else is the panel's.
+
+| The text of an `ask` | Asked |
+| --- | --- |
+| After the plug-in's keyword (`keyword`) | Always, and only that plug-in |
+| Brought along: selected or copied before the input window came up (`attached`) | Up to `attached` characters, 2,000 at most |
+| Typed without a keyword (`typed`) | With `"typed": "latin"`: 3 to 48 ASCII letters, spaces, `-` and `'`, a letter first |
+
+White space at either end does not count and is not handed over. A text longer than 2,000 characters is never asked about.
+
+| `answer` | |
+| --- | --- |
+| `title` | 1 to 80 characters: what it is about, such as the word |
+| `note` | Up to 80, behind the title in the muted colour: how it is said |
+| `text` | Up to 200, under it: the answer itself |
+| `enter` | Up to 12: what Enter does on that row. Empty is 打开 |
+| `offer` | `false` when absent. `true`: no answer yet, but something the plug-in can do with the text. It stands after the answers, and is not shown for a web address or a path that came along: the program does something with those itself |
+
+- **An `ask` is a message like any other**: `taken`, `done`, one at a time. One that waits for a plug-in at work gives way to the next, so it
+  is told the newest text alone.
+- **Its number** is a higher one each time in the life of the process. At most one answer counts for each, `null` or left out is an answer too
+  ("nothing to say"), and one to a number that is not the newest, was not asked or is not with the plug-in yet is passed over. None of
+  these ends the plug-in: a thread may be late.
+- **An answer off the limits**, without a title or with a control character ends the plug-in, as any message off its limits does. The SDK makes
+  each text one line and cuts it, so one that uses it never sends such a one.
+- **With no panel open** too: the process may have been started for the question, and has not been told its record. Opened from an answer, it gets
+  `open` with that number as `answer`, and the whole text as the first `input`.
+- **A plug-in that says nothing** is one with no answer: one made with an SDK from before this passes the question over and is `done` with it.
+
+When the program asks, how long it waits and where the row stands is in `panel.md`, section 5. `examples/plugins/echo` answers `answer <text>` and `offer <text>`.
+
+In the SDK that is `Plugin::ask`, which says that there is nothing unless written, and `Remote::answer`, from there or from a thread. A
+FinalTools for which `Remote::takes_answers()` is false never asks. `Remote::paste` does nothing where `Remote::takes_paste()` is false, so what a button
+says there is best 复制 or left out.
 
 **A picture of its own that moves** (2026-12-30). For an effect that no other plug-in has, a plug-in sends the frames and FinalTools
 plays them. Nothing in them is run. The model is `ft-plugin-core`'s `moving`; `examples/plugins/echo/src/comet.rs` draws one.
@@ -455,7 +496,7 @@ left two seconds after its panel closed.
 ## 12. Set aside
 
 - Hotkeys of a plug-in's own through FinalTools. It can register one itself; clashes are Windows' to refuse.
-- Results of a plug-in in the main list while typing.
+- Results of a plug-in in the main list while typing, beyond its one answer (section 3, 2026-12-31).
 - A signature by a certificate authority on the `.exe` files. FinalTools itself has none today.
 - Other systems than 64-bit Windows.
 

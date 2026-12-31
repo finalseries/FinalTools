@@ -12,6 +12,7 @@ mod front;
 mod named;
 mod notes;
 mod pins;
+mod plugin_answers;
 mod prefixes;
 mod reading_data;
 mod replace_command_data;

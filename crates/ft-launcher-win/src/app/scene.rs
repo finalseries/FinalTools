@@ -2,17 +2,19 @@ use super::*;
 
 /// The plug-in rows over the session's lines for the typed text ([`plugins::Plugins::rows`]), a line always left
 /// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
-/// in a confirm step, while a panel is open, or over what a sum comes to (03's REQ-338).
+/// in a confirm step, while a panel is open, or where a typed text is a sum (03's REQ-338). What a sum that was attached comes to
+/// stands over them (REQ-349).
 pub(super) fn plugin_rows(a: &App) -> plugins::Rows {
     rows_over(&a.session, &a.plugins, preview::line_room(a))
 }
 
 /// `room`: how many lines the window has room for.
 pub(super) fn rows_over(session: &Session, plugins: &plugins::Plugins, room: usize) -> plugins::Rows {
-    if session.confirm().is_some() || plugins.is_open() || session.view().leads_with_sum() {
+    let under_sum = session.view().leads_with_sum();
+    if session.confirm().is_some() || plugins.is_open() || under_sum && session.attachment().is_none() {
         return plugins::Rows::default();
     }
-    plugins.rows(session.text(), room)
+    plugins::Rows { under_sum, ..plugins.rows(session.text(), room) }
 }
 
 /// How many of them the window shows.
@@ -34,12 +36,16 @@ pub(super) fn plugin_selected(a: &App) -> Option<usize> {
 }
 
 /// Result lines shown now: the plug-in rows, then the session's from its first visible one, as many as the
-/// session's own lines (the placement's, less the rows); none while a plug-in's panel takes the area.
+/// session's own lines (the placement's, less the rows); none while a plug-in's panel takes the area, or the first are held back.
 pub(super) fn shown_lines(a: &App) -> usize {
     if a.session.confirm().is_some() {
         return CONFIRM_LINES;
     }
     if a.plugins.is_open() {
+        return 0;
+    }
+    // The answers to what came along are a moment away, and their rows stand over these ([`plugins::answers`]).
+    if a.plugins.answers_hold() {
         return 0;
     }
     let v = a.session.view();
@@ -142,9 +148,16 @@ pub(super) fn esc_closes(panel: Option<&ft_ui::plugin_panel::PanelScene>) -> boo
 
 /// What Enter does with the selected line, and whether it has a menu.
 fn launcher_footer(a: &App) -> Footer {
+    if a.plugins.answers_hold() {
+        return Footer::default();
+    }
+    if let Some(row) = plugin_selected(a) {
+        let text = a.session.text();
+        let enter = a.plugins.answers_verb(row, text).unwrap_or_else(|| tr!("打开", "Open").into());
+        return Footer { enter: Some(enter), more: a.plugins.key_of_row(row, text).is_some(), ..Footer::default() };
+    }
     let v = a.session.view();
     let (enter, more) = match v.selected.and_then(|n| v.pick(n)) {
-        _ if plugin_selected(a).is_some() => (tr!("打开", "Open"), true),
         None => return Footer::default(),
         Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_) | Pick::File(_) | Pick::Shot(_)) => (tr!("打开", "Open"), true),
         Some(Pick::MoreFiles | Pick::MoreShots(_)) => (tr!("显示", "Show"), false),
@@ -186,7 +199,8 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let shown = Shown {
         step: a.session.confirm_unshown(),
         front: a.session.front_unshown(lines_inside(height_px - px(dpi, over as u32 * LINE_HEIGHT_DIP), dpi, shown_lines(a)).saturating_sub(plugin_rows)),
-        files: a.session.files_unshown(),
+        files: a.session.files_unshown().filter(|_| !a.plugins.answers_hold()),
+        answers: a.plugins.answers_unshown(),
         showing: None,
     };
     if let Some(c) = a.session.confirm() {
@@ -357,6 +371,10 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 }
             }
         });
+    }
+    // The rows were put first.
+    if rows.over(v.top) > 0 && lines.len() > plugin_rows {
+        lines[..=plugin_rows].rotate_right(1);
     }
     // Plug-in rows that scroll are one list with the session's lines.
     let extent = if rows.scroll() {

@@ -57,6 +57,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `gauges` | boolean, optional | `false` when absent. `true`: shows something at the end of the input row (`gauges`, section 3), and 我的扩展 has the switch 在输入栏显示 for it. Only one with `background` does, since nothing else runs with no panel open. A host from before the field ignores it |
 | `strip` | boolean, optional | `false` when absent. `true`: shows a strip over the input window (`strip`, section 3), on the terms of `gauges` and with the same switch |
 | `settings` | boolean, optional | `false` when absent. `true`: its own settings are shown in 我的扩展 (`native.md`, section 3) |
+| `answers` | object, optional | Absent: the plug-in is asked nothing. `{ attached?, typed? }`: it answers in the result list, before it is opened (`native.md`, section 3, 2026-12-31). `attached`, 1 to 2,000: the text the person brought along, up to so many characters. `typed`, `"latin"`: what is typed without a keyword, where it is 3 to 48 ASCII letters, spaces, `-` and `'` and begins with a letter; any other value is as none. `{}`: only what follows its keyword, which every plug-in with the field is asked about. A host from before the field ignores it |
 | `large` | boolean, optional | `false` when absent. `true`: its panel gets a window as large as the management centre, 980 by 640 units instead of 640 by up to 448 (`panel.md`, section 2). A host from before the field ignores it |
 | `lines` | boolean, optional | `false` when absent. `true`: what is typed in the input box while its panel is open may have line breaks (`panel.md`, section 5). A host from before the field ignores it, and the box has one line |
 | `icon` | string, optional | A plain file name ending in `.png`, same rules as `entry` |
@@ -90,7 +91,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 
 | Host to plug-in (`ToPlugin`) | When | Payload |
 | --- | --- | --- |
-| `open { api, record?, app? }` | The person summoned the plug-in. The plug-in answers with its first tree. `record` says what is kept for it (below): `data { size }`, `empty`, `unreadable`, `failed`. `app` says how the service in its manifest stands (`apps.md`, section 3) | The record (`data`) |
+| `open { api, record?, app?, answer? }` | The person summoned the plug-in. The plug-in answers with its first tree. `record` says what is kept for it (below): `data { size }`, `empty`, `unreadable`, `failed`. `app` says how the service in its manifest stands (`apps.md`, section 3). `answer`: it was opened from its answer to the `ask` of this number (`native.md`, section 3, 2026-12-31); the whole text follows as `input` | The record (`data`) |
 | `input { text }` | What is typed after the keyword, whole, after each change | |
 | `event { event }` | A component was used (section 4) | |
 | `file { request, outcome }` | Answer to `read`: `data { size }` with the bytes, or `missing`, `too_large { size }`, `failed` | The file |
@@ -107,6 +108,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `read { request, file }` | Read a file the person handed over | |
 | `write { request, name, beside? }` | Write the payload as a file of that name (rules below), next to the dropped file `beside` names, or in the person's Downloads folder | The file |
 | `reveal { file }` | 打开所在文件夹: open the folder of a file this plug-in wrote, by the number `written` gave, with the file selected. Once for each `event` (something the person did), while handling it; at any other time it is passed over. A dropped file's number, or any that is no written file's, stops the plug-in. No answer | |
+| `paste` | Put the text where the person was before the input window came up: the panel and the window go, the text is on the clipboard and is pasted once. Where that place is gone it stays on the clipboard and the person is told. As `reveal`: once for each `event`, while handling it. No answer. Only to a host whose `hello` said `pastes` (2026-12-31) | The text: 1 to 16,384 bytes of UTF-8 |
 | `http { request, method, url, headers, wait?, after? }` | `GET`, `POST` or `PUT` to an `https` address (rules below); `wait`, how many seconds the server has for its whole headers and again for each part of the body; `after`, how many the host holds the request first | The body (`GET`: none) |
 | `save { request }` | Keep the payload as this plug-in's record, replacing the one before; none forgets it. Only to a host whose `open` carried `record` | The record |
 | `tool { request, tool }` | Call a tool of the service in the manifest's `app` (`apps.md`). Only to a host whose `open` carried `app` | The arguments, a JSON object |
@@ -115,6 +117,7 @@ itself too. The messages about the process, `done` after each of the host's, and
 | `notify { text, level }` | One line, up to 256 characters, shown outside the panel | |
 | `gauges { gauges }` | What the plug-in shows at the end of the input row, replacing what it showed before; none takes it away. Up to 5, each `{ icon, rings, text, badge, glow, card, halo, others }` (below). With a panel open or not. Only to a host whose `hello` said `gauges` | The icons, one after another |
 | `strip { strip }` | What the plug-in shows over the input window (below), replacing what it showed before; none takes it away. With a panel open or not. Only to a host whose `hello` said `strip` | Its picture(s), or empty |
+| `answer { ask, answer? }` | What the plug-in says to an `ask` (`native.md`, section 3), or that there is nothing to say (2026-12-31). With a panel open or not | |
 | `front` | The plug-in's own window in the panel was pressed while another program was in front: the input window comes to the front and has the keyboard. Passed over when the panel is no such window. Only to a host whose `hello` said `hosted` | |
 | `close` | The plug-in is done; the host closes the panel and ends it | |
 
@@ -288,7 +291,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `kind` | Fields | Events |
 | --- | --- | --- |
 | `column`, `row` | `children` | |
-| `text` | `text`, `style` (`body`, `title`, `hint`) | |
+| `text` | `text`, `style` (`body`, `title`, `hint`, or `display` for the one thing the panel is about, such as the word it explains: 32 units, semibold, once in a panel, only to a host whose `hello` said `pastes`, 2026-12-31) | |
 | `button` | `label`, `enabled` (default on), `strong` (default off): filled with the accent, for what Enter in the input box does, or for the one of several that is on, which has nothing to do and so is not `enabled` | `clicked { id }` |
 | `text_field` | `value`, `placeholder` (one line each), `masked` (default off, left out when off: for a secret such as a service key, the host draws a dot per character and the text cannot be copied or cut out of the field; the plug-in still gets the value in its events) | `changed { id, value }` on each edit; `submitted { id, value }` on Enter |
 | `drop_zone` | `label`, `accept` (extensions, lower case, no dot; empty takes any), `multiple`, `slim` (default off: one line high) | `dropped { id, files: [{ file, name, size }] }`, only the accepted files; one file when `multiple` is off |
@@ -461,6 +464,7 @@ back as messages.
 | --- | --- |
 | `start(launch, limits, wake)` | Starts the program; `wake` is called from the host's threads whenever there is something for `next` |
 | `open(record)`, `close()` | The panel opens, with what is kept for the plug-in (without a record a `save` is answered `failed`); it closes, and the process goes on |
+| `ask(text, from)`, `open_from(answer, record)` | What the plug-in has to say to a text, with or without a panel: gives the question's number, or none where nothing is asked; the panel opens from the answer of that number |
 | `input(text)`, `event(event)`, `theme(dark)` | What the person typed after the keyword; a component used; the theme |
 | `drop_files(zone, files)` | Files dropped on a drop zone of the last tree: the zone's `accept` and `multiple` are applied here, the files taken are numbered and told |
 | `file_read`, `written`, `http`, `saved` | The program's answers, by request number; one to a request that is not open is ignored |
@@ -477,6 +481,8 @@ back as messages.
 | `Save { request, bytes }` | Keeps them as the plug-in's record, or forgets the record when there are none, and answers `saved` |
 | `Picture(id)` | Decodes the bytes `picture(id)` holds and shows them where the tree says |
 | `Reveal { path }` | Opens the file's folder with the file selected (`SHOpenFolderAndSelectItems`), never the file itself; it is one the plug-in wrote through `Write` |
+| `Paste { text }` | Closes the panel and the input window and pastes the text once where the person was; it stays on the clipboard |
+| `Answer { ask, answer }` | Shows it in the plug-in's row, if the text it is about is still there. Only the newest question's comes, and once |
 | `Notify { text, level }` | Shows the line |
 | `Close` | Closes the panel |
 

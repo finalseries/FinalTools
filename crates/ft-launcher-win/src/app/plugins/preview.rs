@@ -856,6 +856,49 @@ mod tests {
         gone(&data);
     }
 
+    /// One that shows files and is asked about the text as well does both in one process, which goes on until neither needs it.
+    #[test]
+    fn a_process_that_is_asked_as_well_ends_when_neither_needs_it() {
+        let data = echo("preview-asked", r#","previews":true,"answers":{"attached":2000,"typed":"latin"}"#);
+        let mut p = begun(&data);
+        p.preview.times.lingers = Duration::from_millis(200);
+        let look = |visible| answers::Look { visible, free: true, text: "answer love", attached: None, bare: true, recognized: false, sum: false };
+        // Ahead of the clock its answers are timed by, however long the program takes to start.
+        let (now, later) = (Instant::now() + Duration::from_secs(60), Duration::from_secs);
+        let asked = |p: &mut Plugins| {
+            p.text_changed("answer love");
+            p.answers_settle(&look(true), now);
+            p.answers_settle(&look(true), now + later(1));
+            seen(p, "an answer", |p| p.rows("answer love", 8).shown == 1);
+        };
+        shows(&mut p, "a.txt");
+        let run = p.preview.run;
+        asked(&mut p);
+        assert_eq!((p.preview.run, p.running().len()), (run, 1), "the same process");
+        // Nobody asks any more, and it still shows the file.
+        p.answers_settle(&look(false), now + later(2));
+        p.answers_settle(&look(false), now + later(60));
+        assert!(matches!(p.preview_shows(), Shows::Window(_)) && p.running().len() == 1);
+        // The other way round: the next question may come, and the preview is over.
+        asked(&mut p);
+        p.preview(None);
+        seen(&mut p, "it is left", |p| p.preview.run == 0);
+        assert_eq!(p.running().len(), 1);
+        shows(&mut p, "b.txt");
+        assert_eq!(p.preview.run, run, "the same process");
+        p.preview(None);
+        seen(&mut p, "it is left again", |p| p.preview.run == 0);
+        p.answers_settle(&look(false), now + later(61));
+        assert_eq!(p.running().len(), 1);
+        p.answers_settle(&look(false), now + later(120));
+        assert!(p.running().is_empty());
+        soon("by itself", || !p.runs("echo"));
+        assert_eq!(told(&data), ["a.txt", "over", "b.txt", "over"]);
+        assert!(p.take_said().is_empty());
+        drop(p);
+        gone(&data);
+    }
+
     /// While the store changes the plug-in the file waits, and the new one is given it; without any there is nothing to be seen.
     #[test]
     fn the_file_goes_to_the_plug_in_that_is_there_after_a_change() {

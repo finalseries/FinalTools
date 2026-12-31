@@ -12,6 +12,7 @@ pub mod copy;
 pub mod dialogs;
 pub mod files;
 pub mod front;
+pub mod give;
 pub mod guard;
 pub mod hotkeys;
 pub mod history;

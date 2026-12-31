@@ -211,6 +211,7 @@ pub(crate) mod tests {
             strip: false,
             settings: false,
             previews: false,
+            answers: None,
             hosted: false,
             icon: None,
             app: None,

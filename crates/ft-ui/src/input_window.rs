@@ -18,7 +18,7 @@ pub use ft_prefs_core::prefs::PinLook;
 use gpui::{
     canvas, div, img, point, prelude::*, px, size, AnyElement, App, AsyncApp, Bounds, Context, DispatchPhase, Div, Entity, FontWeight,
     Focusable, HighlightStyle, Hsla, ImageSource, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    PlatformInput, ScrollEvent, SharedString, StyledText, Subscription, TextRun, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
+    PlatformInput, Role, ScrollEvent, SharedString, StyledText, Subscription, TextRun, Window, WindowBounds, WindowHandle, WindowKind, WindowOptions,
 };
 
 use crate::bar::{self, FIELD_FONT, GAP};
@@ -77,6 +77,11 @@ const DRAG_OFF: f32 = LINE_HEIGHT;
 const LOGO_MIN_FIELD: f32 = 10.0 * FIELD_FONT;
 const NAME_FONT: f32 = 14.0;
 const SMALL_FONT: f32 = 12.0;
+/// What a plug-in's answer is about, and how high its two texts are: together the pill of a selected line.
+const ANSWER_FONT: f32 = 15.0;
+const ANSWER_LINES: (f32, f32) = (20.0, 18.0);
+/// From that to what is said beside it.
+const ANSWER_GAP: f32 = 8.0;
 const GLYPH_SIZE: f32 = 17.0;
 /// What the empty box says while it is the launcher's own; an open plug-in's box says nothing.
 pub(crate) const PLACEHOLDER: Text = Text::new("搜索应用和动作", "Search apps and actions");
@@ -104,6 +109,10 @@ pub enum Line {
     /// An entry: its icon (`None` draws the placeholder, REQ-25), its name, and under it the alias the match went
     /// through or the detail that tells same-named entries apart. `pinned` marks a found one that is pinned.
     Row { selected: bool, name: Marked, second: Option<Marked>, flag: Option<String>, icon: Option<Picture>, pinned: bool },
+    /// What a plug-in answers (08-plugins): what it is about, with `note` in grey after it, and under them the answer. As high as
+    /// every line, so that it can come in the place of the plug-in's [`Line::Row`] and nothing moves. What a plug-in offers to do
+    /// is no answer and is a [`Line::Row`]. An empty text is left out.
+    Answer { selected: bool, title: String, note: String, text: String, icon: Option<Picture>, pinned: bool },
     /// An action (03's REQ-304): a glyph of the system's icon font where an entry has its icon.
     Action { selected: bool, name: Marked, second: Option<Marked>, glyph: char, pinned: bool },
     /// A screenshot, a recording (`film`) or a picture (15's REQ-1520): the picture as it is, not stretched, where another line
@@ -156,13 +165,15 @@ pub struct Shown {
     pub front: Option<(u64, u8)>,
     /// Files that came after the other results (14's REQ-1418).
     pub files: Option<u64>,
+    /// Rows of plug-ins' answers that came, or went (08-plugins).
+    pub answers: Option<u64>,
     /// A showing the host is timing: handed back with the first frame drawn after the window was shown.
     pub showing: Option<u64>,
 }
 
 impl Shown {
     fn any(&self) -> bool {
-        self.step.is_some() || self.front.is_some() || self.files.is_some() || self.showing.is_some()
+        self.step.is_some() || self.front.is_some() || self.files.is_some() || self.answers.is_some() || self.showing.is_some()
     }
 }
 
@@ -266,8 +277,9 @@ pub enum InputEvent {
     /// Ctrl+M: the window's menu.
     WindowMenuKey,
     /// A paste key outside a composition; `files` is the host's own answer to [`InputHost::clipboard_offers_files`].
-    /// With files the box pastes nothing; without, it pastes the clipboard's text itself.
-    PasteKey { files: bool },
+    /// With files the box pastes nothing; without, it pastes the clipboard's text itself. `private` where the text is marked as not
+    /// to be passed on, or where the clipboard changed until it was in the box, so that nobody can say: told again before its text.
+    PasteKey { files: bool, private: bool },
     LeftDown { line: Option<usize>, pin: Option<String>, double: bool },
     LeftUp { line: Option<usize>, pin: Option<String> },
     RightUp { line: Option<usize>, pin: Option<String> },
@@ -325,6 +337,11 @@ pub trait InputHost {
     }
     /// Whether a paste key would attach files (03's REQ-328).
     fn clipboard_offers_files(&self) -> bool;
+    /// The clipboard's number, another one with every change of it, and whether what it holds is marked as not to be passed on. For
+    /// a host that passes nothing on there is nothing to tell.
+    fn clipboard_state(&self) -> (u32, bool) {
+        (0, false)
+    }
     /// The brand logo for a box `side_px` physical pixels wide.
     fn logo(&self, side_px: u32) -> Option<Picture>;
 }
@@ -389,6 +406,10 @@ impl InputHost for Heard {
 
     fn clipboard_offers_files(&self) -> bool {
         self.host.clipboard_offers_files()
+    }
+
+    fn clipboard_state(&self) -> (u32, bool) {
+        self.host.clipboard_state()
     }
 
     fn logo(&self, side_px: u32) -> Option<Picture> {
@@ -600,6 +621,8 @@ pub struct InputWindow {
     panel_kept: bool,
     /// The plug-in was told of Enter with the text that is in the box.
     entered: bool,
+    /// The clipboard's number at the paste key whose text is not in the box yet.
+    pasting: Option<u32>,
     /// The long texts that were pasted for a plug-in that takes line breaks.
     cards: cards::Cards,
     /// The lines of the box were drawn once since it has them.
@@ -740,11 +763,15 @@ impl InputWindow {
             }
             this.shared.keyed.set(false);
             this.shared.leaves.set(false);
+            // The text was read since the key: with another number now, the marks looked at then may be of another copy.
+            if this.pasting.take().is_some_and(|number| this.host.clipboard_state().0 != number) {
+                this.host.event(InputEvent::PasteKey { files: false, private: true });
+            }
             this.text_is(text);
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
         let host: Rc<dyn InputHost> = Rc::new(Heard { host, shared: shared.clone() });
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), again: Again::default(), fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), again: Again::default(), fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, pasting: None, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -777,6 +804,7 @@ impl InputWindow {
             (f.composing(), f.text().is_empty())
         };
         self.shared.composing.set(composing);
+        self.pasting = None;
         if self.shared.pointer.rest() {
             cx.notify();
         }
@@ -969,7 +997,9 @@ impl InputWindow {
     /// A paste key: files on the clipboard are the host's to attach; text is the box's own.
     fn paste_key(&mut self, cx: &mut Context<Self>) {
         let files = self.host.clipboard_offers_files();
-        self.host.event(InputEvent::PasteKey { files });
+        let (number, private) = self.host.clipboard_state();
+        self.host.event(InputEvent::PasteKey { files, private });
+        self.pasting = (!files && !private).then_some(number);
         if files {
             cx.stop_propagation();
         }
@@ -1029,6 +1059,39 @@ fn texts(name: &Marked, flag: Option<&str>, second: Option<&Marked>, fg: Hsla, s
         .overflow_hidden()
         .child(div().text_size(px(NAME_FONT)).line_height(px(20.0)).text_color(fg).whitespace_nowrap().overflow_hidden().child(marked_text(&shown, mark)))
         .children(second.map(|s| div().text_size(px(SMALL_FONT)).line_height(px(17.0)).text_color(sec).whitespace_nowrap().overflow_hidden().child(marked_text(s, mark))))
+}
+
+/// The texts of a [`Line::Answer`]. What has no room ends in an ellipsis, the note first.
+fn answer_texts(title: &str, note: &str, text: &str, fg: Hsla, sec: Hsla) -> impl IntoElement {
+    let one = |text: &str, font: f32, high: f32, colour: Hsla| {
+        div().truncate().text_size(px(font)).line_height(px(high)).text_color(colour).child(SharedString::from(text.to_string()))
+    };
+    let (first, second) = ANSWER_LINES;
+    div()
+        .flex()
+        .flex_col()
+        .justify_center()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .overflow_hidden()
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_baseline()
+                .gap(px(ANSWER_GAP))
+                .child(one(title, ANSWER_FONT, first, fg).flex_none().max_w_full().font_weight(FontWeight::SEMIBOLD).debug_selector(|| "ft-answered-title".into()))
+                .children((!note.is_empty()).then(|| one(note, SMALL_FONT, first, sec).flex_1().min_w_0().debug_selector(|| "ft-answered-note".into()))),
+        )
+        .children((!text.is_empty()).then(|| one(text, NAME_FONT, second, fg).w_full().debug_selector(|| "ft-answered-text".into())))
+}
+
+/// An answer as a screen reader says it, and whether it is selected; `None` for the other lines.
+fn answer_said(line: &Line) -> Option<(String, bool)> {
+    let Line::Answer { selected, title, note, text, .. } = line else { return None };
+    let said: Vec<&str> = [title, note, text].into_iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    Some((said.join(", "), *selected))
 }
 
 /// An entry's icon `side` wide: [`ICON`] on every line.
@@ -1308,6 +1371,15 @@ fn line(line: &Line, look: PinLook, marked: Option<&str>, t: &Theme, lights: boo
                 .child(entry_icon(icon.as_ref(), ICON, t, scale))
                 .child(div().w(px(TEXT_LEFT - MARGIN - ICON)).flex_none())
                 .child(texts(name, flag.as_deref(), second.as_ref(), fg, sec, mark))
+                .children(mark_pinned(*pinned, sec))
+                .into_any_element()
+        }
+        Line::Answer { selected, title, note, text, icon, pinned } => {
+            let (fg, _, sec) = colours(*selected);
+            picked(*selected)
+                .child(entry_icon(icon.as_ref(), ICON, t, scale))
+                .child(div().w(px(TEXT_LEFT - MARGIN - ICON)).flex_none())
+                .child(answer_texts(title, note, text, fg, sec))
                 .children(mark_pinned(*pinned, sec))
                 .into_any_element()
         }
@@ -1769,7 +1841,11 @@ impl Render for InputWindow {
                                 },
                                 |_, _, _, _| (),
                             );
-                            div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, scene.pin_look, mark.as_deref(), &t, lights, scale, width)).child(frame.absolute().top_0().left_0().size_full())
+                            let drawn = div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, scene.pin_look, mark.as_deref(), &t, lights, scale, width)).child(frame.absolute().top_0().left_0().size_full());
+                            match answer_said(l) {
+                                Some((said, selected)) => drawn.id(("ft-answered", k)).role(Role::ListBoxOption).aria_label(said).aria_selected(selected).into_any_element(),
+                                None => drawn.into_any_element(),
+                            }
                         })),
                 ),
             )
@@ -5352,6 +5428,68 @@ mod tests {
         assert!(cx.debug_bounds("ft-footer-back").is_none(), "the actions stand there");
     }
 
+    /// A clipboard with this number and mark, which another program `changes` right after each look at it.
+    #[derive(Default)]
+    struct Pastes {
+        told: RefCell<Vec<InputEvent>>,
+        number: Cell<u32>,
+        marked: Cell<bool>,
+        changes: Cell<bool>,
+    }
+
+    impl InputHost for Pastes {
+        fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
+            Scene::default()
+        }
+
+        fn event(&self, event: InputEvent) {
+            if matches!(event, InputEvent::PasteKey { .. } | InputEvent::TextChanged(_)) {
+                self.told.borrow_mut().push(event);
+            }
+        }
+
+        fn clipboard_offers_files(&self) -> bool {
+            false
+        }
+
+        fn clipboard_state(&self) -> (u32, bool) {
+            let now = (self.number.get(), self.marked.get());
+            self.number.set(now.0 + u32::from(self.changes.get()));
+            now
+        }
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            None
+        }
+    }
+
+    /// The host hears it before the text: the marks are those at the key, and where the clipboard changed since, they are not known to
+    /// be those of the text.
+    #[gpui::test]
+    fn a_pasted_text_is_told_as_private_where_it_may_be(cx: &mut TestAppContext) {
+        let host = Rc::new(Pastes::default());
+        let (_shared, _view, window) = window(cx, host.clone());
+        cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("a".into())));
+        let key = |private| InputEvent::PasteKey { files: false, private };
+        let mut text = String::new();
+        for (marked, changes, told) in [(false, false, vec![key(false)]), (true, false, vec![key(true)]), (false, true, vec![key(false), key(true)])] {
+            host.marked.set(marked);
+            host.changes.set(changes);
+            cx.simulate_keystrokes(window, "ctrl-v");
+            text.push('a');
+            let told: Vec<InputEvent> = told.into_iter().chain([InputEvent::TextChanged(text.clone())]).collect();
+            assert_eq!(host.told.take(), told, "{marked} {changes}");
+        }
+        // What is typed later is no paste.
+        host.changes.set(false);
+        cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+        cx.simulate_keystrokes(window, "ctrl-v");
+        host.number.set(100);
+        host.told.take();
+        cx.simulate_keystrokes(window, "backspace");
+        assert_eq!(host.told.take(), [InputEvent::TextChanged("aa".into())]);
+    }
+
     /// A host that shows this scene.
     struct Shows(RefCell<Scene>, RefCell<Vec<InputEvent>>);
 
@@ -5372,6 +5510,58 @@ mod tests {
         fn logo(&self, _: u32) -> Option<Picture> {
             None
         }
+    }
+
+    /// An answer comes in the place of the plug-in's row and nothing moves; it is pressed as any line is, and what has no room is cut
+    /// short inside it.
+    #[gpui::test]
+    fn an_answer_is_one_line_and_is_pressed_as_any(cx: &mut TestAppContext) {
+        let row = |name: &str| Line::Row { selected: false, name: Marked::plain(name), second: Some(Marked::plain("扩展")), flag: None, icon: None, pinned: false };
+        let answer = |title: &str, note: &str, text: &str| Line::Answer { selected: true, title: title.into(), note: note.into(), text: text.into(), icon: None, pinned: true };
+        let host = Rc::new(Shows(RefCell::new(Scene { lines: vec![row("查词"), row("二")], ..Scene::default() }), RefCell::default()));
+        let (_shared, view, window) = window(cx, host.clone());
+        let frames = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.frames.borrow().clone());
+        let before = frames(cx);
+        let long = "很长".repeat(100);
+        for (title, note, text) in [("love", "/lʌv/", "n. 爱；v. 爱，热爱"), ("love", "", ""), (&long[..240], &long[..240], long.as_str())] {
+            host.0.borrow_mut().lines[0] = answer(title, note, text);
+            redraw(cx, &view, window);
+            assert_eq!(frames(cx), before);
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let (line, pin) = (before[0], cx.debug_bounds("ft-pinned").expect("the pin"));
+            assert_eq!(cx.debug_bounds("ft-answered-note").is_some(), !note.is_empty());
+            let title = cx.debug_bounds("ft-answered-title").expect("what it is about");
+            for id in ["ft-answered-title", "ft-answered-text"] {
+                let Some(at) = cx.debug_bounds(id) else {
+                    assert!(text.is_empty() && (title.center().y - line.center().y).abs() < px(0.6), "alone it stands in the middle: {title:?}");
+                    continue;
+                };
+                assert!(at.left() == px(TEXT_LEFT) && at.right() <= pin.left(), "{id}: {at:?}");
+                assert!(at.top() >= line.top() + px(glass::ROW_GAP) && at.bottom() <= line.bottom() - px(glass::ROW_GAP), "{id} is in the pill: {at:?}");
+            }
+        }
+        let at = before[0].center();
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        host.1.borrow_mut().clear();
+        cx.simulate_click(at, Modifiers::none());
+        cx.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        let (line, pin) = (Some(0), None);
+        assert_eq!(*host.1.borrow(), [InputEvent::LeftDown { line, pin: pin.clone(), double: false }, InputEvent::LeftUp { line, pin: pin.clone() }, InputEvent::RightUp { line, pin }]);
+    }
+
+    /// A screen reader is told an answer's texts in their order, and whether it is the selected one.
+    #[gpui::test]
+    fn an_answer_has_a_name(cx: &mut TestAppContext) {
+        let answer = |selected, note: &str, text: &str| Line::Answer { selected, title: "love".into(), note: note.into(), text: text.into(), icon: None, pinned: false };
+        let lines = vec![answer(true, "/lʌv/", "n. 爱"), answer(false, "", "n. 爱"), Line::Status("无".into())];
+        let host = Rc::new(Shows(RefCell::new(Scene { lines, ..Scene::default() }), RefCell::default()));
+        let (_shared, view, window) = window(cx, host);
+        gpui::VisualTestContext::from_window(window, cx).simulate_accessibility_activation();
+        redraw(cx, &view, window);
+        let told = cx.update_window(window, |_, window, _| window.debug_a11y_tree_json()).expect("the window is there").expect("a tree");
+        assert!(told.contains("love, /lʌv/, n. 爱") && told.contains("\"love, n. 爱\""), "{told}");
+        assert_eq!(told.matches("ListBoxOption").count(), 2, "{told}");
     }
 
     /// A question stands right over the bar and hides what is under it; each answer tells its place, and Enter is none.

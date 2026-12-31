@@ -116,6 +116,9 @@ const BODY_FONT: f32 = 13.0;
 const BODY_LINE: f32 = 20.0;
 const TITLE_FONT: f32 = 17.0;
 const TITLE_LINE: f32 = 24.0;
+/// The one text a panel is about ([`TextStyle::Display`]).
+const DISPLAY_FONT: f32 = 32.0;
+const DISPLAY_LINE: f32 = 42.0;
 const SMALL_FONT: f32 = 12.0;
 const SMALL_LINE: f32 = 17.0;
 const ICON: f32 = 28.0;
@@ -219,7 +222,7 @@ fn staying(node: &Node) -> Option<&str> {
 /// The same for what is there alone, with lists of at most `rows` rows.
 fn panel_height(scene: &PanelScene, rows: usize) -> f32 {
     let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
-    2.0 * PAD + height_with(&scene.tree.root, Sizes { rows, rings: rings::high(scene) }) + notice
+    2.0 * PAD + height_with(&scene.tree.root, Sizes { rows, rings: rings::high(scene) }, parts::ROOM) + notice
 }
 
 /// How high what grows with the panel is: how many rows a list shows at most, and the rings.
@@ -266,27 +269,79 @@ fn in_place(children: &[Node]) -> impl Iterator<Item = &Node> {
     children.iter().filter(|c| !matches!(c.kind, Kind::Actions { .. } | Kind::Chat(_) | Kind::Ticket(_)))
 }
 
-/// In a panel that is not large.
-#[cfg(test)]
-fn node_height(node: &Node, rows: usize) -> f32 {
-    height_with(node, Sizes { rows, rings: rings::SMALL })
+/// What takes the room in a row that the others leave.
+fn stretches(kind: &Kind) -> bool {
+    matches!(kind, Kind::TextField { .. } | Kind::TextArea { .. } | Kind::Select { .. } | Kind::Document { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Slider { .. } | Kind::Text { .. })
 }
 
-fn height_with(node: &Node, sizes: Sizes) -> f32 {
+/// About how wide `node` is where nothing makes it wider or narrower. 0 for what has no width of its own, as a picture.
+fn own_width(node: &Node) -> f32 {
+    let longest = |text: &str, font: f32| text.split('\n').map(|line| parts::wide(line, font)).fold(0.0, f32::max);
+    match &node.kind {
+        Kind::Column { children } => in_place(children).map(own_width).fold(0.0, f32::max),
+        Kind::Row { children } => {
+            let (count, sum) = in_place(children).fold((0usize, 0.0), |(n, sum), c| (n + 1, sum + own_width(c).max(if stretches(&c.kind) { LEAST } else { 0.0 })));
+            sum + count.saturating_sub(1) as f32 * GAP
+        }
+        Kind::Text { text, style } => longest(
+            text,
+            match style {
+                TextStyle::Body => BODY_FONT,
+                TextStyle::Title => TITLE_FONT,
+                TextStyle::Display => DISPLAY_FONT,
+                TextStyle::Hint => SMALL_FONT,
+            },
+        ),
+        Kind::Button { label, .. } => parts::wide(label, BODY_FONT) + 28.0,
+        Kind::Toggle { label, check, .. } => parts::toggle_width(label, *check),
+        Kind::Choice { label, options, .. } => {
+            let parts = options.iter().map(|o| parts::wide(&o.label, SMALL_FONT + 1.0) + 22.0).sum::<f32>() + 4.0;
+            parts + if label.is_empty() { 0.0 } else { parts::wide(label, SMALL_FONT) + GAP }
+        }
+        Kind::Icon { .. } => ICON_BOX.0,
+        _ => 0.0,
+    }
+}
+
+/// About how much of a row `room` wide each of its children that stretch has.
+fn share(children: &[Node], room: f32) -> f32 {
+    let (count, stretch, fixed) = in_place(children).fold((0usize, 0usize, 0.0), |(count, stretch, fixed), c| {
+        if stretches(&c.kind) {
+            (count + 1, stretch + 1, fixed)
+        } else {
+            (count + 1, stretch, fixed + own_width(c))
+        }
+    });
+    ((room - count.saturating_sub(1) as f32 * GAP - fixed) / stretch.max(1) as f32).max(LEAST)
+}
+
+/// In a panel that is not large.
+#[cfg(test)]
+fn node_height(node: &Node, rows: usize, room: f32) -> f32 {
+    height_with(node, Sizes { rows, rings: rings::SMALL }, room)
+}
+
+/// About how high `node` is in a place `room` wide.
+fn height_with(node: &Node, sizes: Sizes, room: f32) -> f32 {
     match &node.kind {
         Kind::Column { children } => {
             let gaps = in_place(children).count().saturating_sub(1) as f32 * GAP;
-            in_place(children).map(|c| height_with(c, sizes)).sum::<f32>() + gaps
+            in_place(children).map(|c| height_with(c, sizes, room)).sum::<f32>() + gaps
         }
-        Kind::Row { children } => children.iter().map(|c| height_with(c, sizes)).fold(0.0, f32::max),
+        Kind::Row { children } => {
+            let share = share(children, room);
+            let wide = |c: &Node| if stretches(&c.kind) { share } else { own_width(c).min(room) };
+            children.iter().map(|c| height_with(c, sizes, wide(c))).fold(0.0, f32::max)
+        }
         Kind::Text { text, style } => {
             let lines = text.split('\n').count() as f32;
-            lines
-                * match style {
-                    TextStyle::Body => BODY_LINE,
-                    TextStyle::Title => TITLE_LINE,
-                    TextStyle::Hint => SMALL_LINE,
-                }
+            match style {
+                TextStyle::Body => lines * BODY_LINE,
+                TextStyle::Title => lines * TITLE_LINE,
+                TextStyle::Hint => lines * SMALL_LINE,
+                // So large that a long word alone goes on in the next line.
+                TextStyle::Display => parts::lines(text, DISPLAY_FONT, room) * DISPLAY_LINE,
+            }
         }
         Kind::Button { .. } => BUTTON_HEIGHT,
         Kind::TextField { .. } => FIELD_HEIGHT,
@@ -1397,9 +1452,8 @@ impl Panel {
             Kind::Row { children } => {
                 let kids: Vec<AnyElement> = in_place(children)
                     .map(|c| {
-                        let stretches = matches!(c.kind, Kind::TextField { .. } | Kind::TextArea { .. } | Kind::Select { .. } | Kind::Document { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Slider { .. } | Kind::Text { .. });
                         let el = self.node(c, scene, host, look, window, cx, animate);
-                        if stretches {
+                        if stretches(&c.kind) {
                             div().flex_1().min_w(px(LEAST)).child(el).into_any_element()
                         } else {
                             div().flex_none().max_w_full().child(el).into_any_element()
@@ -1413,6 +1467,7 @@ impl Panel {
                 let (size, line, colour, weight) = match style {
                     TextStyle::Body => (BODY_FONT, BODY_LINE, Hsla::from(t.text), FontWeight::NORMAL),
                     TextStyle::Title => (TITLE_FONT, TITLE_LINE, Hsla::from(t.text), FontWeight::SEMIBOLD),
+                    TextStyle::Display => (DISPLAY_FONT, DISPLAY_LINE, Hsla::from(t.text), FontWeight::SEMIBOLD),
                     TextStyle::Hint => (SMALL_FONT, SMALL_LINE, Hsla::from(t.secondary), FontWeight::NORMAL),
                 };
                 div().w_full().text_size(px(size)).line_height(px(line)).text_color(colour).font_weight(weight).child(SharedString::from(text.clone())).into_any_element()
@@ -2266,7 +2321,7 @@ mod tests {
 
     #[test]
     fn a_gallery_is_as_high_as_its_rows() {
-        let gallery = |n: usize| node_height(&node("g", Kind::Gallery { tiles: (0..n).map(|i| Tile { id: i.to_string(), picture: None, label: String::new(), state: TileState::Ready }).collect(), columns: 4, chosen: String::new() }), LIST_ROWS);
+        let gallery = |n: usize| node_height(&node("g", Kind::Gallery { tiles: (0..n).map(|i| Tile { id: i.to_string(), picture: None, label: String::new(), state: TileState::Ready }).collect(), columns: 4, chosen: String::new() }), LIST_ROWS, parts::ROOM);
         assert_eq!([gallery(0), gallery(4), gallery(5)], [0.0, TILE_HEIGHT, 2.0 * TILE_HEIGHT + GAP]);
     }
 
@@ -2340,12 +2395,37 @@ mod tests {
         let select = node("s", Kind::Select { label: String::new(), options: vec![], chosen: String::new(), placeholder: String::new(), enabled: true });
         assert_eq!(wanted_height(&scene(vec![node("r", Kind::Row { children: vec![select] })])), MENU_ROOM);
         let area = node("a", Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 10 });
-        assert_eq!(node_height(&area, LIST_ROWS), 10.0 * BODY_LINE + 12.0);
+        assert_eq!(node_height(&area, LIST_ROWS, parts::ROOM), 10.0 * BODY_LINE + 12.0);
+    }
+
+    #[test]
+    fn the_largest_text_has_room_for_a_word_that_goes_on() {
+        let high = |text: &str| node_height(&node("w", Kind::Text { text: text.into(), style: TextStyle::Display }), LIST_ROWS, parts::ROOM);
+        assert_eq!([high("love"), high("internationalization"), high("一\n二")], [DISPLAY_LINE, DISPLAY_LINE, 2.0 * DISPLAY_LINE]);
+        assert_eq!(high("pneumonoultramicroscopicsilicovolcanoconiosis"), 2.0 * DISPLAY_LINE);
+        // Two of these characters fit in 80 px, and what is left of each line holds no part of the next one; a word goes on whole.
+        let narrow = |text: &str| parts::lines(text, DISPLAY_FONT, 80.0);
+        assert_eq!(["", "字", "字字", "字字字字字", "ab ab", "abcd abcd", "abcdefgh", "ab   "].map(narrow), [1.0, 1.0, 1.0, 3.0, 2.0, 2.0, 2.0, 1.0]);
+        // Beside others it has less.
+        let word = || node("w", Kind::Text { text: "字".repeat(10), style: TextStyle::Display });
+        let row = |children| node_height(&node("r", Kind::Row { children }), LIST_ROWS, parts::ROOM);
+        assert_eq!(row(vec![word()]), DISPLAY_LINE);
+        assert_eq!(row(vec![word(), word(), word()]), 2.0 * DISPLAY_LINE);
+        let button = |label: String| node("b", Kind::Button { label, enabled: true, strong: false });
+        assert_eq!([row(vec![word(), button("好".into())]), row(vec![word(), button("好".repeat(20))])], [DISPLAY_LINE, 2.0 * DISPLAY_LINE]);
+        // As much in a column or a row of its own, and a word in one has the room it takes.
+        let column = |children| node("c", Kind::Column { children });
+        let inner = |children| node("i", Kind::Row { children });
+        for held in [column(vec![button("好".repeat(20))]), inner(vec![button("好".repeat(9)), button("好".repeat(9))]), column(vec![inner(vec![button("好".repeat(20))])])] {
+            assert_eq!(row(vec![word(), held]), 2.0 * DISPLAY_LINE);
+        }
+        assert_eq!(row(vec![word(), column(vec![button("好".into())])]), DISPLAY_LINE.max(BUTTON_HEIGHT));
+        assert_eq!(row(vec![column(vec![word()]), button("好".into())]), DISPLAY_LINE);
     }
 
     #[test]
     fn a_document_s_height_grows_with_its_text() {
-        let high = |text: &str| node_height(&node("d", Kind::Document { text: text.into() }), LIST_ROWS);
+        let high = |text: &str| node_height(&node("d", Kind::Document { text: text.into() }), LIST_ROWS, parts::ROOM);
         assert_eq!([high(""), high("一行"), high("一\n二")], [0.0, BODY_LINE, 2.0 * BODY_LINE]);
         assert!(high(&"字".repeat(100)) >= 2.0 * BODY_LINE && high("# 一") > BODY_LINE);
     }

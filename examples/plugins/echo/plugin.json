@@ -8,5 +8,6 @@
   "keywords": ["echo", "回声"],
   "entry": "echo-plugin.exe",
   "settings": true,
-  "previews": true
+  "previews": true,
+  "answers": { "attached": 2000, "typed": "latin" }
 }
