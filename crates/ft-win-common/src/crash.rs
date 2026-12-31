@@ -53,6 +53,10 @@ const RUN_HEAD: &str = "ft-crash run 1";
 const WELL: &str = "well ";
 /// Before the number of a panic that the program certainly ended with, whatever was said of it before.
 const ENDED: &str = "ended ";
+/// Before the number of a note beyond [`MOST`] that could not be removed.
+const BEYOND: &str = "beyond ";
+/// Before the part of the second, in a note after what every reader of one knows.
+const NANOS: &str = "nanos ";
 /// Before the folder and the version in the command line of a program that notes for another.
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
@@ -67,6 +71,8 @@ struct Notes {
     /// the same when the clock is set back, and no other run has it.
     run: String,
     next: AtomicU64,
+    /// How many of the notes it went on after stay.
+    kept: AtomicU64,
     /// The run's own file, from the first note on.
     says: Mutex<Says>,
     settle: Mutex<Sender<(Noted, Instant)>>,
@@ -135,8 +141,10 @@ impl Notes {
 
     fn went_on(&self, noted: &Noted) {
         // One beyond the most is none to keep. Only one that stays has to be told of, or the file would grow and grow.
-        if noted.number < MOST || !removed(&noted.path) {
+        if self.kept.fetch_add(1, Ordering::Relaxed) < MOST {
             self.say(format_args!("{}", noted.number));
+        } else if !removed(&noted.path) {
+            self.say(format_args!("{BEYOND}{}", noted.number));
         }
     }
 }
@@ -250,6 +258,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         windows: windows_version(),
         run: format!("{}-{}", since_1970().as_nanos(), std::process::id()),
         next: AtomicU64::new(0),
+        kept: AtomicU64::new(0),
         says: Mutex::default(),
         settle: Mutex::new(settle),
         main: std::thread::current().id(),
@@ -373,9 +382,10 @@ pub fn clear(data_dir: &Path) -> bool {
     all
 }
 
-/// None when it is gone or no note; an error when that cannot be told now.
-fn read(path: &Path) -> std::io::Result<Option<Crash>> {
-    match text(path)?.as_deref().and_then(Crash::decode) {
+/// With the part of its second. None when it is gone or no note; an error when that cannot be told now.
+fn read(path: &Path) -> std::io::Result<Option<(Crash, u64)>> {
+    let nanos = |text: &str| text.lines().find_map(|l| l.strip_prefix(NANOS)?.parse().ok()).unwrap_or(0);
+    match text(path)?.and_then(|t| Some((Crash::decode(&t)?, nanos(&t)))) {
         // A later version's, or a broken one: what it was is not known.
         None if is_note(path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) })? => Err(ErrorKind::InvalidData.into()),
         crash => Ok(crash),
@@ -420,7 +430,7 @@ pub fn tidy(data_dir: &Path) {
 pub struct Note {
     pub name: String,
     pub crash: Crash,
-    /// Which of one second is the later: when its run began, and its number there.
+    /// Which of one second is the later: the part of the second, and its number in its run.
     pub turn: (u64, u64),
 }
 
@@ -429,9 +439,7 @@ pub struct Note {
 /// cannot be read. That one comes after the others of its run: whoever takes and forgets them in this order, and stops
 /// anywhere, never leaves another to be taken for it.
 pub fn collect(data_dir: &Path) -> Vec<Note> {
-    let mut all = found_notes(&data_dir.join(FOLDER)).unwrap_or_default();
-    all.sort_by_key(|n| (n.turn.0, n.crash.outcome == Outcome::Ended, n.turn.1));
-    all
+    found_notes(&data_dir.join(FOLDER)).unwrap_or_default()
 }
 
 fn found_notes(folder: &Path) -> std::io::Result<Vec<Note>> {
@@ -470,6 +478,10 @@ struct Judged<'a> {
     caught: bool,
     /// What the run ended with, if it is over.
     last: bool,
+    /// The part of the second.
+    nanos: u64,
+    /// It is none to keep.
+    beyond: bool,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -479,6 +491,9 @@ struct Said {
     /// It went on after every panic before this number.
     well: u64,
     ended: HashSet<u64>,
+    beyond: HashSet<u64>,
+    /// How many it went on after and kept, whatever became of their notes.
+    kept: u64,
 }
 
 /// What a run said, as far as it is about `wanted`. None when this version does not know what it said. The file is as long as the run had it, so it is read line by line.
@@ -506,13 +521,21 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
             begun = true;
             continue;
         }
-        let (well, ended) = (text.strip_prefix(WELL), text.strip_prefix(ENDED));
+        let (what, number) = [WELL, ENDED, BEYOND].iter().find_map(|w| Some((*w, text.strip_prefix(w)?))).unwrap_or(("", text));
         // What is broken may have said anything.
-        let Ok(number) = well.or(ended).unwrap_or(text).parse() else { return Ok(None) };
-        if well.is_some() {
-            said.well = said.well.max(number);
-        } else if wanted.contains(&number) {
-            if ended.is_some() { &mut said.ended } else { &mut said.told }.insert(number);
+        let Ok(number) = number.parse() else { return Ok(None) };
+        said.kept += u64::from(what.is_empty());
+        let of = match what {
+            WELL => {
+                said.well = said.well.max(number);
+                continue;
+            }
+            ENDED => &mut said.ended,
+            BEYOND => &mut said.beyond,
+            _ => &mut said.told,
+        };
+        if wanted.contains(&number) {
+            of.insert(number);
         }
     }
 }
@@ -522,25 +545,32 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
 fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result<Vec<Judged<'a>>> {
     let wanted = notes.iter().filter_map(|p| Some(numbers(p)?[3])).collect();
     // A later version's says nothing to this one.
-    let Some(Said { told, well, ended }) = said(run, &wanted)? else { return Ok(Vec::new()) };
+    let Some(Said { told, well, ended, beyond, mut kept }) = said(run, &wanted)? else { return Ok(Vec::new()) };
     let (mut all, mut open) = (Vec::new(), Vec::new());
     for path in notes {
         let crash = match read(path) {
             Err(e) if !passes => return Err(e),
             found => found.ok().flatten(),
         };
-        if let (Some(crash), Some(n)) = (crash, numbers(path)) {
+        if let (Some((crash, nanos)), Some(n)) = (crash, numbers(path)) {
             let (mains, number) = (n[2] == 1, n[3]);
             let ends = crash.fault != Fault::Panic || ended.contains(&number);
-            let caught = !ends && (told.contains(&number) || number < well);
+            let beyond = beyond.contains(&number);
+            let caught = !ends && (told.contains(&number) || beyond || number < well);
             if !caught {
                 open.push((all.len(), ends, mains, number));
             }
-            all.push(Judged { path, number, crash, caught, last: false });
+            all.push(Judged { path, number, crash, caught, last: false, nanos, beyond });
         }
     }
     if let Some(at) = ended_with(open) {
         all[at].last = true;
+    }
+    // What the run had no time to say is counted after what it did.
+    all.sort_by_key(|j| (j.last, j.number));
+    for j in all.iter_mut().filter(|j| !j.last && !j.beyond && !told.contains(&j.number)) {
+        j.beyond = kept >= MOST;
+        kept += 1;
     }
     Ok(all)
 }
@@ -559,7 +589,7 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
         if lives && !j.caught {
             continue;
         }
-        if !ended && j.number >= MOST {
+        if !ended && j.beyond {
             // The run may not have been able to. While it lives, the others do not depend on it.
             if !removed(j.path) && !lives {
                 return None;
@@ -567,7 +597,7 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
             continue;
         }
         let outcome = if ended { Outcome::Ended } else { Outcome::WentOn };
-        found.push(Note { name: j.path.file_name()?.to_str()?.to_string(), crash: Crash { outcome, ..j.crash }, turn: (numbers(j.path)?[0], j.number) });
+        found.push(Note { name: j.path.file_name()?.to_str()?.to_string(), crash: Crash { outcome, ..j.crash }, turn: (j.nanos, j.number) });
     }
     Some(found)
 }
@@ -597,17 +627,17 @@ pub fn forget(data_dir: &Path, name: &str) -> bool {
     }
 }
 
-fn write(notes: &Notes, crash: &Crash, mains: bool, number: u64) -> Option<Noted> {
+fn write(notes: &Notes, (crash, nanos): &(Crash, u32), mains: bool, number: u64) -> Option<Noted> {
     std::fs::create_dir_all(&notes.folder).ok()?;
     let path = notes.folder.join(format!("{}-{}-{number}.{NOTE}", notes.run, u8::from(mains)));
-    (notes.begins() && put(&path, crash).is_ok()).then_some(Noted { number, path })
+    (notes.begins() && put(&path, &format!("{}{NANOS}{nanos}\n", crash.encode())).is_ok()).then_some(Noted { number, path })
 }
 
 /// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
-fn put(path: &Path, crash: &Crash) -> std::io::Result<()> {
+fn put(path: &Path, text: &str) -> std::io::Result<()> {
     let part = path.with_extension(PART);
     let mut file = File::create_new(&part)?;
-    let done = file.write_all(crash.encode().as_bytes());
+    let done = file.write_all(text.as_bytes());
     drop(file);
     let done = done.and_then(|()| {
         // Unlike the calls of the standard library, this one takes a long path only in the form that comes back here.
@@ -626,17 +656,19 @@ fn since_1970() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
-fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> Crash {
-    Crash {
+fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> (Crash, u32) {
+    let now = since_1970();
+    let crash = Crash {
         version: notes.version.clone(),
         program: notes.program,
         windows: notes.windows,
-        at: since_1970().as_secs(),
+        at: now.as_secs(),
         outcome: Outcome::Ended,
         fault,
         place,
         calls,
-    }
+    };
+    (crash, now.subsec_nanos())
 }
 
 fn is_cores(file: &str) -> bool {

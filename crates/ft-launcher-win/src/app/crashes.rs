@@ -294,9 +294,9 @@ pub(super) fn draw(a: &App, scene: &mut ft_ui::input_window::Scene) {
     if !free || LINE.get() == Line::None {
         return;
     }
-    if LINE.replace(Line::Drawn) == Line::Waits {
-        // SAFETY: posting a number to our own window.
-        let _ = unsafe { PostMessageW(Some(handles().hwnd), WM_CRASH_TOLD, WPARAM(0), LPARAM(0)) };
+    // SAFETY: posting a number to our own window. When it does not get there, the next frame tries again.
+    if LINE.get() == Line::Waits && unsafe { PostMessageW(Some(handles().hwnd), WM_CRASH_TOLD, WPARAM(0), LPARAM(0)) }.is_ok() {
+        LINE.set(Line::Drawn);
     }
     scene.footer.renewal = Some(Renewal::Tells { says: text::QUIT.to_string(), verb: text::VIEW.to_string() });
     scene.footer.asks = ASKS;
@@ -452,7 +452,7 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             assert!(read(&file, NOW).unwrap().0.is_empty(), "{text}");
         }
-        let good = serde_json::to_value(Record { crash: crash(Program::Main, Outcome::Ended, 1, NOW), times: 3, told: true, turn: (0, 0) }).unwrap();
+        let good = serde_json::to_value(Record { crash: crash(Program::Main, Outcome::Ended, 1, NOW), times: 3, told: true, turn: (0, 0), era: 0 }).unwrap();
         std::fs::write(&file, serde_json::json!({ "v": 1, "records": [7, good] }).to_string()).unwrap();
         assert_eq!(read(&file, NOW).unwrap().0.len(), 1);
     }

@@ -215,6 +215,10 @@ pub struct Record {
     /// Which of one second is the later ([`take`]).
     #[serde(default)]
     pub turn: (u64, u64),
+    /// How often the clock was set back before it, as far as anyone could see: what the clock said after that is the later
+    /// one, though it is less.
+    #[serde(default)]
+    pub era: i32,
 }
 
 /// Takes `new` into the records, the newest first (REQ-455 ④). One that is too old already changes nothing, and one that
@@ -226,17 +230,17 @@ pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
         return;
     }
     let told = !(new.program == Program::Main && new.outcome == Outcome::Ended);
-    let mut record = Record { crash: new, times: 1, told, turn };
+    let era = era(records, new.at, now);
+    let mut record = Record { crash: new, times: 1, told, turn, era };
     if let Some(at) = records.iter().position(|r| r.crash.same(&record.crash)) {
-        if rank(&records[at], now) > rank(&record, now) {
+        if rank(&records[at]) > rank(&record) {
             records[at].times = records[at].times.saturating_add(1);
             return;
         }
         record.times = records.remove(at).times.saturating_add(1);
     }
-    // Where it stands is told now, once and for all: a clock that was set back comes to every time again.
-    let at = records.iter().position(|r| rank(&record, now) >= rank(r, now)).unwrap_or(records.len());
-    records.insert(at, record);
+    // Before those of the same second.
+    records.insert(0, record);
     tidy(records, now);
 }
 
@@ -248,7 +252,7 @@ pub fn checked(read: impl IntoIterator<Item = Record>, now: u64) -> Vec<Record> 
         match all.iter_mut().find(|a| a.crash.same(&r.crash)) {
             Some(a) => {
                 let (times, told) = (a.times.saturating_add(r.times), a.told && r.told);
-                if rank(&r, now) > rank(a, now) {
+                if rank(&r) > rank(a) {
                     *a = r;
                 }
                 (a.times, a.told) = (times, told);
@@ -264,14 +268,27 @@ fn too_old(crash: &Crash, now: u64) -> bool {
     now.saturating_sub(crash.at) > KEPT_SECS
 }
 
-/// The later one is the greater. One from the future was noted before the clock was set back, so before all others.
-fn rank(r: &Record, now: u64) -> (bool, u64, (u64, u64)) {
-    (r.crash.at <= now, r.crash.at, r.turn)
+/// The later one is the greater.
+fn rank(r: &Record) -> (i32, u64, (u64, u64)) {
+    (r.era, r.crash.at, r.turn)
 }
 
-/// Drops what is too old or too many. They stand as [`take`] put them.
+/// The era of a crash `at` this time. A record of the last one from the future shows that the clock was set back since,
+/// and a crash from the future was before that.
+fn era(records: &[Record], at: u64, now: u64) -> i32 {
+    let Some(last) = records.iter().map(|r| r.era).max() else { return 0 };
+    let over = records.iter().any(|r| r.era == last && r.crash.at > now);
+    match (over, at > now) {
+        (true, false) => last.saturating_add(1),
+        (false, true) => last.saturating_sub(1),
+        _ => last,
+    }
+}
+
+/// Drops what is too old or too many.
 pub fn tidy(records: &mut Vec<Record>, now: u64) {
     records.retain(|r| !too_old(&r.crash, now));
+    records.sort_by_key(|r| std::cmp::Reverse(rank(r)));
     records.truncate(KEPT);
 }
 
@@ -490,8 +507,8 @@ mod tests {
         // One that is over, and the clock set back: as with a new one.
         let late = 5 + KEPT_SECS + 1;
         assert!(checked([of(5, 2, false), of(late, 1, true)], late).iter().map(|r| (r.crash.at, r.times, r.told)).eq([(late, 1, true)]));
-        for both in [[1000, 500], [500, 1000]] {
-            assert_eq!(checked(both.map(|at| of(at, 1, true)), 500)[0].crash.at, 500);
+        for both in [[(1000, 0), (500, 1)], [(500, 1), (1000, 0)]] {
+            assert_eq!(checked(both.map(|(at, era)| Record { era, ..of(at, 1, true) }), 2000)[0].crash.at, 500);
         }
     }
 
@@ -595,12 +612,12 @@ mod tests {
         calls[0].at = long;
         calls[1].at = "words".into();
         calls[2].at = "a.rs:1".into();
-        let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true, turn: (0, 0) }.checked().unwrap();
+        let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true, turn: (0, 0), era: 0 }.checked().unwrap();
         assert_eq!((read.crash.calls.len(), read.times), (FRAMES - 3, 1));
         assert!(read.crash.calls.iter().all(|c| c.module == "a.dll"));
         // The longest a note may hold still fits, with no call left to leave out.
         let most = Crash { version: "9".repeat(32), place: Place { module: "a.dll".into(), at: format!("{}.rs:{}", "a".repeat(WORD - 14), u32::MAX) }, windows: [u32::MAX; 4], ..crash(1, 1) };
-        let most = Record { crash: most, times: u32::MAX, told: true, turn: (0, 0) }.checked().unwrap();
+        let most = Record { crash: most, times: u32::MAX, told: true, turn: (0, 0), era: 0 }.checked().unwrap();
         for lang in [Lang::Zh, Lang::En] {
             with(lang, || assert!(address(&most.report()).len() <= ADDRESS));
         }
@@ -642,6 +659,12 @@ mod tests {
             take(&mut all, crash(200 + i, 1100 + u64::from(i)), 2000);
         }
         assert!(all.len() == KEPT && all[KEPT - 1].crash.same(&crash(99, 500)));
+        // One place again after the clock was set back, which is only taken when that has come to the first time again.
+        let mut all = Vec::new();
+        take(&mut all, crash(1, 1000), 1000);
+        take(&mut all, crash(2, 500), 500);
+        take(&mut all, crash(1, 600), 1001);
+        assert!(all.iter().map(|r| (r.crash.at, r.times)).eq([(600, 2), (500, 1)]), "{all:?}");
         let mut all = Vec::new();
         for i in 0..21 {
             take(&mut all, crash(i, 500), 500);

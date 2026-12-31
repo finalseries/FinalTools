@@ -1494,6 +1494,8 @@ made two days before, was the look to follow. Every settings page is now cards o
 - **Only a file named as a note or a run's file is** (a note: `<when the run began>-<process>-<1 for the main thread>-<number>`) that also begins as one is taken or removed;
   anything else in `crashes/` stays. `records.json` is held to the same limits as a note when it is read,
   and one of a later version stays as it is until 清空日志.
+- **Which is the later** is told by the clock, down to parts of a second. A record from the future shows that the clock was
+  set back since: what comes then is of the next `era`, and later than all before it, though the clock says less.
 - **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
   one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
   A filter that was there before is asked first: where it lets the program go on, nothing failed.

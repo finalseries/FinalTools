@@ -132,13 +132,22 @@ fn the_one_that_fails() {
             HOLDS.store(false, Ordering::Release);
             until("those beyond the hundred go", || count(dir, NOTE) == 100 && collect(dir).len() == 100);
         }
+        // What could not be noted takes no room from what can.
+        "no room" => {
+            std::fs::write(dir.join(FOLDER), "in the way").unwrap();
+            let told = || std::thread::spawn(|| crate::util::guarded("a test", || -> u8 { panic!("another") })).join().unwrap();
+            (0..130).for_each(|_| assert_eq!(told(), None));
+            std::fs::remove_file(dir.join(FOLDER)).unwrap();
+            told();
+            assert_eq!(collect(dir).len(), 1);
+        }
         // One is caught and told while the one before it did not settle, and that is what it ends with.
         "many, then one told" => {
             for _ in 0..130 {
                 caught();
             }
             std::thread::spawn(|| crate::util::guarded("a test", || -> u8 { panic!("another") })).join().unwrap();
-            assert_eq!(count(dir, NOTE), 130);
+            assert_eq!(count(dir, NOTE), 131);
             std::process::exit(3);
         }
         // Before the note could settle.
@@ -326,6 +335,8 @@ fn one_that_fails_again_and_again_keeps_so_many_and_what_it_ends_with() {
         let (well, on, ended) = ends(how);
         assert!(well && on.len() == 100 && ended.is_empty(), "{how}: {} {ended:?}", on.len());
     }
+    let (well, on, ended) = ends("no room");
+    assert!(well && on.len() == 1 && ended.is_empty());
     let (well, on, ended) = ends("many, then fault");
     assert!(!well && on.len() == 100 && ended.len() == 1 && ended[0].fault == Fault::Exception(0xC000_0005), "{} {ended:?}", on.len());
     let (well, on, ended) = ends("many, then one told");
@@ -341,10 +352,10 @@ fn those_of_one_second_come_as_they_were_written() {
     let names = ["100-7-0-9.txt", "100-7-0-10.txt", "200-7-0-1.txt"];
     for (n, name) in names.iter().enumerate().rev() {
         let at = 5;
-        std::fs::write(dir.join("crashes").join(name), format!("ft-crash 1\nversion 1\nprogram main\nwindows 10.0.1.1\nat {at}\noutcome ended\nfault panic\nplace a.exe\ta.rs:{n}\n")).unwrap();
+        std::fs::write(dir.join("crashes").join(name), format!("ft-crash 1\nversion 1\nprogram main\nwindows 10.0.1.1\nat {at}\noutcome ended\nfault panic\nplace a.exe\ta.rs:{n}\nnanos {}\n", [7, 0, 9][n])).unwrap();
     }
     let all = collect(&dir);
-    assert!(all.iter().map(|n| n.name.as_str()).eq(names) && all.iter().map(|n| n.turn).eq([(100, 9), (100, 10), (200, 1)]), "{all:?}");
+    assert!(all.iter().map(|n| n.name.as_str()).eq(names) && all.iter().map(|n| n.turn).eq([(7, 9), (0, 10), (9, 1)]), "{all:?}");
 }
 
 #[test]
@@ -366,7 +377,7 @@ fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
     std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
     let put = |name: &str| std::fs::write(dir.join(FOLDER).join(name), a_crash().encode()).unwrap();
     ["1-2-0-3.txt", "1-2-1-5.txt", "1-2-0-100.txt"].iter().for_each(|name| put(name));
-    std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n3\n").unwrap();
+    std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n3\nbeyond 100\n").unwrap();
     // It can be read, and not removed.
     let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(dir.join(FOLDER).join("1-2-0-100.txt")).unwrap();
     assert!(collect(&dir).is_empty());
@@ -375,7 +386,7 @@ fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
     assert_eq!(how, [("1-2-0-3.txt".into(), Outcome::WentOn), ("1-2-1-5.txt".into(), Outcome::Ended)]);
     // A run that lives and could not remove one of these itself.
     put("1-2-0-101.txt");
-    std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n3\n101\n").unwrap();
+    std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n3\nbeyond 101\n").unwrap();
     let writes = OpenOptions::new().append(true).open(dir.join(FOLDER).join("1-2.run")).unwrap();
     assert!(collect(&dir).iter().map(|n| n.name.as_str()).eq(["1-2-0-3.txt"]) && !dir.join(FOLDER).join("1-2-0-101.txt").exists());
     drop(writes);
@@ -442,9 +453,9 @@ fn what_a_run_said_is_read_however_long_it_is() {
         said(&run, &wanted).unwrap()
     };
     let numbers: String = (0..100_000).map(|n| format!("{n}\n")).collect();
-    assert_eq!(is(&format!("ft-crash run 1\n{numbers}well 7\n")), Some(Said { told: HashSet::from([5, 99_999]), well: 7, ended: HashSet::new() }));
-    assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some(Said { told: HashSet::from([5]), ..Said::default() }), "the end was cut off");
-    assert_eq!(is("ft-crash run 1\nended 5\nended 6\n5\n"), Some(Said { told: HashSet::from([5]), ended: HashSet::from([5]), well: 0 }));
+    assert_eq!(is(&format!("ft-crash run 1\n{numbers}well 7\n")), Some(Said { told: HashSet::from([5, 99_999]), well: 7, kept: 100_000, ..Said::default() }));
+    assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some(Said { told: HashSet::from([5]), kept: 1, ..Said::default() }), "the end was cut off");
+    assert_eq!(is("ft-crash run 1\nended 5\nended 6\n5\n"), Some(Said { told: HashSet::from([5]), ended: HashSet::from([5]), kept: 1, ..Said::default() }));
     std::fs::write(&run, b"ft-crash run 1\n\xff\nwell 1\n").unwrap();
     assert_eq!(said(&run, &wanted).unwrap(), None);
     for other in ["", "ft-crash run 1", "ft-crash run 2\n5\n", "ft-crash run 1\nwell 1x\n", "ft-crash run 1\n5x\n", "ft-crash run 1\nended\n", "ft-crash run 1\n\n", &format!("ft-crash run 1\n{}\n", "5".repeat(40))] {
@@ -615,18 +626,18 @@ fn a_note_takes_no_other_files_place() {
     let crash = a_crash();
     for there in [&part, &path] {
         std::fs::write(there, "mine").unwrap();
-        assert_eq!(put(&path, &crash).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(put(&path, &crash.encode()).unwrap_err().kind(), ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read_to_string(there).unwrap(), "mine");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_file(there).unwrap();
     }
-    put(&path, &crash).unwrap();
-    assert!(read(&path).unwrap().as_ref() == Some(&crash) && !part.exists());
+    put(&path, &crash.encode()).unwrap();
+    assert!(read(&path).unwrap() == Some((crash.clone(), 0)) && !part.exists());
     // Beyond what Windows takes without more ado.
     let deep = dir.join("a".repeat(120)).join("b".repeat(120));
     std::fs::create_dir_all(&deep).unwrap();
-    put(&deep.join("1-2-0-0.txt"), &crash).unwrap();
-    assert_eq!(read(&deep.join("1-2-0-0.txt")).unwrap(), Some(crash));
+    put(&deep.join("1-2-0-0.txt"), &crash.encode()).unwrap();
+    assert_eq!(read(&deep.join("1-2-0-0.txt")).unwrap(), Some((crash, 0)));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
