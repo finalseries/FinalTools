@@ -1228,6 +1228,8 @@ pub struct Session {
     screenshot_name: Option<Text>,
     /// What a pin of a plug-in stands for; no name search finds one here.
     plugins: Vec<Extension>,
+    /// Positions by key so each unavailable recent needn't scan every plug-in.
+    plugins_by_key: Vec<usize>,
     asking: Option<Asking>,
     /// A press cancelled the confirm step, or the step ended while a button that went down during it was down: that
     /// click's release opens nothing.
@@ -1451,6 +1453,7 @@ impl Session {
             lang,
             screenshot_name: None,
             plugins: Vec::new(),
+            plugins_by_key: Vec::new(),
             asking: None,
             swallow_release: false,
             steps: 0,
@@ -1520,6 +1523,10 @@ impl Session {
         if !came && self.plugins.len() == plugins.len() && self.plugins.iter().zip(&plugins).all(|(a, b)| same(a, b)) {
             return false;
         }
+        // Keep host order for the comparison above. A stable sort keeps the first match for duplicate keys.
+        let mut by_key: Vec<_> = (0..plugins.len()).collect();
+        by_key.sort_by_key(|&i| &plugins[i].key);
+        self.plugins_by_key = by_key;
         self.plugins = plugins;
         self.replaced();
         came
@@ -1552,8 +1559,14 @@ impl Session {
         self.stamp_pins();
     }
 
+    fn plugin(&self, key: &EntryKey) -> Option<&Extension> {
+        let at = self.plugins_by_key.partition_point(|&i| self.plugins[i].key < *key);
+        let plugin = &self.plugins[*self.plugins_by_key.get(at)?];
+        (plugin.key == *key).then_some(plugin)
+    }
+
     fn is_plugin(&self, key: &EntryKey) -> bool {
-        self.plugins.iter().any(|p| p.key == *key)
+        self.plugin(key).is_some()
     }
 
     pub fn named_display(&self, n: Named) -> &str {
@@ -1565,7 +1578,7 @@ impl Session {
             Source::Extension(e) if &e.key == key => Some(e),
             _ => None,
         });
-        named.or_else(|| self.plugins.iter().find(|p| p.key == *key))
+        named.or_else(|| self.plugin(key))
     }
 
     pub fn settings(&self) -> &Settings {
