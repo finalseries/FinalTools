@@ -158,7 +158,9 @@ pub fn open_log(dir: &Path) {
                 batch
             };
             // One batch is one job: a panic while writing it loses that batch, and is logged with the next.
+            let mark = crate::crash::mark();
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| file.write_lines(&batch))).is_err() {
+                crate::crash::caught(mark);
                 log(&format!("caught panic in log: {} lines lost", batch.len()));
             }
             if let Ok(mut q) = l.queue.lock() {

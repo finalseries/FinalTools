@@ -2,7 +2,7 @@
 //!
 //! A note is a file that is written once. How it went is told apart from it: beside the notes of one run of a program
 //! stands one more file, which that run alone writes and holds open as long as it lives. It says which failures were
-//! caught ([`caught`], or [`SETTLES`] for another thread than the main one, of which none ends a program by itself) and
+//! caught ([`caught`], or for another thread than the main one its end, as it ends no program by itself) and
 //! that the run ended as it should ([`ends_well`]). Whoever reads the notes sees from it whether the run still lives, and
 //! after its end which one failure, if any, it ended with ([`collect`]).
 //!
@@ -35,7 +35,7 @@ use windows::Win32::System::LibraryLoader::{
 
 /// The folder of the notes, in the data folder.
 pub const FOLDER: &str = "crashes";
-/// After this a program that still runs goes on without the thread that failed, or that caught it.
+/// After this a program that still runs goes on without the thread that failed.
 const SETTLES: Duration = Duration::from_secs(2);
 /// The longest a failing thread waits for its note.
 const WAITS: Duration = Duration::from_secs(2);
@@ -158,7 +158,30 @@ static NOTES: OnceLock<Notes> = OnceLock::new();
 thread_local! {
     /// This thread's panics that nobody is known to have caught, the last one last, with their numbers: while it is on its
     /// way out for one, another may come and be caught. None is one without a note.
-    static OPEN: RefCell<Vec<(u64, Option<Noted>)>> = const { RefCell::new(Vec::new()) };
+    static OPEN: RefCell<Open> = const { RefCell::new(Open { mains: false, all: Vec::new() }) };
+}
+
+struct Open {
+    /// Kept here, as a thread that ends cannot be asked any more which one it is.
+    mains: bool,
+    all: Vec<(u64, Option<Noted>)>,
+}
+
+impl Open {
+    /// This thread is over them, or was when another came. Time alone does not say so: it may take long on its way out,
+    /// and end the program then.
+    fn settle(&self) {
+        let Some(notes) = NOTES.get().filter(|_| !self.mains) else { return };
+        for noted in self.all.iter().filter_map(|(_, noted)| noted.clone()) {
+            let _ = lock(&notes.settle).send((noted, Instant::now()));
+        }
+    }
+}
+
+impl Drop for Open {
+    fn drop(&mut self) {
+        self.settle();
+    }
 }
 
 /// What the filter leaves for the thread that writes. Only the first failing thread writes it.
@@ -264,7 +287,7 @@ pub fn mark() -> u64 {
 /// that is thrown on ([`std::panic::resume_unwind`]) comes past no hook, so nothing may have been noted since.
 pub fn caught(mark: u64) {
     let since = OPEN.try_with(|o| {
-        let mut open = o.borrow_mut();
+        let open = &mut o.borrow_mut().all;
         let at = open.iter().position(|(number, _)| *number >= mark).unwrap_or(open.len());
         open.split_off(at)
     });
@@ -635,7 +658,7 @@ fn note_panic(at: Option<(&str, u32)>) {
     let Some(notes) = NOTES.get() else { return };
     // A panic that cannot unwind is reported a second time, by the core library, whose own file is not where the program
     // failed. However long the thread was on its way until then, that ends the program.
-    let last = OPEN.try_with(|o| o.borrow().last().cloned()).ok().flatten();
+    let last = OPEN.try_with(|o| o.borrow().all.last().cloned()).ok().flatten();
     if let Some((number, noted)) = last.filter(|_| at.is_some_and(|(file, _)| is_cores(file))) {
         if noted.is_none_or(|n| n.path.exists()) {
             notes.say(format_args!("{ENDED}{number}"));
@@ -652,18 +675,15 @@ fn note_panic(at: Option<(&str, u32)>) {
     let crash = crash(notes, Fault::Panic, place, calls);
     let number = notes.next.fetch_add(1, Ordering::Relaxed);
     let noted = write(notes, &crash, mains, number);
-    if mains {
-        let _ = OPEN.try_with(|o| o.borrow_mut().push((number, noted)));
-        return;
-    }
     let _ = OPEN.try_with(|o| {
         let mut open = o.borrow_mut();
-        open.retain(|(_, n)| n.as_ref().is_some_and(|n| !n.said.load(Ordering::Relaxed)));
-        open.push((number, noted.clone()));
+        open.mains = mains;
+        if !mains {
+            open.all.retain(|(_, n)| n.as_ref().is_some_and(|n| !n.said.load(Ordering::Relaxed)));
+            open.settle();
+        }
+        open.all.push((number, noted));
     });
-    if let Some(noted) = noted {
-        let _ = lock(&notes.settle).send((noted, Instant::now()));
-    }
 }
 
 /// Runs in the failing thread. No lock, no memory of the heap: only numbers for the other thread.

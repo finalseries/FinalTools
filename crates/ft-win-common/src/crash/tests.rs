@@ -243,7 +243,9 @@ fn the_one_that_fails() {
                 struct Slow<'a>(&'a Path);
                 impl Drop for Slow<'_> {
                     fn drop(&mut self) {
-                        until("it is taken for one that was caught", || !collect(self.0).is_empty());
+                        std::thread::sleep(SETTLES + Duration::from_millis(500));
+                        // Whoever looks now takes nothing away.
+                        assert!(collect(self.0).is_empty() && count(self.0, NOTE) == 1);
                     }
                 }
                 let _slow = Slow(dir);

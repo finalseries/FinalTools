@@ -240,13 +240,14 @@ pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
 }
 
 /// The records of a file, each held to what a note may hold, and those of one failure as one: whatever wrote them.
-pub fn checked(read: impl IntoIterator<Item = Record>) -> Vec<Record> {
+pub fn checked(read: impl IntoIterator<Item = Record>, now: u64) -> Vec<Record> {
     let mut all: Vec<Record> = Vec::new();
-    for r in read.into_iter().filter_map(Record::checked) {
+    // What is too old says nothing of the others any more.
+    for r in read.into_iter().filter_map(Record::checked).filter(|r| !too_old(&r.crash, now)) {
         match all.iter_mut().find(|a| a.crash.same(&r.crash)) {
             Some(a) => {
                 let (times, told) = (a.times.saturating_add(r.times), a.told && r.told);
-                if (r.crash.at, r.turn) > (a.crash.at, a.turn) {
+                if rank(&r, now) > rank(a, now) {
                     *a = r;
                 }
                 (a.times, a.told) = (times, told);
@@ -484,8 +485,14 @@ mod tests {
     #[test]
     fn records_of_one_failure_are_one_when_they_are_read() {
         let of = |at, times, told| Record { times, told, ..record(crash(1, at)) };
-        let all = checked([of(5, 2, true), record(crash(2, 6)), of(9, u32::MAX, false), of(7, 1, true)]);
+        let all = checked([of(5, 2, true), record(crash(2, 6)), of(9, u32::MAX, false), of(7, 1, true)], 9);
         assert!(all.iter().map(|r| (r.crash.at, r.times, r.told)).eq([(9, u32::MAX, false), (6, 1, false)]), "{all:?}");
+        // One that is over, and the clock set back: as with a new one.
+        let late = 5 + KEPT_SECS + 1;
+        assert!(checked([of(5, 2, false), of(late, 1, true)], late).iter().map(|r| (r.crash.at, r.times, r.told)).eq([(late, 1, true)]));
+        for both in [[1000, 500], [500, 1000]] {
+            assert_eq!(checked(both.map(|at| of(at, 1, true)), 500)[0].crash.at, 500);
+        }
     }
 
     #[test]

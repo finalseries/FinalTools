@@ -95,8 +95,8 @@ pub(super) fn end() {
 impl Kept {
     fn open(data_dir: &Path, now: u64) -> Kept {
         let mut kept = Kept { folder: data_dir.join(notes::FOLDER), records: Vec::new(), taken: Vec::new(), unsaved: false, unread: true };
-        if let Ok((records, taken)) = notes::patiently(|| read(&kept.folder.join(FILE))) {
-            (kept.records, kept.taken, kept.unread) = (records, taken, false);
+        if let Ok((records, taken, more)) = notes::patiently(|| read(&kept.folder.join(FILE), now)) {
+            (kept.records, kept.taken, kept.unsaved, kept.unread) = (records, taken, more, false);
         }
         notes::tidy(data_dir);
         kept.take(notes::collect(data_dir), now);
@@ -104,10 +104,10 @@ impl Kept {
     }
 
     /// Whether the file was read, by now.
-    fn known(&mut self) -> bool {
+    fn known(&mut self, now: u64) -> bool {
         if self.unread {
-            if let Ok((records, taken)) = read(&self.folder.join(FILE)) {
-                (self.records, self.taken, self.unread) = (records, taken, false);
+            if let Ok((records, taken, more)) = read(&self.folder.join(FILE), now) {
+                (self.records, self.taken, self.unsaved, self.unread) = (records, taken, more, false);
             }
         }
         !self.unread
@@ -115,7 +115,7 @@ impl Kept {
 
     /// Takes `new` in and drops what is too old by now, in the file too.
     fn take(&mut self, new: Vec<notes::Note>, now: u64) {
-        if !self.known() {
+        if !self.known(now) {
             return;
         }
         let before = self.records.clone();
@@ -182,10 +182,10 @@ impl Kept {
     }
 
     fn clear(&mut self) -> bool {
-        if !self.known() {
+        if !self.known(now()) {
             // Those of a later version, or too many to read, are nothing this one knows, but they are to go as well.
             let file = self.folder.join(FILE);
-            let never = read(&file).is_err_and(|e| matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::FileTooLarge));
+            let never = read(&file, now()).is_err_and(|e| matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::FileTooLarge));
             if !never || notes::patiently(|| std::fs::remove_file(&file)).is_err() {
                 return false;
             }
@@ -197,7 +197,7 @@ impl Kept {
     /// `gone` of the records go, unless the file cannot be written, or a note that may be of one is still there: then
     /// nothing changes.
     fn drop_if(&mut self, gone: impl Fn(&Record) -> bool) -> bool {
-        if !self.known() || !self.taken.is_empty() && !(self.save() && self.taken.is_empty()) {
+        if !self.known(now()) || !self.taken.is_empty() && !(self.save() && self.taken.is_empty()) {
             return false;
         }
         let before = self.records.clone();
@@ -210,9 +210,9 @@ impl Kept {
     }
 }
 
-/// The records and the notes in them. No file, or one with something else in it, holds none; one that cannot be read now
+/// The records and the notes in them, and whether the file has more than that, which is to go. No file, or one with something else in it, holds none; one that cannot be read now
 /// or is longer than this program writes it, is an error, and one of a later version is `Unsupported`: it stays for that one.
-fn read(file: &Path) -> std::io::Result<(Vec<Record>, Vec<String>)> {
+fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, bool)> {
     let mut bytes = Vec::new();
     match std::fs::metadata(file).and_then(|m| if m.is_file() { std::fs::File::open(file)?.take(READS + 1).read_to_end(&mut bytes) } else { Ok(0) }) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -224,9 +224,10 @@ fn read(file: &Path) -> std::io::Result<(Vec<Record>, Vec<String>)> {
         return Err(ErrorKind::Unsupported.into());
     }
     let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
-    let records = crash::checked(list("records").into_iter().filter_map(|r| serde_json::from_value(r).ok()));
+    let records: Vec<Record> = crash::checked(list("records").into_iter().filter_map(|r| serde_json::from_value(r).ok()), now);
     let taken = list("taken").into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
-    Ok((records, taken))
+    let more = list("records").len() != records.len();
+    Ok((records, taken, more))
 }
 
 fn with_kept<R>(f: impl FnOnce(&mut Kept) -> R) -> Option<R> {
@@ -447,11 +448,11 @@ mod tests {
         let file = dir.join(notes::FOLDER).join(FILE);
         for text in ["", "{", "[]", r#"{"records":1}"#, r#"{"v":1}"#, r#"{"v":1,"records":[1,{}]}"#] {
             std::fs::write(&file, text).unwrap();
-            assert!(read(&file).unwrap().0.is_empty(), "{text}");
+            assert!(read(&file, NOW).unwrap().0.is_empty(), "{text}");
         }
         let good = serde_json::to_value(Record { crash: crash(Program::Main, Outcome::Ended, 1, NOW), times: 3, told: true, turn: (0, 0) }).unwrap();
         std::fs::write(&file, serde_json::json!({ "v": 1, "records": [7, good] }).to_string()).unwrap();
-        assert_eq!(read(&file).unwrap().0.len(), 1);
+        assert_eq!(read(&file, NOW).unwrap().0.len(), 1);
     }
 
     #[test]
