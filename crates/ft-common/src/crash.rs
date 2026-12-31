@@ -239,6 +239,24 @@ pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
     tidy(records, now);
 }
 
+/// The records of a file, each held to what a note may hold, and those of one failure as one: whatever wrote them.
+pub fn checked(read: impl IntoIterator<Item = Record>) -> Vec<Record> {
+    let mut all: Vec<Record> = Vec::new();
+    for r in read.into_iter().filter_map(Record::checked) {
+        match all.iter_mut().find(|a| a.crash.same(&r.crash)) {
+            Some(a) => {
+                let (times, told) = (a.times.saturating_add(r.times), a.told && r.told);
+                if (r.crash.at, r.turn) > (a.crash.at, a.turn) {
+                    *a = r;
+                }
+                (a.times, a.told) = (times, told);
+            }
+            None => all.push(r),
+        }
+    }
+    all
+}
+
 /// A crash from the future, after the clock was set back, is not.
 fn too_old(crash: &Crash, now: u64) -> bool {
     now.saturating_sub(crash.at) > KEPT_SECS
@@ -258,7 +276,7 @@ pub fn tidy(records: &mut Vec<Record>, now: u64) {
 
 impl Record {
     /// A record read from a file, held to what a note may hold; none when it is no such record.
-    pub fn checked(self) -> Option<Record> {
+    fn checked(self) -> Option<Record> {
         Some(Record { crash: Crash::decode(&self.crash.encode())?, times: self.times.max(1), ..self })
     }
 
@@ -461,6 +479,13 @@ mod tests {
         assert_eq!(Crash::decode(&c.encode()), Some(c.clone()));
         let c = Crash { fault: Fault::Exception(0xC000_0005), outcome: Outcome::WentOn, program: Program::Files, calls: Vec::new(), ..c };
         assert_eq!(Crash::decode(&c.encode()), Some(c));
+    }
+
+    #[test]
+    fn records_of_one_failure_are_one_when_they_are_read() {
+        let of = |at, times, told| Record { times, told, ..record(crash(1, at)) };
+        let all = checked([of(5, 2, true), record(crash(2, 6)), of(9, u32::MAX, false), of(7, 1, true)]);
+        assert!(all.iter().map(|r| (r.crash.at, r.times, r.told)).eq([(9, u32::MAX, false), (6, 1, false)]), "{all:?}");
     }
 
     #[test]

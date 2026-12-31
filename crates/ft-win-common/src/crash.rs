@@ -9,7 +9,7 @@
 //! A panic is noted by the hook. An exception of Windows is noted by a thread made for it at the start, since the failing
 //! one may hold any lock; the failing one waits for it, [`WAITS`] at most.
 
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_void, OsString};
 use std::fs::{File, OpenOptions};
@@ -51,6 +51,8 @@ const BEGINS: &[u8] = b"ft-crash ";
 const RUN_HEAD: &str = "ft-crash run 1";
 /// Before the number of notes there were when the run ended as it should.
 const WELL: &str = "well ";
+/// Before the number of a panic that the program certainly ended with, whatever was said of it before.
+const ENDED: &str = "ended ";
 /// Before the folder and the version in the command line of a program that notes for another.
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
@@ -154,8 +156,6 @@ fn removed(path: &Path) -> bool {
 static NOTES: OnceLock<Notes> = OnceLock::new();
 
 thread_local! {
-    /// When this thread was noted last: a panic that cannot unwind is reported to the hook a second time.
-    static NOTED: Cell<Option<Instant>> = const { Cell::new(None) };
     /// This thread's panics that nobody is known to have caught, the last one last, with their numbers: while it is on its
     /// way out for one, another may come and be caught. None is one without a note.
     static OPEN: RefCell<Vec<(u64, Option<Noted>)>> = const { RefCell::new(Vec::new()) };
@@ -308,11 +308,11 @@ fn is_note(path: &Path) -> std::io::Result<bool> {
     Ok(begins == BEGINS)
 }
 
-/// Another program may have the file open, for a moment.
+/// Another program may have the file open, for a moment. That what is in it is wrong does not pass.
 pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..10 {
         match f() {
-            Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if ![ErrorKind::NotFound, ErrorKind::InvalidData].contains(&e.kind()) => std::thread::sleep(Duration::from_millis(20)),
             done => return done,
         }
     }
@@ -460,9 +460,17 @@ struct Judged<'a> {
     last: bool,
 }
 
-/// What a run said: which of `wanted` it went on after, and up to which number it did after every panic. None when this
-/// version does not know what it said. The file is as long as the run had it, so it is read line by line.
-fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<(HashSet<u64>, u64)>> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Said {
+    /// What the run went on after.
+    told: HashSet<u64>,
+    /// It went on after every panic before this number.
+    well: u64,
+    ended: HashSet<u64>,
+}
+
+/// What a run said, as far as it is about `wanted`. None when this version does not know what it said. The file is as long as the run had it, so it is read line by line.
+fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
     /// No line is longer.
     const LINE: u64 = 32;
     let mut file = match File::open(run) {
@@ -470,13 +478,13 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<(HashSet<u6
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(Default::default())),
         Err(e) => return Err(e),
     };
-    let (mut told, mut well, mut begun, mut line) = (HashSet::new(), 0, false, Vec::new());
+    let (mut said, mut begun, mut line) = (Said::default(), false, Vec::new());
     loop {
         line.clear();
         file.by_ref().take(LINE).read_until(b'\n', &mut line)?;
         let Some(text) = line.strip_suffix(b"\n") else {
             // At the end, or cut off there.
-            return Ok((begun && (line.len() as u64) < LINE).then_some((told, well)));
+            return Ok((begun && (line.len() as u64) < LINE).then_some(said));
         };
         let Ok(text) = std::str::from_utf8(text) else { return Ok(None) };
         if !begun {
@@ -486,13 +494,13 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<(HashSet<u6
             begun = true;
             continue;
         }
-        let ends = text.strip_prefix(WELL);
+        let (well, ended) = (text.strip_prefix(WELL), text.strip_prefix(ENDED));
         // What is broken may have said anything.
-        let Ok(number) = ends.unwrap_or(text).parse() else { return Ok(None) };
-        if ends.is_some() {
-            well = well.max(number);
+        let Ok(number) = well.or(ended).unwrap_or(text).parse() else { return Ok(None) };
+        if well.is_some() {
+            said.well = said.well.max(number);
         } else if wanted.contains(&number) {
-            told.insert(number);
+            if ended.is_some() { &mut said.ended } else { &mut said.told }.insert(number);
         }
     }
 }
@@ -502,7 +510,7 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<(HashSet<u6
 fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result<Vec<Judged<'a>>> {
     let wanted = notes.iter().filter_map(|p| Some(numbers(p)?[3])).collect();
     // A later version's says nothing to this one.
-    let Some((told, well)) = said(run, &wanted)? else { return Ok(Vec::new()) };
+    let Some(Said { told, well, ended }) = said(run, &wanted)? else { return Ok(Vec::new()) };
     let (mut all, mut open) = (Vec::new(), Vec::new());
     for path in notes {
         let crash = match read(path) {
@@ -511,9 +519,10 @@ fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result
         };
         if let (Some(crash), Some(n)) = (crash, numbers(path)) {
             let (mains, number) = (n[2] == 1, n[3]);
-            let caught = crash.fault == Fault::Panic && (told.contains(&number) || number < well);
+            let ends = crash.fault != Fault::Panic || ended.contains(&number);
+            let caught = !ends && (told.contains(&number) || number < well);
             if !caught {
-                open.push((all.len(), mains, number, crash.fault));
+                open.push((all.len(), ends, mains, number));
             }
             all.push(Judged { path, number, crash, caught, last: false });
         }
@@ -551,13 +560,13 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
     Some(found)
 }
 
-/// Which of the failures nobody caught ended the program: an exception, or the first of the main thread, since any after
-/// it came on its way out; else the last one of another thread. Each has its place, which is what comes back.
-fn ended_with(open: Vec<(usize, bool, u64, Fault)>) -> Option<usize> {
-    let first = open.into_iter().min_by_key(|(_, mains, number, fault)| match (fault, mains) {
-        (Fault::Exception(_), _) => (0, *number),
-        (Fault::Panic, true) => (1, *number),
-        (Fault::Panic, false) => (2, u64::MAX - number),
+/// Which of the failures nobody caught ended the program: one that certainly did, or the first of the main thread, since
+/// any after it came on its way out; else the last one of another thread. Each has its place, which is what comes back.
+fn ended_with(open: Vec<(usize, bool, bool, u64)>) -> Option<usize> {
+    let first = open.into_iter().min_by_key(|(_, ends, mains, number)| match (ends, mains) {
+        (true, _) => (0, *number),
+        (false, true) => (1, *number),
+        (false, false) => (2, u64::MAX - number),
     });
     first.map(|(at, ..)| at)
 }
@@ -624,14 +633,16 @@ fn is_cores(file: &str) -> bool {
 
 fn note_panic(at: Option<(&str, u32)>) {
     let Some(notes) = NOTES.get() else { return };
-    let Ok(last) = NOTED.try_with(|n| n.replace(Some(Instant::now()))) else { return };
-    // The second report comes from the core library's own file, not from where the program failed.
-    let again = at.is_some_and(|(file, _)| is_cores(file));
-    let mains = std::thread::current().id() == notes.main;
-    let open = mains && OPEN.try_with(|o| !o.borrow().is_empty()).unwrap_or(false);
-    if again && (open || last.is_some_and(|l| l.elapsed() < SETTLES)) {
-        return;
+    // A panic that cannot unwind is reported a second time, by the core library, whose own file is not where the program
+    // failed. However long the thread was on its way until then, that ends the program.
+    let last = OPEN.try_with(|o| o.borrow().last().cloned()).ok().flatten();
+    if let Some((number, noted)) = last.filter(|_| at.is_some_and(|(file, _)| is_cores(file))) {
+        if noted.is_none_or(|n| n.path.exists()) {
+            notes.say(format_args!("{ENDED}{number}"));
+            return;
+        }
     }
+    let mains = std::thread::current().id() == notes.main;
     let mut found = [std::ptr::null_mut(); FRAMES];
     // SAFETY: the buffer is as long as the call is told.
     let n = unsafe { RtlCaptureStackBackTrace(1, &mut found, None) };
@@ -645,12 +656,12 @@ fn note_panic(at: Option<(&str, u32)>) {
         let _ = OPEN.try_with(|o| o.borrow_mut().push((number, noted)));
         return;
     }
+    let _ = OPEN.try_with(|o| {
+        let mut open = o.borrow_mut();
+        open.retain(|(_, n)| n.as_ref().is_some_and(|n| !n.said.load(Ordering::Relaxed)));
+        open.push((number, noted.clone()));
+    });
     if let Some(noted) = noted {
-        let _ = OPEN.try_with(|o| {
-            let mut open = o.borrow_mut();
-            open.retain(|(_, n)| n.as_ref().is_some_and(|n| !n.said.load(Ordering::Relaxed)));
-            open.push((number, Some(noted.clone())));
-        });
         let _ = lock(&notes.settle).send((noted, Instant::now()));
     }
 }

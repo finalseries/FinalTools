@@ -224,7 +224,7 @@ fn read(file: &Path) -> std::io::Result<(Vec<Record>, Vec<String>)> {
         return Err(ErrorKind::Unsupported.into());
     }
     let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
-    let records = list("records").into_iter().filter_map(|r| serde_json::from_value::<Record>(r).ok()?.checked()).collect();
+    let records = crash::checked(list("records").into_iter().filter_map(|r| serde_json::from_value(r).ok()));
     let taken = list("taken").into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
     Ok((records, taken))
 }

@@ -236,6 +236,21 @@ fn the_one_that_fails() {
             }
             stays(&secret);
         }
+        // Another thread's, which takes longer to go than it is waited for.
+        "abort slowly" => {
+            HOLDS.store(false, Ordering::Release);
+            extern "system" fn stays(dir: &PathBuf) {
+                struct Slow<'a>(&'a Path);
+                impl Drop for Slow<'_> {
+                    fn drop(&mut self) {
+                        until("it is taken for one that was caught", || !collect(self.0).is_empty());
+                    }
+                }
+                let _slow = Slow(dir);
+                panic!("secret");
+            }
+            std::thread::scope(|s| drop(s.spawn(|| stays(&dir.into())).join()));
+        }
         "fault" => {
             access_violation();
         }
@@ -422,15 +437,16 @@ fn what_a_run_said_is_read_however_long_it_is() {
         said(&run, &wanted).unwrap()
     };
     let numbers: String = (0..100_000).map(|n| format!("{n}\n")).collect();
-    assert_eq!(is(&format!("ft-crash run 1\n{numbers}well 7\n")), Some((HashSet::from([5, 99_999]), 7)));
-    assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some((HashSet::from([5]), 0)), "the end was cut off");
+    assert_eq!(is(&format!("ft-crash run 1\n{numbers}well 7\n")), Some(Said { told: HashSet::from([5, 99_999]), well: 7, ended: HashSet::new() }));
+    assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some(Said { told: HashSet::from([5]), ..Said::default() }), "the end was cut off");
+    assert_eq!(is("ft-crash run 1\nended 5\nended 6\n5\n"), Some(Said { told: HashSet::from([5]), ended: HashSet::from([5]), well: 0 }));
     std::fs::write(&run, b"ft-crash run 1\n\xff\nwell 1\n").unwrap();
     assert_eq!(said(&run, &wanted).unwrap(), None);
-    for other in ["", "ft-crash run 1", "ft-crash run 2\n5\n", "ft-crash run 1\nwell 1x\n", "ft-crash run 1\n5x\n", "ft-crash run 1\n\n", &format!("ft-crash run 1\n{}\n", "5".repeat(40))] {
+    for other in ["", "ft-crash run 1", "ft-crash run 2\n5\n", "ft-crash run 1\nwell 1x\n", "ft-crash run 1\n5x\n", "ft-crash run 1\nended\n", "ft-crash run 1\n\n", &format!("ft-crash run 1\n{}\n", "5".repeat(40))] {
         assert_eq!(is(other), None, "{other}");
     }
     std::fs::remove_file(&run).unwrap();
-    assert_eq!(said(&run, &wanted).unwrap(), Some((HashSet::new(), 0)));
+    assert_eq!(said(&run, &wanted).unwrap(), Some(Said::default()));
 }
 
 /// A thread has its number, and its note comes only after the program said that it ends well.
@@ -523,11 +539,13 @@ fn a_program_that_ended_with_it_says_so() {
 
 #[test]
 fn a_panic_that_cannot_unwind_is_one_note() {
-    let dir = folder("abort");
-    assert!(!fails("abort", &dir));
-    let c = one(&dir);
-    assert_eq!((c.outcome, c.fault), (Outcome::Ended, Fault::Panic));
-    assert!(c.encode().contains("tests.rs:"), "{c:?}");
+    for how in ["abort", "abort slowly"] {
+        let dir = folder(how);
+        assert!(!fails(how, &dir));
+        let c = one(&dir);
+        assert_eq!((c.outcome, c.fault), (Outcome::Ended, Fault::Panic), "{how}");
+        assert!(c.encode().contains("tests.rs:"), "{c:?}");
+    }
 }
 
 #[test]
