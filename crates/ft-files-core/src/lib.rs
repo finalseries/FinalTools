@@ -4,6 +4,7 @@
 
 pub mod block;
 pub mod index;
+pub mod kinds;
 pub mod name;
 pub mod pack;
 pub mod query;

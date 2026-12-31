@@ -340,8 +340,10 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 let row = &v.files[*j];
                 let name = Marked { text: row.name.clone(), marks: row.name_marks.clone() };
                 let second = Some(Marked::plain(row.folder.clone()));
-                match icon(IconOf::found(&row.name, row.is_folder)) {
-                    icon @ Some(_) => SceneLine::Row { selected, name, second, flag: None, icon, pinned: false },
+                let icon = icon(IconOf::found(&row.name, row.is_folder));
+                match row.changed.and_then(files::changed_text) {
+                    Some(at) => SceneLine::Dated { selected, name, second, icon, glyph: file_glyph(row.is_folder), at },
+                    None if icon.is_some() => SceneLine::Row { selected, name, second, flag: None, icon, pinned: false },
                     None => SceneLine::Action { selected, name, second, glyph: file_glyph(row.is_folder), pinned: false },
                 }
             }

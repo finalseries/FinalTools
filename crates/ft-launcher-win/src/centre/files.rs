@@ -224,7 +224,7 @@ pub mod text {
 
     pub const TITLE: Text = Text::new("搜索文件", "File Search");
     pub const ABOUT: Text = Text::new("在输入窗直接打字，就能找到这台电脑上的文件和文件夹。只搜索名称，不读取文件的内容。", "Type in the launcher to find the files and folders on this PC. Only names are searched; what is in the files is not read.");
-    pub const PRIVACY: Text = Text::new("文件名保存在这台电脑上，不会上传。能以当前 Windows 用户身份读取文件的程序，包括已安装的扩展，都能读到。", "The names are stored on this PC and are not uploaded. Any app that can read files as the current Windows user, including installed extensions, can read them.");
+    pub const PRIVACY: Text = Text::new("文件名，以及常见类型的文件最近变动的时间，保存在这台电脑上，不会上传。能以当前 Windows 用户身份读取文件的程序，包括已安装的扩展，都能读到。", "The names, and when files of common types last changed, are stored on this PC and are not uploaded. Any app that can read files as the current Windows user, including installed extensions, can read them.");
     pub const START: Text = Text::new("开启，用推荐的选择", "Turn On as Recommended");
     pub const LOOKING: Text = Text::new("正在检测这台电脑适合哪一档…", "Checking what suits this PC…");
     pub const UNASKED: Text = Text::new("没有扫描硬盘，也不占用内存。可以直接用推荐的选择，或在下面选一种范围。", "No drive has been scanned, and no memory is used. Use the recommended choices, or choose a range below.");

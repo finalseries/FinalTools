@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use crate::block::{
     self, header, push_header, runs, Block, Data, Done, Form, Job, Listing, Ready, Space, Trouble, BLOCK, HEAD,
 };
-use crate::name::{to_text, to_wide};
+use crate::name::{to_text, to_wide, DATED};
 use crate::query::entry;
 use crate::rules::{Rules, Zone};
 use crate::tier::Tier;
@@ -121,6 +121,10 @@ pub struct Index {
     /// The length of `texts` when the names no folder has any more were last left out.
     pub(crate) texts_then: u32,
     pub(crate) many: HashMap<u32, Vec<(u32, u32)>>,
+    /// A bit for each folder that has files with dates.
+    pub(crate) dated: Vec<u64>,
+    /// It comes from a file without dates.
+    pub(crate) undated: bool,
     pub(crate) blocks: Vec<Option<Block>>,
     free: Vec<u32>,
     /// Numbers of folders that are gone and in no list any more.
@@ -173,6 +177,8 @@ impl Index {
             known: HashMap::new(),
             texts_then: 0,
             many: HashMap::new(),
+            dated: Vec::new(),
+            undated: false,
             blocks: Vec::new(),
             free: Vec::new(),
             spare: Vec::new(),
@@ -213,6 +219,28 @@ impl Index {
     /// Something was rewritten so often that its count begins again: the index is to be built anew.
     pub fn worn(&self) -> bool {
         self.worn
+    }
+
+    /// Whether the files have no dates yet, the index being one from before there were any: every folder has to be read
+    /// again. Said once.
+    pub fn take_undated(&mut self) -> bool {
+        std::mem::take(&mut self.undated)
+    }
+
+    /// Whether a folder has files whose dates are kept.
+    pub fn has_dates(&self, folder: u32) -> bool {
+        self.dated.get(folder as usize / 64).is_some_and(|w| w >> (folder % 64) & 1 == 1)
+    }
+
+    fn set_dated(&mut self, folder: u32, yes: bool) {
+        let at = folder as usize / 64;
+        if at >= self.dated.len() {
+            if !yes {
+                return;
+            }
+            self.dated.resize(at + 1, 0);
+        }
+        self.dated[at] = self.dated[at] & !(1 << (folder % 64)) | u64::from(yes) << (folder % 64);
     }
 
     // ---- folders
@@ -514,6 +542,7 @@ impl Index {
 
     /// Takes the names of a folder away. The bytes stay until their block is written again.
     fn forget_names(&mut self, id: u32) {
+        self.set_dated(id, false);
         let d = &mut self.dirs[id as usize];
         let places = match std::mem::replace(&mut d.block, NONE) {
             NONE | DENIED => return,
@@ -544,6 +573,9 @@ impl Index {
     fn write_names(&mut self, id: u32, zone: Zone, mut kept: &[u8], entries: u32) {
         let mut places: Vec<(u32, u32)> = Vec::new();
         let rewrites = self.dirs[id as usize].rewrites();
+        if kept.contains(&DATED) {
+            self.set_dated(id, true);
+        }
         while !kept.is_empty() {
             let b = self.open_block(zone);
             let Some(Block { data: Data::Open(d), entries: count, len, .. }) = &mut self.blocks[b as usize] else {
@@ -916,6 +948,7 @@ impl Index {
         let blocks = std::mem::take(&mut self.blocks);
         (self.free, self.spare, self.open, self.names) = (Vec::new(), Vec::new(), [NONE; 3], 0);
         self.many = HashMap::new();
+        self.dated = Vec::new();
         for b in blocks.iter().flatten() {
             let d = b.names(store)?;
             let mut live = Vec::new();
@@ -984,7 +1017,7 @@ impl Index {
             data + b.filter.len() + size_of::<Block>()
         };
         let blocks: usize = self.blocks.iter().flatten().map(block).sum();
-        let folders = self.dirs.capacity() * size_of::<Dir>() + self.sorted.len() * 4 + self.recent.capacity() * 24;
+        let folders = self.dirs.capacity() * size_of::<Dir>() + self.sorted.len() * 4 + self.recent.capacity() * 24 + self.dated.capacity() * 8;
         (blocks + folders + self.texts.capacity()) as u64
     }
 

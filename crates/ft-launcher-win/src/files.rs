@@ -479,7 +479,7 @@ impl Keeper {
 
 fn row(f: wire::File) -> FileRow {
     let path = f.exact.unwrap_or_else(|| f.folder.encode_utf16().chain([u16::from(b'\\')]).chain(f.name.encode_utf16()).collect());
-    FileRow { name: f.name, name_marks: f.marks, folder: f.folder, is_folder: f.is_folder, path: FilePath(path) }
+    FileRow { name: f.name, name_marks: f.marks, folder: f.folder, is_folder: f.is_folder, changed: f.changed, path: FilePath(path) }
 }
 
 /// 次要位置 as it is until the person changes it.
@@ -748,13 +748,14 @@ mod tests {
         p.is_started_with(&settings(Range::Usual));
         b.files.find(4, "报告".into(), 9);
         p.is_asked(4);
-        let file = |name: &str, exact| wire::File { name: name.into(), folder: r"C:\工作".into(), is_folder: false, marks: vec![0], exact };
+        let file = |name: &str, exact: Option<Vec<u16>>| wire::File { name: name.into(), folder: r"C:\工作".into(), is_folder: false, marks: vec![0], changed: exact.is_none().then_some(9), exact };
         p.says(FromFiles::Found { id: 4, total: 7, hits: vec![file("报告.txt", None), file("?", Some(vec![0x43, 0xD800]))] });
         p.says(FromFiles::Changed {});
         b.health(&Health::Starting);
         let News::Found { id: 4, total: 7, files } = b.news.recv_timeout(SOON).unwrap() else { panic!() };
         assert_eq!((files[0].path.text().as_str(), &files[0].name_marks[..]), (r"C:\工作\报告.txt", &[0][..]));
         assert_eq!(files[1].path.0, [0x43, 0xD800]);
+        assert_eq!([files[0].changed, files[1].changed], [Some(9), None]);
         assert!(matches!(b.news.recv_timeout(SOON), Ok(News::Changed)));
         p.says(status(State::Current));
         // Another choice, and the same one again.

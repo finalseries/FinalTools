@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 
 use crate::block::{entry_at, header, Asked, Block, Data, Place, Store, Trouble};
 use crate::index::Index;
-use crate::name::{is_tag, FOLDED, FOLDER, HEADER};
+use crate::name::{date_of, is_tag, FOLDED, FOLDER, HEADER};
 use crate::pack::unpack;
 use crate::query::{entry, Query, Rank};
 use crate::rules::Zone;
@@ -232,13 +232,16 @@ impl Index {
                 last = Some(at);
                 // Two letters can be in millions of names. Most are only counted.
                 let by_reading = read && d[at + 1] >= 0xE3;
-                let quick = p > at + 1 && q.is_one() && b.dead == 0 && !self.moving && !by_reading;
+                let quick = p > at + 1 && q.is_one() && q.kind.is_none() && b.dead == 0 && !self.moving && !by_reading;
                 if quick && best.is_worse(least) && !has_folded(d, p) {
                     best.total += 1;
                     return;
                 }
-                let (name, folded, _) = entry(&d[at + 1..]);
+                let (name, folded, used) = entry(&d[at + 1..]);
                 if let Some(rank) = q.as_written(name, folded) {
+                    let is_file = q.kind.is_some() && d[at] != FOLDER;
+                    let by_date = || q.by_date(folded.unwrap_or(name), date_of(&d[at + 1..at + 1 + used]));
+                    let rank = is_file.then(by_date).flatten().unwrap_or(rank);
                     give(&mut run, at, q.by_reading(name).map_or(rank, |r| r.min(rank)), name, best);
                 }
             });

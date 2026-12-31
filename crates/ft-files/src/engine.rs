@@ -19,7 +19,7 @@ use ft_files_core::index::{Drive, Index, Root, ToRead};
 use ft_files_core::name::{to_text, to_wide};
 use ft_files_core::query::{marks, Query};
 use ft_files_core::rules::{secondary, Choice, Range, Rules};
-use ft_files_core::search::{Found, Stopped};
+use ft_files_core::search::{Found, Hit, Stopped};
 use ft_files_core::wire::{self, FromFiles, Settings, State, Status};
 
 use crate::win::{self, Disk, GivingWay, Journal, Numbers, Way, Why};
@@ -547,7 +547,7 @@ fn answer(s: &Shared, threads: usize) {
                 Found::default()
             }
         };
-        let hits = found.hits.iter().filter_map(|h| file(&ix, &h.name, h.folder, h.is_folder, &text)).collect();
+        let hits = found.hits.iter().filter_map(|h| file(&ix, h, &text)).collect();
         drop(ix);
         let at = Instant::now();
         // Held for both, so that nothing is told of an answer before the answer.
@@ -560,12 +560,13 @@ fn answer(s: &Shared, threads: usize) {
     }
 }
 
-fn file(ix: &Index, name: &[u8], folder: u32, is_folder: bool, typed: &str) -> Option<wire::File> {
-    let (over, wide_name) = (ix.path(folder)?, to_wide(name));
-    let (name, folder) = (to_text(name), ix.shown_path(folder)?);
+fn file(ix: &Index, h: &Hit, typed: &str) -> Option<wire::File> {
+    let (over, wide_name) = (ix.path(h.folder)?, to_wide(&h.name));
+    let (name, folder) = (to_text(&h.name), ix.shown_path(h.folder)?);
     let same = wide(&name) == wide_name && wide(&folder) == over;
     let exact = (!same).then(|| [over, vec![u16::from(b'\\')], wide_name].concat());
-    Some(wire::File { marks: marks(&name, typed), name, folder, is_folder, exact })
+    let marks = marks(&name, typed);
+    Some(wire::File { marks, name, folder, is_folder: h.is_folder, changed: h.rank.date(), exact })
 }
 
 // ---- the keeper
@@ -659,6 +660,10 @@ struct Top {
 impl Keeper {
     fn run(mut self, orders: Receiver<Order>) {
         self.choose((self.places)());
+        if self.shared.write().take_undated() {
+            // Saved again only when all of it is read, so that it is not half done after a sudden end.
+            self.drives.clone().into_iter().for_each(|d| self.read_drive(d));
+        }
         self.in_force();
         let mut look = Instant::now();
         let mut places = Instant::now();
@@ -952,10 +957,15 @@ impl Keeper {
         let began = Instant::now();
         loop {
             let from = self.shared.read().drives[usize::from(d)].next;
-            let (mut changed, mut gone) = (HashSet::new(), Vec::new());
+            let (mut changed, mut dates, mut gone) = (HashSet::new(), HashSet::new(), Vec::new());
             let next = journal.changes(id, from, &mut buf, |c| {
                 if c.names {
                     changed.insert((d, c.over));
+                }
+                // Of a file that is in several folders, only the one it was written through has the new date to tell: the
+                // others say the old one, however often they are read, until somebody opens the file there.
+                if c.dates && !c.is_folder {
+                    dates.insert(c.over);
                 }
                 if c.rights && c.is_folder && !c.deleted {
                     changed.insert((d, c.number));
@@ -969,6 +979,12 @@ impl Keeper {
             let mut ix = self.shared.write();
             ix.drives[usize::from(d)].next = next;
             changed.retain(|(d, f)| ix.folder(*d, *f).is_some());
+            if !dates.is_empty() {
+                // A folder that is read just now or soon may be found to have files with dates, too early to have this one.
+                let soon: HashSet<u32> = w.soon.iter().chain(&w.reading).copied().collect();
+                let counts = |f: &u64| ix.folder(d, *f).is_some_and(|id| ix.has_dates(id) || soon.contains(&id));
+                changed.extend(dates.into_iter().filter(counts).map(|f| (d, f)));
+            }
             gone.retain(|f| ix.folder(d, *f).is_some());
             if !changed.is_empty() || !gone.is_empty() {
                 (self.changed, w.settled) = (true, false);

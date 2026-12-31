@@ -10,7 +10,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use crate::rules::Range;
 use crate::tier::Tier;
 
-pub const VERSION: u32 = 4;
+pub const VERSION: u32 = 5;
 /// The names packed on the drive, and the rest of the index: all there is in the folder that `Start` names, with the
 /// last while it is written.
 pub const NAMES: &str = "names";
@@ -159,6 +159,9 @@ pub struct File {
     pub is_folder: bool,
     /// The characters of `name` to mark, by their places.
     pub marks: Vec<u32>,
+    /// When it changed last, in seconds since 1601, where it has its place among the results by that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<u64>,
     /// The full path in UTF-16, when `folder` and `name` cannot show it as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<Vec<u16>>,
@@ -247,6 +250,7 @@ mod tests {
             folder: "C:".into(),
             is_folder: false,
             marks: vec![0, 1],
+            changed: Some(13_443_000_000),
             exact: Some(vec![0x43, 0xD800]),
         };
         let found = FromFiles::Found { id: 7, total: 1, hits: vec![file] };
@@ -260,6 +264,7 @@ mod tests {
             folder: "\u{1}".repeat(32_000),
             is_folder: false,
             marks: vec![],
+            changed: None,
             exact: Some(vec![0xD800; 32_300]),
         };
         let found = FromFiles::Found { id: 7, total: 9_000, hits: vec![file; 200] };

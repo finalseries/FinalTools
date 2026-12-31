@@ -56,6 +56,8 @@ struct Node {
     parent: u64,
     name: String,
     folder: bool,
+    /// When it changed last.
+    date: u64,
 }
 
 /// The drive `C:`. Node 1 is its top.
@@ -66,24 +68,27 @@ struct World {
     /// What the change journal says: folders with changes, and folders that were deleted.
     changed: BTreeSet<u64>,
     deleted: Vec<u64>,
+    /// The folders are read as by a version that kept no dates.
+    undated: bool,
 }
 
 /// Names the rules of [`choice`] have in their paths.
 const RULED: [&str; 8] = ["new", "project", "private", "AppData", "Local", "Temp", ".git", "objects"];
 
-const WORDS: [&str; 17] = [
+const WORDS: [&str; 19] = [
     "report", "Report", "in", "index", "node", "报告", "季度", "银行", "2026", "预算", "Ａ", "É", "main", ".md", " ",
-    "-", "１２",
+    "-", "１２", ".PDF", ".ｐdf",
 ];
 
 impl World {
     fn new(seed: u64) -> World {
         let mut w = World {
-            nodes: BTreeMap::from([(1, Node { parent: 0, name: "C:".into(), folder: true })]),
+            nodes: BTreeMap::from([(1, Node { parent: 0, name: "C:".into(), folder: true, date: 0 })]),
             next: 2,
             random: Random(seed),
             changed: BTreeSet::new(),
             deleted: vec![],
+            undated: false,
         };
         let users = w.make(1, "Users", true);
         let me = w.make(users, "me", true);
@@ -96,7 +101,7 @@ impl World {
     fn make(&mut self, parent: u64, name: &str, folder: bool) -> u64 {
         let id = self.next;
         self.next += 1;
-        self.nodes.insert(id, Node { parent, name: name.into(), folder });
+        self.nodes.insert(id, Node { parent, name: name.into(), folder, date: id });
         self.changed.insert(parent);
         id
     }
@@ -155,7 +160,14 @@ impl World {
         // The first folders are what the ranges are about.
         let movable: Vec<u64> = self.nodes.keys().copied().filter(|n| *n > 8).collect();
         let some = (!movable.is_empty()).then(|| movable[self.random.below(movable.len())]);
-        match (self.random.below(10), some) {
+        match (self.random.below(12), some) {
+            // It is written. Two may be at the same time.
+            (10 | 11, Some(n)) => {
+                let date = self.next + self.random.below(3) as u64;
+                let node = self.nodes.get_mut(&n).unwrap();
+                node.date = date;
+                self.changed.insert(node.parent);
+            }
             (0, Some(n)) => self.delete(n),
             (1 | 2, Some(n)) => {
                 let name = self.free_name(at);
@@ -176,6 +188,9 @@ impl World {
         let mut l = Listing::default();
         for (n, c) in self.children(id) {
             l.push(c.folder, &c.name.encode_utf16().collect::<Vec<_>>(), c.folder.then_some(n));
+            if !self.undated {
+                l.date(c.date);
+            }
         }
         l
     }
@@ -336,6 +351,20 @@ const QUERIES: [&str; 15] = [
 fn check_searches(ix: &Index, w: &World, c: &Choice, store: &Memory) {
     let rules = Rules::new(c);
     let all = w.expected(c);
+    // REQ-1416: what is in a secondary place comes after everything else.
+    let secondary = |h: &(String, String)| {
+        rules.place(&h.0).unwrap() == Zone::Secondary
+            || h.0
+                .split('\\')
+                .scan(String::new(), |p, part| {
+                    if !p.is_empty() {
+                        p.push('\\')
+                    }
+                    p.push_str(part);
+                    Some(p.clone())
+                })
+                .any(|p| all.contains(&(p, "CACHEDIR.TAG".into(), false)))
+    };
     for q in QUERIES {
         let Some(query) = Query::parse(q) else { continue };
         let want: HashSet<(String, String)> = all
@@ -353,21 +382,51 @@ fn check_searches(ix: &Index, w: &World, c: &Choice, store: &Memory) {
         assert_eq!(hits.iter().cloned().collect::<HashSet<_>>(), want, "{q}");
         let (few, same_total) = search(ix, q, 5, store);
         assert_eq!((&few[..], same_total), (&hits[..hits.len().min(5)], total), "{q}");
-        // REQ-1416: what is in a secondary place comes after everything else.
-        let secondary = |h: &(String, String)| {
-            rules.place(&h.0).unwrap() == Zone::Secondary
-                || h.0
-                    .split('\\')
-                    .scan(String::new(), |p, part| {
-                        if !p.is_empty() {
-                            p.push('\\')
-                        }
-                        p.push_str(part);
-                        Some(p.clone())
-                    })
-                    .any(|p| all.contains(&(p, "CACHEDIR.TAG".into(), false)))
-        };
         assert!(hits.is_sorted_by_key(secondary), "{q}");
+    }
+    kinds(ix, w, &all, secondary, store);
+}
+
+/// REQ-1449: the files of a kind stand before every other name, those in secondary places after the rest of them, the
+/// later ones first; and then the others as they would without a kind.
+fn kinds(
+    ix: &Index,
+    w: &World,
+    all: &BTreeSet<(String, String, bool)>,
+    secondary: impl Fn(&(String, String)) -> bool,
+    store: &Memory,
+) {
+    let dates: BTreeMap<(String, String), u64> =
+        w.nodes.values().filter(|n| n.parent != 0).map(|n| ((w.path(n.parent), n.name.clone()), n.date)).collect();
+    for (q, end) in [("pdf", "pdf"), (".PDF", "pdf"), ("md", "md")] {
+        let found = ix.search(&Query::parse(q).unwrap(), 100_000, 3, store, &AtomicBool::new(false)).unwrap();
+        let is_kind = |n: &str| {
+            let mut folded = vec![];
+            n.chars().for_each(|c| ft_common::text::fold_into(c, &mut folded));
+            folded.into_iter().collect::<String>().ends_with(&format!(".{end}"))
+        };
+        let mut want: Vec<_> = all
+            .iter()
+            .filter(|(_, name, folder)| !folder && is_kind(name))
+            .map(|(p, n, _)| {
+                let at = (p.clone(), n.clone());
+                (secondary(&at), std::cmp::Reverse(dates[&at]))
+            })
+            .collect();
+        want.sort();
+        let have: Vec<_> = found
+            .hits
+            .iter()
+            .filter_map(|h| {
+                let at = (ix.shown_path(h.folder).unwrap(), to_text(&h.name));
+                Some((secondary(&at), std::cmp::Reverse(h.rank.date()?)))
+            })
+            .collect();
+        assert_eq!(have, want, "{q}");
+        assert!(found.hits.iter().take(want.len()).all(|h| h.rank.date().is_some()), "{q}");
+        assert_eq!(found.hits.len() as u64, found.total);
+        let few = ix.search(&Query::parse(q).unwrap(), 4, 2, store, &AtomicBool::new(false)).unwrap();
+        assert_eq!((&few.hits[..], few.total), (&found.hits[..found.hits.len().min(4)], found.total), "{q}");
     }
 }
 
@@ -465,7 +524,7 @@ fn every_tier_gives_the_same_answers() {
     let store = Memory::default();
     let mut ix = new_index(&w, &c, Tier::Plain, &store);
     let ask = |ix: &Index| {
-        ["re", "report", "报告", "txt of 2", "yh", "jiduw", "29999", "zzzz"].map(|q| search(ix, q, 50, &store))
+        ["re", "report", "报告", "txt of 2", "yh", "jiduw", "29999", "zzzz", "docx", ".txt"].map(|q| search(ix, q, 50, &store))
     };
     let first = ask(&ix);
     assert!(first[0].1 > 10_000 && first[4].1 > 100, "{} {}", first[0].1, first[4].1);
@@ -553,6 +612,52 @@ fn what_is_still_to_be_read_is_saved_every_time() {
         ix.save(&mut file).unwrap();
         assert_eq!(Index::load(&file[..], Rules::new(&c), Tier::Packed).unwrap().unread, [there]);
     }
+}
+
+/// The file an older version wrote is good for searching, and says that the dates are to be read.
+#[test]
+fn an_index_from_before_the_dates() {
+    let c = choice(Range::All);
+    let store = Memory::default();
+    let (mut w, mut ix) = small(&["C:\\new\\", r"C:\new\a.pdf", r"C:\new\b.pdf"], &c, &store);
+    let ask = |ix: &Index| {
+        let found = ix.search(&Query::parse("pdf").unwrap(), 9, 1, &store, &AtomicBool::new(false)).unwrap();
+        found.hits.iter().map(|h| (to_text(&h.name), h.rank.date())).collect::<Vec<_>>()
+    };
+    let new = ask(&ix);
+    assert!(new[0].0 == "b.pdf" && new.iter().all(|h| h.1.is_some()), "{new:?}");
+
+    let mut file = vec![];
+    ix.save(&mut file).unwrap();
+    let mut again = Index::load(&file[..], Rules::new(&c), ix.tier()).unwrap();
+    assert_eq!((ask(&again), again.take_undated()), (new.clone(), false));
+    let folder = again.folder(0, w.find(r"C:\new").unwrap()).unwrap();
+    assert!(again.has_dates(folder) && !again.has_dates(again.folder(0, 1).unwrap()));
+
+    // No name has a date in it. One piece: its length, its sum, then the first mark, the rest, how many words there are
+    // for the folders with dates, none here, and the mark again.
+    w.undated = true;
+    let mut file = vec![];
+    new_index(&w, &c, ix.tier(), &store).save(&mut file).unwrap();
+    w.undated = false;
+    let mut old = file[12..].to_vec();
+    assert_eq!(old.len(), u32::from_le_bytes(file[..4].try_into().unwrap()) as usize);
+    let end = old.len() - 12;
+    assert_eq!(old.drain(end..end + 4).collect::<Vec<_>>(), [0; 4]);
+    old[..8].copy_from_slice(b"FTfiles1");
+    old[end..].copy_from_slice(b"FTfiles1");
+    let sum = ft_files_core::block::sum(&old).to_le_bytes();
+    let old = [&(old.len() as u32).to_le_bytes()[..], &sum, &old].concat();
+    let mut before = Index::load(&old[..], Rules::new(&c), ix.tier()).unwrap();
+    assert_eq!((before.take_undated(), before.take_undated(), before.has_dates(folder)), (true, false, false));
+    let mut found = ask(&before);
+    found.sort();
+    assert_eq!(found, [("a.pdf".to_string(), None), ("b.pdf".to_string(), None)]);
+    let all = ToRead(before.folders(0).collect());
+    read(&mut before, &w, all);
+    before.settle();
+    assert_eq!(ask(&before), new);
+    assert!(before.has_dates(folder));
 }
 
 #[test]

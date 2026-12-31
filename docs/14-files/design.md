@@ -15,6 +15,7 @@
 | --- | --- |
 | `rules` | The range, the added and excluded folders, the secondary places: whether a folder is searched, and its zone (personal, usual, secondary) |
 | `name` | How one name is kept: any Windows name, back exactly as it was |
+| `kinds` | Which kinds of files have a date, and which of a file's dates counts |
 | `query`, `reading` | What was typed, whether a name answers it and how well, which characters to mark |
 | `scan` | Finding places in a block of names |
 | `pack` | The packer |
@@ -43,6 +44,11 @@ name, in a block of 256 KB, and only folders have a record (32 bytes).
 - A folder that is moved or renamed keeps its record, so what is in it is not read again, unless a rule is about a path
   that goes through it (section 4).
 
+**Dates.** A file of a common kind (`kinds::KINDS`) has when it changed last after its name: a tag and five bytes, in seconds
+since 1601. Other files have none, so the dates cost 6 bytes for each file of those kinds only. The date is the later one of
+when it was made and when it was written, as the folder says both (REQ-1450). A date more than a day ahead is left out. The
+index knows which folders have such files, with a bit for each.
+
 A block belongs to one zone. So the rank of a hit needs no look at the folder, and the personal names can stay in
 memory while the rest is on the drive.
 
@@ -64,6 +70,8 @@ the drive is not walked again.
   compared with those of `ft_common::matcher` in the tests.
 - **Filters.** Each packed block has 4 KB that say which three-letter pieces are in it, and which beginnings of
   readings. A block that cannot have the word is not unpacked.
+- **A kind** (REQ-1449). When nothing but `pdf` or `.pdf` was typed, the rank of such a file is its date, before every rank by
+  name. The index has the date beside the name, so this costs no more than another search and asks the drive nothing.
 - **Ranking** (REQ-1416) uses the name and the folder's number only, never the place in a block. So every tier gives the
   same order. When 200 better ones are known, a name that has the word somewhere inside is only counted.
 
@@ -86,6 +94,8 @@ folder it is in, but nothing in it is searched.
 ## 5. The files
 
 - **The store** has the packed blocks. A free place is used again, but not one that the last saved table refers to.
+- **An index from before the dates** is still good for searching. Every drive is read again behind it, and only then is it
+  saved in the new form, so a sudden end begins that anew.
 - **The table** has everything else, in pieces of 1 MB with a sum each. `Index::saved` is called when the new table is
   in the place of the old one. If the computer stops before that, the old table and its blocks are still whole.
 - Damage gives an error, never a wrong answer or a panic. The index is then built again.
@@ -139,6 +149,11 @@ are never taken from the journal. A user without special rights can read it with
 `FSCTL_READ_UNPRIVILEGED_USN_JOURNAL`, which leaves the names out.
 
 - Second names of a file (hard links) and changed rights are followed too.
+- So is the content, for the dates: when a program that wrote a file closes it, the folder is read again if it has files
+  with dates. Which file it was the journal does not say, as it leaves the names out, and asking would open the file.
+- A file with a second name in another folder shows its new date only in the folder it was written through. NTFS keeps a
+  date for each name and leaves the others as they are until the file is opened there, so reading those folders again
+  gives the old date, in Explorer too (tried on 2026-12-31).
 - A folder that changes all the time is read less and less often, at most every 30 seconds. A large one is slowed down
   sooner than a small one. One that changes now and then is read at once.
 - When the journal does not go back far enough, the whole drive is read again. The old names can be searched meanwhile.
@@ -196,6 +211,9 @@ so one that is gone does not stay. The window may show again before that is know
 out until an answer to a question asked after the search has looked at its folder. `Effect::FileGone` asks for that and
 `Event::FileGoneKnown` says it is done; another change on the drives says nothing of this file (REQ-1424).
 The notice is not written to the log (SAFE-1404).
+
+**The date** of a file that has its place by it stands at the end of its line (REQ-1451), `Line::Dated`. It comes with the answer;
+nothing is asked of the file.
 
 **Not an entry.** A file has no key, so it cannot be pinned, be recent or be learned (REQ-1423).
 

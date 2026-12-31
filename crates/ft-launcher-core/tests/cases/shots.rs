@@ -128,7 +128,7 @@ impl H {
         let id = self.files.last().expect("files were asked for").0;
         let row = |n: &&str| {
             let Place::File(path) = place(n) else { unreachable!() };
-            FileRow { name: (*n).into(), name_marks: vec![], folder: r"D:\图".into(), is_folder: false, path: FilePath(path) }
+            FileRow { name: (*n).into(), name_marks: vec![], folder: r"D:\图".into(), is_folder: false, changed: None, path: FilePath(path) }
         };
         self.ev(Event::FilesFound { id, total: names.len() as u64, files: names.iter().map(row).collect() });
     }

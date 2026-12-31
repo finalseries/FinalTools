@@ -15,6 +15,12 @@ pub const FOLDER: u8 = 1;
 pub const FOLDED: u8 = 3;
 /// Begins the names of one folder: its number and the count of its rewrites, see `block`.
 pub const HEADER: u8 = 4;
+/// When the file before it changed last, see `kinds`: [`DATE`] bytes with the tag, after the folded form if there is one.
+pub const DATED: u8 = 5;
+/// The tag and a number of 35 bits in seven bits a byte, all with the top bit set, so that none is a tag or ASCII.
+pub const DATE: usize = 1 + 5;
+/// The latest date there is, in seconds since 1601. 0 stands for none.
+pub const LAST_DATE: u64 = (1 << 35) - 1;
 
 pub fn is_tag(b: u8) -> bool {
     b < 32
@@ -44,6 +50,19 @@ pub fn push_entry(out: &mut Vec<u8>, folder: bool, name: &[u16]) {
         out.push(FOLDED);
         out.extend(folded);
     }
+}
+
+/// Appends the date of the entry before it.
+pub fn push_date(out: &mut Vec<u8>, date: u64) {
+    let date = date.min(LAST_DATE);
+    out.push(DATED);
+    out.extend((0..5).map(|i| 0x80 | (date >> (7 * i)) as u8));
+}
+
+/// The date at the end of a whole entry.
+pub fn date_of(entry: &[u8]) -> Option<u64> {
+    let date = &entry[entry.len().checked_sub(DATE)?..];
+    (date[0] == DATED).then(|| date[1..].iter().rev().fold(0, |n, b| n << 7 | u64::from(b & 127)))
 }
 
 /// The first character of kept bytes and its length: `Err` for what is not valid text.
@@ -134,6 +153,18 @@ mod tests {
             assert_eq!(to_wide(&kept[1..end]), name);
             assert_eq!(char_count(&kept[1..end]), char::decode_utf16(name.iter().copied()).count());
         }
+    }
+
+    #[test]
+    fn dates_come_back_and_hold_no_tag() {
+        for date in [0, 1, 127, 128, 13_443_000_000, LAST_DATE] {
+            let mut kept = entry(&[65]);
+            assert_eq!(date_of(&kept), None);
+            push_date(&mut kept, date);
+            assert_eq!((kept.len(), date_of(&kept)), (2 + DATE, Some(date)));
+            assert!(kept[3..].iter().all(|b| *b >= 0x80));
+        }
+        assert_eq!(date_of(b"\0longer than a date"), None);
     }
 
     #[test]

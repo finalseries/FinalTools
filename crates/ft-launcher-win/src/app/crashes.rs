@@ -16,8 +16,6 @@ use ft_common::crash::{self, Outcome, Program, Record};
 use ft_common::lang::Text;
 use ft_ui::footer::Renewal;
 use ft_win_common::crash as notes;
-use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 
 use crate::centre::more::{CrashAct, CrashNow, CrashesNow, Went};
 
@@ -401,16 +399,7 @@ pub(super) fn act(act: CrashAct, record: &Record) -> Went {
 
 /// Seconds since 1970 as the clock on the wall had it.
 fn local(at: u64) -> String {
-    /// From 1601 to 1970, in seconds.
-    const TO_1970: u64 = 11_644_473_600;
-    let ticks = at.saturating_add(TO_1970).saturating_mul(10_000_000);
-    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
-    let (mut world, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
-    // SAFETY: all of them are this function's.
-    let done = unsafe { FileTimeToSystemTime(&file, &mut world).and_then(|()| SystemTimeToTzSpecificLocalTime(None, &world, &mut here)) };
-    if done.is_err() {
-        return String::new();
-    }
+    let Some(here) = files::local_time(at.saturating_add(files::TO_1970)) else { return String::new() };
     format!("{:04}-{:02}-{:02} {:02}:{:02}", here.wYear, here.wMonth, here.wDay, here.wHour, here.wMinute)
 }
 
