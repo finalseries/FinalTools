@@ -25,12 +25,12 @@ struct Script {
 /// One more is one more line. The place of a line is its bit in [`Scripts`], which is not kept anywhere.
 #[rustfmt::skip]
 const ALL: &[Script] = &[
-    Script { name: "kana", letters: &['\u{3041}'..='\u{3096}', '\u{309f}'..='\u{309f}', '\u{30a1}'..='\u{30fa}', '\u{30ff}'..='\u{30ff}', '\u{31f0}'..='\u{31ff}', '\u{ff66}'..='\u{ff6f}', '\u{ff71}'..='\u{ff9d}'], marks: &['\u{309d}'..='\u{309e}', '\u{30fc}'..='\u{30fe}', '\u{ff70}'..='\u{ff70}', '\u{ff9e}'..='\u{ff9f}'] },
+    Script { name: "kana", letters: &['\u{3041}'..='\u{3096}', '\u{309f}'..='\u{309f}', '\u{30a1}'..='\u{30fa}', '\u{30ff}'..='\u{30ff}', '\u{31f0}'..='\u{31ff}', '\u{ff66}'..='\u{ff6f}', '\u{ff71}'..='\u{ff9d}'], marks: &['\u{3099}'..='\u{309a}', '\u{309d}'..='\u{309e}', '\u{30fc}'..='\u{30fe}', '\u{ff70}'..='\u{ff70}', '\u{ff9e}'..='\u{ff9f}'] },
     Script { name: "hangul", letters: &['\u{1100}'..='\u{115e}', '\u{3131}'..='\u{3163}', '\u{3165}'..='\u{318e}', '\u{a960}'..='\u{a97c}', '\u{ac00}'..='\u{d7a3}'], marks: &['\u{1161}'..='\u{11ff}', '\u{d7b0}'..='\u{d7c6}', '\u{d7cb}'..='\u{d7fb}'] },
-    Script { name: "cyrillic", letters: &['\u{400}'..='\u{481}', '\u{48a}'..='\u{52f}', '\u{1c80}'..='\u{1c8a}'], marks: &[] },
+    Script { name: "cyrillic", letters: &['\u{400}'..='\u{481}', '\u{48a}'..='\u{52f}', '\u{1c80}'..='\u{1c8a}', '\u{a640}'..='\u{a66e}', '\u{a67f}'..='\u{a69d}'], marks: &['\u{483}'..='\u{489}', '\u{2de0}'..='\u{2dff}', '\u{a66f}'..='\u{a672}', '\u{a674}'..='\u{a67d}', '\u{a69e}'..='\u{a69f}'] },
     Script { name: "greek", letters: &['\u{370}'..='\u{373}', '\u{376}'..='\u{377}', '\u{37b}'..='\u{37d}', '\u{37f}'..='\u{37f}', '\u{386}'..='\u{386}', '\u{388}'..='\u{38a}', '\u{38c}'..='\u{38c}', '\u{38e}'..='\u{3a1}', '\u{3a3}'..='\u{3e1}', '\u{3f0}'..='\u{3f5}', '\u{3f7}'..='\u{3ff}', '\u{1f00}'..='\u{1f15}', '\u{1f18}'..='\u{1f1d}', '\u{1f20}'..='\u{1f45}', '\u{1f48}'..='\u{1f4d}', '\u{1f50}'..='\u{1f57}', '\u{1f59}'..='\u{1f59}', '\u{1f5b}'..='\u{1f5b}', '\u{1f5d}'..='\u{1f5d}', '\u{1f5f}'..='\u{1f7d}', '\u{1f80}'..='\u{1fb4}', '\u{1fb6}'..='\u{1fbc}', '\u{1fc2}'..='\u{1fc4}', '\u{1fc6}'..='\u{1fcc}', '\u{1fd0}'..='\u{1fd3}', '\u{1fd6}'..='\u{1fdb}', '\u{1fe0}'..='\u{1fec}', '\u{1ff2}'..='\u{1ff4}', '\u{1ff6}'..='\u{1ffc}'], marks: &[] },
-    Script { name: "hebrew", letters: &['\u{5d0}'..='\u{5ea}', '\u{5ef}'..='\u{5f2}'], marks: &['\u{591}'..='\u{5bd}', '\u{5bf}'..='\u{5bf}', '\u{5c1}'..='\u{5c2}', '\u{5f3}'..='\u{5f4}'] },
-    Script { name: "arabic", letters: &['\u{620}'..='\u{63f}', '\u{641}'..='\u{64a}', '\u{66e}'..='\u{66f}', '\u{671}'..='\u{6d3}', '\u{6d5}'..='\u{6d5}', '\u{6ee}'..='\u{6ef}', '\u{6fa}'..='\u{6fc}', '\u{6ff}'..='\u{6ff}', '\u{750}'..='\u{77f}', '\u{8a0}'..='\u{8c8}'], marks: &['\u{640}'..='\u{640}', '\u{64b}'..='\u{65f}', '\u{670}'..='\u{670}', '\u{200c}'..='\u{200c}'] },
+    Script { name: "hebrew", letters: &['\u{5d0}'..='\u{5ea}', '\u{5ef}'..='\u{5f2}'], marks: &['\u{591}'..='\u{5bd}', '\u{5bf}'..='\u{5bf}', '\u{5c1}'..='\u{5c2}', '\u{5c4}'..='\u{5c5}', '\u{5c7}'..='\u{5c7}', '\u{5f3}'..='\u{5f4}'] },
+    Script { name: "arabic", letters: &['\u{620}'..='\u{63f}', '\u{641}'..='\u{64a}', '\u{66e}'..='\u{66f}', '\u{671}'..='\u{6d3}', '\u{6d5}'..='\u{6d5}', '\u{6e5}'..='\u{6e6}', '\u{6ee}'..='\u{6ef}', '\u{6fa}'..='\u{6fc}', '\u{6ff}'..='\u{6ff}', '\u{750}'..='\u{77f}', '\u{8a0}'..='\u{8c9}'], marks: &['\u{610}'..='\u{61a}', '\u{640}'..='\u{640}', '\u{64b}'..='\u{65f}', '\u{670}'..='\u{670}', '\u{6d6}'..='\u{6dc}', '\u{6df}'..='\u{6e4}', '\u{6e7}'..='\u{6e8}', '\u{6ea}'..='\u{6ed}', '\u{8ca}'..='\u{8e1}', '\u{8e3}'..='\u{8ff}', '\u{200c}'..='\u{200c}'] },
     Script { name: "devanagari", letters: &['\u{904}'..='\u{939}', '\u{93d}'..='\u{93d}', '\u{950}'..='\u{950}', '\u{958}'..='\u{961}', '\u{971}'..='\u{97f}'], marks: &['\u{900}'..='\u{903}', '\u{93a}'..='\u{93c}', '\u{93e}'..='\u{94f}', '\u{951}'..='\u{957}', '\u{962}'..='\u{963}', '\u{200c}'..='\u{200d}'] },
     Script { name: "thai", letters: &['\u{e01}'..='\u{e30}', '\u{e32}'..='\u{e33}', '\u{e40}'..='\u{e46}'], marks: &['\u{e31}'..='\u{e31}', '\u{e34}'..='\u{e3a}', '\u{e47}'..='\u{e4e}'] },
 ];
@@ -58,13 +58,14 @@ impl Scripts {
     pub(crate) fn wrote(&self, text: &str) -> bool {
         // The script whose letter, or a mark on it, was just before.
         let mut after: Option<&Script> = None;
-        let (mut letters, mut joins, mut long) = (false, false, 0);
-        for c in text.chars() {
-            let join = is_join(c);
-            long += usize::from(!join);
-            if long > *TYPED.end() {
+        let (mut letters, mut joins, mut stand) = (false, false, 0);
+        for (at, c) in text.chars().enumerate() {
+            if at == *TYPED.end() {
                 return false;
             }
+            let join = is_join(c);
+            // が is one character, in two pieces too.
+            stand += usize::from(!join && !matches!(c, '\u{3099}' | '\u{309a}'));
             if let Some(script) = self.each().find(|script| has(script.letters, c)) {
                 (after, letters, joins) = (Some(script), true, false);
             } else if joins {
@@ -77,7 +78,7 @@ impl Scripts {
                 return false;
             }
         }
-        letters && !joins && TYPED.contains(&long)
+        letters && !joins && stand >= *TYPED.start()
     }
 }
 
@@ -120,12 +121,12 @@ mod tests {
     #[test]
     fn a_word_is_known_by_the_letters_of_its_script() {
         for (script, words) in [
-            ("kana", "食べる|ありがとう|ねこ|テレビ|ﾃﾚﾋﾞ|Tシャツ|Ｔシャツ|20歳から|スティーブ・ジョブズ|ラーメン|ﾗｰﾒﾝ|こゝろ|お元気 ですか|人々の"),
+            ("kana", "食べる|ありがとう|ねこ|テレビ|ﾃﾚﾋﾞ|Tシャツ|Ｔシャツ|20歳から|スティーブ・ジョブズ|ラーメン|ﾗｰﾒﾝ|こゝろ|か\u{3099}く|は\u{309a}ん|お元気 ですか|人々の"),
             ("hangul", "사랑|안녕하세요|한국 사람|ㅋㅋ|大韓민국"),
-            ("cyrillic", "любовь|Привет мир|кто-то|об'єкт|ћирилица"),
+            ("cyrillic", "любовь|бг\u{483}ъ|Привет мир|кто-то|об'єкт|ћирилица"),
             ("greek", "αγάπη|Καλημέρα|ἀγάπη"),
             ("hebrew", "אהבה|צ׳יפס|שָׁלוֹם"),
-            ("arabic", "حب|كـتاب|كِتَاب|السلام عليكم|می\u{200c}خواهم|پاکستان"),
+            ("arabic", "حب|كـتاب|كِتَاب|مِن\u{6e1}|السلام عليكم|می\u{200c}خواهم|پاکستان"),
             ("devanagari", "प्यार|हिन्दी|मैं|क्‍ष"),
             ("thai", "ความรัก|ที่นี่"),
         ] {
@@ -144,8 +145,11 @@ mod tests {
         let all = Scripts::named(ALL.iter().map(|script| script.name));
         let longest = "あ".repeat(48);
         assert!(all.wrote(&longest) && !all.wrote(&(longest + "あ")));
+        // What is not seen is of the length too.
+        let joined = |letters: usize, end: &str| "ب\u{200c}".repeat(letters) + end;
+        assert!(all.wrote(&joined(23, "بب")) && !all.wrote(&joined(24, "ب")));
         for text in [
-            "", "あ", "я", "love", "hello world", "苹果树", "東京", "手紙", "12", "1日", "café", "食べる。", "ねこ？", "レポート.pdf", "C:\\ねこ", "ねこ/いぬ", "あ\nい", "あ\tい",
+            "", "か\u{3099}", "あ", "я", "love", "hello world", "苹果树", "東京", "手紙", "12", "1日", "café", "食べる。", "ねこ？", "レポート.pdf", "C:\\ねこ", "ねこ/いぬ", "あ\nい", "あ\tい",
             "https://пример.рф", "あ@い", "ねこ🐈", "你好・世界",
             // Coptic, whose letters are among the Greek ones.
             "Ϣϣ", "ϢϣϢ",
