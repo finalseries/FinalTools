@@ -57,7 +57,7 @@ impl Run {
     fn of(exe: &Path, name: &str, limits: Limits) -> Run {
         let folder = Folder::new(name);
         let (tx, woken) = channel();
-        let launch = Launch { exe: exe.into(), data_dir: folder.0.clone(), dark: true, settings: true, stays: None };
+        let launch = Launch { exe: exe.into(), data_dir: folder.0.clone(), dark: true, language: "en", settings: true, stays: None };
         let host = Host::start(&launch, limits, move || tx.send(()).unwrap_or(())).unwrap();
         Run { host, woken, folder }
     }
@@ -185,6 +185,12 @@ fn a_panel_opens_takes_a_file_writes_one_and_ends_when_told() {
     run.type_in("!where");
     let folder = run.folder.0.display().to_string();
     assert_eq!(run.shown(), format!(r"C:\图片\a.png|{folder}|{folder}|true"));
+    run.type_in("!language");
+    assert_eq!(run.shown(), "en");
+    run.host.language("zh-CN");
+    run.done();
+    run.type_in("!language");
+    assert_eq!(run.shown(), "zh-CN|told zh-CN");
 
     let began = Instant::now();
     run.host.close();
@@ -203,7 +209,7 @@ fn a_plug_in_told_to_quit_lets_go_of_what_it_holds_though_the_pipe_closes() {
         let folder = Folder::new(&format!("quit-{n}"));
         let mut child = Command::new(echo()).current_dir(&folder.0).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
         let mut frames = Vec::new();
-        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, host: 0, stays: None };
+        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, host: 0, stays: None };
         let open = protocol::ToPlugin::Open { api: ft_plugin_core::API, record: None, app: None, account: None, answer: None };
         for frame in [wire::encode(&hello, &[]), wire::encode(&open, &[]), wire::encode(&ToProcess::Quit, &[])] {
             frames.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_le_bytes());
@@ -455,7 +461,7 @@ fn a_program_that_is_no_plug_in_or_does_not_answer_is_ended_before_it_opens() {
     assert_eq!(run.ended(), End::Fault(Fault::Start));
 
     let folder = Folder::new("none");
-    let missing = Launch { exe: folder.0.join("none.exe"), data_dir: folder.0.clone(), dark: false, settings: true, stays: None };
+    let missing = Launch { exe: folder.0.join("none.exe"), data_dir: folder.0.clone(), dark: false, language: "en", settings: true, stays: None };
     assert!(Host::start(&missing, Limits::default(), || {}).is_err());
 }
 

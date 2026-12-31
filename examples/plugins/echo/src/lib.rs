@@ -26,7 +26,7 @@
 //! much later.
 //!
 //! These are about its process: `!where` shows the file dropped last, the working folder, the plug-in's
-//! own and the theme; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
+//! own and the theme; `!language` the language of the interface, and the one it was told of last; `!tick <n>` sends `n` notices and a tree from a thread, a few milliseconds apart; `!chatter` sends
 //! trees from a thread without end; `!print` prints; `!exit [code]` ends the process; `!child` starts a program that waits and
 //! shows its number, `!outlive` one that stays when the plug-in ends; `!later <file>` reveals from a thread, a moment
 //! after; `!gauges <percent>` shows a ring of that much with a card, and three that stand over it, in the input row, and from then on each showing of the window
@@ -80,6 +80,8 @@ impl Drop for Last {
 pub struct Echo {
     last: Last,
     typed: String,
+    /// The language it was told the interface went over to.
+    told_language: Option<String>,
     /// The host keeps records (`Open` carried `record`): one that does not would stop a plug-in that sends a `Save`.
     keeps: bool,
     files: Vec<Entry>,
@@ -192,6 +194,10 @@ impl Plugin for Echo {
         if let Some(file) = file {
             self.show(file.number, name(&file).split('.').next().unwrap_or_default(), host);
         }
+    }
+
+    fn language(&mut self, language: &str, _: &mut Host) {
+        self.told_language = Some(language.to_string());
     }
 
     fn stays(&mut self, on: bool, host: &mut Host) {
@@ -628,6 +634,10 @@ impl Echo {
             "where" => {
                 let here = std::env::current_dir().unwrap_or_default();
                 self.typed = format!("{}|{}|{}|{}", self.path.as_deref().unwrap_or(""), here.display(), host.data_dir().display(), host.dark());
+            }
+            "language" => {
+                let told = self.told_language.as_ref().map_or(String::new(), |l| format!("|told {l}"));
+                self.typed = host.language() + &told;
             }
             "tick" => {
                 let n: u32 = arg.parse().unwrap_or(1);

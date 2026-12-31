@@ -60,7 +60,7 @@
 //! package whose size and SHA-256 are the index's and whose manifest says what the index said. Anything else is
 //! refused with a line on the page and nothing on disk.
 
-use ft_common::lang::{sentences, Text};
+use ft_common::lang::{sentences, Lang, Text};
 use ft_common::{tr, trf};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -172,6 +172,10 @@ pub trait Running: Send {
         Ok(Vec::new())
     }
     fn theme(&mut self, _dark: bool) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    /// The interface is in this language from now on.
+    fn language(&mut self, _language: Lang) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
     /// This file is to be seen beside the results; none: nothing is any more.
@@ -1333,6 +1337,7 @@ enum Call {
     Saved { request: RequestId, outcome: SaveOutcome },
     Tool { request: RequestId, outcome: ToolOutcome, result: Vec<u8>, held: Option<Held> },
     Theme(bool),
+    Language(Lang),
     /// Whether the plug-in, which may be, is kept running from now on; and which of its askings this answers, with those before.
     Stays { on: bool, asked: u64 },
     /// The input window came up with its gauges or its strip.
@@ -1960,6 +1965,7 @@ impl PluginLoop {
                 running.passed(request, outcome, pass)
             }
             Call::Theme(dark) => running.theme(dark),
+            Call::Language(language) => running.language(language),
             Call::Stays { on, asked } => {
                 self.answered = self.answered.max(asked);
                 running.stays(on)
@@ -2322,7 +2328,7 @@ fn keeping<'a>(keeper: &'a Option<Keeper>, stop: &'a Stop, (newest, gen): (&'a A
 
 /// Whether a plug-in without a panel is to hear this too.
 fn no_panels(call: &Call) -> bool {
-    matches!(call, Call::Ask { .. } | Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Theme(_) | Call::Stays { .. } | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
+    matches!(call, Call::Ask { .. } | Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Theme(_) | Call::Language(_) | Call::Stays { .. } | Call::Shown | Call::Strip(_) | Call::Services | Call::Account(_) | Call::Pass { .. } | Call::Tool { .. } | Call::Saved { .. } | Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. })
 }
 
 /// How the person's account stands for `plugin`; none for one that does not use it.
@@ -3505,6 +3511,12 @@ impl Plugins {
             self.call(Call::Theme(dark));
             self.background.tell(|| Call::Theme(dark), self.open.as_ref().map_or(0, |o| o.run));
         }
+    }
+
+    /// The interface went over to `language`: every plug-in that runs is told. One started later begins with it.
+    pub fn set_language(&mut self, language: Lang) {
+        self.call(Call::Language(language));
+        self.background.tell(|| Call::Language(language), self.open.as_ref().map_or(0, |o| o.run));
     }
 
     /// The text of the box while the panel is open: the plug-in's input.
@@ -5801,6 +5813,13 @@ mod panel_tests {
         p.input("!where");
         p.settle();
         assert!(echoed(&p).ends_with("|true"), "told of the theme");
+        p.input("!language");
+        p.settle();
+        assert_eq!(echoed(&p), "zh-CN", "what the interface was in as it started");
+        p.set_language(Lang::En);
+        p.input("!language");
+        p.settle();
+        assert_eq!(echoed(&p), "en|told en");
         p.input("!tick 3");
         p.settle();
         until(&mut p, |p| p.panel_scene().unwrap().tree.root.id == "ticked");
