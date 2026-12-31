@@ -99,10 +99,11 @@ impl Shared {
         self.since.lock().unwrap_or_else(PoisonError::into_inner).map_or(Duration::ZERO, |since| since.elapsed())
     }
 
-    /// Of the file that was handed last, for no other takes its place here: the loop, which hands them, passes those over. Whether the
-    /// window is to be woken for it: it took what was said before.
-    pub(super) fn say(&self, number: u32, said: Said) -> bool {
-        self.said.lock().unwrap_or_else(PoisonError::into_inner).replace((number, said)).is_none()
+    /// What is late, of a file before the one it was handed last, takes nothing from that. Whether the window is to be woken for it:
+    /// it took what was said before.
+    pub(super) fn say(&self, number: u32, said: impl FnOnce() -> Said) -> bool {
+        let mut last = self.said.lock().unwrap_or_else(PoisonError::into_inner);
+        number == self.handed.load(Ordering::Acquire) && last.replace((number, said())).is_none()
     }
 
     pub(super) fn take(&self) -> Option<(u32, Said)> {
@@ -567,6 +568,20 @@ mod tests {
         assert_eq!(which(), (Previewer::Missing, None), "another is not switched on under this one's name");
         LIVE.with(|l| *l.borrow_mut() = None);
         gone(&data);
+    }
+
+    #[test]
+    fn what_is_late_takes_nothing_from_the_file_handed_last() {
+        let shared = Shared::default();
+        let says = |number, why: &str| shared.say(number, || Err(why.to_string()));
+        shared.handed.store(1, Ordering::Release);
+        assert!(says(1, "a"), "the window is woken");
+        shared.handed.store(2, Ordering::Release);
+        assert!(!says(2, "b") && !says(1, "a, late"));
+        assert_eq!(shared.take(), Some((2, Err("b".to_string()))));
+        assert!(!says(1, "a, later still"));
+        assert_eq!(shared.take(), None);
+        assert!(says(2, "b again"));
     }
 
     /// While the plug-in starts only the newest file waits, an answer about one before counts for nothing, and the same file again
