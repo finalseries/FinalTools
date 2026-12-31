@@ -267,8 +267,9 @@ pub enum InputEvent {
     /// Ctrl+M: the window's menu.
     WindowMenuKey,
     /// A paste key outside a composition; `files` is the host's own answer to [`InputHost::clipboard_offers_files`].
-    /// With files the box pastes nothing; without, it pastes the clipboard's text itself.
-    PasteKey { files: bool },
+    /// With files the box pastes nothing; without, it pastes the clipboard's text itself. `private` where the text is marked as not
+    /// to be passed on, or where the clipboard changed until it was in the box, so that nobody can say: told again before its text.
+    PasteKey { files: bool, private: bool },
     LeftDown { line: Option<usize>, pin: Option<String>, double: bool },
     LeftUp { line: Option<usize>, pin: Option<String> },
     RightUp { line: Option<usize>, pin: Option<String> },
@@ -326,6 +327,11 @@ pub trait InputHost {
     }
     /// Whether a paste key would attach files (03's REQ-328).
     fn clipboard_offers_files(&self) -> bool;
+    /// The clipboard's number, another one with every change of it, and whether what it holds is marked as not to be passed on. For
+    /// a host that passes nothing on there is nothing to tell.
+    fn clipboard_state(&self) -> (u32, bool) {
+        (0, false)
+    }
     /// The brand logo for a box `side_px` physical pixels wide.
     fn logo(&self, side_px: u32) -> Option<Picture>;
 }
@@ -601,6 +607,8 @@ pub struct InputWindow {
     panel_kept: bool,
     /// The plug-in was told of Enter with the text that is in the box.
     entered: bool,
+    /// The clipboard's number at the paste key whose text is not in the box yet.
+    pasting: Option<u32>,
     /// The long texts that were pasted for a plug-in that takes line breaks.
     cards: cards::Cards,
     /// The lines of the box were drawn once since it has them.
@@ -741,11 +749,15 @@ impl InputWindow {
             }
             this.shared.keyed.set(false);
             this.shared.leaves.set(false);
+            // The text was read since the key: with another number now, the marks looked at then may be of another copy.
+            if this.pasting.take().is_some_and(|number| this.host.clipboard_state().0 != number) {
+                this.host.event(InputEvent::PasteKey { files: false, private: true });
+            }
             this.text_is(text);
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
         let host: Rc<dyn InputHost> = Rc::new(Heard { host, shared: shared.clone() });
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), again: Again::default(), fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), again: Again::default(), fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, pasting: None, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -778,6 +790,7 @@ impl InputWindow {
             (f.composing(), f.text().is_empty())
         };
         self.shared.composing.set(composing);
+        self.pasting = None;
         if self.shared.pointer.rest() {
             cx.notify();
         }
@@ -962,7 +975,9 @@ impl InputWindow {
     /// A paste key: files on the clipboard are the host's to attach; text is the box's own.
     fn paste_key(&mut self, cx: &mut Context<Self>) {
         let files = self.host.clipboard_offers_files();
-        self.host.event(InputEvent::PasteKey { files });
+        let (number, private) = self.host.clipboard_state();
+        self.host.event(InputEvent::PasteKey { files, private });
+        self.pasting = (!files && !private).then_some(number);
         if files {
             cx.stop_propagation();
         }
@@ -5005,6 +5020,68 @@ mod tests {
         assert!(send.top() > bar.top() && send.bottom() < bar.bottom() && send.right() < bar.right(), "{send:?} {bar:?}");
         assert!(all.contains(&send.origin) && all.top() >= bar.top() && all.bottom() <= bar.bottom() && all.right() < bar.right(), "{all:?} {bar:?}");
         assert!(cx.debug_bounds("ft-footer-back").is_none(), "the actions stand there");
+    }
+
+    /// A clipboard with this number and mark, which another program `changes` right after each look at it.
+    #[derive(Default)]
+    struct Pastes {
+        told: RefCell<Vec<InputEvent>>,
+        number: Cell<u32>,
+        marked: Cell<bool>,
+        changes: Cell<bool>,
+    }
+
+    impl InputHost for Pastes {
+        fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
+            Scene::default()
+        }
+
+        fn event(&self, event: InputEvent) {
+            if matches!(event, InputEvent::PasteKey { .. } | InputEvent::TextChanged(_)) {
+                self.told.borrow_mut().push(event);
+            }
+        }
+
+        fn clipboard_offers_files(&self) -> bool {
+            false
+        }
+
+        fn clipboard_state(&self) -> (u32, bool) {
+            let now = (self.number.get(), self.marked.get());
+            self.number.set(now.0 + u32::from(self.changes.get()));
+            now
+        }
+
+        fn logo(&self, _: u32) -> Option<Picture> {
+            None
+        }
+    }
+
+    /// The host hears it before the text: the marks are those at the key, and where the clipboard changed since, they are not known to
+    /// be those of the text.
+    #[gpui::test]
+    fn a_pasted_text_is_told_as_private_where_it_may_be(cx: &mut TestAppContext) {
+        let host = Rc::new(Pastes::default());
+        let (_shared, _view, window) = window(cx, host.clone());
+        cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("a".into())));
+        let key = |private| InputEvent::PasteKey { files: false, private };
+        let mut text = String::new();
+        for (marked, changes, told) in [(false, false, vec![key(false)]), (true, false, vec![key(true)]), (false, true, vec![key(false), key(true)])] {
+            host.marked.set(marked);
+            host.changes.set(changes);
+            cx.simulate_keystrokes(window, "ctrl-v");
+            text.push('a');
+            let told: Vec<InputEvent> = told.into_iter().chain([InputEvent::TextChanged(text.clone())]).collect();
+            assert_eq!(host.told.take(), told, "{marked} {changes}");
+        }
+        // What is typed later is no paste.
+        host.changes.set(false);
+        cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+        cx.simulate_keystrokes(window, "ctrl-v");
+        host.number.set(100);
+        host.told.take();
+        cx.simulate_keystrokes(window, "backspace");
+        assert_eq!(host.told.take(), [InputEvent::TextChanged("aa".into())]);
     }
 
     /// A host that shows this scene.

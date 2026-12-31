@@ -154,6 +154,11 @@ impl InputHost for Host {
         tap::offers_files()
     }
 
+    fn clipboard_state(&self) -> (u32, bool) {
+        let number = tap::clipboard_number();
+        (number, tap::is_marked())
+    }
+
     fn logo(&self, side_px: u32) -> Option<Picture> {
         // The pre-rendered size at or above the box, so the picture is never stretched up.
         let (pixels, side) = crate::logo::for_side(side_px);
@@ -998,7 +1003,7 @@ fn on_event(event: InputEvent, at: u32) {
     // 08-plugins: while a panel is open the menus and the paste of files are not offered. What the person does while a
     // confirm step shows over the panel is the step's.
     let (open, panel_open) = with(|a| (a.plugins.is_open(), panel_shows(a))).unwrap_or((false, false));
-    if panel_open && matches!(event, InputEvent::RowMenuKey | InputEvent::RightUp { .. }) || open && matches!(event, InputEvent::PasteKey { files: true }) {
+    if panel_open && matches!(event, InputEvent::RowMenuKey | InputEvent::RightUp { .. }) || open && matches!(event, InputEvent::PasteKey { files: true, .. }) {
         return;
     }
     // The list of the strip over the window goes with whatever is done here, and an Esc is for it alone.
@@ -1021,10 +1026,10 @@ fn on_event(event: InputEvent, at: u32) {
     match event {
         // 08-plugins: the box is the open plug-in's; otherwise the text may bring up plug-in rows.
         InputEvent::TextChanged(text) => {
+            call_off_gives();
             if panel_open {
                 plugin_step(|a| a.plugins.input(&text));
             } else {
-                call_off_gives();
                 with(|a| a.plugins.text_changed(&text));
                 dispatch(Event::TextChanged(text));
             }
@@ -1067,12 +1072,11 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::WindowMenuKey => dispatch(Event::WindowMenu),
         // 03's REQ-328: a paste key with files on the clipboard attaches them; any paste key ends a read still out.
-        InputEvent::PasteKey { files: true } => start_paste(),
-        InputEvent::PasteKey { files: false } => {
-            let marked = tap::is_marked();
+        InputEvent::PasteKey { files: true, .. } => start_paste(),
+        InputEvent::PasteKey { files: false, private } => {
             with(|a| {
                 a.paste.end();
-                if marked {
+                if private {
                     a.plugins.answers_keep_out();
                 }
             });

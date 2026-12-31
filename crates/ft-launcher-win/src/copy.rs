@@ -251,19 +251,30 @@ impl ThisRun<'_> {
         }
     }
 
-    fn copied(&self, engine: Arc<Engine>, content: Content) -> Outcome {
+    /// With `Done` comes the clipboard's number for this write.
+    fn copied(&self, engine: Arc<Engine>, content: Content) -> (Outcome, Option<u32>) {
         match self.by_engine(engine, move |e| e.copy_for_user(content)) {
-            Ok(WriteOutcome::Written { .. }) => Outcome::Done,
-            Ok(WriteOutcome::Busy) => Outcome::Failed(Failure::ClipboardBusy),
-            Ok(WriteOutcome::Emptied { .. }) => Outcome::Failed(Failure::ClipboardEmptied),
-            Err(f) => Outcome::Failed(f),
+            Ok(WriteOutcome::Written { seq }) => (Outcome::Done, Some(seq)),
+            Ok(WriteOutcome::Busy) => (Outcome::Failed(Failure::ClipboardBusy), None),
+            Ok(WriteOutcome::Emptied { .. }) => (Outcome::Failed(Failure::ClipboardEmptied), None),
+            Err(f) => (Outcome::Failed(f), None),
+        }
+    }
+
+    /// [`System::copy_text`]; with `Done` comes the clipboard's number for this write, or `None` when something else is there already.
+    pub fn copy_text_numbered(&self, text: &str) -> (Outcome, Option<u32>) {
+        match self.engine.settled(self.deadline) {
+            Found::Ready(engine) => self.copied(engine, Content::Text(TextBody::new(text.encode_utf16().collect()))),
+            Found::StillStarting => (Outcome::Failed(Failure::TooLate), None),
+            Found::Failed => ft_actions_win::write_text(text, &|| self.go_ahead(), self.seen),
+            Found::Closed => (Outcome::Failed(Failure::ClipboardBusy), None),
         }
     }
 
     /// A picture that is no item of the history, as copy path writes a text (15's REQ-1523).
     pub fn copy_picture(&self, picture: ImageBody) -> Outcome {
         match self.engine.settled(self.deadline) {
-            Found::Ready(engine) => self.copied(engine, Content::Image(picture)),
+            Found::Ready(engine) => self.copied(engine, Content::Image(picture)).0,
             Found::StillStarting => Outcome::Failed(Failure::TooLate),
             Found::Failed => match dib::write(&picture, dib::Form::Info) {
                 Some(bitmap) => ft_actions_win::write_bitmap(&bitmap, &|| self.go_ahead()).0,
@@ -328,12 +339,7 @@ impl System for ThisRun<'_> {
         self.base.snip()
     }
     fn copy_text(&self, text: &str) -> Outcome {
-        match self.engine.settled(self.deadline) {
-            Found::Ready(engine) => self.copied(engine, Content::Text(TextBody::new(text.encode_utf16().collect()))),
-            Found::StillStarting => Outcome::Failed(Failure::TooLate),
-            Found::Failed => ft_actions_win::write_text(text, &|| self.go_ahead(), self.seen),
-            Found::Closed => Outcome::Failed(Failure::ClipboardBusy),
-        }
+        self.copy_text_numbered(text).0
     }
     fn find(&self, file: &str) -> Option<PathBuf> {
         self.base.find(file)

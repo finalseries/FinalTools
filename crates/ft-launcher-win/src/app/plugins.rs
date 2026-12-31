@@ -4644,15 +4644,17 @@ mod panel_tests {
         let gives = crate::give::Gives::with_keys(|origin, paste, _, _| {
             assert!(paste && origin == Some(7));
             ft_clip_win::paste::Delivered::Sent
-        });
+        }, || 5);
         assert!(gives.start(text, 1, (0, 0), |text| {
             assert_eq!(text, "ubiquitous");
-            ft_actions_core::action::Outcome::Done
+            (ft_actions_core::action::Outcome::Done, Some(5))
         }));
+        let until = Instant::now() + Duration::from_secs(20);
         let next = || loop {
             if let Some(news) = gives.news().pop() {
                 return news;
             }
+            assert!(Instant::now() < until, "no news of the text");
             std::thread::sleep(Duration::from_millis(1));
         };
         let crate::give::News::Written(written) = next() else { panic!("not written") };

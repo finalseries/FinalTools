@@ -70,6 +70,11 @@ pub(super) fn toggle_height(label: &str, check: bool) -> f32 {
     (lines(label, BODY_FONT, ROOM - mark - GAP) * BODY_LINE).max(BUTTON_HEIGHT)
 }
 
+/// About how wide a toggle is with its label in one line.
+pub(super) fn toggle_width(label: &str, check: bool) -> f32 {
+    wide(label, BODY_FONT) + if check { TICK_BOX } else { SWITCH.0 } + 8.0 + GAP
+}
+
 /// About how high a document is in a panel as wide as the launcher.
 pub(super) fn document_height(blocks: &[Block]) -> f32 {
     let width = ROOM;

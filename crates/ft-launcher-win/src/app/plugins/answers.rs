@@ -147,6 +147,8 @@ impl Question {
     fn shows(&self, id: &str) -> Option<Shows<'_>> {
         let e = self.each.iter().find(|e| e.id == id)?;
         match (&e.state, &self.typed) {
+            // See [`Look::recognized`].
+            (State::Said(said), _) if self.recognized && said.answer.offer => None,
             (State::Said(said), None) => Some(Shows::Said(said)),
             (State::Said(_), Some(typed)) => Some(Shows::Still(typed)),
             (State::Waits | State::Asked { .. }, typed) if e.still => Some(Shows::Still(typed.as_deref().unwrap_or(&self.text))),
@@ -247,9 +249,10 @@ impl Desk {
     /// The text calls for this question now. The same one goes on, with the plug-ins that take it by now.
     pub fn wants(&mut self, wanted: Option<Wanted>, selected: &mut Option<usize>, now: Instant) -> bool {
         let fresh = std::mem::take(&mut self.fresh);
-        let Some(mut w) = wanted.filter(|w| !w.who.is_empty()) else { return self.drop_question(selected) };
+        let Some(mut w) = wanted else { return self.drop_question(selected) };
+        // Also where nobody takes it any more: Enter made before its rows went is still for one of them.
         if self.question.as_ref().is_some_and(|q| q.from == w.from && q.text == w.text && q.typed.is_none()) {
-            return self.same(&w.who, selected, now);
+            return self.same(&w.who, w.recognized, selected, now);
         }
         w.who.retain(|id| !self.failed.contains(id));
         if w.who.is_empty() {
@@ -273,11 +276,14 @@ impl Desk {
         seen || self.holds()
     }
 
-    fn same(&mut self, who: &[String], selected: &mut Option<usize>, now: Instant) -> bool {
+    fn same(&mut self, who: &[String], recognized: bool, selected: &mut Option<usize>, now: Instant) -> bool {
         let gone: Vec<String> = self.question.iter().flat_map(|q| &q.each).filter(|e| !who.contains(&e.id)).map(|e| e.id.clone()).collect();
         let mut changed = false;
         for id in gone {
             changed |= self.forget(&id, selected);
+        }
+        if self.question.as_mut().is_some_and(|q| std::mem::replace(&mut q.recognized, recognized) != recognized) {
+            changed |= self.arrange(None, selected);
         }
         let Some(q) = self.question.as_mut() else { return changed };
         for id in who.iter().filter(|id| !self.failed.contains(*id)) {
@@ -321,8 +327,6 @@ impl Desk {
     /// Question `ticket` was answered. `None` when nobody waits for that any more; otherwise whether anything else is to be drawn.
     pub fn said(&mut self, ticket: u64, said: Option<Said>, selected: &mut Option<usize>, now: Instant) -> Option<bool> {
         let q = self.question.as_mut()?;
-        // See [`Look::recognized`].
-        let said = said.filter(|said| !(q.recognized && said.answer.offer));
         let e = q.each.iter_mut().find(|e| matches!(e.state, State::Asked { ticket: t, .. } if t == ticket))?;
         let id = e.id.clone();
         if let State::Asked { at, .. } = e.state {
@@ -352,12 +356,12 @@ impl Desk {
         let offers = |id: &str| matches!(state(id), Some(State::Said(s)) if s.answer.offer);
         let chosen = selected.filter(|_| self.touched).and_then(|s| q.rows.get(s)).cloned();
         let mut rows: Vec<String> = q.rows.iter().filter(|id| q.shows(id).is_some()).cloned().collect();
-        if let Some(id) = came.filter(|id| !rows.iter().any(|r| r == id)) {
+        if let Some(id) = came.filter(|id| q.shows(id).is_some() && !rows.iter().any(|r| r == id)) {
             // Those of its kind that are read already do not go for it.
             let room = rows.len() < MAX_ROWS || !offers(id) && rows.iter().any(|r| offers(r) && chosen.as_ref() != Some(r));
             rows.insert(if room { 0 } else { rows.len() }, id.to_string());
         }
-        for e in q.each.iter().filter(|e| matches!(e.state, State::Said(_))) {
+        for e in q.each.iter().filter(|e| matches!(e.state, State::Said(_)) && q.shows(&e.id).is_some()) {
             if !rows.contains(&e.id) {
                 rows.push(e.id.clone());
             }
@@ -422,7 +426,7 @@ impl Desk {
     fn release(&mut self, selected: &mut Option<usize>) -> bool {
         let Some(q) = self.question.as_mut() else { return false };
         q.hold = None;
-        let (offers, answers): (Vec<_>, Vec<_>) = q.each.iter().filter(|e| matches!(e.state, State::Said(_))).map(|e| e.id.clone()).partition(|id| q.offers(id));
+        let (offers, answers): (Vec<_>, Vec<_>) = q.each.iter().filter(|e| q.shows(&e.id).is_some()).map(|e| e.id.clone()).partition(|id| q.offers(id));
         q.rows = answers.into_iter().chain(offers).take(MAX_ROWS).collect();
         *selected = q.first().filter(|_| !self.touched);
         self.changes += 1;
@@ -597,7 +601,9 @@ impl Plugins {
     /// The question the window's text calls for now.
     fn wanted(&self, look: &Look) -> Option<Wanted> {
         let plugins = self.runtime.plugins();
-        if !look.visible || !look.free || self.open.is_some() || plugins.iter().all(|p| p.answers.is_none()) {
+        // The last that answered may just have gone, and its question goes on without it ([`Desk::wants`]).
+        let nobody = self.answers.question.is_none() && plugins.iter().all(|p| p.answers.is_none());
+        if !look.visible || !look.free || self.open.is_some() || nobody {
             return None;
         }
         let text = look.text.trim();
@@ -1675,6 +1681,37 @@ mod tests {
         assert!(!Look::of(&Desktop::summoned(Some("love")).s).recognized);
     }
 
+    /// The program may know it only once the plug-ins have said what they offer, or not know it any more.
+    #[test]
+    fn what_is_offered_goes_by_what_the_program_knows_now() {
+        let mut b = Bench::new();
+        let look = |b: &mut Bench, recognized| {
+            let w = Wanted { from: Attached, text: "example.com".into(), who: vec!["a".into(), "b".into()], recognized };
+            let now = b.now();
+            b.desk.wants(Some(w), &mut b.selected, now)
+        };
+        look(&mut b, false);
+        b.tick();
+        b.says("a", "x", true);
+        b.at(150);
+        b.frame(151);
+        assert_eq!((b.rows(""), b.selected), (vec!["a"], Some(0)));
+        assert!(look(&mut b, true) && !look(&mut b, true));
+        assert_eq!((b.rows(""), b.selected, b.desk.enter(140, None)), (vec![], None, Enter::Nothing));
+        assert_eq!(b.says("b", "y", true), Some(false), "nor one that comes now");
+        assert!(b.rows("").is_empty());
+        assert!(look(&mut b, false));
+        assert_eq!((b.rows("").len(), b.selected), (2, Some(0)));
+        // Still held back.
+        let mut b = Bench::new();
+        look(&mut b, false);
+        b.tick();
+        b.says("a", "x", true);
+        look(&mut b, true);
+        b.says("b", "y", false);
+        assert_eq!((b.desk.holds(), b.rows(""), b.selected), (false, vec!["b"], Some(0)));
+    }
+
     /// A program made before the questions has nothing to say to them, and one that never says a word neither. No panel, no notice.
     #[test]
     fn a_real_process_is_started_for_the_question_and_shared_with_the_settings() {
@@ -1753,6 +1790,29 @@ mod tests {
         }
         until(&mut p, |p| matches!(p.answers.row(mock::ID), Some(Shows::Said(_))));
         assert_eq!(titles(&p, "lovers"), ["lovers|爱"]);
+    }
+
+    /// Its question goes on without it: Enter made before that was seen is for no line under the row.
+    #[test]
+    fn enter_for_the_only_answer_does_nothing_once_its_plug_in_went() {
+        let mut p = answering();
+        let now = Instant::now();
+        let settle = |p: &mut Plugins| {
+            p.answers_settle(&look("", Some("love")), now);
+        };
+        settle(&mut p);
+        until(&mut p, |p| !p.answers_hold());
+        p.answers_shown(p.answers_unshown().expect("a change"), 100);
+        assert_eq!(p.answers_enter(120, p.selected(false)), Enter::Row(0));
+        p.withdraw(mock::ID);
+        settle(&mut p);
+        p.withheld.clear();
+        p.replace(Box::new(mock::MockRuntime::new()), HashMap::new());
+        assert!(p.runtime.plugins().iter().all(|p| p.answers.is_none()));
+        settle(&mut p);
+        assert_eq!((p.selected(false), p.answers_enter(120, None)), (None, Enter::Nothing));
+        p.answers_shown(p.answers_unshown().expect("a change"), 130);
+        assert_eq!((p.answers_enter(125, None), p.answers_enter(140, None)), (Enter::Nothing, Enter::Session));
     }
 
     #[test]

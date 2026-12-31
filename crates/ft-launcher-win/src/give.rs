@@ -14,7 +14,8 @@
 //!
 //! **The clipboard.** The write is one the person asked for (02's REQ-209): collected once, from FinalTools, unless
 //! recording is off. It is this program's own, so the tap never gets it and no later summon brings it in (03's REQ-326).
-//! It stays on the clipboard after the paste.
+//! It stays on the clipboard after the paste. The keys go only while the clipboard's number is still that of the write: another
+//! program may have put something else there since, and that is not to land in the window.
 //!
 //! **The window it goes to.** Closed, hidden, not let in front, or never there: nothing is sent, and the notice asks for
 //! the paste by hand. Of a program that runs as administrator: it gets the focus, and Windows drops the keys without
@@ -32,6 +33,7 @@ use ft_actions_core::action::{Failure, Outcome};
 use ft_actions_win::{Seen, System};
 use ft_clip_win::engine::Engine;
 use ft_clip_win::paste::{deliver_while, Delivered};
+use ft_clip_win::tap;
 use ft_common::tr;
 
 use crate::copy::{EngineSlot, ThisRun, RUN_WITHIN};
@@ -46,6 +48,8 @@ pub enum Given {
     /// The text is on the clipboard and was not pasted: there is no origin, it did not come to the front, or the keys were
     /// not let through.
     ByHand,
+    /// Something else is on the clipboard by now, so nothing was pasted.
+    Replaced,
     /// The text did not get onto the clipboard, so nothing was pasted.
     NotWritten(Failure),
 }
@@ -56,6 +60,7 @@ impl Given {
         Some(match self {
             Given::Pasted => return None,
             Given::ByHand => tr!("已复制，请手动粘贴（Ctrl+V）。", "Copied. Press Ctrl+V to paste it."),
+            Given::Replaced => tr!("没有粘贴：剪贴板的内容已被改变，请再试一次。", "Nothing was pasted because the clipboard changed. Try again."),
             Given::NotWritten(Failure::ClipboardBusy) => {
                 tr!("剪贴板被其他程序占用，没有粘贴。请稍后再试。", "Another app is using the clipboard, so nothing was pasted. Try again later.")
             }
@@ -101,6 +106,8 @@ pub struct Written {
     pub showing: u64,
     /// [`Gives::called_off`] then.
     round: u64,
+    /// The clipboard's number for the write; `None` when something else was there right after it.
+    number: Option<u32>,
     at: Instant,
     gives: Gives,
     window: Window,
@@ -117,13 +124,19 @@ impl Written {
     /// then, so it is read before. `away`, asked on that thread until right before the keys: the window has not come up again since.
     /// It may, and go again, before the origin is in front.
     pub fn paste(self, origin: Option<isize>, away: impl Fn() -> bool + Send + 'static) {
-        let Written { showing, at, gives, window, turn, .. } = self;
+        let Written { showing, number, at, gives, window, turn, .. } = self;
         let from = gives.clone();
         let spawned = std::thread::Builder::new().name("give".into()).spawn(move || {
-            let delivered = guarded("paste back", || (from.keys)(origin, true, Some(at), &away));
-            log(&format!("paste back: {delivered:?}"));
+            let holds = || number == Some((from.number)());
+            let delivered = guarded("paste back", || (from.keys)(origin, true, Some(at), &|| away() && holds()));
+            let how = match delivered {
+                Some(Delivered::Sent) => Given::Pasted,
+                _ if holds() => Given::ByHand,
+                _ => Given::Replaced,
+            };
+            log(&format!("paste back: {delivered:?}, {how:?}"));
             drop(turn);
-            from.tell(window, showing, News::Ended(if delivered == Some(Delivered::Sent) { Given::Pasted } else { Given::ByHand }));
+            from.tell(window, showing, News::Ended(how));
         });
         if spawned.is_err() {
             gives.tell(window, showing, News::Ended(Given::ByHand));
@@ -139,24 +152,26 @@ pub struct Gives {
     /// How often the person went on.
     called_off: Arc<AtomicU64>,
     keys: Keys,
+    /// The clipboard's number now.
+    number: fn() -> u32,
 }
 
 impl Default for Gives {
     fn default() -> Gives {
-        Gives { news: Mailbox::default(), out: Arc::default(), called_off: Arc::default(), keys: deliver_while }
+        Gives { news: Mailbox::default(), out: Arc::default(), called_off: Arc::default(), keys: deliver_while, number: tap::clipboard_number }
     }
 }
 
 impl Gives {
-    /// One whose keys go nowhere but to `keys`.
+    /// One whose keys go nowhere but to `keys`, over a clipboard with this number.
     #[cfg(test)]
-    pub(crate) fn with_keys(keys: Keys) -> Gives {
-        Gives { keys, ..Gives::default() }
+    pub(crate) fn with_keys(keys: Keys, number: fn() -> u32) -> Gives {
+        Gives { keys, number, ..Gives::default() }
     }
 
-    /// Puts `text` on the clipboard with `copy` ([`copying`]), on a thread of its own, and tells `window`. `showing` is the
+    /// Puts `text` on the clipboard with `copy` ([`copying`], which tells the clipboard's number for it), on a thread of its own, and tells `window`. `showing` is the
     /// app's count of showings now. False when one is still under way: this one is left out.
-    pub fn start(&self, text: String, showing: u64, window: Window, copy: impl FnOnce(&str) -> Outcome + Send + 'static) -> bool {
+    pub fn start(&self, text: String, showing: u64, window: Window, copy: impl FnOnce(&str) -> (Outcome, Option<u32>) + Send + 'static) -> bool {
         if self.out.swap(true, Ordering::SeqCst) {
             log("paste back: one is under way; another is left out");
             return false;
@@ -164,12 +179,12 @@ impl Gives {
         let (turn, round) = (Turn(self.out.clone()), self.called_off.load(Ordering::SeqCst));
         let gives = self.clone();
         let spawned = std::thread::Builder::new().name("give".into()).spawn(move || {
-            let outcome = guarded("paste back", || copy(&text)).unwrap_or(Outcome::Failed(Failure::Refused));
+            let (outcome, number) = guarded("paste back", || copy(&text)).unwrap_or((Outcome::Failed(Failure::Refused), None));
             let at = Instant::now();
             log(&format!("paste back: {} characters, written: {outcome:?}", text.chars().count()));
             let failure = match outcome {
                 Outcome::Done => {
-                    let written = Written { showing, round, at, gives: gives.clone(), window, turn };
+                    let written = Written { showing, round, number, at, gives: gives.clone(), window, turn };
                     return gives.tell(window, showing, News::Written(written));
                 }
                 Outcome::Failed(f) => f,
@@ -209,9 +224,9 @@ pub fn copying(
     engine: Arc<EngineSlot<Engine>>,
     showing: u64,
     seen: Box<dyn Fn(Seen) + Send + Sync>,
-) -> impl FnOnce(&str) -> Outcome + Send + 'static {
+) -> impl FnOnce(&str) -> (Outcome, Option<u32>) + Send + 'static {
     let deadline = Instant::now() + RUN_WITHIN;
-    move |text| ThisRun { base: &*system, engine: &engine, deadline, started: showing, seen: &*seen }.copy_text(text)
+    move |text| ThisRun { base: &*system, engine: &engine, deadline, started: showing, seen: &*seen }.copy_text_numbered(text)
 }
 
 #[cfg(test)]
@@ -221,6 +236,9 @@ mod tests {
     use std::time::Duration;
 
     const NO_WINDOW: Window = (0, 0);
+    /// The clipboard's number, and what a copy tells that is still there.
+    const MINE: u32 = 5;
+    const DONE: (Outcome, Option<u32>) = (Outcome::Done, Some(MINE));
     /// A window that gets the keys, one that does not come to the front, and one whose keys are blocked.
     const THERE: isize = 1;
     const GONE: isize = 2;
@@ -237,7 +255,7 @@ mod tests {
     }
 
     fn gives() -> Gives {
-        Gives::with_keys(keys)
+        Gives::with_keys(keys, || MINE)
     }
 
     fn next(g: &Gives) -> News {
@@ -274,7 +292,7 @@ mod tests {
         let c = clipboard.clone();
         assert!(g.start("甲\r\n乙 ".into(), 7, NO_WINDOW, move |t| {
             c.lock().unwrap().push(t.to_string());
-            Outcome::Done
+            DONE
         }));
         let w = written(&g);
         assert_eq!(*clipboard.lock().unwrap(), ["甲\r\n乙 "], "as it came");
@@ -291,20 +309,33 @@ mod tests {
     fn without_the_origin_the_person_is_asked_to_paste() {
         for origin in [None, Some(GONE), Some(BLOCKED)] {
             let g = gives();
-            assert!(g.start("love".into(), 1, NO_WINDOW, |_| Outcome::Done));
+            assert!(g.start("love".into(), 1, NO_WINDOW, |_| DONE));
             written(&g).paste(origin, || true);
             assert_eq!(ended(&g), Given::ByHand, "{origin:?}");
         }
         assert!(Given::ByHand.words().is_some());
     }
 
+    /// Another program copied since, and the person is not told to paste that by hand.
+    #[test]
+    fn what_another_program_put_there_since_is_not_pasted() {
+        for number in [Some(MINE - 1), None] {
+            let g = gives();
+            assert!(g.start("love".into(), 1, NO_WINDOW, move |_| (Outcome::Done, number)));
+            written(&g).paste(Some(THERE), || true);
+            assert_eq!(ended(&g), Given::Replaced, "{number:?}");
+            assert!(g.start("love".into(), 2, NO_WINDOW, |_| DONE), "the turn is free");
+        }
+        assert_ne!(Given::Replaced.words(), Given::ByHand.words());
+    }
+
     #[test]
     fn a_window_that_came_up_again_before_the_keys_gets_none() {
         let g = gives();
-        assert!(g.start("love".into(), 1, NO_WINDOW, |_| Outcome::Done));
+        assert!(g.start("love".into(), 1, NO_WINDOW, |_| DONE));
         written(&g).paste(Some(THERE), || false);
         assert_eq!(ended(&g), Given::ByHand);
-        assert!(g.start("love".into(), 2, NO_WINDOW, |_| Outcome::Done), "the turn is free");
+        assert!(g.start("love".into(), 2, NO_WINDOW, |_| DONE), "the turn is free");
     }
 
     /// 02's REQ-286: the window is not told to hide, so it stays, and nothing is pasted.
@@ -314,7 +345,7 @@ mod tests {
         let mut said = Vec::new();
         for f in failures {
             let g = gives();
-            assert!(g.start("love".into(), 1, NO_WINDOW, move |_| Outcome::Failed(f)));
+            assert!(g.start("love".into(), 1, NO_WINDOW, move |_| (Outcome::Failed(f), None)));
             let e = ended(&g);
             assert_eq!(e, Given::NotWritten(f));
             said.push(e.words().expect("a notice"));
@@ -327,9 +358,9 @@ mod tests {
     #[test]
     fn a_window_that_moved_on_drops_it_and_nothing_is_pasted() {
         let g = gives();
-        assert!(g.start("love".into(), 1, NO_WINDOW, |_| Outcome::Done));
+        assert!(g.start("love".into(), 1, NO_WINDOW, |_| DONE));
         drop(written(&g));
-        assert!(g.start("hate".into(), 2, NO_WINDOW, |_| Outcome::Done), "the next one may go");
+        assert!(g.start("hate".into(), 2, NO_WINDOW, |_| DONE), "the next one may go");
         assert_eq!(written(&g).showing, 2, "no news of the first");
     }
 
@@ -340,14 +371,14 @@ mod tests {
         let (go, wait) = std::sync::mpsc::channel();
         assert!(g.start("love".into(), 1, NO_WINDOW, move |_| {
             wait.recv().unwrap();
-            Outcome::Done
+            DONE
         }));
         g.clone().call_off();
         go.send(()).unwrap();
         let w = written(&g);
         assert!(!w.is_wanted());
         drop(w);
-        assert!(g.start("hate".into(), 1, NO_WINDOW, |_| Outcome::Done));
+        assert!(g.start("hate".into(), 1, NO_WINDOW, |_| DONE));
         let w = written(&g);
         assert!(w.is_wanted(), "that was for the one before");
         g.call_off();
@@ -357,14 +388,14 @@ mod tests {
     #[test]
     fn a_second_one_is_left_out_until_the_first_ended() {
         let g = gives();
-        assert!(g.start("first".into(), 1, NO_WINDOW, |_| Outcome::Done));
+        assert!(g.start("first".into(), 1, NO_WINDOW, |_| DONE));
         let second = || g.start("second".into(), 1, NO_WINDOW, |_| panic!("takes the clipboard from under the first"));
         assert!(!second());
         let w = written(&g);
         assert!(!second(), "not while its paste is to come");
         w.paste(Some(THERE), || true);
         assert_eq!(ended(&g), Given::Pasted);
-        assert!(g.start("third".into(), 1, NO_WINDOW, |_| Outcome::Done));
+        assert!(g.start("third".into(), 1, NO_WINDOW, |_| DONE));
     }
 
     #[test]
@@ -372,7 +403,7 @@ mod tests {
         let g = gives();
         assert!(g.start("love".into(), 1, NO_WINDOW, |_| panic!("the copy unwinds")));
         assert_eq!(ended(&g), Given::NotWritten(Failure::Refused));
-        assert!(g.start("love".into(), 1, NO_WINDOW, |_| Outcome::Done));
+        assert!(g.start("love".into(), 1, NO_WINDOW, |_| DONE));
     }
 
     /// The program's own copy at exit: the engine's slot is closed, so nothing is written.

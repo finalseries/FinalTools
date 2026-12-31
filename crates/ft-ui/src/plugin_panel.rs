@@ -259,16 +259,45 @@ fn stretches(kind: &Kind) -> bool {
     matches!(kind, Kind::TextField { .. } | Kind::TextArea { .. } | Kind::Select { .. } | Kind::Document { .. } | Kind::DropZone { .. } | Kind::List { .. } | Kind::Progress { .. } | Kind::Slider { .. } | Kind::Text { .. })
 }
 
-/// About how much of a row `room` wide each of its children that stretch has.
-fn share(children: &[Node], room: f32) -> f32 {
-    let fixed = |c: &Node| match &c.kind {
+/// About how wide `node` is where nothing makes it wider or narrower. 0 for what has no width of its own, as a picture.
+fn own_width(node: &Node) -> f32 {
+    let longest = |text: &str, font: f32| text.split('\n').map(|line| parts::wide(line, font)).fold(0.0, f32::max);
+    match &node.kind {
+        Kind::Column { children } => in_place(children).map(own_width).fold(0.0, f32::max),
+        Kind::Row { children } => {
+            let (count, sum) = in_place(children).fold((0usize, 0.0), |(n, sum), c| (n + 1, sum + own_width(c).max(if stretches(&c.kind) { LEAST } else { 0.0 })));
+            sum + count.saturating_sub(1) as f32 * GAP
+        }
+        Kind::Text { text, style } => longest(
+            text,
+            match style {
+                TextStyle::Body => BODY_FONT,
+                TextStyle::Title => TITLE_FONT,
+                TextStyle::Display => DISPLAY_FONT,
+                TextStyle::Hint => SMALL_FONT,
+            },
+        ),
         Kind::Button { label, .. } => parts::wide(label, BODY_FONT) + 28.0,
+        Kind::Toggle { label, check, .. } => parts::toggle_width(label, *check),
+        Kind::Choice { label, options, .. } => {
+            let parts = options.iter().map(|o| parts::wide(&o.label, SMALL_FONT + 1.0) + 22.0).sum::<f32>() + 4.0;
+            parts + if label.is_empty() { 0.0 } else { parts::wide(label, SMALL_FONT) + GAP }
+        }
         Kind::Icon { .. } => ICON_BOX.0,
         _ => 0.0,
-    };
-    let (stretch, others): (Vec<&Node>, Vec<&Node>) = in_place(children).partition(|c| stretches(&c.kind));
-    let gaps = (stretch.len() + others.len()).saturating_sub(1) as f32 * GAP;
-    ((room - gaps - others.into_iter().map(fixed).sum::<f32>()) / stretch.len().max(1) as f32).max(LEAST)
+    }
+}
+
+/// About how much of a row `room` wide each of its children that stretch has.
+fn share(children: &[Node], room: f32) -> f32 {
+    let (count, stretch, fixed) = in_place(children).fold((0usize, 0usize, 0.0), |(count, stretch, fixed), c| {
+        if stretches(&c.kind) {
+            (count + 1, stretch + 1, fixed)
+        } else {
+            (count + 1, stretch, fixed + own_width(c))
+        }
+    });
+    ((room - count.saturating_sub(1) as f32 * GAP - fixed) / stretch.max(1) as f32).max(LEAST)
 }
 
 /// About how high `node` is in a place `room` wide.
@@ -280,7 +309,8 @@ fn node_height(node: &Node, list_rows: usize, room: f32) -> f32 {
         }
         Kind::Row { children } => {
             let share = share(children, room);
-            children.iter().map(|c| node_height(c, list_rows, share)).fold(0.0, f32::max)
+            let wide = |c: &Node| if stretches(&c.kind) { share } else { own_width(c).min(room) };
+            children.iter().map(|c| node_height(c, list_rows, wide(c))).fold(0.0, f32::max)
         }
         Kind::Text { text, style } => {
             let lines = text.split('\n').count() as f32;
@@ -2259,6 +2289,14 @@ mod tests {
         assert_eq!(row(vec![word(), word(), word()]), 2.0 * DISPLAY_LINE);
         let button = |label: String| node("b", Kind::Button { label, enabled: true, strong: false });
         assert_eq!([row(vec![word(), button("好".into())]), row(vec![word(), button("好".repeat(20))])], [DISPLAY_LINE, 2.0 * DISPLAY_LINE]);
+        // As much in a column or a row of its own, and a word in one has the room it takes.
+        let column = |children| node("c", Kind::Column { children });
+        let inner = |children| node("i", Kind::Row { children });
+        for held in [column(vec![button("好".repeat(20))]), inner(vec![button("好".repeat(9)), button("好".repeat(9))]), column(vec![inner(vec![button("好".repeat(20))])])] {
+            assert_eq!(row(vec![word(), held]), 2.0 * DISPLAY_LINE);
+        }
+        assert_eq!(row(vec![word(), column(vec![button("好".into())])]), DISPLAY_LINE.max(BUTTON_HEIGHT));
+        assert_eq!(row(vec![column(vec![word()]), button("好".into())]), DISPLAY_LINE);
     }
 
     #[test]

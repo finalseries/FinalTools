@@ -247,7 +247,8 @@ after keystrokes.
     the row is as it always was.
   - *A text typed alone* is asked about where no plug-in's row, entry, named action, address or path goes by it, and nothing is attached. A row
     comes over the others once there is an answer, and is selected. Notes, files and web searches do not count.
-  - After a paste of what a password manager marked (02's REQ-210, REQ-211) nothing typed in the box is asked about, until the window comes up with an empty box.
+  - After a paste of what a password manager marked (02's REQ-210, REQ-211) nothing typed in the box is asked about, until the window comes up with an empty box. The marks are looked at at the paste key;
+    where the clipboard's number is another once the text is in the box, they may be of another copy, and it is taken as marked.
   - What is typed is asked about once it has stood still for 60 ms. While the person types on, a row that had something to say stays with the new text and an empty
     second line until the new answer is there, so that the window does not go up and down.
   - *What the person did before counts for what they saw.* An answer that comes later goes to the top and is selected only while no key, button or wheel was used since the
@@ -263,7 +264,8 @@ after keystrokes.
   - The log has the plug-in, the kind of question, how long the text was and how long the answer took, never what was said.
 - **A text for the window before** (`paste`, `crates/ft-launcher-win/src/give.rs`). It goes onto the clipboard first, with the panel still there (02's REQ-286: while
   another program holds the clipboard nothing is lost). Then the window hides and gives the focus back, the panel closes, and the text is pasted once by the history's own way
-  (`ft_clip_win::paste::deliver`). Where that window has gone or does not come to the front nothing is sent anywhere, and a notice says 已复制，请手动粘贴（Ctrl+V）。A person who hid the
+  (`ft_clip_win::paste::deliver`). Where that window has gone or does not come to the front nothing is sent anywhere, and a notice says 已复制，请手动粘贴（Ctrl+V）。Where another program put something
+  else on the clipboard since (its number is not that of the write) nothing is sent either, and the notice says that it changed. A person who hid the
   window, called it again, closed the panel or typed something else meanwhile gets nothing pasted (`Gives::call_off`); a panel its plug-in closes changes nothing. The write is the program's own: the history has it once, and no later summon brings it in. One at a time.
 - **A word for plug-ins lists them all** (the owner's wish of 2026-12-28). The names of the named action 我的扩展
   (`Named::MyPlugins`: `插件`, `扩展`, `外掛`, `plugin`, `extension`, `add-on` and the like), typed whole or in full pinyin, bring up
