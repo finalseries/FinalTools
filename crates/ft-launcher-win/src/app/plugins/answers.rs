@@ -17,6 +17,7 @@
 //! The log has the plug-in, the kind of question, its length and how long the answer took, and nothing of what was said.
 
 use ft_launcher_core::session::{Section, Session};
+use ft_common::lang;
 use ft_plugin_core::process::AskFrom;
 use ft_plugin_core::protocol::Answer;
 
@@ -627,7 +628,7 @@ impl Plugins {
         }
         let found = self.found(look.text);
         if found.is_empty() {
-            return look.bare.then(|| Wanted { from: AskFrom::Typed, text: text.to_string(), who: those(&|a| a.takes_typed(text)), recognized: false, sum: false });
+            return look.bare.then(|| Wanted { from: AskFrom::Typed, text: text.to_string(), who: those(&|a| a.takes_typed(text, lang::current().tag())), recognized: false, sum: false });
         }
         let rest = rest_of(plugins, look.text).trim().to_string();
         let who = found.iter().take(MAX_ROWS).filter_map(|m| plugins.get(m.index).filter(|p| asked_after(p, m))).map(|p| p.id.clone()).collect();
@@ -1828,6 +1829,24 @@ mod tests {
         typed(&mut p, "食べる", now);
         until(&mut p, |p| p.rows("食べる", 8).shown == 1);
         assert_eq!((titles(&p, "食べる"), p.selected(false)), (vec!["食べる|吃".to_string()], Some(0)));
+    }
+
+    /// What is typed in the interface's own writing is a search: one who has it in English is not answered on every word of English,
+    /// and is on one of Chinese.
+    #[test]
+    fn the_interface_s_own_writing_is_asked_about_after_the_keyword_alone() {
+        let mut p = answering();
+        let now = Instant::now();
+        lang::with(Lang::En, || {
+            typed(&mut p, "love", now);
+            assert!(p.answers.question.is_none() && p.running().is_empty());
+            typed(&mut p, "爱", now);
+            until(&mut p, |p| p.rows("爱", 8).shown == 1);
+            assert_eq!(titles(&p, "爱"), ["爱|love"]);
+            let keyword = format!("{} love", p.runtime.plugins()[0].keywords[0]);
+            typed(&mut p, &keyword, now);
+            assert!(p.answers.question.is_some(), "{keyword}");
+        });
     }
 
     #[test]
