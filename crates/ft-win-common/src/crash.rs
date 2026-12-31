@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::ffi::{c_void, OsString};
 use std::fs::OpenOptions;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
@@ -249,11 +249,19 @@ fn put(path: &Path, crash: &Crash) -> bool {
 }
 
 /// The program still runs. A note that was taken or cleared meanwhile, by whichever program, stays away: the file is
-/// opened, never made, and nobody can remove or read it while it is open here.
+/// opened, never made, and nobody can remove or read it while it is open here. Anything but this very note in it, as
+/// through a link to another file, is not touched.
 fn went_on(path: &Path, crash: Crash) {
+    let before = crash.encode();
     let text = Crash { outcome: Outcome::WentOn, ..crash }.encode();
     let _ = patiently(|| {
-        let mut file = OpenOptions::new().write(true).share_mode(0).open(path)?;
+        let mut file = OpenOptions::new().read(true).write(true).share_mode(0).open(path)?;
+        let mut there = Vec::new();
+        (&file).take(READS).read_to_end(&mut there)?;
+        if there != before.as_bytes() {
+            return Ok(());
+        }
+        file.rewind()?;
         file.write_all(text.as_bytes())?;
         file.set_len(text.len() as u64)
     });
@@ -389,6 +397,34 @@ pub fn windows_version() -> [u32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_note_itself_is_written_again() {
+        let dir = std::env::temp_dir().join(format!("ft-crash-again-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (note, other) = (dir.join("1-2-0.txt"), dir.join("other.txt"));
+        let crash = Crash {
+            version: "1.2.3".into(),
+            program: Program::Main,
+            windows: [10, 0, 1, 1],
+            at: 1,
+            outcome: Outcome::Ended,
+            fault: Fault::Panic,
+            place: Place::offset("a.dll", 1),
+            calls: Vec::new(),
+        };
+        std::fs::write(&note, crash.encode()).unwrap();
+        went_on(&note, crash.clone());
+        assert_eq!(read(&note), Some(Crash { outcome: Outcome::WentOn, ..crash.clone() }));
+        std::fs::remove_file(&note).unwrap();
+        went_on(&note, crash.clone());
+        assert!(!note.exists());
+        std::fs::write(&other, "mine").unwrap();
+        std::fs::hard_link(&other, &note).unwrap();
+        went_on(&note, crash);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "mine");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn a_path_that_was_cut_off_has_no_name() {
