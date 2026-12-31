@@ -86,7 +86,7 @@ pub(super) fn has_stops(rings: &ui::Rings) -> bool {
 
 /// How high what is above and below the rings in here is, with the gaps between, in a place `room` wide. What is beside them takes
 /// nothing of their height, nor of the width: a column in a row is as wide as what is in it, up to the whole row, and goes under the
-/// others where that is more than they leave.
+/// others where that is more than they leave (`a_text_over_rings_in_a_row_has_the_width_of_the_row` draws it).
 fn around(node: &Node, room: f32) -> Option<f32> {
     match &node.kind {
         Kind::Rings(_) => Some(0.0),

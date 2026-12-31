@@ -3623,6 +3623,34 @@ mod tests {
         assert!(box_focused(cx, &view, window), "a press that is not taken");
     }
 
+    /// A column with a text over its rings is beside what else is in the row only where the text has room for its line there. Else it
+    /// is under that, as wide as the row: the text is never broken for what it stands beside, which is what its height is told from.
+    #[gpui::test]
+    fn a_text_over_rings_in_a_row_has_the_width_of_the_row(cx: &mut TestAppContext) {
+        let button = || node("b", Kind::Button { label: "x".repeat(20), enabled: true, strong: false });
+        let over = |n: usize| node("d", Kind::Document { text: "字".repeat(n) });
+        let host = PanelHost::open(column(vec![over(1)]));
+        host.room.set(Some(552.0));
+        let (_, view, window) = panel_window(cx, host.clone());
+        let mut seen = |n: usize| {
+            let rings = node("c", Kind::Column { children: vec![over(n), rings_node(some_rings(true))] });
+            *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("root", Kind::Row { children: vec![button(), rings] }) }));
+            resize(cx, &view, window, (980.0, 640.0));
+            ["b", "c", "d"].map(|id| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap())
+        };
+        let [b, c, d] = seen(1);
+        let line = d.size.height;
+        assert!(c.left() > b.right(), "{b:?} {c:?}");
+        // As much as there is room for beside the button, then more than that and less than the row, then more than the row.
+        let (left, row) = (px(980.0 - MARGIN) - c.left(), px(980.0 - 2.0 * MARGIN));
+        let [b, c, d] = seen(90);
+        assert!(c.left() > b.right() && d.size.height == line && c.size.width < left, "{b:?} {c:?} {d:?}");
+        let [b, c, d] = seen(110);
+        assert!(c.top() >= b.bottom() && d.size.height == line && c.size.width > left && c.size.width < row, "{b:?} {c:?} {d:?}");
+        let [b, c, d] = seen(200);
+        assert!(c.top() >= b.bottom() && d.size.height == line * 2.0 && c.size.width == row, "{b:?} {c:?} {d:?}");
+    }
+
     /// The rings are one stop. The arrows go round and from ring to ring, Enter and Space press, and Backspace is the middle, where
     /// that leads back; the box has its own.
     #[gpui::test]
