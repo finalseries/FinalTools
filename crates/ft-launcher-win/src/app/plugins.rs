@@ -379,7 +379,9 @@ impl Installed {
     }
 
     fn of(&self, id: &str) -> Option<(&Plugin, &Found)> {
-        self.plugins.iter().zip(&self.found).find(|(p, _)| p.id == id)
+        // scan_with sorts the pairs by id before unzipping them. Keep the first match on ties.
+        let i = self.plugins.partition_point(|p| p.id.as_str() < id);
+        self.plugins.get(i).filter(|p| p.id == id).zip(self.found.get(i))
     }
 
     fn folder(&self, id: &str) -> PathBuf {
@@ -5657,6 +5659,24 @@ mod panel_tests {
         assert!(dir.join("回声 (1).txt").is_file());
         p.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn installed_lookup_keeps_the_first_matching_plugin_and_its_folder() {
+        let (plugins, found) = ["a", "aa", "aa", "c"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, id)| {
+                let p = plugin(id, &[&format!("key{i}")]);
+                let f = Found { id: id.into(), plugin: Ok(p.clone()), mark: Some(i.to_string()), kept: None, place: None, removal: None, outdated: false, outdated_version: None };
+                (p, f)
+            })
+            .unzip();
+        let installed = Installed { limits: Limits::default(), plugins, found, data_dir: PathBuf::new() };
+        for id in ["", "A", "a", "aa", "b", "c", "d"] {
+            let expected = installed.plugins.iter().zip(&installed.found).find(|(p, _)| p.id == id);
+            assert_eq!(installed.of(id), expected, "{id}");
+        }
     }
 
     /// The installed plug-ins: each folder's checked manifest, its id the folder's name, its program there, none
