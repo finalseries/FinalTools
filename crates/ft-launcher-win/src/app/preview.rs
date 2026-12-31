@@ -319,16 +319,16 @@ fn kind(path: &FilePath, is_folder: bool) -> String {
     String::from_utf16_lossy(&i.szTypeName[..end])
 }
 
-/// `f` on this thread with COM, which the shell needs to name a kind. Where there is none the rest is known all the same.
-fn with_com<T>(f: impl FnOnce() -> T) -> T {
-    // SAFETY: COM is set up and torn down on this thread around `f`.
-    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-    let is = f();
-    if init.is_ok() {
-        // SAFETY: as above, once for the one that worked.
-        unsafe { CoUninitialize() };
+/// `f` on this thread with COM, which the shell needs to name a kind. Where COM cannot be had it is not asked: `None`.
+fn with_com<T>(f: impl FnOnce() -> T) -> Option<T> {
+    // SAFETY: COM is set up on this thread, and torn down below when that worked.
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_err() {
+        return None;
     }
-    is
+    let is = f();
+    // SAFETY: once for the one above.
+    unsafe { CoUninitialize() };
+    Some(is)
 }
 
 fn facts(path: &FilePath) -> Option<Facts> {
@@ -338,7 +338,8 @@ fn facts(path: &FilePath) -> Option<Facts> {
     unsafe { GetFileAttributesExW(PCWSTR(whole.as_ptr()), GetFileExInfoStandard, std::ptr::from_mut(&mut d).cast()) }.ok()?;
     let is_folder = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     let size = u64::from(d.nFileSizeHigh) << 32 | u64::from(d.nFileSizeLow);
-    Some(Facts { size: (!is_folder).then_some(size), changed: d.ftLastWriteTime, kind: with_com(|| kind(path, is_folder)) })
+    let kind = with_com(|| kind(path, is_folder)).unwrap_or_default();
+    Some(Facts { size: (!is_folder).then_some(size), changed: d.ftLastWriteTime, kind })
 }
 
 fn size_text(bytes: u64) -> String {
@@ -1159,7 +1160,7 @@ mod tests {
     /// What Windows calls a file is asked with the end of its name only, however long its path is.
     #[test]
     fn a_kind_is_told_by_the_end_of_the_name() {
-        let of = |path: &str, is_folder| with_com(|| kind(&FilePath(path.encode_utf16().collect()), is_folder));
+        let of = |path: &str, is_folder| with_com(|| kind(&FilePath(path.encode_utf16().collect()), is_folder)).expect("COM");
         let deep = format!("C:\\{}", "一个很深的文件夹.d\\".repeat(60));
         let text = of("C:\\a.txt", false);
         assert!(!text.is_empty());
