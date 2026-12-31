@@ -10,7 +10,7 @@
 //! **Rows.** Keywords, names, ids and bilingual terms can find a plug-in. Exact matches select the
 //! first row. A first-word match passes the rest to the plug-in, while a whole-name match consumes the line.
 //! At most [`MAX_ROWS`] show, and the session gives them its lines ([`rows_shown`]). A name of 我的扩展, such as `插件` or
-//! `extension`, lists every plug-in instead, scrolling where they are many ([`Plugins::rows`]). The rows and the
+//! `extension`, lists every plug-in instead, scrolling where they are many ([`Plugins::rows_for`]). The rows and the
 //! session's picks make one column for the arrow keys ([`move_selection`]).
 //!
 //! **Panel.** While a panel is open the input box is the plug-in's (the chip shows the plug-in's name, every change
@@ -2839,7 +2839,7 @@ pub struct Plugins {
     selected: Option<usize>,
     /// Whether that one was selected for a beginning only, and so gives way ([`Plugins::selected`]).
     yields: bool,
-    /// The first row shown of a list of all the plug-ins ([`Plugins::rows`]).
+    /// The first row shown of a list of all the plug-ins ([`Plugins::rows_for`]).
     top: usize,
     icons: HashMap<String, Option<Picture>>,
     wake: Wake,
@@ -3017,10 +3017,14 @@ impl Plugins {
         found.into_iter().filter(|m| plugins.get(m.index).is_some_and(|p| !self.is_withheld(&p.id))).collect()
     }
 
-    /// The rows for the typed text where the placement has `max_lines`: at most [`MAX_ROWS`], or, where the text asks for
-    /// all the plug-ins, as many as leave the session a line, and the others by scrolling.
+    #[cfg(test)]
     pub fn rows(&self, text: &str, max_lines: usize) -> Rows {
-        let found = self.matches(text).len();
+        self.rows_for(text, self.matches(text).len(), max_lines)
+    }
+
+    /// Of the `found` matches, at most [`MAX_ROWS`], or, where the text asks for all the plug-ins, as many as leave
+    /// the session a line, and the others by scrolling.
+    pub(super) fn rows_for(&self, text: &str, found: usize, max_lines: usize) -> Rows {
         if !asks_for_all(text) {
             let shown = rows_shown(found, max_lines);
             return Rows { top: 0, shown, reach: shown, under: 0 };
@@ -3172,9 +3176,13 @@ impl Plugins {
         self.icons.get(id).cloned().flatten()
     }
 
-    /// The `rows` plug-in rows in sight as the window draws them, `selected` being the one [`Plugins::selected`] gives.
+    #[cfg(any(test, feature = "desktop-tests"))]
     pub fn lines(&self, text: &str, rows: usize, selected: Option<usize>, pinned: &[EntryKey]) -> Vec<SceneLine> {
-        let found = self.matches(text);
+        self.lines_for(text, self.matches(text), rows, selected, pinned)
+    }
+
+    /// Draw the `rows` in sight from the same matches that determined how many fit.
+    pub(super) fn lines_for(&self, text: &str, found: Vec<Match>, rows: usize, selected: Option<usize>, pinned: &[EntryKey]) -> Vec<SceneLine> {
         let mut out = Vec::with_capacity(found.len().min(rows));
         let top = self.top.min(found.len().saturating_sub(rows));
         for (j, m) in found.into_iter().enumerate().skip(top).take(rows) {
