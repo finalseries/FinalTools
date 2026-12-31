@@ -1,4 +1,4 @@
-use ft_common::placement::{beside, beside_corner, PREVIEW_SURFACE};
+use ft_common::placement::{beside, beside_corner, with_preview};
 use super::*;
 
 const EDIT_FONT_DIP: u32 = 20;
@@ -11,7 +11,7 @@ fn height_for(a: &App, p: &ft_launcher_core::placement::Placement) -> i32 {
     if panel_shows(a) && a.plugins.is_large() || preview::shows(a) {
         return p.max_height.max(least);
     }
-    match a.plugins.panel_height(large_room(a, p)).filter(|_| panel_shows(a)) {
+    match a.plugins.panel_height(large_room(a, p), panel_wide(a)).filter(|_| panel_shows(a)) {
         Some(h) => {
             let dip = INPUT_HEIGHT_DIP + h.ceil().max(0.0) as u32 + FOOTER_HEIGHT_DIP;
             p.dpi.px(dip).min(p.max_height).max(least)
@@ -34,7 +34,7 @@ pub(super) fn shown_at(a: &App, p: ft_launcher_core::placement::Placement, now: 
         enlarged(&p, LARGE_PANEL_SURFACE, m)
     } else {
         let p = below_strip(p, m, a.strip_at_summon, now);
-        if preview::shows(a) { beside(&p, PREVIEW_SURFACE, m).unwrap_or(p) } else { p }
+        if preview::shows(a) { beside(&p, with_preview(p.surface), m).unwrap_or(p) } else { p }
     }
 }
 
@@ -51,6 +51,21 @@ pub(super) fn below_strip(
 
 pub(super) fn strip_height(a: &App) -> Option<u32> {
     strip::wanted(a).map(|s| s.strip.height())
+}
+
+/// How wide the window is with the open plug-in's panel, in logical units: the launcher's width, or a large panel's own.
+pub(super) fn panel_wide(a: &App) -> f32 {
+    let large = a.plugins.is_large();
+    match a.session.placement().and_then(|p| Some((p, a.monitors.infos.get(p.monitor)?))) {
+        Some((p, m)) => width_with_panel(p, large, m),
+        None if large => LARGE_PANEL_SURFACE.width_dip as f32,
+        None => a.prefs.launcher_width.dip() as f32,
+    }
+}
+
+fn width_with_panel(p: &ft_launcher_core::placement::Placement, large: bool, m: &ft_launcher_core::placement::MonitorInfo) -> f32 {
+    let width = if large { enlarged(p, LARGE_PANEL_SURFACE, m).width } else { p.width };
+    width as f32 * 96.0 / p.dpi.0 as f32
 }
 
 /// How high a large panel may be under the input row of the window placed as `p`, in logical units. `None` for any other panel.
@@ -76,8 +91,8 @@ pub(super) fn dragged_corner(a: &App, monitor: usize, at: PointPx) -> PointPx {
 /// The same for a window with a file beside its lines, without which it was at `was`. On a monitor that has no room for that it is
 /// where it was let go.
 fn released_beside(was: &ft_launcher_core::placement::Placement, m: &ft_launcher_core::placement::MonitorInfo, at: PointPx) -> PointPx {
-    match beside(was, PREVIEW_SURFACE, m) {
-        Some(_) => beside_corner(at, PointPx { x: was.x, y: was.y }, was.surface, PREVIEW_SURFACE, m),
+    match beside(was, with_preview(was.surface), m) {
+        Some(_) => beside_corner(at, PointPx { x: was.x, y: was.y }, was.surface, with_preview(was.surface), m),
         None => at,
     }
 }
@@ -188,10 +203,23 @@ pub(super) fn set_edit_font(dpi: u32) {
 mod tests {
     use super::*;
     use ft_launcher_core::placement::{dragged, Dpi, MonitorInfo, RectPx};
+    use ft_launcher_core::settings::LauncherWidth;
 
     fn monitor(left: i32, width: i32) -> MonitorInfo {
         let bounds = RectPx { left, top: 0, right: left + width, bottom: 1080 };
         MonitorInfo { primary: left == 0, bounds, work: RectPx { bottom: 1040, ..bounds }, dpi: Dpi(96) }
+    }
+
+    /// A large panel is as wide whatever the launcher is, and neither is wider than the screen has room for.
+    #[test]
+    fn a_panel_is_measured_for_the_window_it_is_in() {
+        let m = [monitor(0, 1920), monitor(1920, 800), MonitorInfo { dpi: Dpi(144), ..monitor(0, 1920) }];
+        for (width, dip) in [(LauncherWidth::Narrow, 640f32), (LauncherWidth::Medium, 760.0), (LauncherWidth::Wide, 860.0)] {
+            for (i, most) in [(0, f32::MAX), (1, 800.0), (2, f32::MAX)] {
+                let p = dragged(width, PointPx { x: 0, y: 0 }, i, &m);
+                assert_eq!((width_with_panel(&p, false, &m[i]), width_with_panel(&p, true, &m[i])), (dip.min(most), 980f32.min(most)), "{width:?} on {i}");
+            }
+        }
     }
 
     /// REQ-1435 and K-1422: the file beside the lines moves nothing that is remembered. Dragged with it, the launcher is where the
@@ -199,11 +227,11 @@ mod tests {
     #[test]
     fn a_window_let_go_with_a_file_beside_its_lines() {
         let m = [monitor(0, 1920), monitor(1920, 800)];
-        let p = dragged(PointPx { x: 1000, y: 580 }, 0, &m);
-        for strip in [None, Some(60)] {
+        for (width, strip) in LauncherWidth::ALL.into_iter().flat_map(|w| [(w, None), (w, Some(60))]) {
+            let p = dragged(width, PointPx { x: 1000, y: 580 }, 0, &m);
             let was = below_strip(p, &m[0], strip, strip);
-            let large = beside(&was, PREVIEW_SURFACE, &m[0]).unwrap();
-            assert_eq!(large.x, 1000);
+            let large = beside(&was, with_preview(was.surface), &m[0]).unwrap();
+            assert_eq!((large.x, large.width), (1000, width.dip() as i32));
             let let_go = |x, y| {
                 let at = released_beside(&was, &m[0], PointPx { x, y });
                 PointPx { y: released_top(p, &m[0], strip, strip, at.y), ..at }
@@ -212,6 +240,7 @@ mod tests {
             assert_eq!(let_go(large.x, 300), PointPx { x: 1000, y: 300 });
             assert_eq!(let_go(300, large.y), PointPx { x: 300, y: p.y });
         }
+        let p = dragged(LauncherWidth::Wide, PointPx { x: 1000, y: 580 }, 0, &m);
         assert_eq!(released_beside(&p, &m[1], PointPx { x: 2000, y: 300 }), PointPx { x: 2000, y: 300 }, "no room for it there");
     }
 }

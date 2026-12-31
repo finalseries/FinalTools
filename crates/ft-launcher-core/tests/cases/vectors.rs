@@ -10,7 +10,7 @@ use ft_launcher_core::catalog::{
 use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data};
 use ft_launcher_core::placement::{place, Dpi, MonitorInfo, PlaceInput, Placement, PointPx, RectPx, WIDTH_DIP};
 use ft_launcher_core::session::{plugin_key, Command, Effect, Event, Extension, Key, LaunchOutcome, LaunchRequest, Line, MenuItem, Pick, Section, Status};
-use ft_launcher_core::settings::{InputRetention, Settings, SummonPosition};
+use ft_launcher_core::settings::{InputRetention, LauncherWidth, Settings, SummonPosition};
 use ft_launcher_core::user::{UserData, LEARN_AFTER};
 
 // ---- 4.3 match and highlight tables -------------------------------------------------------------------------
@@ -1388,7 +1388,7 @@ vectors! {
         // Step 1: pointer on M1.
         h.at = at(0);
         let p1 = shown(&h.summon());
-        let primary_mode = place(SummonPosition::PrimaryMonitor, at(0), None, &m);
+        let primary_mode = place(LauncherWidth::default(), SummonPosition::PrimaryMonitor, at(0), None, &m);
         assert!(same(&p1, &primary_mode), "N-04 step 1: {p1:?} vs {primary_mode:?}");
         assert_eq!(p1.monitor, 0);
         assert_placed(&p1, &m[0], true);
@@ -1402,7 +1402,7 @@ vectors! {
         let m2 = layout_with_primary(1);
         h.ev(Event::MonitorsChanged(m2.clone()));
         let p3 = shown(&h.summon());
-        let primary_mode = place(SummonPosition::PrimaryMonitor, h.at, None, &m2);
+        let primary_mode = place(LauncherWidth::default(), SummonPosition::PrimaryMonitor, h.at, None, &m2);
         assert!(same(&p3, &primary_mode), "N-04 step 3: {p3:?} vs {primary_mode:?}");
         assert_eq!(p3.monitor, 1);
         assert_placed(&p3, &m2[1], true);

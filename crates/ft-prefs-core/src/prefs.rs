@@ -15,7 +15,7 @@ use ft_common::lang::Lang;
 use ft_common::pathkey::PathKey;
 use ft_common::summon::Hotkey;
 use ft_launcher_core::catalog::EntryKey;
-pub use ft_launcher_core::settings::PinLook;
+pub use ft_launcher_core::settings::{LauncherWidth, PinLook};
 use serde::{Deserialize, Serialize};
 
 use crate::groups::{Field, Refused};
@@ -59,6 +59,8 @@ pub struct Prefs {
     pub take_back_summon: bool,
     /// 固定区样式 (the owner's request).
     pub pin_look: PinLook,
+    /// 输入窗宽度 (the owner's request).
+    pub launcher_width: LauncherWidth,
     /// 动画帧率 (the owner's request).
     pub frame_rate: FrameRate,
     /// 单按 Win 键呼出 (REQ-440).
@@ -153,6 +155,7 @@ impl Default for Prefs {
             verbose_log: false,
             take_back_summon: false,
             pin_look: PinLook::default(),
+            launcher_width: LauncherWidth::default(),
             frame_rate: FrameRate::default(),
             win_tap_summon: false,
             fullscreen_win_tap: FullscreenWinTap::default(),
@@ -499,6 +502,7 @@ struct Raw {
     verbose_log: bool,
     take_back_summon: bool,
     pin_look: PinLook,
+    launcher_width: LauncherWidth,
     frame_rate: FrameRate,
     win_tap_summon: bool,
     fullscreen_win_tap: FullscreenWinTap,
@@ -550,6 +554,7 @@ impl From<&Prefs> for Raw {
             verbose_log: p.verbose_log,
             take_back_summon: p.take_back_summon,
             pin_look: p.pin_look,
+            launcher_width: p.launcher_width,
             frame_rate: p.frame_rate,
             win_tap_summon: p.win_tap_summon,
             fullscreen_win_tap: p.fullscreen_win_tap,
@@ -648,6 +653,7 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         verbose_log: raw.verbose_log,
         take_back_summon: raw.take_back_summon,
         pin_look: raw.pin_look,
+        launcher_width: raw.launcher_width,
         frame_rate: raw.frame_rate,
         win_tap_summon: raw.win_tap_summon,
         fullscreen_win_tap: raw.fullscreen_win_tap,
@@ -683,6 +689,7 @@ pub(crate) mod tests {
             verbose_log: true,
             take_back_summon: true,
             pin_look: PinLook::Focus,
+            launcher_width: LauncherWidth::Narrow,
             frame_rate: FrameRate::Thirty,
             win_tap_summon: true,
             fullscreen_win_tap: FullscreenWinTap::Nothing,
@@ -763,6 +770,9 @@ pub(crate) mod tests {
         assert_eq!(decode(&with_data(r#"{ "pin_look": "plain" }"#)).map(|p| p.pin_look), Ok(PinLook::Plain));
         for (name, rate) in [("screen", FrameRate::Screen), ("60", FrameRate::Sixty), ("30", FrameRate::Thirty)] {
             assert_eq!(decode(&with_data(&format!(r#"{{ "frame_rate": "{name}" }}"#))).map(|p| p.frame_rate), Ok(rate));
+        }
+        for (name, width) in [("narrow", LauncherWidth::Narrow), ("medium", LauncherWidth::Medium), ("wide", LauncherWidth::Wide)] {
+            assert_eq!(decode(&with_data(&format!(r#"{{ "launcher_width": "{name}" }}"#))).map(|p| p.launcher_width), Ok(width));
         }
         for (name, language, shown) in [("system", UiLanguage::System, Lang::En), ("zh-CN", UiLanguage::Chinese, Lang::Zh), ("en", UiLanguage::English, Lang::En)] {
             assert_eq!(decode(&with_data(&format!(r#"{{ "language": "{name}" }}"#))).map(|p| p.language), Ok(language));

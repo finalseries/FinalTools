@@ -1,7 +1,6 @@
 //! The parts of a form and of a page: a toggle, a select, a text area, a document, and the panel's actions.
 
 use ft_common::tr;
-use ft_common::placement::LAUNCHER_SURFACE;
 use ft_plugin_core::document::{Block, Span};
 use gpui::{Anchor, ClickEvent, Div, FontStyle, HighlightStyle, InteractiveText, Keystroke, StyledText, UnderlineStyle};
 
@@ -48,8 +47,10 @@ fn above(before: Option<&Block>, block: &Block) -> f32 {
     }
 }
 
-/// What a panel as wide as the launcher has room for.
-pub(super) const ROOM: f32 = LAUNCHER_SURFACE.width_dip as f32 - 2.0 * MARGIN;
+/// What a panel in a window `wide` has room for.
+pub(super) fn room(wide: f32) -> f32 {
+    wide - 2.0 * MARGIN
+}
 
 /// About how wide `line` is.
 pub(super) fn wide(line: &str, font: f32) -> f32 {
@@ -90,12 +91,12 @@ fn rows(line: &str, font: f32, width: f32) -> f32 {
     rows
 }
 
-/// About how high a toggle is: its label goes on in the next line where it is long, for a person has to read what they agree
+/// About how high a toggle is in a place `room` wide: its label goes on in the next line where it is long, for a person has to read what they agree
 /// to.
-pub(super) fn toggle_height(label: &str, check: bool) -> f32 {
+pub(super) fn toggle_height(label: &str, check: bool, room: f32) -> f32 {
     // The ring around the switch or the box has its room too.
     let mark = if check { TICK_BOX } else { SWITCH.0 } + 8.0;
-    (lines(label, BODY_FONT, ROOM - mark - GAP) * BODY_LINE).max(BUTTON_HEIGHT)
+    (lines(label, BODY_FONT, room - mark - GAP) * BODY_LINE).max(BUTTON_HEIGHT)
 }
 
 /// About how wide a toggle is with its label in one line.
@@ -103,9 +104,8 @@ pub(super) fn toggle_width(label: &str, check: bool) -> f32 {
     wide(label, BODY_FONT) + if check { TICK_BOX } else { SWITCH.0 } + 8.0 + GAP
 }
 
-/// About how high a document is in a panel as wide as the launcher.
-pub(super) fn document_height(blocks: &[Block]) -> f32 {
-    let width = ROOM;
+/// About how high a document is where it is `width` wide.
+pub(super) fn document_height(blocks: &[Block], width: f32) -> f32 {
     let text = |spans: &[Span]| spans.iter().map(|s| s.text.as_str()).collect::<String>();
     let one = |(i, block): (usize, &Block)| {
         let high = match block {

@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use ft_common::placement::{beside, PREVIEW_SURFACE};
+use ft_common::placement::{beside, with_preview};
 use ft_launcher_core::files::FilePath;
 use ft_launcher_core::placement::Placement;
 use ft_launcher_core::settings::Settings;
@@ -406,7 +406,7 @@ thread_local! {
 fn placed(a: &App) -> Option<Placement> {
     let p = a.session.placement()?;
     let m = a.monitors.infos.get(p.monitor)?;
-    beside(&below_strip(*p, m, a.strip_at_summon, strip_height(a)), PREVIEW_SURFACE, m)
+    beside(&below_strip(*p, m, a.strip_at_summon, strip_height(a)), with_preview(p.surface), m)
 }
 
 /// Whether the session has a list beside which a file may stand: one for what was typed, and the person wants it.

@@ -656,7 +656,12 @@ fn plugin_results() {
     if super::take_plugins_changed() {
         with(|a| a.plugins.rescan());
     }
-    if let Some(out) = with(|a| a.plugins.poll()).flatten() {
+    if let Some(out) = with(|a| {
+        let wide = panel_wide(a);
+        a.plugins.set_wide(wide);
+        a.plugins.poll()
+    })
+    .flatten() {
         plugin_outcome(out);
     }
     for key in with(|a| a.plugins.take_opened()).unwrap_or_default() {

@@ -178,6 +178,8 @@ pub struct PanelScene {
     pub pictures: Vec<(ui::Picture, Picture)>,
     /// The plug-in's last notice, shown under the tree.
     pub notice: Option<Notice>,
+    /// How wide the launcher is, in logical units: what the panel's height is told from.
+    pub wide: f32,
     /// A large panel: how high it may be under the input row, in logical units, where the window is.
     pub room: Option<f32>,
     /// What the panel is at least high, in logical units, where its cards fill what is left ([`Kind::Dials`]'s `stays`).
@@ -222,7 +224,7 @@ fn staying(node: &Node) -> Option<&str> {
 /// The same for what is there alone, with lists of at most `rows` rows.
 fn panel_height(scene: &PanelScene, rows: usize) -> f32 {
     let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
-    2.0 * PAD + height_with(&scene.tree.root, Sizes { rows, rings: rings::high(scene) }, parts::ROOM) + notice
+    2.0 * PAD + height_with(&scene.tree.root, Sizes { rows, rings: rings::high(scene) }, parts::room(scene.wide)) + notice
 }
 
 /// How high what grows with the panel is: how many rows a list shows at most, and the rings.
@@ -353,9 +355,9 @@ fn height_with(node: &Node, sizes: Sizes, room: f32) -> f32 {
             }
         }
         Kind::Choice { .. } | Kind::Select { .. } => BUTTON_HEIGHT,
-        Kind::Toggle { label, check, .. } => parts::toggle_height(label, *check),
+        Kind::Toggle { label, check, .. } => parts::toggle_height(label, *check, room),
         Kind::TextArea { lines, .. } => parts::area_height(*lines),
-        Kind::Document { text } => parts::document_height(&document::parse(text)),
+        Kind::Document { text } => parts::document_height(&document::parse(text), room),
         // In place of nothing: in a panel that is a talk or a ticket its parts are drawn by it.
         Kind::Actions { .. } | Kind::Chat(_) | Kind::Ticket(_) => 0.0,
         Kind::Unknown => SMALL_LINE,
@@ -2210,6 +2212,8 @@ impl Look {
 mod tests {
     use super::*;
 
+    const WIDE: f32 = 860.0;
+
     fn node(id: &str, kind: Kind) -> Node {
         Node { id: id.into(), kind }
     }
@@ -2297,7 +2301,7 @@ mod tests {
         assert_eq!(told("alt-f4", false), None);
         let other = Tree { root: node("d", Kind::Divider) };
         assert_eq!(for_window(&press("up", false), true, &other), None);
-        let scene = PanelScene { tree: Rc::new(tree(false)), pictures: vec![], notice: None, room: None, least: 0.0 };
+        let scene = PanelScene { tree: Rc::new(tree(false)), pictures: vec![], notice: None, wide: WIDE, room: None, least: 0.0 };
         assert_eq!(wanted_height(&scene), 300.0);
     }
 
@@ -2321,13 +2325,13 @@ mod tests {
 
     #[test]
     fn a_gallery_is_as_high_as_its_rows() {
-        let gallery = |n: usize| node_height(&node("g", Kind::Gallery { tiles: (0..n).map(|i| Tile { id: i.to_string(), picture: None, label: String::new(), state: TileState::Ready }).collect(), columns: 4, chosen: String::new() }), LIST_ROWS, parts::ROOM);
+        let gallery = |n: usize| node_height(&node("g", Kind::Gallery { tiles: (0..n).map(|i| Tile { id: i.to_string(), picture: None, label: String::new(), state: TileState::Ready }).collect(), columns: 4, chosen: String::new() }), LIST_ROWS, parts::room(WIDE));
         assert_eq!([gallery(0), gallery(4), gallery(5)], [0.0, TILE_HEIGHT, 2.0 * TILE_HEIGHT + GAP]);
     }
 
     #[test]
     fn the_wanted_height_adds_the_column_and_takes_the_tallest_of_a_row() {
-        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, room: None, least: 0.0 };
+        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, wide: WIDE, room: None, least: 0.0 };
         let one = scene(node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }));
         assert_eq!(wanted_height(&one), 2.0 * PAD + BUTTON_HEIGHT);
         let column = scene(node("c", Kind::Column { children: vec![node("b", Kind::Button { label: "x".into(), enabled: true, strong: false }), node("d", Kind::Divider)] }));
@@ -2365,7 +2369,7 @@ mod tests {
     #[test]
     fn rings_are_as_high_as_there_is_room() {
         let rings = |id: &str| node(id, Kind::Rings(Box::default()));
-        let scene = |children, room| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, room, least: 0.0 };
+        let scene = |children, room| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, wide: WIDE, room, least: 0.0 };
         assert_eq!(wanted_height(&scene(vec![rings("r")], None)), 2.0 * PAD + rings::SMALL);
         let text = || node("t", Kind::Text { text: "x".into(), style: TextStyle::Hint });
         for (room, others) in [(552.0, 0.0), (552.0, SMALL_LINE + GAP), (400.0, SMALL_LINE + GAP)] {
@@ -2382,11 +2386,19 @@ mod tests {
         assert_eq!(rings::high(&large), 552.0 - 2.0 * PAD);
         large.notice = Some(Notice { text: "x".into(), level: Level::Info });
         assert_eq!((rings::high(&large), wanted_height(&large)), (552.0 - 2.0 * PAD - NOTICE_HEIGHT, 552.0));
+        // A text over them has the width that the list leaves: one line of the panel's is two of the column's.
+        let over = "字".repeat((parts::room(980.0) / BODY_FONT) as usize);
+        let column = || node("c", Kind::Column { children: vec![node("d", Kind::Document { text: over.clone() }), rings("r")] });
+        let list = node("l", Kind::List { rows: vec![] });
+        for (root, lines) in [(column(), 1.0), (node("root", Kind::Row { children: vec![list, column()] }), 2.0)] {
+            let large = PanelScene { tree: Rc::new(Tree { root }), wide: 980.0, ..scene(vec![], Some(552.0)) };
+            assert_eq!(rings::high(&large), 552.0 - 2.0 * PAD - lines * BODY_LINE - GAP);
+        }
     }
 
     #[test]
     fn a_panel_with_a_menu_has_room_for_it() {
-        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, room: None, least: 0.0 };
+        let scene = |children| PanelScene { tree: Rc::new(Tree { root: node("root", Kind::Column { children }) }), pictures: vec![], notice: None, wide: WIDE, room: None, least: 0.0 };
         let action = |id: &str| ui::Action { id: id.into(), label: String::new(), shortcut: String::new(), enabled: true, danger: false };
         let bar = |n: usize| node("do", Kind::Actions { actions: (0..n).map(|i| action(&i.to_string())).collect() });
         let button = || node("b", Kind::Button { label: "x".into(), enabled: true, strong: false });
@@ -2395,12 +2407,12 @@ mod tests {
         let select = node("s", Kind::Select { label: String::new(), options: vec![], chosen: String::new(), placeholder: String::new(), enabled: true });
         assert_eq!(wanted_height(&scene(vec![node("r", Kind::Row { children: vec![select] })])), MENU_ROOM);
         let area = node("a", Kind::TextArea { value: String::new(), placeholder: String::new(), lines: 10 });
-        assert_eq!(node_height(&area, LIST_ROWS, parts::ROOM), 10.0 * BODY_LINE + 12.0);
+        assert_eq!(node_height(&area, LIST_ROWS, parts::room(WIDE)), 10.0 * BODY_LINE + 12.0);
     }
 
     #[test]
     fn the_largest_text_has_room_for_a_word_that_goes_on() {
-        let high = |text: &str| node_height(&node("w", Kind::Text { text: text.into(), style: TextStyle::Display }), LIST_ROWS, parts::ROOM);
+        let high = |text: &str| node_height(&node("w", Kind::Text { text: text.into(), style: TextStyle::Display }), LIST_ROWS, parts::room(WIDE));
         assert_eq!([high("love"), high("internationalization"), high("一\n二")], [DISPLAY_LINE, DISPLAY_LINE, 2.0 * DISPLAY_LINE]);
         assert_eq!(high(&"pneumonoultramicroscopicsilicovolcanoconiosis".repeat(2)[..60]), 2.0 * DISPLAY_LINE);
         // Two of these characters fit in 80 px, and what is left of each line holds no part of the next one; a word goes on whole.
@@ -2408,7 +2420,7 @@ mod tests {
         assert_eq!(["", "字", "字字", "字字字字字", "ab ab", "abcd abcd", "abcdefgh", "ab   "].map(narrow), [1.0, 1.0, 1.0, 3.0, 2.0, 2.0, 2.0, 1.0]);
         // Beside others it has less.
         let word = || node("w", Kind::Text { text: "字".repeat(14), style: TextStyle::Display });
-        let row = |children| node_height(&node("r", Kind::Row { children }), LIST_ROWS, parts::ROOM);
+        let row = |children| node_height(&node("r", Kind::Row { children }), LIST_ROWS, parts::room(WIDE));
         assert_eq!(row(vec![word()]), DISPLAY_LINE);
         assert_eq!(row(vec![word(), word(), word()]), 2.0 * DISPLAY_LINE);
         let button = |label: String| node("b", Kind::Button { label, enabled: true, strong: false });
@@ -2425,7 +2437,7 @@ mod tests {
 
     #[test]
     fn a_document_s_height_grows_with_its_text() {
-        let high = |text: &str| node_height(&node("d", Kind::Document { text: text.into() }), LIST_ROWS, parts::ROOM);
+        let high = |text: &str| node_height(&node("d", Kind::Document { text: text.into() }), LIST_ROWS, parts::room(WIDE));
         assert_eq!([high(""), high("一行"), high("一\n二")], [0.0, BODY_LINE, 2.0 * BODY_LINE]);
         assert!(high(&"字".repeat(100)) >= 2.0 * BODY_LINE && high("# 一") > BODY_LINE);
     }

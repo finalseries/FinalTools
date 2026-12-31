@@ -9,7 +9,7 @@ use ft_launcher_core::pathkey::{extension, file_name, parent, PathKey};
 use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data, LoadError};
 use ft_launcher_core::placement::{place, slot_at, slot_rect, window_height, Dpi, MonitorInfo, PlaceInput, PointPx, RectPx};
 use ft_launcher_core::session::{Command, Event, Key};
-use ft_launcher_core::settings::{InputRetention, Settings, SummonPosition};
+use ft_launcher_core::settings::{InputRetention, LauncherWidth, Settings, SummonPosition};
 use ft_launcher_core::text::Query;
 use ft_launcher_core::user::UserData;
 
@@ -100,7 +100,7 @@ fn narrow_work_area_narrows_the_window() {
     let b = RectPx { left: 0, top: 0, right: 600, bottom: 300 };
     let m = [MonitorInfo { primary: true, bounds: b, work: b, dpi: Dpi(192) }];
     let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
-    let p = place(SummonPosition::PointerMonitor, at, None, &m);
+    let p = place(LauncherWidth::default(), SummonPosition::PointerMonitor, at, None, &m);
     assert_eq!(p.width, 600);
     assert!(m[0].work.contains(&p.max_rect()));
     assert!(p.max_lines < 8);
@@ -204,7 +204,7 @@ fn layout_slots_agree_with_hit_testing() {
             work: RectPx { left: 0, top: 0, right: 3840, bottom: 2100 },
             dpi: Dpi(dpi),
         };
-        let p = place(SummonPosition::PointerMonitor, PlaceInput { pointer_monitor: 0, foreground_monitor: 0 }, None, &[m]);
+        let p = place(LauncherWidth::default(), SummonPosition::PointerMonitor, PlaceInput { pointer_monitor: 0, foreground_monitor: 0 }, None, &[m]);
         assert_eq!(slot_at(&p, 0), None);
         assert_eq!(slot_at(&p, Dpi(dpi).px(48) - 1), None);
         for k in 0..p.max_lines as usize {

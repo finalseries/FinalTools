@@ -2811,6 +2811,8 @@ pub struct Plugins {
     /// The plug-ins the store is changing or has changed on disk ([`Plugins::withdraw`]), each with the last rescan
     /// started before: their rows are not shown and cannot be opened until a list read after that comes.
     withheld: Vec<(String, u64)>,
+    /// How wide the window is with the open panel, in logical units: a tree that comes is measured for it.
+    wide: f32,
     /// The plug-ins whose panel is gone and that may still run, by id: a withdraw stops them at once, and one opened
     /// again waits for them.
     closing: Vec<(String, Stop)>,
@@ -2912,6 +2914,7 @@ impl Plugins {
             opened: Vec::new(),
             own: None,
             own_news: false,
+            wide: ft_common::placement::LAUNCHER_SURFACE.width_dip as f32,
             preview: preview::Preview::default(),
             sessions: 0,
             dark: false,
@@ -3736,13 +3739,13 @@ impl Plugins {
     pub fn panel_scene(&self) -> Option<PanelScene> {
         let open = self.open.as_ref()?;
         if let Some(question) = self.question() {
-            return Some(PanelScene { tree: Rc::new(question), pictures: Vec::new(), notice: None, room: None, least: 0.0 });
+            return Some(PanelScene { tree: Rc::new(question), pictures: Vec::new(), notice: None, wide: self.wide, room: None, least: 0.0 });
         }
         // Where the plug-in's window is gone, as with one that stopped, the keys are nobody's.
         let Some(tree) = open.tree.clone().filter(|t| !t.is_window() || self.window().is_some()) else {
             let text = if open.calls.is_some() && open.tree.is_none() { STARTING.s() } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
-            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None, least: 0.0 });
+            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), wide: self.wide, room: None, least: 0.0 });
         };
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
@@ -3756,12 +3759,17 @@ impl Plugins {
                 }
             }
         });
-        Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None, least: open.stood })
+        Some(PanelScene { tree, pictures, notice: open.notice.clone(), wide: self.wide, room: None, least: open.stood })
     }
 
     /// The plug-in's own window that is the open panel, if it is one, still there and not in the place of a question.
     pub fn window(&self) -> Option<Hosted> {
         self.open.as_ref().filter(|o| o.calls.is_some() && o.asking.is_none())?.own.filter(|w| w.is_there())
+    }
+
+    /// The window is so wide with the open panel, in logical units: said before [`Plugins::poll`], which may bring a tree.
+    pub fn set_wide(&mut self, wide: f32) {
+        self.wide = wide;
     }
 
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
@@ -3776,15 +3784,16 @@ impl Plugins {
 
     /// A tree came: how high the panel is with it is remembered, for one after it that is to stay as high.
     fn stand(&mut self) {
-        let high = self.panel_height(None).unwrap_or(0.0);
+        let high = self.panel_height(None, self.wide).unwrap_or(0.0);
         if let Some(open) = self.open.as_mut() {
             open.stood = high;
         }
     }
 
-    /// The height the open panel asks for under the input row, in logical units; a large one has `room` for it.
-    pub fn panel_height(&self, room: Option<f32>) -> Option<f32> {
-        self.panel_scene().map(|s| plugin_panel::wanted_height(&PanelScene { room, ..s }))
+    /// The height the open panel asks for under the input row, in logical units, in a window so `wide`; a large one has `room`
+    /// for it.
+    pub fn panel_height(&self, room: Option<f32>, wide: f32) -> Option<f32> {
+        self.panel_scene().map(|s| plugin_panel::wanted_height(&PanelScene { room, wide, ..s }))
     }
 
     /// What the plug-ins' threads sent back: the plug-in's steps carried out, each read and write answered, each
@@ -4791,7 +4800,7 @@ mod panel_tests {
             children.push(pui::Node { id: "d".into(), kind: Kind::Dials { dials: vec![pui::Dial { id: "a".into(), title: "x".into(), ..pui::Dial::default() }], rest: vec![], stays } });
             p.open.as_mut().unwrap().tree = Some(Rc::new(Tree { root: pui::Node { id: "c".into(), kind: Kind::Column { children } } }));
             p.stand();
-            p.panel_height(None).unwrap()
+            p.panel_height(None, 760.0).unwrap()
         };
         let (three, nine) = (high(3, false), high(9, true));
         assert!(nine > three);
@@ -4815,7 +4824,7 @@ mod panel_tests {
         p.settle();
         let scene = p.panel_scene().expect("a tree");
         assert!(scene.tree.find("input").is_some_and(|n| matches!(&n.kind, Kind::Text { text, .. } if text.contains("你好"))), "{:?}", scene.tree);
-        assert!(p.panel_height(None).unwrap() > 0.0);
+        assert!(p.panel_height(None, 760.0).unwrap() > 0.0);
 
         let dir = temp_dir("mock");
         let png = dir.join("one.png");

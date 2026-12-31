@@ -1,6 +1,6 @@
 //! 14-files, the selected file beside the results: where the input window goes for it, from the launcher's own place.
 
-use ft_common::placement::{beside, beside_corner, dragged, place, slot_at, slot_rect, Dpi, MonitorInfo, PlaceInput, Placement, PointPx, RectPx, LAUNCHER_SURFACE, PREVIEW_SURFACE};
+use ft_common::placement::{beside, beside_corner, dragged, place, slot_at, remembered_for, slot_rect, with_preview, Dpi, MonitorInfo, PlaceInput, Placement, PointPx, RectPx, LAUNCHER_SURFACE, PREVIEW_SURFACE};
 use ft_common::summon::SummonPosition;
 
 fn monitor(left: i32, top: i32, width: i32, height: i32, dpi: u32) -> MonitorInfo {
@@ -22,7 +22,7 @@ fn it_grows_down() {
         let p = Placement { x: 200, ..p };
         let large = beside(&p, PREVIEW_SURFACE, &m[0]).unwrap();
         assert_eq!((large.x, large.y), (p.x, p.y), "{width}");
-        assert_eq!((large.width, large.max_height, large.max_lines), (Dpi(dpi).px(860), Dpi(dpi).px(568), 12), "{width}");
+        assert_eq!((large.width, large.max_height, large.max_lines), (Dpi(dpi).px(760), Dpi(dpi).px(568), 12), "{width}");
         assert_eq!(slot_rect(&large, 3), slot_rect(&p, 3));
         assert_eq!((slot_at(&p, slot_rect(&large, 11).0), slot_at(&large, slot_rect(&large, 11).0)), (None, Some(11)));
     }
@@ -46,7 +46,7 @@ fn it_moves_only_as_far_as_the_work_area_asks() {
 /// K-1432: at least all of its width, or none of it; a low screen has fewer lines.
 #[test]
 fn a_narrow_screen_has_none_and_a_low_one_fewer_lines() {
-    for (width, dpi, there) in [(860, 96, true), (859, 96, false), (1290, 144, true), (1289, 144, false), (1074, 120, false)] {
+    for (width, dpi, there) in [(760, 96, true), (759, 96, false), (1140, 144, true), (1139, 144, false), (949, 120, false)] {
         let m = [monitor(0, 0, width, 1200, dpi)];
         assert_eq!(beside(&put(0, 0, 0, &m), PREVIEW_SURFACE, &m[0]).is_some(), there, "{width} at {dpi}");
     }
@@ -78,4 +78,29 @@ fn dragged_it_leaves_the_launcher_where_it_was_let_go() {
         assert_eq!(corner(PointPx { x: at.x, y: at.y }, PointPx { x: p.x, y: p.y }, i), PointPx { x: p.x, y: p.y }, "{i}");
         assert_eq!(corner(PointPx { x: at.x - 7, y: at.y }, PointPx { x: p.x, y: p.y }, i), PointPx { x: at.x - 7, y: p.y }, "{i}");
     }
+}
+
+/// As wide as the launcher is without it, whatever that is.
+#[test]
+fn it_is_as_wide_as_the_launcher() {
+    let m = [monitor(0, 0, 800, 1080, 96)];
+    for (width, there) in [(640, true), (760, true), (860, false)] {
+        let p = dragged(LAUNCHER_SURFACE.wide(width), PointPx { x: 0, y: 0 }, 0, &m);
+        let large = beside(&p, with_preview(p.surface), &m[0]);
+        assert_eq!(large.map(|l| (l.width, l.max_height)), there.then_some((width as i32, 568)));
+    }
+}
+
+/// A wider window is moved only as far as it takes to be wholly visible; a place that was no longer visible is left for WIN-07.
+#[test]
+fn the_remembered_place_is_kept_when_the_width_changes() {
+    let m = [monitor(0, 0, 1920, 1080, 96), monitor(1920, 0, 2560, 1440, 144)];
+    let (narrow, wide) = (LAUNCHER_SURFACE.wide(640), LAUNCHER_SURFACE.wide(860));
+    let to = |from, to, x| remembered_for(from, to, PointPx { x, y: 200 }, &m).x;
+    assert_eq!((to(narrow, wide, 300), to(narrow, wide, 1280), to(narrow, wide, 4480 - 960)), (300, 1920 - 860, 4480 - 1290));
+    assert_eq!((to(wide, narrow, 1060), to(wide, narrow, 300)), (1060, 300));
+    assert_eq!(to(narrow, wide, 1300), 1300, "over two screens before as well");
+    let put = PointPx { x: to(narrow, wide, 1280), y: 200 };
+    let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
+    assert_eq!(place(wide, SummonPosition::Remembered, at, Some(put), &m).new_remembered, None);
 }

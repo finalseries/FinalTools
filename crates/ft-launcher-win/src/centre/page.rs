@@ -217,7 +217,7 @@ impl PageId {
         match self {
             PageId::General => vec![tr!("开机启动", "Start with Windows"), tr!("托盘图标", "Tray icon"), ft_update_core::text::AUTO_CHECK.s(), ft_update_core::text::INSTALL_ON_EXIT.s(), ft_plugin_store::text::SWITCH.s()],
             PageId::Launcher => super::launcher::LABELS.map(Text::s).to_vec(),
-            PageId::Appearance => vec![appearance::text::THEME.s(), appearance::text::ACCENT.s(), appearance::text::CUSTOM.s(), appearance::text::LOOK.s(), appearance::text::PINS.s(), appearance::text::FRAMES.s(), appearance::text::COST.s(), tr!("深色", "Dark"), tr!("浅色", "Light")],
+            PageId::Appearance => vec![appearance::text::THEME.s(), appearance::text::ACCENT.s(), appearance::text::CUSTOM.s(), appearance::text::LOOK.s(), appearance::text::PINS.s(), appearance::text::WIDTH.s(), appearance::text::FRAMES.s(), appearance::text::COST.s(), tr!("深色", "Dark"), tr!("浅色", "Light")],
             PageId::Hotkeys => vec![hotkeys::text::SUMMON.s(), hotkeys::text::CLIPBOARD.s(), hotkeys::text::HISTORY_ROW.s(), hotkeys::text::TAKE_BACK.s(), hotkeys::text::WIN_TAP.s(), hotkeys::text::FULLSCREEN_WIN_TAP.s()],
             PageId::Quiet => vec![quiet::text::FULLSCREEN.s(), quiet::text::LIST.s()],
             PageId::Data => {

@@ -309,7 +309,7 @@ vectors! {
         let mut w = on_layout(SummonPosition::PointerMonitor);
         w.at = PlaceInput { pointer_monitor: 1, foreground_monitor: 0 };
         let m = monitors(&layout_1());
-        let input = shared::place(LAUNCHER_SURFACE, SummonPosition::PointerMonitor, w.at, None, &m);
+        let input = shared::place(LAUNCHER_SURFACE.wide(860), SummonPosition::PointerMonitor, w.at, None, &m);
         w.ev(Event::Hotkey { focused: false, at: w.at });
         let history = *w.s.placement().unwrap();
         assert_eq!((input.monitor, history.monitor), (1, 1));
