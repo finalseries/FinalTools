@@ -120,9 +120,10 @@ pub fn make(host: Remote) -> Option<u64> {
     open(NEVER_ACTIVE)
 }
 
-/// One that would take the keys once it is pressed, as FinalTools has none.
-pub fn active() -> Option<u64> {
-    open(0)
+/// One that would take the keys once it is pressed, as FinalTools has none: made once, and in `last` from then on.
+pub fn active(last: &mut Option<u64>) -> Option<u64> {
+    *last = last.or_else(|| open(0));
+    *last
 }
 
 const NEVER_ACTIVE: u32 = 0x0800_0000;

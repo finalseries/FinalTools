@@ -317,6 +317,7 @@ const
   FILE_SHARE_ALL = 7;
   OPEN_EXISTING = 3;
   GENERIC_WRITE = $40000000;
+  INVALID_HANDLE = THandle(-1);
   ERROR_SHARING_VIOLATION = 32;
   ERROR_LOCK_VIOLATION = 33;
   FILE_FLAG_BACKUP_SEMANTICS = $02000000;
@@ -658,10 +659,12 @@ var
 begin
   Handle := CreateFile(FileName, GENERIC_WRITE, FILE_SHARE_ALL, 0, OPEN_EXISTING, 0, 0);
   Code := DLLGetLastError;
-  { Free again by now: it was. }
-  Result := GetFileType(Handle) = FILE_TYPE_DISK;
-  if Result then
-    CloseHandle(Handle)
+  if Handle <> INVALID_HANDLE then
+  begin
+    { Free again by now: it was. }
+    CloseHandle(Handle);
+    Result := True;
+  end
   else
     Result := (Code = ERROR_SHARING_VIOLATION) or (Code = ERROR_LOCK_VIOLATION);
 end;

@@ -569,10 +569,7 @@ impl Echo {
             },
             "none" => return host.no_preview(number, "这个文件读不了"),
             "stranger" => how.parse().ok(),
-            "active" => {
-                self.active = self.active.or_else(window::active);
-                self.active
-            }
+            "active" => window::active(&mut self.active),
             "child" => window::of_a_child(&mut self.other, 0),
             "brief" => window::of_a_child(&mut self.other, 1_000),
             _ => {
