@@ -3,6 +3,7 @@
 use crate::{Class, FileId, Time};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
+use std::sync::OnceLock;
 
 /// The own record of one file, or of an item of the clipboard history, which keeps `file` empty.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -41,6 +42,8 @@ const HEAD: &str = "finaltools shots 1";
 pub struct Records {
     /// By the number of the file.
     list: Vec<Own>,
+    /// One size per gone file with a digest, sorted. Keep duplicates so finding one can remove just its entry.
+    lost_sizes: OnceLock<Vec<u64>>,
 }
 
 /// A record as it is written.
@@ -175,7 +178,17 @@ impl Records {
         let (size, digest) = (file.size, file.digest);
         if digest.is_some() && file.gone.is_none() {
             let same = |o: &Own| o.file.as_ref().is_some_and(|f| f.gone.is_some() && (f.size, f.digest) == (size, digest));
+            let before = self.list.len();
             self.list.retain(|o| !((o.at, o.class) == (own.at, own.class) && same(o)));
+            let found = before - self.list.len();
+            if let Some(sizes) = self.lost_sizes.get_mut().filter(|_| found != 0) {
+                // Every recovered record had this size and a digest.
+                let start = sizes.partition_point(|&s| s < size);
+                sizes.drain(start..start + found);
+                if sizes.len() < sizes.capacity() / 2 {
+                    sizes.shrink_to_fit();
+                }
+            }
         }
         self.insert(own);
     }
@@ -183,8 +196,16 @@ impl Records {
     fn insert(&mut self, mut own: Own) {
         let Some(file) = own.file.as_mut() else { return };
         file.path.shrink_to_fit();
+        if file.gone.is_some() {
+            self.lost_sizes.take();
+        }
         match self.place(file.id) {
-            Ok(i) => self.list[i] = own,
+            Ok(i) => {
+                if is_gone(&self.list[i]) {
+                    self.lost_sizes.take();
+                }
+                self.list[i] = own;
+            }
             Err(i) => {
                 crate::room(&mut self.list);
                 self.list.insert(i, own);
@@ -205,17 +226,44 @@ impl Records {
         self.list.iter().filter(|o| is_gone(o) && o.file.as_ref().is_some_and(|f| f.size == size)).collect()
     }
 
+    /// Whether hashing an unfamiliar file of this size could identify a lost one.
+    pub fn has_lost_digest(&self, size: u64) -> bool {
+        let sizes = self.lost_sizes.get_or_init(|| {
+            let mut sizes = Vec::new();
+            for file in self.list.iter().filter_map(|o| o.file.as_ref()) {
+                if file.gone.is_some() && file.digest.is_some() {
+                    crate::room(&mut sizes);
+                    sizes.push(file.size);
+                }
+            }
+            sizes.sort_unstable();
+            sizes
+        });
+        sizes.binary_search(&size).is_ok()
+    }
+
     /// It is gone for certain, not only its drive. Returns whether that is news.
     pub fn gone(&mut self, id: FileId, now: Time) -> bool {
         let file = self.place(id).ok().and_then(|i| self.list[i].file.as_mut()).filter(|f| f.gone.is_none());
-        file.map(|f| f.gone = Some(now)).is_some()
+        let Some(file) = file else { return false };
+        file.gone = Some(now);
+        if let Some(sizes) = self.lost_sizes.get_mut().filter(|_| file.digest.is_some()) {
+            let i = sizes.partition_point(|&s| s < file.size);
+            crate::room(sizes);
+            sizes.insert(i, file.size);
+        }
+        true
     }
 
     /// Drops those gone for [`KEPT_MS`]. Returns whether there were any.
     pub fn tidy(&mut self, now: Time) -> bool {
         let before = self.list.len();
         self.list.retain(|o| !o.file.as_ref().is_some_and(|f| f.gone.is_some_and(|g| now.saturating_sub(g) >= KEPT_MS)));
-        self.list.len() != before
+        let changed = self.list.len() != before;
+        if changed {
+            self.lost_sizes.take();
+        }
+        changed
     }
 }
 
@@ -369,6 +417,74 @@ mod tests {
     }
 
     #[test]
+    fn only_gone_files_with_a_digest_make_a_size_worth_hashing() {
+        let mut r = Records::default();
+        let mut first = own(1, "");
+        first.file.as_mut().unwrap().digest = Some([1; 32]);
+        r.put(first.clone());
+        let mut other = own(2, "");
+        other.file.as_mut().unwrap().size = 101;
+        r.put(other.clone());
+        assert!(!r.has_lost_digest(101));
+        assert!(r.gone(id(&other).unwrap(), 1));
+        assert!(!r.has_lost_digest(101));
+        assert!(r.gone(id(&first).unwrap(), 2));
+        assert!(r.has_lost_digest(101) && !r.has_lost_digest(102));
+        assert!(!r.gone(id(&first).unwrap(), 3));
+
+        // Two lost files of the same size. Replacing one must leave the other a candidate.
+        other.file.as_mut().unwrap().digest = Some([2; 32]);
+        r.put(other.clone());
+        assert!(r.gone(id(&other).unwrap(), 3));
+        assert!(r.has_lost_digest(101));
+        r.put(first);
+        assert!(r.has_lost_digest(101));
+        let file = other.file.as_mut().unwrap();
+        (file.size, file.gone) = (u64::MAX, Some(4));
+        r.put(other);
+        assert!(!r.has_lost_digest(101) && r.has_lost_digest(u64::MAX));
+        assert!(!r.tidy(KEPT_MS + 3) && r.has_lost_digest(u64::MAX));
+        assert!(r.tidy(KEPT_MS + 4) && !r.has_lost_digest(u64::MAX));
+    }
+
+    #[test]
+    fn recovery_removes_all_matches_but_keeps_other_digests_of_the_same_size() {
+        let mut r = Records::default();
+        let mut found = own(1, "");
+        found.file.as_mut().unwrap().digest = Some([1; 32]);
+        for n in 2..=4 {
+            let mut lost = found.clone();
+            let f = lost.file.as_mut().unwrap();
+            f.id.file = n;
+            f.gone = Some(1);
+            if n == 4 {
+                f.digest = Some([2; 32]);
+            }
+            r.put(lost);
+        }
+        assert!(r.has_lost_digest(101));
+        r.put(found.clone());
+        assert!(r.has_lost_digest(101) && r.lost(101).len() == 1);
+        found.file.as_mut().unwrap().digest = Some([2; 32]);
+        r.put(found);
+        assert!(!r.has_lost_digest(101) && r.lost(101).is_empty());
+    }
+
+    #[test]
+    fn only_the_last_line_for_an_id_counts_for_lost_sizes() {
+        let mut r = some();
+        let mut bytes = r.encode();
+        assert!(r.has_lost_digest(103));
+        assert_eq!(bytes, r.encode());
+        let (back, damaged) = Records::decode(&bytes);
+        assert!(!damaged && back.has_lost_digest(103));
+        r.put(own(3, ""));
+        bytes.extend_from_slice(&r.encode()[HEAD.len() + 1..]);
+        let (back, damaged) = Records::decode(&bytes);
+        assert!(!damaged && same(&r, &back) && !back.has_lost_digest(103));
+    }
+
+    #[test]
     fn a_file_found_on_another_drive_is_lost_no_more() {
         let mut r = Records::default();
         let mut old = own(1, r"C:\a.png");
@@ -381,7 +497,9 @@ mod tests {
         r.put(new.clone());
         assert_eq!(r.all().count(), 2);
         r.gone(FileId { volume: 7, file: 1 }, 1);
+        assert!(r.has_lost_digest(101));
         r.put(new);
+        assert!(!r.has_lost_digest(101));
         assert_eq!(r.all().count(), 1);
         assert!(r.lost(101).is_empty() && r.of(FileId { volume: 8, file: 5 }).is_some());
     }

@@ -976,7 +976,7 @@ impl Looks {
     /// The record of a file that is there, brought up to date.
     fn own_of(&mut self, path: &[u16], id: FileId, e: &Entry) -> Option<Own> {
         let Some(own) = self.kept.records.of(id) else {
-            if !e.is_away() && self.kept.records.lost(e.size).iter().any(|o| o.file.as_ref().is_some_and(|f| f.digest.is_some())) {
+            if !e.is_away() && self.kept.records.has_lost_digest(e.size) {
                 self.job(Job { path: path.to_vec(), id, size: e.size, modified: e.modified, is_lost: true });
             }
             return None;
