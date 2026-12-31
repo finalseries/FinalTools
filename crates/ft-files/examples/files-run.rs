@@ -79,8 +79,10 @@ impl Program {
     fn dates(&mut self) {
         for q in ["pdf", "jpg", "png", "zip"] {
             let hits = self.answer(q).1;
-            let first: Vec<&File> = hits.iter().filter(|h| h.changed.is_some()).collect();
-            let right = first.iter().filter(|h| on_the_drive(h).is_some_and(|at| Some(at) == h.changed)).count();
+            let is_meant = |h: &&File| kinds::of(h.name.as_bytes()).is_some_and(|k| kinds::is_meant(q, k));
+            let first: Vec<&File> = hits.iter().filter(|h| !h.is_folder).filter(is_meant).collect();
+            // One without a date is wrong too, unless the drive has none for it either.
+            let right = first.iter().filter(|h| on_the_drive(h).is_some_and(|at| at == h.changed)).count();
             println!("  {q:>10}: {right} of {} have the date of the drive", first.len());
         }
     }
@@ -92,13 +94,18 @@ impl Program {
     }
 }
 
-fn on_the_drive(f: &File) -> Option<u64> {
+/// The date the drive has for this file, `Some(None)` when that is none to go by. `None`: the file cannot be asked.
+fn on_the_drive(f: &File) -> Option<Option<u64>> {
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::MetadataExt;
     const TO_1970: u64 = 11_644_473_600;
     let seconds = |ticks| ticks / 10_000_000;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() + TO_1970;
-    let m = std::fs::symlink_metadata(format!(r"\\?\{}\{}", f.folder, f.name)).ok()?;
-    Some(kinds::changed(seconds(m.creation_time()), seconds(m.last_write_time()), now))
+    let shown = || format!(r"{}\{}", f.folder, f.name).into();
+    let mut path = std::ffi::OsString::from(r"\\?\");
+    path.push(f.exact.as_ref().map_or_else(shown, |p| std::ffi::OsString::from_wide(p)));
+    let m = std::fs::symlink_metadata(path).ok()?;
+    Some(Some(kinds::changed(seconds(m.creation_time()), seconds(m.last_write_time()), now)).filter(|t| *t > 0))
 }
 
 impl Drop for Program {

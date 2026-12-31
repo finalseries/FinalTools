@@ -346,6 +346,20 @@ const QUERIES: [&str; 15] = [
 fn check_searches(ix: &Index, w: &World, c: &Choice, store: &Memory) {
     let rules = Rules::new(c);
     let all = w.expected(c);
+    // REQ-1416: what is in a secondary place comes after everything else.
+    let secondary = |h: &(String, String)| {
+        rules.place(&h.0).unwrap() == Zone::Secondary
+            || h.0
+                .split('\\')
+                .scan(String::new(), |p, part| {
+                    if !p.is_empty() {
+                        p.push('\\')
+                    }
+                    p.push_str(part);
+                    Some(p.clone())
+                })
+                .any(|p| all.contains(&(p, "CACHEDIR.TAG".into(), false)))
+    };
     for q in QUERIES {
         let Some(query) = Query::parse(q) else { continue };
         let want: HashSet<(String, String)> = all
@@ -363,23 +377,9 @@ fn check_searches(ix: &Index, w: &World, c: &Choice, store: &Memory) {
         assert_eq!(hits.iter().cloned().collect::<HashSet<_>>(), want, "{q}");
         let (few, same_total) = search(ix, q, 5, store);
         assert_eq!((&few[..], same_total), (&hits[..hits.len().min(5)], total), "{q}");
-        // REQ-1416: what is in a secondary place comes after everything else.
-        let secondary = |h: &(String, String)| {
-            rules.place(&h.0).unwrap() == Zone::Secondary
-                || h.0
-                    .split('\\')
-                    .scan(String::new(), |p, part| {
-                        if !p.is_empty() {
-                            p.push('\\')
-                        }
-                        p.push_str(part);
-                        Some(p.clone())
-                    })
-                    .any(|p| all.contains(&(p, "CACHEDIR.TAG".into(), false)))
-        };
         assert!(hits.is_sorted_by_key(secondary), "{q}");
-        kinds(ix, w, &all, secondary, store);
     }
+    kinds(ix, w, &all, secondary, store);
 }
 
 /// REQ-1449: the files of a kind stand before every other name, those in secondary places after the rest of them, the

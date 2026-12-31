@@ -336,7 +336,14 @@ mod tests {
 
     #[test]
     fn a_date_is_as_short_as_it_can_be() {
-        let at = |wYear, wMonth, wDay, wHour, wMinute| SYSTEMTIME { wYear, wMonth, wDay, wHour, wMinute, ..Default::default() };
+        let at = |year, month, day, hour, minute| SYSTEMTIME {
+            wYear: year,
+            wMonth: month,
+            wDay: day,
+            wHour: hour,
+            wMinute: minute,
+            ..Default::default()
+        };
         let now = at(2026, 12, 31, 9, 0);
         let texts = [at(2026, 12, 31, 8, 5), at(2026, 12, 30, 23, 59), at(2025, 12, 31, 8, 5)].map(|t| short_date(&t, &now));
         assert_eq!(texts, ["08:05", "12月30日", "2025/12/31"]);
