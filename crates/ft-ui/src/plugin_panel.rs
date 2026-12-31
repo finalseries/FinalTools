@@ -2129,10 +2129,10 @@ fn number_width(min: i32, max: i32, unit: &str) -> f32 {
 }
 
 /// The rows of list `id` in the tree, or none.
-fn rows_of(tree: &Tree, id: &str) -> Vec<ListRow> {
+fn rows_of<'a>(tree: &'a Tree, id: &str) -> &'a [ListRow] {
     match tree.find(id).map(|n| &n.kind) {
-        Some(Kind::List { rows }) => rows.clone(),
-        _ => Vec::new(),
+        Some(Kind::List { rows }) => rows,
+        _ => &[],
     }
 }
 
@@ -2216,6 +2216,16 @@ mod tests {
 
     fn node(id: &str, kind: Kind) -> Node {
         Node { id: id.into(), kind }
+    }
+
+    #[test]
+    fn list_lookups_borrow_the_rows_in_the_tree() {
+        let row = ListRow { id: "a".into(), icon: None, title: "a".into(), subtitle: String::new(), right: String::new(), buttons: vec![] };
+        let tree = Tree { root: node("root", Kind::Column { children: vec![node("list", Kind::List { rows: vec![row] })] }) };
+        let Kind::List { rows } = &tree.find("list").unwrap().kind else { panic!() };
+        assert!(std::ptr::eq(rows_of(&tree, "list"), rows.as_slice()));
+        assert!(rows_of(&tree, "root").is_empty());
+        assert!(rows_of(&tree, "missing").is_empty());
     }
 
     #[test]
