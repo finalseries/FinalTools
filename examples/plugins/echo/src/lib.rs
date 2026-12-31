@@ -108,6 +108,9 @@ pub struct Echo {
     window: Option<u64>,
     /// The one a file is shown in.
     shown: Option<u64>,
+    /// The one that takes the keys.
+    #[cfg(windows)]
+    active: Option<u64>,
     /// The program with a window of its own that was started last.
     #[cfg(windows)]
     other: Option<window::OfChild>,
@@ -566,7 +569,10 @@ impl Echo {
             },
             "none" => return host.no_preview(number, "这个文件读不了"),
             "stranger" => how.parse().ok(),
-            "active" => window::active(),
+            "active" => {
+                self.active = self.active.or_else(window::active);
+                self.active
+            }
             "child" => window::of_a_child(&mut self.other, 0),
             "brief" => window::of_a_child(&mut self.other, 1_000),
             _ => {

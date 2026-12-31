@@ -316,6 +316,9 @@ const
   FILE_TYPE_DISK = 1;
   FILE_SHARE_ALL = 7;
   OPEN_EXISTING = 3;
+  GENERIC_WRITE = $40000000;
+  ERROR_SHARING_VIOLATION = 32;
+  ERROR_LOCK_VIOLATION = 33;
   FILE_FLAG_BACKUP_SEMANTICS = $02000000;
   MAX_PATH_CHARS = 2048;
 
@@ -646,10 +649,22 @@ end;
 
 { One line for the window that runs this Setup silently (/TOLD=<file>): a word, a tab, what it is about. While that window
   reads the file it cannot be written, for a moment: without another try the line would be lost, and without the one that
-  says where the program is, the window says that the installation did not complete. A file that could not be written for
-  that long never can be, and the lines after it wait no more. }
+  says where the program is, the window says that the installation did not complete. A file that cannot be written for
+  another reason is not waited for. }
+function IsRead(const FileName: String): Boolean;
 var
-  TellsOnce: Boolean;
+  Handle: THandle;
+  Code: Integer;
+begin
+  Handle := CreateFile(FileName, GENERIC_WRITE, FILE_SHARE_ALL, 0, OPEN_EXISTING, 0, 0);
+  Code := DLLGetLastError;
+  { Free again by now: it was. }
+  Result := GetFileType(Handle) = FILE_TYPE_DISK;
+  if Result then
+    CloseHandle(Handle)
+  else
+    Result := (Code = ERROR_SHARING_VIOLATION) or (Code = ERROR_LOCK_VIOLATION);
+end;
 
 procedure Tell(const Name, Value: String);
 var
@@ -664,11 +679,10 @@ begin
   begin
     if SaveStringsToUTF8FileWithoutBOM(ExpandConstant('{param:TOLD|}'), Line, True) then
       Exit;
-    if TellsOnce then
+    if not IsRead(ExpandConstant('{param:TOLD|}')) then
       Break;
     Sleep(5);
   end;
-  TellsOnce := True;
   Log('the window of this installation could not be told: ' + Name);
 end;
 
