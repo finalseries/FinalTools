@@ -472,7 +472,7 @@ fn what_a_run_said_is_read_unless_it_is_far_too_long() {
     assert_eq!(is(&format!("ft-crash run 1\n{numbers}well 7\n")), Some(Said { told: HashSet::from([5, 99_999]), well: 7, kept: 100_000, ..Said::default() }));
     assert_eq!(is(&format!("ft-crash run 1\n{}", "5\n".repeat(600_000))), None);
     assert_eq!(is(&format!("ft-crash run 1\n{}8\nwell 2\n", "5\n".repeat(100))), Some(Said { told: HashSet::from([5]), well: 2, kept: 2, ..Said::default() }), "said twice, it is one");
-    assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some(Said { told: HashSet::from([5]), kept: 1, ..Said::default() }), "the end was cut off");
+    assert_eq!(is("ft-crash run 1\n5\nwell 1"), None, "the end was cut off");
     assert_eq!(is("ft-crash run 1\nended 5\nended 6\n5\n"), Some(Said { told: HashSet::from([5]), ended: HashSet::from([5]), kept: 1, ..Said::default() }));
     std::fs::write(&run, b"ft-crash run 1\n\xff\nwell 1\n").unwrap();
     assert_eq!(said(&run, &wanted).unwrap(), None);

@@ -124,6 +124,7 @@ impl InputHost for Host {
             let mut scene = input_scene(a, height_px, dpi);
             renew::draw(a, &mut scene);
             files::draw(a, &mut scene);
+            // Last, as it gives way to what an update has in the bar.
             crashes::draw(a, &mut scene);
             scene
         };

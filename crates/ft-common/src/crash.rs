@@ -307,6 +307,11 @@ impl Record {
         Some(Record { crash: Crash::decode(&self.crash.encode())?, times: self.times.max(1), ..self })
     }
 
+    /// Whether it is one that this program could have written.
+    pub fn is_sound(&self) -> bool {
+        self.clone().checked().is_some()
+    }
+
     /// Whether the person sees the same in both.
     pub fn says_the_same(&self, other: &Record) -> bool {
         (&self.crash, self.times) == (&other.crash, other.times)

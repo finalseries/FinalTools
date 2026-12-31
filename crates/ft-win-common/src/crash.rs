@@ -602,8 +602,8 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
         line.clear();
         file.by_ref().take(LINE).read_until(b'\n', &mut line)?;
         let Some(text) = line.strip_suffix(b"\n") else {
-            // At the end, or cut off there.
-            return Ok((begun && (line.len() as u64) < LINE).then_some(said));
+            // At the end. Half a line there may have said anything, too.
+            return Ok((begun && line.is_empty()).then_some(said));
         };
         let Ok(text) = std::str::from_utf8(text) else { return Ok(None) };
         if !begun {

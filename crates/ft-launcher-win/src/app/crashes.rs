@@ -189,13 +189,23 @@ impl Kept {
     fn clear(&mut self) -> bool {
         if let Err(e) = self.known(now()) {
             // Those of a later version, or too many to read, are nothing this one knows, but they are to go as well.
-            let never = matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::FileTooLarge);
-            if !never || notes::patiently(|| std::fs::remove_file(self.folder.join(FILE))).is_err() {
+            if !matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::FileTooLarge) {
                 return false;
             }
-            (self.records, self.taken, self.unread) = (Vec::new(), Vec::new(), false);
         }
-        self.drop_if(|_| true) && self.folder.parent().is_none_or(notes::clear)
+        // Nothing is written first: the disk may be full, and this makes room.
+        if notes::patiently(|| std::fs::remove_file(self.folder.join(FILE))).is_err_and(|e| e.kind() != ErrorKind::NotFound) {
+            return false;
+        }
+        (self.records, self.unread, self.unsaved) = (Vec::new(), false, false);
+        let Some(data_dir) = self.folder.parent() else { return true };
+        let all = notes::clear(data_dir);
+        // One that is held was in a record that is gone: it does not come back as a new one.
+        self.taken.retain(|name| !notes::forget(data_dir, name));
+        if !self.taken.is_empty() {
+            self.save();
+        }
+        all
     }
 
     /// `gone` of the records go, unless the file cannot be written, or a note that may be of one is still there: then
@@ -235,7 +245,10 @@ fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, boo
     let records = list("records");
     let taken = list("taken");
     let there = (records.len(), taken.len());
-    let records: Vec<Record> = crash::checked(records.into_iter().filter_map(|r| serde_json::from_value(r).ok()), now);
+    let records: Vec<Record> = records.into_iter().filter_map(|r| serde_json::from_value(r).ok()).filter(Record::is_sound).collect();
+    // What a broken one said may still stand in a note. Nobody knows in which, so all that are there count again.
+    let taken = if records.len() == there.0 { taken } else { Vec::new() };
+    let records = crash::checked(records, now);
     let mut taken: BTreeSet<String> = taken.into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
     if taken.len() > TAKEN {
         // This program never wrote so many. Only those still there say anything, and one look tells which.
@@ -555,6 +568,34 @@ mod tests {
     }
 
     #[test]
+    fn a_note_whose_record_is_broken_is_taken_again() {
+        let dir = folder("broken record");
+        let (file, first) = (dir.join(notes::FOLDER).join(FILE), dir.join(notes::FOLDER).join("1-1-0-0-0.txt"));
+        note(&dir, "1-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(&first).unwrap();
+        assert_eq!(Kept::open(&dir, NOW).taken, ["1-1-0-0-0.txt"]);
+        drop(held);
+        let broken = std::fs::read_to_string(&file).unwrap().replace("\"0.19.0\"", "\"0.19 0\"");
+        std::fs::write(&file, broken).unwrap();
+        let kept = Kept::open(&dir, NOW);
+        assert!(kept.records.len() == 1 && kept.records[0].crash.version == "0.19.0" && !first.exists());
+    }
+
+    #[test]
+    fn clearing_needs_no_room_on_the_disk() {
+        let dir = folder("full");
+        note(&dir, "1-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        let mut kept = Kept::open(&dir, NOW);
+        note(&dir, "2-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW));
+        // Nothing can be written: the names for it are all taken.
+        let file = dir.join(notes::FOLDER).join(FILE);
+        ft_win_common::files::temps(&file).for_each(|t| std::fs::write(t, "").unwrap());
+        kept.take(notes::collect(&dir), NOW);
+        assert!(kept.unsaved && kept.taken.len() == 1);
+        assert!(kept.clear() && kept.taken.is_empty() && !file.exists() && notes::collect(&dir).is_empty());
+    }
+
+    #[test]
     fn clearing_takes_the_notes_along_and_says_when_one_stays() {
         let dir = folder("clear");
         note(&dir, "1-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
@@ -566,7 +607,10 @@ mod tests {
         note(&dir, "3-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 3, NOW));
         let path = dir.join(notes::FOLDER).join("3-1-0-0-0.txt");
         let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(&path).unwrap();
-        assert!(!kept.clear() && path.exists());
+        kept.take(notes::collect(&dir), NOW);
+        assert!(!kept.clear() && path.exists() && kept.records.is_empty());
+        // It was cleared, though its file could not go yet.
+        assert!(Kept::open(&dir, NOW).records.is_empty());
         drop(held);
         assert!(kept.clear() && !path.exists());
     }
