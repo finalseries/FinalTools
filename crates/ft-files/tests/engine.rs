@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{FileTimesExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver};
 use std::time::{Duration, Instant, SystemTime};
@@ -201,6 +201,58 @@ fn finds_what_is_there_and_follows_what_changes() {
         fs::remove_dir_all(room.0.join(r"docs\a")).unwrap();
         run.finds(&room, "report", &[]);
         run.finds(&room, "other", &[r"docs\other.txt"]);
+    }
+}
+
+/// 14's REQ-1449 and REQ-1450, on a drive that is followed and on one that is only read again.
+#[test]
+fn a_kind_shows_what_changed_last_first() {
+    for follow in ways(&Room::new("kind-ways")) {
+        let room = Room::new(&format!("kind-{follow}"));
+        let day = Duration::from_secs(24 * 3600);
+        let years_ago = SystemTime::now() - day * 1000;
+        // Both dates: one that was only written long ago was put here just now.
+        let set = |file: &str, at: SystemTime| {
+            let f = fs::OpenOptions::new().write(true).open(room.0.join(file)).unwrap();
+            f.set_times(fs::FileTimes::new().set_created(at).set_modified(at)).unwrap();
+        };
+        for (n, name) in [r"docs\a\one.pdf", r"docs\b\two.PDF", r"docs\c\three.pdf", r"docs\pdf notes.txt"].iter().enumerate() {
+            room.write(name);
+            set(name, years_ago + day * n as u32);
+        }
+        fs::create_dir(room.0.join(r"docs\pdf")).unwrap();
+        let mut run = Run::reading_again(&room, settings(Range::Personal), follow, Duration::from_millis(200));
+        let mut shows = |want: &[&str]| {
+            let end = Instant::now() + SOON;
+            loop {
+                let (hits, _) = run.search("pdf");
+                let have: Vec<&str> = hits.iter().map(|h| &*h.name).collect();
+                if have == want {
+                    let dated: Vec<bool> = hits.iter().map(|h| h.changed.is_some()).collect();
+                    assert_eq!(dated, want.iter().map(|w| w.to_lowercase().ends_with(".pdf")).collect::<Vec<_>>());
+                    return;
+                }
+                assert!(Instant::now() < end, "{have:?}, not {want:?}");
+                std::thread::sleep(Duration::from_millis(30));
+            }
+        };
+        let rest = ["pdf", "pdf notes.txt"];
+        shows(&[&["three.pdf", "two.PDF", "one.pdf"][..], &rest].concat());
+        // Written.
+        fs::write(room.0.join(r"docs\a\one.pdf"), "more").unwrap();
+        shows(&[&["one.pdf", "three.pdf", "two.PDF"][..], &rest].concat());
+        // Read, and given another name: neither is a change.
+        fs::read(room.0.join(r"docs\b\two.PDF")).unwrap();
+        fs::rename(room.0.join(r"docs\c\three.pdf"), room.0.join(r"docs\c\3.pdf")).unwrap();
+        shows(&[&["one.pdf", "3.pdf", "two.PDF"][..], &rest].concat());
+        // Put here with a date of long ago.
+        std::thread::sleep(Duration::from_millis(1100));
+        room.write(r"docs\b\old.pdf");
+        let f = fs::OpenOptions::new().write(true).open(room.0.join(r"docs\b\old.pdf")).unwrap();
+        f.set_modified(years_ago).unwrap();
+        drop(f);
+        shows(&[&["old.pdf", "one.pdf", "3.pdf", "two.PDF"][..], &rest].concat());
+        run.quit();
     }
 }
 

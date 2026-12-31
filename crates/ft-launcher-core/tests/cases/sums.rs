@@ -99,7 +99,7 @@ impl H {
 
     fn files_come(&mut self, names: &[&str], total: u64) {
         let path = |n: &str| FilePath(format!(r"D:\文件\{n}").encode_utf16().collect());
-        let row = |n: &&str| FileRow { name: (*n).into(), name_marks: vec![], folder: r"D:\文件".into(), is_folder: false, path: path(n) };
+        let row = |n: &&str| FileRow { name: (*n).into(), name_marks: vec![], folder: r"D:\文件".into(), is_folder: false, changed: None, path: path(n) };
         self.ev(Event::FilesFound { id: self.asked, total, files: names.iter().map(row).collect() });
     }
 

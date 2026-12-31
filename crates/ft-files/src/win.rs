@@ -7,8 +7,10 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{FileExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
+use std::time::SystemTime;
 
 use ft_files_core::block::{Listing, Store};
+use ft_files_core::kinds;
 use ft_files_core::tier::names_from_records;
 use ft_files_core::wire::{Computer, Unsearched};
 use windows::core::{GUID, HSTRING, PCWSTR};
@@ -27,7 +29,8 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Ioctl::{
     FSCTL_QUERY_USN_JOURNAL, FSCTL_READ_UNPRIVILEGED_USN_JOURNAL, READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
-    USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME,
+    USN_REASON_BASIC_INFO_CHANGE, USN_REASON_CLOSE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
+    USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE, USN_REASON_HARD_LINK_CHANGE, USN_REASON_RENAME_NEW_NAME,
     USN_REASON_RENAME_OLD_NAME, USN_REASON_REPARSE_POINT_CHANGE, USN_REASON_SECURITY_CHANGE,
 };
 use windows::Win32::System::IO::DeviceIoControl;
@@ -309,8 +312,24 @@ fn as_bytes(buf: &Buffer) -> &[u8] {
     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast(), size_of_val(&buf[..])) }
 }
 
-/// Calls `f` with every entry of an open folder: its name, its attributes, the kind of link it is, its number.
-fn entries(folder: &File, buf: &mut Buffer, mut f: impl FnMut(&[u16], u32, u32, u64)) -> io::Result<()> {
+/// What a folder says of one entry besides its name.
+struct Entry {
+    attributes: u32,
+    /// The kind of link it is.
+    link: u32,
+    number: u64,
+    /// When it was made and when it was written last, in seconds since 1601.
+    created: u64,
+    written: u64,
+}
+
+/// How many of the units Windows counts time in a second has.
+const TICKS: u64 = 10_000_000;
+/// From 1601 to 1970, in seconds.
+const TO_1970: u64 = 11_644_473_600;
+
+/// Calls `f` with every entry of an open folder.
+fn entries(folder: &File, buf: &mut Buffer, mut f: impl FnMut(&[u16], Entry)) -> io::Result<()> {
     use std::mem::offset_of;
     let mut class = FileIdBothDirectoryRestartInfo;
     let mut name = Vec::new();
@@ -334,12 +353,15 @@ fn entries(folder: &File, buf: &mut Buffer, mut f: impl FnMut(&[u16], u32, u32, 
             // Of a link this is its kind.
             let link = four(offset_of!(FILE_ID_BOTH_DIR_INFO, EaSize))?;
             let number = u64::from_le_bytes(bytes(d, offset_of!(FILE_ID_BOTH_DIR_INFO, FileId))?);
+            let seconds = |at| Ok::<_, io::Error>(i64::from_le_bytes(bytes(d, at)?).max(0) as u64 / TICKS);
+            let created = seconds(offset_of!(FILE_ID_BOTH_DIR_INFO, CreationTime))?;
+            let written = seconds(offset_of!(FILE_ID_BOTH_DIR_INFO, LastWriteTime))?;
             let at = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
             let text = d.get(at..at + len).ok_or(io::ErrorKind::InvalidData)?;
             name.clear();
             name.extend(text.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)));
             if name != [46] && name != [46, 46] {
-                f(&name, attributes, link, number);
+                f(&name, Entry { attributes, link, number, created, written });
             }
             if next == 0 {
                 break;
@@ -371,17 +393,21 @@ pub fn number_by_path(over: u64, name: &[u16]) -> u64 {
 /// elsewhere, as reading them would fetch them.
 pub fn list(folder: &File, buf: &mut Buffer, numbers: Numbers) -> io::Result<Listing> {
     let mut l = Listing::default();
-    entries(folder, buf, |name, attributes, link, number| {
-        let has = |a: u32| attributes & a != 0;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()) + TO_1970;
+    entries(folder, buf, |name, e| {
+        let has = |a: u32| e.attributes & a != 0;
         // The bit of a kind of link that stands for something else than this folder.
         // https://learn.microsoft.com/en-us/windows/win32/api/winnt/nf-winnt-isreparsetagnamesurrogate
-        let leads_away = has(FILE_ATTRIBUTE_REPARSE_POINT.0) && link & 0x2000_0000 != 0;
+        let leads_away = has(FILE_ATTRIBUTE_REPARSE_POINT.0) && e.link & 0x2000_0000 != 0;
         let is_folder = has(FILE_ATTRIBUTE_DIRECTORY.0);
         let number = match numbers {
-            Numbers::Own => number,
+            Numbers::Own => e.number,
             Numbers::Path(over) => number_by_path(over, name),
         };
         l.push(is_folder, name, (is_folder && !leads_away && !has(AWAY)).then_some(number));
+        if !is_folder {
+            l.date(kinds::changed(e.created, e.written, now));
+        }
     })?;
     Ok(l)
 }
@@ -409,6 +435,8 @@ pub struct Change {
     pub deleted: bool,
     /// Who may read it is another now.
     pub rights: bool,
+    /// It was written, or its dates were set, and the program that did it is done with it.
+    pub dates: bool,
 }
 
 impl Journal {
@@ -452,9 +480,13 @@ impl Journal {
             | USN_REASON_RENAME_OLD_NAME
             | USN_REASON_RENAME_NEW_NAME
             | USN_REASON_REPARSE_POINT_CHANGE;
+        let dates = USN_REASON_DATA_OVERWRITE
+            | USN_REASON_DATA_EXTEND
+            | USN_REASON_DATA_TRUNCATION
+            | USN_REASON_BASIC_INFO_CHANGE;
         let ask = READ_USN_JOURNAL_DATA_V0 {
             StartUsn: from,
-            ReasonMask: names | USN_REASON_SECURITY_CHANGE,
+            ReasonMask: names | dates | USN_REASON_SECURITY_CHANGE,
             UsnJournalID: id,
             ..Default::default()
         };
@@ -490,6 +522,8 @@ impl Journal {
                 names: reason & names != 0,
                 deleted: reason & USN_REASON_FILE_DELETE != 0,
                 rights: reason & USN_REASON_SECURITY_CHANGE != 0,
+                // Until it is closed the folder may still have the date from before.
+                dates: reason & dates != 0 && reason & USN_REASON_CLOSE != 0,
             });
             rest = rest.get(len..).ok_or(io::ErrorKind::InvalidData)?;
         }

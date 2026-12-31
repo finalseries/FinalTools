@@ -10,7 +10,9 @@ use crate::index::{Dir, Drive, Index, DENIED, MANY, NONE};
 use crate::rules::{Rules, Zone};
 use crate::tier::Tier;
 
-const MAGIC: &[u8; 8] = b"FTfiles1";
+const MAGIC: &[u8; 8] = b"FTfiles2";
+/// The same without dates and without what is written last. It is good for searching until every folder is read again.
+const UNDATED: &[u8; 8] = b"FTfiles1";
 /// Bytes of the table that are checked together.
 const PIECE: usize = 1 << 20;
 
@@ -179,6 +181,10 @@ impl Index {
                 (Data::Away, None) => {}
             }
         }
+        to.n4(self.dated.len() as u32)?;
+        for w in &self.dated {
+            to.n8(*w)?;
+        }
         to.put(MAGIC)?;
         to.flush()?;
         to.to.flush()?;
@@ -199,10 +205,12 @@ impl Index {
         let mut from = In { from, piece: Vec::new(), at: 0 };
         let mut magic = [0; 8];
         from.get(&mut magic)?;
-        if &magic != MAGIC {
+        let first = magic;
+        if ![MAGIC, UNDATED].contains(&&first) {
             return Err(damaged());
         }
         let mut ix = Index::new(rules, tier);
+        ix.undated = &first == UNDATED;
         for _ in 0..from.n4()? {
             let letter = String::from_utf8(from.bytes()?).map_err(|_| damaged())?;
             ix.drives.push(Drive { letter, serial: from.n8()?, journal: from.n8()?, next: from.n8()? as i64 });
@@ -237,8 +245,13 @@ impl Index {
             }
             ix.blocks.push(block);
         }
+        if !ix.undated {
+            for _ in 0..from.n4()? {
+                ix.dated.push(from.n8()?);
+            }
+        }
         from.get(&mut magic)?;
-        if &magic != MAGIC || !sound(&ix) {
+        if magic != first || !sound(&ix) {
             return Err(damaged());
         }
         ix.space = Arc::new(Mutex::new(Space::new(

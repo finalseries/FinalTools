@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ft_files_core::rules::Range;
 use ft_files_core::tier::Tier;
-use ft_files_core::wire::{receive, send, FromFiles, Settings, State, Status, ToFiles, VERSION};
+use ft_files_core::wire::{receive, send, File, FromFiles, Settings, State, Status, ToFiles, VERSION};
 
 struct Program {
     child: Child,
@@ -51,23 +51,36 @@ impl Program {
     }
     /// How many there are, and the milliseconds until the answer was here.
     fn search(&mut self, text: &str) -> (u64, f64) {
+        let (total, _, ms) = self.answer(text);
+        (total, ms)
+    }
+    fn answer(&mut self, text: &str) -> (u64, Vec<File>, f64) {
         self.asked += 1;
         let t = Instant::now();
         self.say(&ToFiles::Search { id: self.asked, text: text.into(), limit: 200 });
         loop {
             match self.from.recv_timeout(Duration::from_secs(30)).unwrap() {
-                FromFiles::Found { id, total, .. } if id == self.asked => {
-                    return (total, t.elapsed().as_secs_f64() * 1e3)
+                FromFiles::Found { id, total, hits } if id == self.asked => {
+                    return (total, hits, t.elapsed().as_secs_f64() * 1e3)
                 }
                 _ => {}
             }
         }
     }
     fn searches(&mut self) {
-        for q in ["in", "report", "config", ".json", "main test", "bg", "zzqxv"] {
+        for q in ["in", "report", "config", ".json", "main test", "bg", "zzqxv", "pdf", "jpg", "png", "txt"] {
             let mut times: Vec<f64> = (0..9).map(|_| self.search(q).1).collect();
             times.sort_by(f64::total_cmp);
             println!("  {q:>10}: middle {:6.1} ms, longest {:6.1} ms, {} found", times[4], times[8], self.search(q).0);
+        }
+    }
+    /// REQ-1450: how many of the first 200 of a kind have the date the drive has now.
+    fn dates(&mut self) {
+        for q in ["pdf", "jpg", "png", "zip"] {
+            let hits = self.answer(q).1;
+            let first: Vec<&File> = hits.iter().filter(|h| h.changed.is_some()).collect();
+            let right = first.iter().filter(|h| on_the_drive(h).is_some_and(|at| Some(at) == h.changed)).count();
+            println!("  {q:>10}: {right} of {} have the date of the drive", first.len());
         }
     }
     fn end(mut self) -> Duration {
@@ -76,6 +89,13 @@ impl Program {
         self.child.wait().unwrap();
         t.elapsed()
     }
+}
+
+fn on_the_drive(f: &File) -> Option<u64> {
+    use std::os::windows::fs::MetadataExt;
+    let seconds = |ticks| ticks / 10_000_000;
+    let m = std::fs::symlink_metadata(format!(r"\\?\{}\{}", f.folder, f.name)).ok()?;
+    Some(seconds(m.creation_time()).max(seconds(m.last_write_time())))
 }
 
 impl Drop for Program {
@@ -141,6 +161,7 @@ fn main() {
         show("saved", t, &s);
     }
     p.searches();
+    p.dates();
 
     // PERF-1403.
     let (mut found, mut gone) = (Vec::new(), Vec::new());
@@ -169,6 +190,36 @@ fn main() {
         n => format!("NOT within 20 s or not known, {n} times of {}", v.len()),
     };
     println!("a new file is found {}, a deleted one gone {}", most(&found), most(&gone));
+
+    // A folder of their own each, written in turn: each has to come to the front of its kind.
+    let written: Vec<_> = (0..4)
+        .map(|n| {
+            let name = format!("qxvdate{}n{n}n.pdf", std::process::id());
+            let file = live.join(format!("d{n}")).join(&name);
+            std::fs::create_dir(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "").unwrap();
+            while p.search(&name).0 != 1 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            (name, file)
+        })
+        .collect();
+    let times: Vec<Option<f64>> = written
+        .iter()
+        .map(|(name, file)| {
+            std::thread::sleep(Duration::from_millis(1100));
+            std::fs::write(file, "more").unwrap();
+            let t = Instant::now();
+            while p.answer("pdf").1.first().is_none_or(|h| h.name != *name) {
+                if t.elapsed() > Duration::from_secs(20) {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Some(t.elapsed().as_secs_f64())
+        })
+        .collect();
+    println!("a file that was written is the first of its kind {}", most(&times));
 
     for tier in Tier::ALL {
         settings.tier = tier;

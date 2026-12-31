@@ -42,6 +42,8 @@ pub struct FileRow {
     /// The path of the folder it is in.
     pub folder: String,
     pub is_folder: bool,
+    /// When it changed last, in seconds since 1601, where it is among the results for that (14's REQ-1451).
+    pub changed: Option<u64>,
     pub path: FilePath,
 }
 

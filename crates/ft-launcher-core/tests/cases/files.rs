@@ -30,7 +30,7 @@ fn path(name: &str) -> FilePath {
 }
 
 fn row(name: &str) -> FileRow {
-    FileRow { name: name.into(), name_marks: vec![0], folder: r"D:\文件".into(), is_folder: false, path: path(name) }
+    FileRow { name: name.into(), name_marks: vec![0], folder: r"D:\文件".into(), is_folder: false, changed: None, path: path(name) }
 }
 
 /// The question among the effects: the text, whether for all, how many.

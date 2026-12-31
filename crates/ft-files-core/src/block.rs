@@ -55,6 +55,15 @@ impl Listing {
         crate::name::push_entry(&mut self.kept, folder, name);
         self.entries += 1;
     }
+
+    /// When the entry pushed last changed last, in seconds since 1601. Kept for files of a common kind only.
+    pub fn date(&mut self, date: u64) {
+        let Some(at) = self.kept.iter().rposition(|b| matches!(*b, FILE | FOLDER)) else { return };
+        let (name, folded, _) = entry(&self.kept[at + 1..]);
+        if self.kept[at] == FILE && crate::kinds::of(folded.unwrap_or(name)).is_some() {
+            crate::name::push_date(&mut self.kept, date);
+        }
+    }
 }
 
 /// Where a packed block is on the drive.
@@ -236,7 +245,7 @@ pub fn entries(d: &[u8], mut f: impl FnMut(usize, bool, &[u8], Option<&[u8]>)) {
     }
 }
 
-/// The start of the entry a place in a block belongs to; `None` within a header.
+/// The start of the entry a place in a block belongs to; `None` within a header or a date.
 pub fn entry_at(d: &[u8], p: usize) -> Option<usize> {
     let tag = |p: usize| d[..p].iter().rposition(|b| is_tag(*b));
     let at = tag(p)?;
@@ -413,10 +422,23 @@ mod tests {
         let mut l = Listing::default();
         l.push(true, &"ＡＢ".encode_utf16().collect::<Vec<_>>(), Some(9));
         l.push(false, &[98, 99], None);
+        l.date(7);
+        l.push(false, &"Ｂ.ＰＤＦ".encode_utf16().collect::<Vec<_>>(), None);
+        l.date(8);
+        l.push(true, &"c.pdf".encode_utf16().collect::<Vec<_>>(), None);
+        l.date(9);
         d.extend(&l.kept);
         let mut seen = Vec::new();
         entries(&d, |at, folder, name, folded| seen.push((at, folder, name.len(), folded.map(<[u8]>::len))));
-        assert_eq!(seen, [(HEAD, true, 6, Some(2)), (HEAD + 10, false, 2, None)]);
+        let third = HEAD + 13;
+        let last = third + 1 + 13 + 1 + 5 + crate::name::DATE;
+        assert_eq!(
+            seen,
+            [(HEAD, true, 6, Some(2)), (HEAD + 10, false, 2, None), (third, false, 13, Some(5)), (last, true, 5, None)]
+        );
+        assert_eq!(d.len(), last + 6);
+        assert_eq!(crate::name::date_of(&d[third..last]), Some(8));
+        assert_eq!([last - 7, last - 1].map(|p| entry_at(&d, p)), [Some(third), None]);
         assert_eq!(entry_at(&d, HEAD + 8), Some(HEAD));
         assert_eq!(entry_at(&d, HEAD + 11), Some(HEAD + 10));
         assert_eq!(entry_at(&d, 3), None);

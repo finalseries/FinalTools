@@ -790,7 +790,7 @@ mod tests {
         let fx = s.handle(2, Event::TextChanged("报告".into()));
         let id = fx.iter().find_map(|e| if let Effect::FindFiles { id, .. } = e { Some(*id) } else { None }).unwrap();
         assert!(may_stand(&s) && selected(&s, false) == At::Between);
-        let row = |name: &str| FileRow { name: name.into(), name_marks: vec![0], folder: r"D:\".into(), is_folder: false, path: file(name).path };
+        let row = |name: &str| FileRow { name: name.into(), name_marks: vec![0], folder: r"D:\".into(), is_folder: false, changed: None, path: file(name).path };
         s.handle(3, Event::FilesFound { id, total: 1, files: vec![row("报告.docx")] });
         while !matches!(s.view().selected.and_then(|n| s.view().pick(n)), Some(Pick::File(_))) {
             let was = s.view().selected;

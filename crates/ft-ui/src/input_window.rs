@@ -115,6 +115,9 @@ pub enum Line {
     Answer { selected: bool, title: String, note: String, text: String, icon: Option<Picture>, pinned: bool },
     /// An action (03's REQ-304): a glyph of the system's icon font where an entry has its icon.
     Action { selected: bool, name: Marked, second: Option<Marked>, glyph: char, pinned: bool },
+    /// A file that has its place by when it changed last (14's REQ-1451): `at`, the date, at the end of the line, which is there
+    /// whole whatever the name is. Without an icon `glyph` stands for it.
+    Dated { selected: bool, name: Marked, second: Option<Marked>, icon: Option<Picture>, glyph: char, at: String },
     /// A screenshot, a recording (`film`) or a picture (15's REQ-1520): the picture as it is, not stretched, where another line
     /// has its icon. Until there is one, `glyph` stands in the same room.
     Shot { selected: bool, name: Marked, second: Marked, picture: Option<Picture>, glyph: char, film: bool },
@@ -1383,6 +1386,24 @@ fn line(line: &Line, look: PinLook, marked: Option<&str>, t: &Theme, lights: boo
                 .children(mark_pinned(*pinned, sec))
                 .into_any_element()
         }
+        Line::Dated { selected, name, second, icon, glyph, at } => {
+            let (fg, mark, sec) = colours(*selected);
+            let face = if icon.is_some() { entry_icon(icon.as_ref(), ICON, t, scale) } else { action_glyph(*glyph, ICON, sec).into_any_element() };
+            let date = div()
+                .debug_selector(|| "ft-dated".into())
+                .flex_none()
+                .ml(px(GAP))
+                .whitespace_nowrap()
+                .text_size(px(SMALL_FONT))
+                .text_color(sec)
+                .child(SharedString::from(at.clone()));
+            picked(*selected)
+                .child(face)
+                .child(div().w(px(TEXT_LEFT - MARGIN - ICON)).flex_none())
+                .child(texts(name, None, second.as_ref(), fg, sec, mark))
+                .child(date)
+                .into_any_element()
+        }
         Line::Answer { selected, title, note, text, icon, pinned } => {
             let (fg, _, sec) = colours(*selected);
             picked(*selected)
@@ -1483,7 +1504,7 @@ impl Render for InputWindow {
         // Beside it the lines are narrow: each is its name alone, and the bar says where the selected file is.
         if beside {
             for l in &mut scene.lines {
-                if let Line::Row { second, .. } | Line::Action { second, .. } = l {
+                if let Line::Row { second, .. } | Line::Action { second, .. } | Line::Dated { second, .. } = l {
                     *second = None;
                 }
             }
@@ -5924,6 +5945,21 @@ mod tests {
             gpui::VisualTestContext::from_window(window, cx).simulate_event(wheel);
             assert_eq!(host.1.borrow().iter().any(|e| matches!(e, InputEvent::Scrolled(_))), moves, "{x}");
         }
+    }
+
+    /// 14's REQ-1451: a long name leaves the date whole, and the date stands at the end of the line.
+    #[gpui::test]
+    fn a_date_is_there_whole_beside_a_long_name(cx: &mut TestAppContext) {
+        let file = |name: &str, at: &str| Line::Dated { selected: false, name: Marked::plain(name), second: None, icon: None, glyph: '\u{E8A5}', at: at.into() };
+        let host = Rc::new(Shows(RefCell::new(Scene { lines: vec![file("a.pdf", "2025-11-02")], ..Scene::default() }), RefCell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let place = |cx: &mut TestAppContext| gpui::VisualTestContext::from_window(window, cx).debug_bounds("ft-dated").unwrap();
+        let short = place(cx);
+        assert!(short.size.width > px(30.0), "{short:?}");
+        host.0.borrow_mut().lines = vec![file(&"很长的名称".repeat(60), "2025-11-02")];
+        cx.update(|cx| cx.refresh_windows());
+        cx.run_until_parked();
+        assert_eq!(place(cx), short);
     }
 
     /// 15's REQ-1520: a picture keeps its shape, a recording has its mark, and neither the line nor its texts move when the

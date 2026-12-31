@@ -8,6 +8,43 @@ use ft_launcher_core::files::FilePath;
 use ft_launcher_core::settings::{FileRange, FileSearch};
 use ft_ui::footer::{Renewal, TELLS};
 use ft_ui::input_window::{Question, Scene, QUESTION_LINES};
+use std::time::{SystemTime, UNIX_EPOCH};
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+/// When a file changed last, for the end of its line (14's REQ-1451): the time today, the day in this year, and the date
+/// before that. `at` is in seconds since 1601.
+pub(super) fn changed_text(at: u64) -> Option<String> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() + TO_1970;
+    Some(short_date(&local_time(at)?, &local_time(now)?))
+}
+
+fn short_date(then: &SYSTEMTIME, now: &SYSTEMTIME) -> String {
+    let (year, month, day) = (then.wYear, then.wMonth, then.wDay);
+    if (year, month, day) == (now.wYear, now.wMonth, now.wDay) {
+        return format!("{:02}:{:02}", then.wHour, then.wMinute);
+    }
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let name = MONTHS[usize::from(month.clamp(1, 12) - 1)];
+    if year == now.wYear {
+        trf!(zh: ("{month}月{day}日"), en: ("{name} {day}"))
+    } else {
+        trf!(zh: ("{year}/{month}/{day}"), en: ("{name} {day}, {year}"))
+    }
+}
+
+/// From 1601 to 1970, in seconds.
+pub(super) const TO_1970: u64 = 11_644_473_600;
+
+/// Seconds since 1601 as the clock on the wall had it.
+pub(super) fn local_time(at: u64) -> Option<SYSTEMTIME> {
+    let ticks = at.saturating_mul(10_000_000);
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut world, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: all of them are this function's.
+    unsafe { FileTimeToSystemTime(&file, &mut world).and_then(|()| SystemTimeToTzSpecificLocalTime(None, &world, &mut here)) }.ok()?;
+    Some(here)
+}
 
 pub(super) const WM_FILES: u32 = WM_APP + 0x40;
 
@@ -291,4 +328,23 @@ pub(super) fn end() {
 /// Waits for that.
 pub(super) fn finish() {
     drop(SEARCH.with(|s| s.borrow_mut().take()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_date_is_as_short_as_it_can_be() {
+        let at = |wYear, wMonth, wDay, wHour, wMinute| SYSTEMTIME { wYear, wMonth, wDay, wHour, wMinute, ..Default::default() };
+        let now = at(2026, 12, 31, 9, 0);
+        let texts = [at(2026, 12, 31, 8, 5), at(2026, 12, 30, 23, 59), at(2025, 12, 31, 8, 5)].map(|t| short_date(&t, &now));
+        assert_eq!(texts, ["08:05", "12月30日", "2025/12/31"]);
+    }
+
+    #[test]
+    fn a_time_before_the_first_or_after_the_last_is_no_panic() {
+        assert_eq!(local_time(TO_1970 + 3 * 24 * 3600).map(|t| t.wYear), Some(1970));
+        let _ = (changed_text(0), changed_text(ft_files_core::name::LAST_DATE), changed_text(u64::MAX));
+    }
 }

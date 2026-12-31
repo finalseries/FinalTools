@@ -3,7 +3,8 @@
 use ft_common::name::{Class, IndexedName};
 use ft_common::text::fold_into;
 
-use crate::name::{char_count, first_char, fold, FOLDED};
+use crate::kinds;
+use crate::name::{char_count, first_char, fold, DATE, DATED, FOLDED, LAST_DATE};
 use crate::reading::Letters;
 use crate::scan::Needle;
 
@@ -16,24 +17,37 @@ pub struct Query {
     /// The words between white space, the longest first; empty when there is only one.
     words: Vec<Needle>,
     pub letters: Option<Letters>,
+    /// Nothing but this kind of files was typed: they come first, by their dates (REQ-1449).
+    pub kind: Option<&'static str>,
 }
 
-/// How well a name answers, better ones first: REQ-1416's order within the names that are not in secondary places.
+/// How well a name answers, better ones first: REQ-1416's order within the names that are not in secondary places. Files
+/// of the kind that was typed come before all of these, the later the date the better.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Rank(u32);
+pub struct Rank(u64);
+
+/// It is not there for its date.
+const NAMED: u64 = 1 << 40;
 
 impl Rank {
     /// `scattered`: only the words are there, not the whole of what was typed (REQ-1415).
     fn new(scattered: bool, place: Place, name: &[u8], odd: bool) -> Rank {
-        let len = char_count(name).min(0xFFFF) as u32;
-        Rank(u32::from(scattered) << 19 | (place as u32) << 17 | len << 1 | u32::from(odd))
+        let len = char_count(name).min(0xFFFF) as u64;
+        Rank(NAMED | u64::from(scattered) << 19 | (place as u64) << 17 | len << 1 | u64::from(odd))
     }
 
     /// No name is better in which what was typed first comes after the beginning.
-    pub const INSIDE: Rank = Rank((Place::Word as u32) << 17);
+    pub const INSIDE: Rank = Rank(NAMED | (Place::Word as u64) << 17);
 
     pub fn secondary(self, yes: bool) -> Rank {
-        Rank(self.0 | u32::from(yes) << 20)
+        let bit = if self.0 & NAMED == 0 { 39 } else { 20 };
+        Rank(self.0 | u64::from(yes) << bit)
+    }
+
+    /// The date it has its place by, in seconds since 1601.
+    pub fn date(self) -> Option<u64> {
+        let date = LAST_DATE - (self.0 & LAST_DATE);
+        (self.0 & NAMED == 0 && date > 0).then_some(date)
     }
 }
 
@@ -68,6 +82,7 @@ impl Query {
             phrase: Needle::new(text.as_bytes()),
             words: words.into_iter().map(|w| Needle::new(w.as_bytes())).collect(),
             letters: Letters::new(&joined),
+            kind: kinds::typed(text),
         })
     }
 
@@ -129,6 +144,12 @@ impl Query {
             }
         }
         Some(Rank::new(true, worst, name, false))
+    }
+
+    /// A file of the kind that was typed; `text` is its name, folded if it has such a form.
+    pub fn by_date(&self, text: &[u8], date: Option<u64>) -> Option<Rank> {
+        let meant = kinds::is_meant(self.kind?, kinds::of(text)?);
+        meant.then(|| Rank(LAST_DATE - date.unwrap_or(0).min(LAST_DATE)))
     }
 
     /// Through readings: like a name that begins with what was typed (01's REQ-86).
@@ -198,16 +219,18 @@ fn word_starts(name: &[u8]) -> Vec<usize> {
     out
 }
 
-/// Splits what follows a file or folder tag: the name, its folded form if there is one, and the bytes used.
+/// Splits what follows a file or folder tag: the name, its folded form if there is one, and the bytes used with those of
+/// its date.
 pub fn entry(d: &[u8]) -> (&[u8], Option<&[u8]>, usize) {
     let end = |d: &[u8]| d.iter().position(|b| *b < 32).unwrap_or(d.len());
+    let dated = |n: usize| if d.get(n) == Some(&DATED) { (n + DATE).min(d.len()) } else { n };
     let n = end(d);
     if d.get(n) != Some(&FOLDED) {
-        return (&d[..n], None, n);
+        return (&d[..n], None, dated(n));
     }
     let rest = &d[n + 1..];
     let m = end(rest);
-    (&d[..n], Some(&rest[..m]), n + 1 + m)
+    (&d[..n], Some(&rest[..m]), dated(n + 1 + m))
 }
 
 /// The characters of a shown name to mark (REQ-1419), by their places: the whole of what was typed, or else each
@@ -303,6 +326,18 @@ mod tests {
             order("report", &names),
             ["report", "Report.md", "reports", "reporting.md", "a report.txt", "AnnualReport.docx", "myreport.txt"]
         );
+    }
+
+    #[test]
+    fn a_kind_goes_by_the_date_and_before_every_name() {
+        let q = Query::parse(" .ＰＤＦ ").unwrap();
+        let rank = |name: &str, date| q.by_date(name.as_bytes(), date);
+        let (new, old, none) = (rank("b.pdf", Some(9)).unwrap(), rank("a.PDF", Some(8)).unwrap(), rank("c.pdf", None).unwrap());
+        assert!(new < old && old < none && none < new.secondary(true));
+        assert!(none.secondary(true) < Query::parse("pdf").unwrap().as_written(b"pdf", None).unwrap());
+        assert_eq!([new, new.secondary(true), none, Rank::INSIDE].map(Rank::date), [Some(9), Some(9), None, None]);
+        assert_eq!([rank("pdf", None), rank("a.docx", None)], [None, None]);
+        assert!(["pdf a", "a.pdf", "pd"].iter().all(|q| Query::parse(q).unwrap().kind.is_none()));
     }
 
     #[test]
