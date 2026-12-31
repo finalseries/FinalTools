@@ -145,7 +145,8 @@ impl Crash {
     /// A note read back. It is only data: whatever does not read as a note is none, and a line it does not know, or
     /// one that was cut off at the end, is left out.
     pub fn decode(text: &str) -> Option<Crash> {
-        let mut lines = text.split('\n');
+        // What follows the last line break was cut off, or is nothing.
+        let mut lines = text.rsplit_once('\n')?.0.split('\n');
         if lines.next()? != HEAD {
             return None;
         }
@@ -169,10 +170,7 @@ impl Crash {
             code => Fault::Exception(u32::from_str_radix(code, 16).ok()?),
         };
         let place = Place::read(field("place")?)?;
-        let mut rest: Vec<&str> = lines.collect();
-        // What follows the last line break was cut off, or is nothing.
-        rest.pop();
-        let calls = rest.iter().filter_map(|l| Place::read(l.strip_prefix("call ")?)).take(FRAMES).collect();
+        let calls = lines.filter_map(|l| Place::read(l.strip_prefix("call ")?)).take(FRAMES).collect();
         Some(Crash { version: version.to_string(), program, windows, at, outcome, fault, place, calls })
     }
 
@@ -199,16 +197,16 @@ pub fn take(records: &mut Vec<Record>, new: Crash, now: u64) {
         return;
     }
     let told = !(new.program == Program::Main && new.outcome == Outcome::Ended);
-    match records.iter_mut().find(|r| r.crash.same(&new)) {
-        Some(r) => {
-            r.times = r.times.saturating_add(1);
-            if rank(&r.crash, now) <= rank(&new, now) {
-                (r.crash, r.told) = (new, told);
-            }
+    let mut record = Record { crash: new, times: 1, told };
+    if let Some(at) = records.iter().position(|r| r.crash.same(&record.crash)) {
+        if rank(&records[at].crash, now) > rank(&record.crash, now) {
+            records[at].times = records[at].times.saturating_add(1);
+            return;
         }
-        // Before those of the same second.
-        None => records.insert(0, Record { crash: new, times: 1, told }),
+        record.times = records.remove(at).times.saturating_add(1);
     }
+    // Before those of the same second.
+    records.insert(0, record);
     tidy(records, now);
 }
 
@@ -432,6 +430,8 @@ mod tests {
         let text = crash(1, 5).encode();
         let cut = &text[..text.len() - 3];
         assert_eq!(Crash::decode(cut).unwrap().calls.len(), 1);
+        let place = text.find("\ncall ").unwrap();
+        assert!(Crash::decode(&text[..=place]).is_some() && Crash::decode(&text[..place]).is_none() && Crash::decode(&text[..place - 1]).is_none());
         for bad in ["", "ft-crash 2\n", "ft-crash 1\nversion \n", &text.replace("program main", "program ../x"), &text.replace("0.19.0", "0.19 0")] {
             assert_eq!(Crash::decode(bad), None, "{bad:?}");
         }
@@ -544,6 +544,10 @@ mod tests {
             take(&mut all, crash(i, 500), 500);
         }
         assert!(all.len() == KEPT && all[0].crash.same(&crash(20, 500)) && all[KEPT - 1].crash.same(&crash(1, 500)), "all in one second");
+        // One that comes again is the newest again.
+        take(&mut all, crash(1, 500), 500);
+        take(&mut all, crash(21, 500), 500);
+        assert!(all.iter().any(|r| r.crash.same(&crash(1, 500)) && r.times == 2) && !all.iter().any(|r| r.crash.same(&crash(2, 500))));
     }
 
     #[test]

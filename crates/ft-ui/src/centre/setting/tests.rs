@@ -535,6 +535,22 @@ fn the_row_looked_for_is_brought_into_sight_once(cx: &mut TestAppContext) {
     assert!(view.read_with(&cx, |v, _| v.scroll.offset().y) < px(0.0), "looked for again");
 }
 
+/// What has no title of its own under a row comes along with it, as a report under its record.
+#[gpui::test]
+fn what_belongs_to_the_row_looked_for_comes_into_sight_with_it(cx: &mut TestAppContext) {
+    let mut rows = (100..160).map(|i| row(i, Set::Switch(false))).collect::<Vec<_>>();
+    for r in &mut rows[56..58] {
+        r.title = String::new();
+    }
+    let (host, view, mut cx) = shown(cx, vec![group(rows)]);
+    host.seek.replace(Some(("第 155 行".into(), 1)));
+    again(&view, &mut cx);
+    again(&view, &mut cx);
+    let (there, last, next) = (at(&mut cx, "ft-sought"), at(&mut cx, "ft-item-157"), at(&mut cx, "ft-item-158"));
+    let seen = view.read_with(&cx, |v, _| v.scroll.bounds());
+    assert!(there.top() >= seen.top() && last.bottom() <= seen.bottom() && next.bottom() > seen.bottom(), "{there:?} {last:?} {next:?} {seen:?}");
+}
+
 /// The row looked for may come after the page that has it, as what is read from the disk does.
 #[gpui::test]
 fn a_row_that_comes_later_is_brought_into_sight_too(cx: &mut TestAppContext) {

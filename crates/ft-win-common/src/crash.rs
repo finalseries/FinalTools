@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -55,8 +55,10 @@ struct Notes {
     /// What the names of this run's notes begin with: when it began, to the clock's last digit, and its process. It stays
     /// the same when the clock is set back, and no other run has it.
     run: String,
-    written: AtomicUsize,
-    /// How many beyond [`MOST`] wait for how it went.
+    /// The number in the next note's name.
+    next: AtomicUsize,
+    /// How many there are of the [`MOST`], and of the [`EXTRA`] now.
+    kept: AtomicUsize,
     waiting: AtomicUsize,
     settle: Mutex<Sender<Waiting>>,
     faults: Thread,
@@ -138,13 +140,20 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
     let (settle, settles) = channel::<Waiting>();
     let settler = std::thread::Builder::new().name("crash settle".into()).spawn(move || {
         let mut extras: Vec<PathBuf> = Vec::new();
-        for w in settles {
-            std::thread::sleep(SETTLES.saturating_sub(w.from.elapsed()));
-            if !w.extra {
-                went_on(&w.path, w.crash);
-                continue;
+        loop {
+            // With one left that could not be removed it does not wait for the next to come.
+            match if extras.is_empty() { settles.recv().map_err(RecvTimeoutError::from) } else { settles.recv_timeout(SETTLES) } {
+                Ok(w) => {
+                    std::thread::sleep(SETTLES.saturating_sub(w.from.elapsed()));
+                    if w.extra {
+                        extras.push(w.path);
+                    } else {
+                        went_on(&w.path, w.crash);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
             }
-            extras.push(w.path);
             // One that cannot be removed keeps its place among the [`EXTRA`] until it can.
             extras.retain(|path| {
                 let stays = std::fs::remove_file(path).is_err_and(|e| e.kind() != ErrorKind::NotFound);
@@ -161,7 +170,8 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         program,
         windows: windows_version(),
         run: format!("{}-{}-", since_1970().as_nanos(), std::process::id()),
-        written: AtomicUsize::new(0),
+        next: AtomicUsize::new(0),
+        kept: AtomicUsize::new(0),
         waiting: AtomicUsize::new(0),
         settle: Mutex::new(settle),
         faults: faults.thread().clone(),
@@ -181,7 +191,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
 
 /// This program ends as it should, so whatever it noted of itself it has caught ([`SETTLES`] may not be over yet).
 pub fn ends_well() {
-    if let Some(notes) = NOTES.get().filter(|n| n.written.load(Ordering::Relaxed) > 0) {
+    if let Some(notes) = NOTES.get().filter(|n| n.next.load(Ordering::Relaxed) > 0) {
         panics_went_on(notes);
     }
 }
@@ -270,7 +280,8 @@ pub fn collect(data_dir: &Path) -> Vec<(String, Crash)> {
             (!waits).then_some((name, crash))
         })
         .collect();
-    all.sort_by_key(|(_, c)| c.at);
+    // Those of one second as they were written: by the run and the number in their names.
+    all.sort_by_cached_key(|(name, c)| (c.at, name.split(['-', '.']).map_while(|n| n.parse().ok()).collect::<Vec<u128>>()));
     all
 }
 
@@ -291,7 +302,7 @@ pub fn forget(data_dir: &Path, name: &str) -> bool {
 fn write(notes: &Notes, crash: &Crash) -> Option<PathBuf> {
     std::fs::create_dir_all(&notes.folder).ok()?;
     for _ in 0..EXTRA {
-        let n = notes.written.fetch_add(1, Ordering::Relaxed);
+        let n = notes.next.fetch_add(1, Ordering::Relaxed);
         let path = notes.folder.join(format!("{}{n}.{NOTE}", notes.run));
         match put(&path, crash) {
             Ok(()) => return Some(path),
@@ -363,8 +374,9 @@ fn note_panic(at: Option<(&str, u32)>) {
     if again && last.is_some_and(|l| l.elapsed() < SETTLES) {
         return;
     }
-    let extra = notes.written.load(Ordering::Relaxed) >= MOST;
-    if extra && notes.waiting.load(Ordering::Relaxed) >= EXTRA {
+    let has_room = |of: &AtomicUsize, most: usize| of.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).is_ok();
+    let extra = !has_room(&notes.kept, MOST);
+    if extra && !has_room(&notes.waiting, EXTRA) {
         return;
     }
     let mut found = [std::ptr::null_mut(); FRAMES];
@@ -374,10 +386,12 @@ fn note_panic(at: Option<(&str, u32)>) {
     let own = module_at(note_panic as *const c_void).0;
     let place = at.map_or_else(|| calls.first().cloned().unwrap_or_else(|| Place::offset(&own, 0)), |(file, line)| Place::line(&own, file, line));
     let crash = crash(notes, Fault::Panic, place, calls);
-    if let Some(path) = write(notes, &crash) {
-        if extra {
-            notes.waiting.fetch_add(1, Ordering::Relaxed);
-        }
+    let written = write(notes, &crash);
+    if written.is_none() {
+        let of = if extra { &notes.waiting } else { &notes.kept };
+        of.fetch_sub(1, Ordering::Relaxed);
+    }
+    if let Some(path) = written {
         if let Ok(settle) = notes.settle.lock() {
             let _ = settle.send(Waiting { path, crash, from: Instant::now(), extra });
         }

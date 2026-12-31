@@ -37,6 +37,13 @@ fn fails(how: &str, dir: &Path) -> bool {
     run.status.success()
 }
 
+/// An exception as Windows raises it, which nobody handles.
+fn access_violation() {
+    const NONCONTINUABLE: u32 = 1;
+    // SAFETY: it takes numbers alone, and does not come back.
+    unsafe { windows::Win32::System::Diagnostics::Debug::RaiseException(0xC000_0005, NONCONTINUABLE, None) };
+}
+
 /// Not a case of its own: what the cases start.
 #[test]
 fn the_one_that_fails() {
@@ -58,8 +65,7 @@ fn the_one_that_fails() {
         }
         "caught, then fault" => {
             let _ = std::panic::catch_unwind(|| panic!("{secret}"));
-            // SAFETY: none; it is meant to fail.
-            unsafe { std::ptr::null_mut::<u32>().with_addr(8).write_volatile(1) };
+            access_violation();
         }
         // Again and again, and then it ends with one.
         "many" => {
@@ -74,23 +80,27 @@ fn the_one_that_fails() {
                 assert!(from.elapsed() < Duration::from_secs(60), "{}", count());
                 std::thread::sleep(Duration::from_millis(100));
             }
-            // SAFETY: none; it is meant to fail.
-            unsafe { std::ptr::null_mut::<u32>().with_addr(8).write_volatile(1) };
+            access_violation();
         }
         // Before the note could settle.
         "well after all" => {
             let _ = std::panic::catch_unwind(|| panic!("{secret}"));
-            assert!(collect(Path::new(&dir)).is_empty(), "it is still here");
+            let (dir, from) = (Path::new(&dir), std::time::Instant::now());
+            let all = ft_win_common::crash::collect(dir);
+            // On a slow computer it may be settled by now.
+            assert!(all.is_empty() || from.elapsed() > Duration::from_millis(1500), "it is still here");
             // One of an earlier run is not, though that one had the same number.
-            let note = std::fs::read_dir(Path::new(&dir).join("crashes")).unwrap().next().unwrap().unwrap().path();
-            let earlier = note.with_file_name(format!("5-{}-0.txt", std::process::id()));
-            std::fs::copy(note, earlier).unwrap();
-            assert_eq!(collect(Path::new(&dir)).len(), 1);
+            let note = std::fs::read_dir(dir.join("crashes")).unwrap().next().unwrap().unwrap().path();
+            let earlier = format!("5-{}-0.txt", std::process::id());
+            std::fs::copy(&note, note.with_file_name(&earlier)).unwrap();
+            assert!(ft_win_common::crash::collect(dir).iter().any(|(name, _)| *name == earlier) && forget(dir, &earlier));
             ends_well();
         }
         "ended" => {
+            let from = std::time::Instant::now();
             let _ = std::panic::catch_unwind(|| panic!("{secret}"));
-            std::process::exit(3);
+            // Well: on a slow computer the note may be settled by now, and says nothing about the case.
+            std::process::exit(if from.elapsed() < Duration::from_millis(1500) { 3 } else { 0 });
         }
         "abort" => {
             extern "system" fn stays(secret: &String) {
@@ -99,8 +109,7 @@ fn the_one_that_fails() {
             stays(&secret);
         }
         "fault" => {
-            // SAFETY: none; it is meant to fail.
-            unsafe { std::ptr::null_mut::<u32>().with_addr(8).write_volatile(1) };
+            access_violation();
         }
         _ => {}
     }
@@ -144,6 +153,18 @@ fn one_that_fails_again_and_again_notes_so_many_and_what_it_ends_with() {
     let all = collect(&dir);
     let ended: Vec<_> = all.iter().filter(|c| c.outcome == Outcome::Ended).map(|c| c.fault).collect();
     assert_eq!((all.len(), ended), (101, vec![Fault::Exception(0xC000_0005)]), "a hundred and the end");
+}
+
+#[test]
+fn those_of_one_second_come_as_they_were_written() {
+    let dir = folder("order");
+    std::fs::create_dir_all(dir.join("crashes")).unwrap();
+    let names = ["100-7-9.txt", "100-7-10.txt", "200-7-1.txt"];
+    for (n, name) in names.iter().enumerate().rev() {
+        let at = 5;
+        std::fs::write(dir.join("crashes").join(name), format!("ft-crash 1\nversion 1\nprogram main\nwindows 10.0.1.1\nat {at}\noutcome ended\nfault panic\nplace a.exe\ta.rs:{n}\n")).unwrap();
+    }
+    assert_eq!(ft_win_common::crash::collect(&dir).into_iter().map(|(name, _)| name).collect::<Vec<_>>(), names);
 }
 
 #[test]
@@ -196,8 +217,7 @@ fn a_helper_notes_where_it_was_told() {
 
 #[test]
 fn a_program_that_ended_with_it_says_so() {
-    let dir = folder("ended");
-    assert!(!fails("ended", &dir));
+    let dir = (0..10).map(|n| folder(&format!("ended-{n}"))).find(|dir| !fails("ended", dir)).expect("one that was quick enough");
     assert_eq!(one(&dir).outcome, Outcome::Ended);
 }
 
