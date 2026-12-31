@@ -204,12 +204,11 @@ impl Crash {
 
     /// Whether both are kept as one record (REQ-455 ④).
     pub fn same(&self, other: &Crash) -> bool {
-        (&self.version, self.program, self.outcome, &self.place) == (&other.version, other.program, other.outcome, &other.place)
+        self.what() == other.what()
     }
 
-    /// The same as a key.
-    fn what(&self) -> (String, Program, Outcome, Place) {
-        (self.version.clone(), self.program, self.outcome, self.place.clone())
+    fn what(&self) -> (&str, Program, Outcome, &Place) {
+        (&self.version, self.program, self.outcome, &self.place)
     }
 }
 
@@ -254,7 +253,8 @@ pub fn checked(read: impl IntoIterator<Item = Record>, now: u64) -> Vec<Record> 
     let mut places = HashMap::<_, usize>::new();
     // What is too old says nothing of the others any more.
     for r in read.into_iter().filter_map(Record::checked).filter(|r| !too_old(&r.crash, now)) {
-        match places.entry(r.crash.what()) {
+        let (version, program, outcome, place) = r.crash.what();
+        match places.entry((version.to_string(), program, outcome, place.clone())) {
             Entry::Occupied(at) => {
                 let a = &mut all[*at.get()];
                 let (times, told) = (a.times.saturating_add(r.times), a.told && r.told);

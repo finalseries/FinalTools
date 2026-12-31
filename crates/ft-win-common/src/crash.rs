@@ -58,6 +58,8 @@ const BEYOND: &str = "beyond ";
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
 const READS: u64 = 64 * 1024;
+/// And more than this of what a run said: it says little more than one line for each of [`MOST`].
+const SAYS: u64 = 1024 * 1024;
 
 struct Notes {
     folder: PathBuf,
@@ -393,6 +395,10 @@ fn may_go(path: &Path) -> std::io::Result<Option<File>> {
 
 /// None when it is gone or no note; an error when that cannot be told now.
 fn read(path: &Path) -> std::io::Result<Option<Crash>> {
+    // A folder is none, whatever its name, and would not open below.
+    if path.is_dir() {
+        return Ok(None);
+    }
     match text(path)?.as_deref().and_then(Crash::decode) {
         // A later version's, or a broken one: what it was is not known.
         None if is_note(path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) })? => Err(ErrorKind::InvalidData.into()),
@@ -502,7 +508,8 @@ struct Said {
     kept: u64,
 }
 
-/// What a run said, as far as it is about `wanted`. None when this version does not know what it said. The file is as long as the run had it, so it is read line by line.
+/// What a run said, as far as it is about `wanted`. None when this version does not know what it said, or it is far
+/// longer than a run makes it, which nobody waits for. It is read line by line.
 fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
     /// No line is longer.
     const LINE: u64 = 32;
@@ -511,6 +518,9 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(Default::default())),
         Err(e) => return Err(e),
     };
+    if file.get_ref().metadata()?.len() > SAYS {
+        return Ok(None);
+    }
     let (mut said, mut begun, mut line) = (Said::default(), false, Vec::new());
     loop {
         line.clear();

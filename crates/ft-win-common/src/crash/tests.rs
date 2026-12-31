@@ -458,7 +458,7 @@ fn what_could_not_be_cleared_is_still_what_it_was() {
 }
 
 #[test]
-fn what_a_run_said_is_read_however_long_it_is() {
+fn what_a_run_said_is_read_unless_it_is_far_too_long() {
     let run = folder("long").join("1-2.run");
     let wanted = HashSet::from([5, 99_999, 200_000]);
     let is = |text: &str| {
@@ -467,6 +467,7 @@ fn what_a_run_said_is_read_however_long_it_is() {
     };
     let numbers: String = (0..100_000).map(|n| format!("{n}\n")).collect();
     assert_eq!(is(&format!("ft-crash run 1\n{numbers}well 7\n")), Some(Said { told: HashSet::from([5, 99_999]), well: 7, kept: 100_000, ..Said::default() }));
+    assert_eq!(is(&format!("ft-crash run 1\n{}", "5\n".repeat(600_000))), None);
     assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some(Said { told: HashSet::from([5]), kept: 1, ..Said::default() }), "the end was cut off");
     assert_eq!(is("ft-crash run 1\nended 5\nended 6\n5\n"), Some(Said { told: HashSet::from([5]), ended: HashSet::from([5]), kept: 1, ..Said::default() }));
     std::fs::write(&run, b"ft-crash run 1\n\xff\nwell 1\n").unwrap();
@@ -493,8 +494,10 @@ fn what_was_cleared_stays_away() {
     assert!(fails("cleared", &dir));
     assert!(collect(&dir).is_empty());
     assert_eq!(std::fs::read_dir(dir.join("crashes")).unwrap().count(), 0);
-    // A folder in a note's place cannot be removed as a file.
+    // A folder in a note's place cannot be removed as a file. It says nothing of the others of its run.
     std::fs::create_dir(dir.join("crashes").join("1-2-0-3-0.txt")).unwrap();
+    std::fs::write(dir.join("crashes").join("1-2-0-4-0.txt"), a_crash().encode()).unwrap();
+    assert_eq!(collect(&dir).len(), 1);
     assert!(!clear(&dir));
 }
 

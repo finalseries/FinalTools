@@ -6,6 +6,7 @@
 //! else, and what is known then is known until this program ends.
 
 use std::cell::{Cell, RefCell};
+use std::collections::{BTreeSet, HashSet};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -121,7 +122,8 @@ impl Kept {
         crash::tidy(&mut self.records, now);
         let mut more = false;
         // Asked before any of them goes: it is not in the list any more then.
-        let new: Vec<_> = new.into_iter().filter(|n| !self.taken.contains(&n.name)).collect();
+        let taken: HashSet<_> = self.taken.iter().collect();
+        let new: Vec<_> = new.into_iter().filter(|n| !taken.contains(&n.name)).collect();
         for n in new {
             // Those before it may go first. When none can, the rest wait as files, in the order they came in.
             if self.taken.len() >= TAKEN && !(self.save() && self.taken.len() < TAKEN) {
@@ -225,7 +227,13 @@ fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, boo
     let records = list("records");
     let there = records.len();
     let records: Vec<Record> = crash::checked(records.into_iter().filter_map(|r| serde_json::from_value(r).ok()), now);
-    let taken = list("taken").into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
+    let mut taken: BTreeSet<String> = list("taken").into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
+    if taken.len() > TAKEN {
+        // This program never wrote so many. Only those still there say anything, and one look tells which.
+        let there: HashSet<_> = std::fs::read_dir(file.parent().unwrap_or(file))?.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
+        taken.retain(|name| there.contains(name));
+    }
+    let taken = taken.into_iter().collect();
     let more = there != records.len();
     Ok((records, taken, more))
 }
@@ -483,6 +491,18 @@ mod tests {
         note(&dir, "2-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         kept.take(notes::collect(&dir), NOW);
         assert_eq!(kept.records.len(), 1);
+    }
+
+    #[test]
+    fn a_list_of_far_too_many_notes_is_read_at_once_and_still_known() {
+        let dir = folder("many names");
+        note(&dir, "1-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        let mut names: Vec<_> = (0..100_000).map(|n| format!("2-1-0-{n}-0.txt")).collect();
+        names.extend(["1-1-0-0-0.txt".to_string(), "1-1-0-0-0.txt".to_string()]);
+        let file = dir.join(notes::FOLDER).join(FILE);
+        std::fs::write(&file, serde_json::json!({ "v": FORMAT, "records": [], "taken": names }).to_string()).unwrap();
+        assert_eq!(read(&file, NOW).unwrap().1, ["1-1-0-0-0.txt"]);
+        assert!(Kept::open(&dir, NOW).records.is_empty(), "it was in the records once");
     }
 
     #[test]
