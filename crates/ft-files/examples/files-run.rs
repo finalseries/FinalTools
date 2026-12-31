@@ -121,13 +121,14 @@ impl Drop for Room {
 
 fn show(what: &str, t: Instant, s: &Status) {
     println!(
-        "{what} after {:.1} s: {} names, {} MB in memory, {} MB on the drive, {} folders not to be read, {} drives not followed",
+        "{what} after {:.1} s: {} names, {} MB in memory, {} MB on the drive, {} folders not to be read, {} drives not followed{}",
         t.elapsed().as_secs_f64(),
         s.names,
         s.memory >> 20,
         s.disk >> 20,
         s.denied,
-        s.not_followed.len()
+        s.not_followed.len(),
+        if s.full { ", NOT ALL WRITTEN" } else { "" }
     );
     let _ = std::io::stdout().flush();
 }
@@ -148,6 +149,7 @@ fn main() {
     let room = Room(std::env::temp_dir().join(format!("ft-files-run-{}", std::process::id())));
     let (data, live) = (room.0.join("data"), room.0.join("live"));
     std::fs::create_dir_all(&live).unwrap();
+    settings.added = vec![live.to_str().unwrap().into()];
 
     let drives = ft_files::win::fixed_drives();
     let hard = drives.iter().filter(|d| ft_files::win::hard_disk(d)).count();
@@ -191,10 +193,11 @@ fn main() {
     };
     println!("a new file is found {}, a deleted one gone {}", most(&found), most(&gone));
 
-    // A folder of their own each, written in turn: each has to come to the front of its kind.
+    // A folder of their own each, written in turn: each has to come before the others. They are in a secondary place, so
+    // of a kind of which there are few.
     let written: Vec<_> = (0..4)
         .map(|n| {
-            let name = format!("qxvdate{}n{n}n.pdf", std::process::id());
+            let name = format!("qxvdate{}n{n}n.epub", std::process::id());
             let file = live.join(format!("d{n}")).join(&name);
             std::fs::create_dir(file.parent().unwrap()).unwrap();
             std::fs::write(&file, "").unwrap();
@@ -210,7 +213,7 @@ fn main() {
             std::thread::sleep(Duration::from_millis(1100));
             std::fs::write(file, "more").unwrap();
             let t = Instant::now();
-            while p.answer("pdf").1.first().is_none_or(|h| h.name != *name) {
+            while p.answer("epub").1.iter().find(|h| h.name.starts_with("qxvdate")).is_none_or(|h| h.name != *name) {
                 if t.elapsed() > Duration::from_secs(20) {
                     return None;
                 }
@@ -219,7 +222,7 @@ fn main() {
             Some(t.elapsed().as_secs_f64())
         })
         .collect();
-    println!("a file that was written is the first of its kind {}", most(&times));
+    println!("a file that was written comes before the others {}", most(&times));
 
     for tier in Tier::ALL {
         settings.tier = tier;
