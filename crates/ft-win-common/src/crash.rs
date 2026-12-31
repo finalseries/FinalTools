@@ -147,9 +147,9 @@ impl Notes {
     }
 }
 
-/// Whether it is gone, by whomever.
+/// Whether it is gone, by whomever. What somebody else put in its place stays.
 fn removed(path: &Path) -> bool {
-    std::fs::remove_file(path).map_or_else(|e| e.kind() == ErrorKind::NotFound, |()| true)
+    remove_note(path, Instant::now()).is_ok()
 }
 
 static NOTES: OnceLock<Notes> = OnceLock::new();
@@ -651,10 +651,7 @@ pub fn forget(data_dir: &Path, name: &str) -> bool {
     if !plain || !named(&path, NOTE) {
         return true;
     }
-    match is_note(&path).and_then(|is| if is { std::fs::remove_file(&path) } else { Ok(()) }) {
-        Ok(()) => true,
-        Err(e) => e.kind() == ErrorKind::NotFound,
-    }
+    removed(&path)
 }
 
 fn write(notes: &Notes, (crash, nanos): &(Crash, u128), mains: bool, number: u64) -> Option<Noted> {
@@ -712,7 +709,7 @@ fn note_panic(at: Option<(&str, u32)>) {
     // failed. However long the thread was on its way until then, that ends the program.
     let last = OPEN.try_with(|o| o.borrow().all.last().cloned()).ok().flatten();
     if let Some((number, noted)) = last.filter(|_| at.is_some_and(|(file, _)| is_cores(file))) {
-        if noted.is_none_or(|n| n.path.exists()) {
+        if noted.is_none_or(|n| n.path.try_exists().unwrap_or(true)) {
             notes.say(format_args!("{ENDED}{number}"));
             return;
         }

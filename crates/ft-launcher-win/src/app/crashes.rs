@@ -227,9 +227,10 @@ fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, boo
     }
     let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
     let records = list("records");
-    let there = (records.len(), list("taken").len());
+    let taken = list("taken");
+    let there = (records.len(), taken.len());
     let records: Vec<Record> = crash::checked(records.into_iter().filter_map(|r| serde_json::from_value(r).ok()), now);
-    let mut taken: BTreeSet<String> = list("taken").into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
+    let mut taken: BTreeSet<String> = taken.into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
     if taken.len() > TAKEN {
         // This program never wrote so many. Only those still there say anything, and one look tells which.
         let there: HashSet<_> = std::fs::read_dir(file.parent().unwrap_or(file))?.map(|e| Ok(e?.file_name())).collect::<std::io::Result<_>>()?;
