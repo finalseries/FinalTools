@@ -30,6 +30,8 @@ const SETTLES: Duration = Duration::from_secs(2);
 const WAITS: Duration = Duration::from_secs(2);
 /// The most notes one run writes: a failure that comes again and again fills no disk.
 const MOST: usize = 100;
+/// What a note's name ends with.
+const NOTE: &str = "txt";
 /// Before the folder and the version in the command line of a program that notes for another.
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
@@ -137,16 +139,16 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
 pub fn ends_well() {
     let Some(notes) = NOTES.get().filter(|n| n.written.load(Ordering::Relaxed) > 0) else { return };
     let own = format!("-{}-", std::process::id());
-    for path in found(&notes.folder).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&own))) {
+    for path in found(&notes.folder, NOTE).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&own))) {
         if let Some(crash) = read(&path) {
             went_on(&path, crash);
         }
     }
 }
 
-fn found(folder: &Path) -> impl Iterator<Item = PathBuf> {
+fn found(folder: &Path, kind: &'static str) -> impl Iterator<Item = PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "txt"))
+    entries.map(|e| e.path()).filter(move |p| p.extension().is_some_and(|x| x == kind))
 }
 
 fn read(path: &Path) -> Option<Crash> {
@@ -158,7 +160,14 @@ fn read(path: &Path) -> Option<Crash> {
 /// come again. `running` is the program that asks while it runs: a note that says it ended waits, for it is still
 /// here, and the note will say so in a moment.
 pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<Crash> {
-    let mut all: Vec<Crash> = found(&data_dir.join(FOLDER))
+    let folder = data_dir.join(FOLDER);
+    if running.is_none() {
+        // Left by a program that ended while it wrote.
+        for part in found(&folder, "part") {
+            let _ = std::fs::remove_file(part);
+        }
+    }
+    let mut all: Vec<Crash> = found(&folder, NOTE)
         .filter_map(|p| {
             let crash = read(&p);
             if crash.as_ref().is_some_and(|c| c.outcome == Outcome::Ended && Some(c.program) == running) {

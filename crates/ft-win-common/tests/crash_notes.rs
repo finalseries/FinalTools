@@ -150,6 +150,7 @@ fn a_program_that_ended_well_leaves_nothing_and_a_stranger_is_cleared_away() {
     let notes = dir.join("crashes");
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::write(notes.join("a.txt"), "hello").unwrap();
+    std::fs::write(notes.join("c.part"), "ft-cr").unwrap();
     std::fs::write(notes.join("b.txt"), vec![b'x'; 100_000]).unwrap();
     assert!(collect(&dir, None).is_empty());
     assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
