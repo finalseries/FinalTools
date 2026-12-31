@@ -241,7 +241,7 @@ else is the panel's.
 | Typed without a keyword (`typed`) | With `"typed": "latin"`: 3 to 48 ASCII letters, spaces, `-` and `'`, a letter first. With `"scripts": ["kana"]` (2026-12-31): a text written in one of the writing systems named there |
 
 `scripts` (`ft-plugin-core`'s `script`) has any of `kana`, `hangul`, `cyrillic`, `greek`, `hebrew`, `arabic`, `devanagari` and `thai`. The text is 2 to 48
-characters with a letter of one of them, and beside those nothing but Han, plain letters and digits, spaces, `-`, `'` and `・`: 食べる, Tシャツ. So a sentence with its
+characters with a letter of one of them, and beside those nothing but Han, plain letters and digits, spaces, `-`, `'` and `・`, and the marks written on or after its own letters: 食べる, Tシャツ, ラーメン. So a sentence with its
 full stop, a file's name or an address is none. A name this host does not know is passed over. Han alone is not to be had: 手紙 may be Chinese, and a plug-in that
 could name it would be told most of what is typed in Chinese. One more system is one more line there. It is a field of its own beside
 `typed` because a FinalTools from before it passes over a field, but takes a `typed` it does not know as none: a plug-in with both is asked about
