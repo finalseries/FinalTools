@@ -67,6 +67,8 @@ pub struct Prefs {
     pub fullscreen_win_tap: FullscreenWinTap,
     /// 界面语言 (REQ-442).
     pub language: UiLanguage,
+    /// 意外退出后提示 (REQ-456).
+    pub crash_notice: bool,
 }
 
 /// 动画帧率: how often the windows are drawn while something on them moves. A name, once shipped, never changes: files
@@ -155,6 +157,7 @@ impl Default for Prefs {
             win_tap_summon: false,
             fullscreen_win_tap: FullscreenWinTap::default(),
             language: UiLanguage::default(),
+            crash_notice: true,
         }
     }
 }
@@ -500,6 +503,7 @@ struct Raw {
     win_tap_summon: bool,
     fullscreen_win_tap: FullscreenWinTap,
     language: UiLanguage,
+    crash_notice: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -550,6 +554,7 @@ impl From<&Prefs> for Raw {
             win_tap_summon: p.win_tap_summon,
             fullscreen_win_tap: p.fullscreen_win_tap,
             language: p.language,
+            crash_notice: p.crash_notice,
         }
     }
 }
@@ -647,6 +652,7 @@ pub fn decode(text: &str) -> Result<Prefs, Refused> {
         win_tap_summon: raw.win_tap_summon,
         fullscreen_win_tap: raw.fullscreen_win_tap,
         language: raw.language,
+        crash_notice: raw.crash_notice,
     })
 }
 
@@ -681,6 +687,7 @@ pub(crate) mod tests {
             win_tap_summon: true,
             fullscreen_win_tap: FullscreenWinTap::Nothing,
             language: UiLanguage::English,
+            crash_notice: false,
         }
     }
 
@@ -838,6 +845,7 @@ pub(crate) mod tests {
         assert_eq!(p.command_hotkeys.iter().next().map(|c| c.hotkey), Some(CTRL_ALT_L));
         assert_eq!(p.no_summon.iter().count(), 2);
         assert!(p.disabled_entries.contains(&EntryKey::new("lnk|x")));
+        assert!(p.crash_notice, "a file from before 意外退出后提示 has it on");
         assert_eq!(decode(&encode(&p)), Ok(p));
     }
 

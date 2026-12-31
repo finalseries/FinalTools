@@ -49,6 +49,7 @@ impl Options {
         if self.crash_on_start {
             line.extend(" --crash-on-start".encode_utf16());
         }
+        line.extend(ft_win_common::crash::tells_line().encode_wide());
         line.push(0);
         (path, line)
     }

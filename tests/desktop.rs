@@ -19,6 +19,7 @@ mod kit;
 mod desktop {
     pub mod account;
     pub mod brand;
+    pub mod crashes;
     pub mod plugins;
     pub mod shot;
     pub mod update;

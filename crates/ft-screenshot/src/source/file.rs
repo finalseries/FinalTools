@@ -79,7 +79,11 @@ fn load_with(
     let _turn = DECODER.lock().unwrap_or_else(|e| e.into_inner());
     go_on(stop)?;
     // A decoder that gives up on a file must not leave the job without an end.
+    let mark = ft_win_common::crash::mark();
     let decoded = catch_unwind(AssertUnwindSafe(|| decode(file)));
+    if decoded.is_err() {
+        ft_win_common::crash::caught(mark);
+    }
     decoded.unwrap_or(Err(Error::Damaged)).map_err(notice)
 }
 

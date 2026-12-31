@@ -922,7 +922,9 @@ dependencies = [
 name = "ft-files"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "ft-files-core",
+ "ft-win-common",
  "windows 0.101.0",
 ]
 
@@ -1060,6 +1062,7 @@ dependencies = [
  "ft-common",
  "ft-shot-core",
  "ft-shots-core",
+ "ft-win-common",
  "image",
  "windows 0.101.0",
  "windows-core 0.101.0",
@@ -1126,6 +1129,7 @@ dependencies = [
 name = "ft-win-common"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "windows 0.101.0",
 ]
 

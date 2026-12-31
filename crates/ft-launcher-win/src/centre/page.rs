@@ -225,7 +225,7 @@ impl PageId {
                 // The last four are what a row's button does: they find the page, not a row.
                 [t::DIR, t::USAGE, t::CLIPBOARD, t::NOTES, t::SETTINGS_DATA, t::VERBOSE, t::LOG, t::HOLDS, t::EXPORT, t::IMPORT, t::RESTORE, t::BACKUP, t::CLEAR_USAGE, t::CLEAR_CLIPBOARD, t::CLEAR_LOG, t::EXPORT_NOTES].map(Text::s).to_vec()
             }
-            PageId::About => vec![more::text::VERSION.s(), ft_update_core::text::CHECK.s(), more::text::LICENCE.s(), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s()],
+            PageId::About => vec![more::text::VERSION.s(), ft_update_core::text::CHECK.s(), more::text::LICENCE.s(), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s(), more::text::FEEDBACK.s(), more::text::CRASHES.s(), more::text::CRASH_NOTICE.s()],
             PageId::Commands => vec![tr!("绑定快捷键", "Assign a Shortcut"), tr!("别名", "Alias"), tr!("启用或停用", "Turn On or Off"), tr!("固定", "Pin")],
             PageId::Engines => vec![more::text::DEFAULTS.s()],
             PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s()],

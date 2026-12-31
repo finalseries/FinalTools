@@ -642,6 +642,7 @@ pub(super) fn test_line() -> String {
         Some(Renewal::Under { says, .. }) => ("under", says),
         Some(Renewal::Done { says, .. }) => ("done", says),
         Some(Renewal::Failed { says, why, .. }) => ("failed", format!("{says} {why}")),
+        Some(Renewal::Tells { says, verb }) => ("tells", format!("{says} {verb}")),
     };
     let unasked = UNASKED.with(|u| unasked_say(&u.borrow())).filter(|_| matches!(kind, "none" | "offer"));
     let (kind, says) = unasked.map_or((kind, says), |says| ("done", says));
