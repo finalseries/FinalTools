@@ -582,7 +582,8 @@ impl Echo {
         };
         let (remote, window) = (host.remote(), window.unwrap_or(0));
         match how.parse().ok().filter(|_| what == "late") {
-            // One waits at a time: the one before ends when its sender goes.
+            // One thread waits at a time: the sender of the one before goes here, which ends it at once. Another file does not end it,
+            // since the tests of FinalTools need an answer that comes when the file is not wanted any more.
             Some(ms) => {
                 let (waits, over) = std::sync::mpsc::channel();
                 self.late = Some(waits);

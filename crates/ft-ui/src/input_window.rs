@@ -5530,7 +5530,8 @@ mod tests {
                     Preview::Offer(_, Offer::Getting(_)) => Some("ft-preview-getting"),
                     _ => None,
                 };
-                if let Some(at) = said.and_then(|id| drawn(cx, window, id)) {
+                if let Some(id) = said {
+                    let at = drawn(cx, window, id).expect("what is said of the file");
                     assert!(at.top() >= place.top() && at.top() + px(19.0) <= place.bottom() - px(8.0), "{at:?} in {place:?}, {preview:?}");
                 }
             }
