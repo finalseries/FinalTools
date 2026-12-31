@@ -22,9 +22,9 @@ use crate::catalog::{detail_of, CatalogSnapshot, Entry, EntryKey, LaunchTarget, 
 use crate::files::{is_enough, same_path, wanted, FileItem, FilePath, FileRow, FileUse, FilesFound, FilesShown};
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
-use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
+use crate::placement::{dragged, pins_across, place, primary_index, remembered_for, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
 use crate::search::{ranked, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet, SessionSearch};
-use crate::settings::{Hotkey, InputRetention, PinLook, ReadPictures, Settings};
+use crate::settings::{Hotkey, InputRetention, LauncherWidth, PinLook, ReadPictures, Settings};
 use crate::shots::{self, PartShown, ShotItem, ShotPart, ShotsFound};
 use ft_common::lang::{current, with, Lang, Text};
 use ft_common::summon::SummonPosition;
@@ -1065,6 +1065,8 @@ pub enum Event {
     DisabledEntries(BTreeSet<EntryKey>),
     /// 固定区样式, on 外观.
     PinLookChanged(PinLook),
+    /// 输入窗宽度, on 外观.
+    WidthChanged(LauncherWidth),
     MonitorsChanged(Vec<MonitorInfo>),
     Command(Command),
     /// 04-preferences' REQ-418: a command hotkey for `key` was pressed, the window shown or not. `at` is the pointer's
@@ -1217,6 +1219,7 @@ pub struct Session {
     /// 04-preferences' disabled entries (REQ-425): shown nowhere, kept everywhere.
     disabled: BTreeSet<EntryKey>,
     pin_look: PinLook,
+    width: LauncherWidth,
     /// The named actions this build runs, with their lookup names.
     named: Vec<Arc<NamedItem<Source>>>,
     /// The language `named` shows in.
@@ -1437,6 +1440,7 @@ impl Session {
             actions,
             disabled: BTreeSet::new(),
             pin_look: PinLook::default(),
+            width: LauncherWidth::default(),
             named: named_items(lang).to_vec(),
             lang,
             screenshot_name: None,
@@ -2524,7 +2528,7 @@ impl Session {
             }
             Event::DragEnded { moved: false, .. } => {}
             Event::DragEnded { top_left, monitor, moved: true } => {
-                let p = dragged(top_left, monitor, &self.monitors);
+                let p = dragged(self.width, top_left, monitor, &self.monitors);
                 self.user.remembered_position = Some(PointPx { x: p.x, y: p.y });
                 self.placement = Some(p);
                 self.lay_pins_again();
@@ -2635,6 +2639,12 @@ impl Session {
                     self.refresh(&mut out);
                 }
             }
+            Event::WidthChanged(width) => {
+                let before = std::mem::replace(&mut self.width, width);
+                if before != width {
+                    self.widened(before, &mut out);
+                }
+            }
             Event::SettingsChanged(settings) => {
                 if settings.hotkey != self.settings.hotkey {
                     out.push(Effect::RegisterHotkey(settings.hotkey));
@@ -2707,7 +2717,7 @@ impl Session {
             Some(Target::Named) => {
                 let Some(n) = key.named() else { return };
                 // D8: the step shows on the pointer's monitor, whatever the summon position says.
-                let here = || place(SummonPosition::PointerMonitor, at, None, &self.monitors);
+                let here = || place(self.width, SummonPosition::PointerMonitor, at, None, &self.monitors);
                 if n.row().confirm {
                     // D8 has no exception: confirm-only and on the pointer's monitor, the window hidden or shown.
                     let Some(p) = Some(here()).filter(confirm::fits) else {
@@ -2786,12 +2796,43 @@ impl Session {
         let rect = p.max_rect();
         let best = monitors.iter().enumerate().map(|(i, m)| (m.bounds.overlap(&rect), Reverse(i))).max();
         match best {
-            Some((area, Reverse(i))) if area > 0 => dragged(PointPx { x: p.x, y: p.y }, i, monitors),
+            Some((area, Reverse(i))) if area > 0 => dragged(self.width, PointPx { x: p.x, y: p.y }, i, monitors),
             _ => {
                 let primary = primary_index(monitors);
                 let at = PlaceInput { pointer_monitor: primary, foreground_monitor: primary };
-                place(self.settings.summon_position, at, self.user.remembered_position, monitors)
+                place(self.width, self.settings.summon_position, at, self.user.remembered_position, monitors)
             }
+        }
+    }
+
+    /// The window is as wide as [`Self::width`] from now on, `before` until now: a shown one at once, and where the person put it
+    /// still as far as the work area allows.
+    fn widened(&mut self, before: LauncherWidth, out: &mut Vec<Effect>) {
+        if let Some(at) = self.user.remembered_position {
+            let now = remembered_for(before, self.width, at, &self.monitors);
+            if now != at {
+                self.user.remembered_position = Some(now);
+                out.push(Effect::SaveUserData);
+            }
+        }
+        let width = self.width;
+        let resized = |p: Placement, monitors: &[MonitorInfo]| {
+            if p.centred {
+                place(width, SummonPosition::PointerMonitor, PlaceInput { pointer_monitor: p.monitor, foreground_monitor: p.monitor }, None, monitors)
+            } else {
+                dragged(width, PointPx { x: p.x, y: p.y }, p.monitor, monitors)
+            }
+        };
+        // What a cancelled step goes back to.
+        if let Some(c) = self.confirm_only.as_mut() {
+            c.was_shown = c.was_shown.map(|p| resized(p, &c.monitors));
+        }
+        if let Some(p) = self.placement.filter(|_| self.visible) {
+            let p = resized(p, &self.monitors);
+            self.placement = Some(p);
+            self.lay_pins_again();
+            out.push(Effect::Move(p));
+            out.push(Effect::Redraw);
         }
     }
 
@@ -2809,7 +2850,7 @@ impl Session {
                 return;
             }
         }
-        let placement = place(self.settings.summon_position, at, self.user.remembered_position, &self.monitors);
+        let placement = place(self.width, self.settings.summon_position, at, self.user.remembered_position, &self.monitors);
         // REQ-08: hidden for longer than the retention time clears the text; up to it keeps it.
         let keep = match self.settings.input_retention {
             InputRetention::Immediately => false,
@@ -3341,7 +3382,7 @@ impl Session {
     }
 
     fn width_dip(&self) -> u32 {
-        self.placement.map_or(WIDTH_DIP, |p| (p.width.max(0) as u32).saturating_mul(96) / p.dpi.0.max(1))
+        self.placement.map_or(self.width.dip(), |p| (p.width.max(0) as u32).saturating_mul(96) / p.dpi.0.max(1))
     }
 
     /// The window moved to where it may be narrower or lower: the pinned icons take the lines it has now, and the
@@ -3889,6 +3930,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::ActionSettingsChanged(_)
         | Event::DisabledEntries(_)
         | Event::PinLookChanged(_)
+        | Event::WidthChanged(_)
         | Event::NotesFound { .. }
         | Event::NotesChanged
         | Event::FilesOn(_)

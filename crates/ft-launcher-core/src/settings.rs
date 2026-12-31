@@ -2,6 +2,7 @@
 
 use std::fmt;
 
+use ft_common::placement::LAUNCHER_SURFACE;
 use ft_files_core::rules::Range;
 use ft_files_core::tier::Tier;
 use ft_files_core::wire;
@@ -33,6 +34,32 @@ pub enum PinLook {
 
 impl PinLook {
     pub const ALL: [PinLook; 3] = [PinLook::Tray, PinLook::Plain, PinLook::Focus];
+}
+
+/// 输入窗宽度: how wide the launcher window is, W. A name, once shipped, never changes: files hold it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LauncherWidth {
+    /// 窄.
+    Narrow,
+    /// 适中.
+    #[default]
+    Medium,
+    /// 宽.
+    Wide,
+}
+
+impl LauncherWidth {
+    pub const ALL: [LauncherWidth; 3] = [LauncherWidth::Narrow, LauncherWidth::Medium, LauncherWidth::Wide];
+
+    /// In logical units.
+    pub const fn dip(self) -> u32 {
+        match self {
+            LauncherWidth::Narrow => 640,
+            LauncherWidth::Medium => LAUNCHER_SURFACE.width_dip,
+            LauncherWidth::Wide => 860,
+        }
+    }
 }
 
 /// 搜索范围 (14's REQ-1401 and REQ-1403).

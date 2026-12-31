@@ -1,4 +1,4 @@
-use ft_common::placement::{beside, beside_corner, PREVIEW_SURFACE};
+use ft_common::placement::{beside, beside_corner, with_preview};
 use super::*;
 
 const EDIT_FONT_DIP: u32 = 20;
@@ -34,7 +34,7 @@ pub(super) fn shown_at(a: &App, p: ft_launcher_core::placement::Placement, now: 
         enlarged(&p, LARGE_PANEL_SURFACE, m)
     } else {
         let p = below_strip(p, m, a.strip_at_summon, now);
-        if preview::shows(a) { beside(&p, PREVIEW_SURFACE, m).unwrap_or(p) } else { p }
+        if preview::shows(a) { beside(&p, with_preview(p.surface), m).unwrap_or(p) } else { p }
     }
 }
 
@@ -76,8 +76,8 @@ pub(super) fn dragged_corner(a: &App, monitor: usize, at: PointPx) -> PointPx {
 /// The same for a window with a file beside its lines, without which it was at `was`. On a monitor that has no room for that it is
 /// where it was let go.
 fn released_beside(was: &ft_launcher_core::placement::Placement, m: &ft_launcher_core::placement::MonitorInfo, at: PointPx) -> PointPx {
-    match beside(was, PREVIEW_SURFACE, m) {
-        Some(_) => beside_corner(at, PointPx { x: was.x, y: was.y }, was.surface, PREVIEW_SURFACE, m),
+    match beside(was, with_preview(was.surface), m) {
+        Some(_) => beside_corner(at, PointPx { x: was.x, y: was.y }, was.surface, with_preview(was.surface), m),
         None => at,
     }
 }
@@ -188,6 +188,7 @@ pub(super) fn set_edit_font(dpi: u32) {
 mod tests {
     use super::*;
     use ft_launcher_core::placement::{dragged, Dpi, MonitorInfo, RectPx};
+    use ft_launcher_core::settings::LauncherWidth;
 
     fn monitor(left: i32, width: i32) -> MonitorInfo {
         let bounds = RectPx { left, top: 0, right: left + width, bottom: 1080 };
@@ -199,11 +200,11 @@ mod tests {
     #[test]
     fn a_window_let_go_with_a_file_beside_its_lines() {
         let m = [monitor(0, 1920), monitor(1920, 800)];
-        let p = dragged(PointPx { x: 1000, y: 580 }, 0, &m);
-        for strip in [None, Some(60)] {
+        for (width, strip) in LauncherWidth::ALL.into_iter().flat_map(|w| [(w, None), (w, Some(60))]) {
+            let p = dragged(width, PointPx { x: 1000, y: 580 }, 0, &m);
             let was = below_strip(p, &m[0], strip, strip);
-            let large = beside(&was, PREVIEW_SURFACE, &m[0]).unwrap();
-            assert_eq!(large.x, 1000);
+            let large = beside(&was, with_preview(was.surface), &m[0]).unwrap();
+            assert_eq!((large.x, large.width), (1000, width.dip() as i32));
             let let_go = |x, y| {
                 let at = released_beside(&was, &m[0], PointPx { x, y });
                 PointPx { y: released_top(p, &m[0], strip, strip, at.y), ..at }
@@ -212,6 +213,7 @@ mod tests {
             assert_eq!(let_go(large.x, 300), PointPx { x: 1000, y: 300 });
             assert_eq!(let_go(300, large.y), PointPx { x: 300, y: p.y });
         }
+        let p = dragged(LauncherWidth::Wide, PointPx { x: 1000, y: 580 }, 0, &m);
         assert_eq!(released_beside(&p, &m[1], PointPx { x: 2000, y: 300 }), PointPx { x: 2000, y: 300 }, "no room for it there");
     }
 }

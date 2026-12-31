@@ -85,14 +85,14 @@ pub(super) fn has_stops(rings: &ui::Rings) -> bool {
 }
 
 /// How high what is above and below the rings in here is, with the gaps between. What is beside them takes nothing of their height.
-fn around(node: &Node) -> Option<f32> {
+fn around(node: &Node, room: f32) -> Option<f32> {
     match &node.kind {
         Kind::Rings(_) => Some(0.0),
-        Kind::Row { children } => children.iter().find_map(around),
+        Kind::Row { children } => children.iter().find_map(|c| around(c, room)),
         Kind::Column { children } => {
-            let within = children.iter().find_map(around)?;
+            let within = children.iter().find_map(|c| around(c, room))?;
             let sizes = super::Sizes { rows: LIST_ROWS, rings: 0.0 };
-            let others = super::in_place(children).filter(|c| around(c).is_none()).map(|c| height_with(c, sizes, super::parts::ROOM) + super::GAP);
+            let others = super::in_place(children).filter(|c| around(c, room).is_none()).map(|c| height_with(c, sizes, room) + super::GAP);
             Some(within + others.sum::<f32>())
         }
         _ => None,
@@ -103,7 +103,7 @@ fn around(node: &Node) -> Option<f32> {
 pub(super) fn high(scene: &PanelScene) -> f32 {
     let Some(room) = scene.room.filter(|_| all_of(&scene.tree).len() == 1) else { return SMALL };
     let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
-    (room - 2.0 * PAD - notice - around(&scene.tree.root).unwrap_or(0.0)).floor().max(LEAST)
+    (room - 2.0 * PAD - notice - around(&scene.tree.root, super::parts::room(scene.wide)).unwrap_or(0.0)).floor().max(LEAST)
 }
 
 /// How wide the circle is where the panel is so wide.
@@ -667,7 +667,7 @@ mod tests {
         let button = |id: &str| node(id, Kind::Button { label: "x".into(), enabled: true, strong: false });
         let rows = (0..30).map(|i| ui::ListRow { id: i.to_string(), icon: None, title: "x".into(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
         let row = node("w", Kind::Row { children: vec![node("l", Kind::List { rows }), rings()] });
-        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, room: Some(552.0), least: 0.0 };
+        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, wide: 860.0, room: Some(552.0), least: 0.0 };
         let whole = 552.0 - 2.0 * PAD;
         assert_eq!((high(&scene(rings())), high(&scene(row.clone()))), (whole, whole));
         let under = scene(node("c", Kind::Column { children: vec![row, button("b")] }));

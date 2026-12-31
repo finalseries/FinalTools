@@ -201,6 +201,7 @@ fn told(file: &str, icon: Option<&str>) -> (Input, String) {
         tree: Rc::new(tree),
         pictures,
         notice: None,
+        wide: WIDTH,
         room: (told["large"] == true).then_some(LARGE.1 - input::INPUT_HEIGHT - footer::HEIGHT),
         least: 0.0,
     };
@@ -571,6 +572,7 @@ fn panel() -> PanelScene {
             root: node("root", Kind::Column { children }),
         }),
         pictures: Vec::new(),
+        wide: WIDTH,
         room: None,
         least: 0.0,
         notice: Some(Notice {
@@ -691,6 +693,7 @@ fn drive(opened: bool, busy: bool, many: bool, chosen: bool) -> PanelScene {
         tree: Rc::new(Tree { root: node("root", Kind::Row { children }) }),
         pictures: Vec::new(),
         notice: None,
+        wide: WIDTH,
         room: Some(LARGE.1 - input::INPUT_HEIGHT - footer::HEIGHT),
         least: 0.0,
     }
@@ -811,6 +814,7 @@ fn parts(page: bool) -> PanelScene {
         }),
         pictures: Vec::new(),
         notice: None,
+        wide: WIDTH,
         room: None,
         least: 0.0,
     }

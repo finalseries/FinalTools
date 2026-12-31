@@ -1478,7 +1478,7 @@ impl Render for InputWindow {
         // Beside a preview the lines are as wide as it leaves them; the row, the question and the bar go along over and under both.
         let preview = scene.preview.as_ref().filter(|_| scene.panel.is_none());
         let beside = preview.is_some();
-        let wide = |all: f32| if beside { all.min(preview::lines(scene.info.is_some())) } else { all };
+        let wide = |all: f32| if beside { all.min(preview::lines(all, scene.info.is_some())) } else { all };
         let (full, width) = (f32::from(client.width), wide(client.width.into()));
         // Beside it the lines are narrow: each is its name alone, and the bar says where the selected file is.
         if beside {
@@ -1891,7 +1891,7 @@ impl Render for InputWindow {
                 move |answer| host.event(answer)
             }).w(px(full))))
             .child(bottom)
-            .children(preview.map(|p| preview::draw(p, scene.info.as_ref(), preview::place(client.width.into(), client.height.into(), foot, scene.info.is_some()), scene.still, &t, scale, {
+            .children(preview.map(|p| preview::draw(p, scene.info.as_ref(), preview::place(client.width.into(), client.height.into(), foot, scene.info.is_some()), client.width.into(), scene.still, &t, scale, {
                 let host = self.host.clone();
                 move |act| host.event(InputEvent::Preview(act))
             })))
@@ -2847,7 +2847,7 @@ mod tests {
                 still: false,
                 shown: Shown::default(),
                 covered,
-                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, room: self.room.get(), least: self.least.get() }),
+                panel: tree.map(|tree| PanelScene { tree, pictures: self.pictures.borrow().clone(), notice: None, wide: 860.0, room: self.room.get(), least: self.least.get() }),
                 pin_look: PinLook::default(),
                 footer: Footer { plugin: Some(("扩展".into(), None)), back: true, ..Footer::default() },
                 travel: self.travel.get(),
@@ -5706,6 +5706,8 @@ mod tests {
     }
 
     const LARGE: (f32, f32) = (860.0, 568.0);
+    /// The input window with a file beside its lines, in the other two widths.
+    const LESS: [(f32, f32); 2] = [(760.0, 568.0), (640.0, 568.0)];
 
     fn drawn(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, id: &'static str) -> Option<Bounds<Pixels>> {
         gpui::VisualTestContext::from_window(window, cx).debug_bounds(id)
@@ -5756,12 +5758,12 @@ mod tests {
         for (asks, info) in [(false, false), (true, false), (false, true), (true, true)] {
             host.0.borrow_mut().question = asks.then(Question::default);
             host.0.borrow_mut().info = info.then(preview::Info::default);
-            for (w, h) in [LARGE, (1000.0, 400.0), (900.5, 333.0)] {
+            for (w, h) in [LARGE, LESS[0], LESS[1], (1000.0, 400.0), (900.5, 333.0)] {
                 resize(cx, &view, window, (w, h));
                 let at = drawn(cx, window, "ft-preview").expect("the place");
                 assert_eq!(at, preview::place(w, h, foot(asks), info), "{w} by {h}");
                 let under = drawn(cx, window, if asks { "ft-question" } else { "ft-footer" }).expect("what is under it");
-                assert!(at.left() > px(preview::lines(info)) && at.right() < px(w) && at.top() > px(INPUT_HEIGHT) && at.bottom() < under.top(), "{at:?} {under:?}");
+                assert!(at.left() > px(preview::lines(w, info)) && at.right() < px(w) && at.top() > px(INPUT_HEIGHT) && at.bottom() < under.top(), "{at:?} {under:?}");
             }
         }
         // A window with no room for it still draws.

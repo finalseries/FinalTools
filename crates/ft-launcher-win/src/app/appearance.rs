@@ -17,6 +17,7 @@ pub(super) fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System, 
         accent: ft_prefs_core::skin::accent(p, system.dark, skin),
         chosen: p.own_accent.then_some(p.accent),
         pins: p.pin_look,
+        width: p.launcher_width,
         frames: p.frame_rate,
         look: settings::appearance::Look::of(&p.skin),
         own,
@@ -46,7 +47,7 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
         appearance_current().unwrap_or_else(|| {
             let system = theme::system();
             let defaults = Prefs::default();
-            let made_on = Prefs { theme: base.theme, accent: base.accent.unwrap_or(defaults.accent), own_accent: base.accent.is_some(), pin_look: base.pins, frame_rate: base.frames, show_character: base.character, ..defaults };
+            let made_on = Prefs { theme: base.theme, accent: base.accent.unwrap_or(defaults.accent), own_accent: base.accent.is_some(), pin_look: base.pins, launcher_width: base.width, frame_rate: base.frames, show_character: base.character, ..defaults };
             appearance_now(&made_on, system, &skins::Worn::default(), Default::default())
         })
     };
@@ -66,6 +67,7 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
                 AppearanceEdit::Theme(t) => p.theme = t,
                 AppearanceEdit::Accent(c) => (p.accent, p.own_accent) = (c, true),
                 AppearanceEdit::Pins(l) => p.pin_look = l,
+                AppearanceEdit::Width(w) => p.launcher_width = w,
                 AppearanceEdit::Frames(f) => p.frame_rate = f,
                 AppearanceEdit::Look(l) => {
                     if let Some(skin) = l.choice() {
@@ -80,10 +82,11 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
         };
         match saved {
             Ok(p) => {
-                let look = p.pin_look;
+                let (look, width) = (p.pin_look, p.launcher_width);
                 ft_ui::pace::set(p.frame_rate);
                 with(|a| a.prefs = p);
                 dispatch(Event::PinLookChanged(look));
+                set_width(width);
                 // K-402: every window of the program in the new palette before the page shows the answer.
                 refresh_palette();
                 return AppearanceDone::Applied(appearance_current().unwrap_or(now));

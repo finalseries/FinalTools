@@ -1,11 +1,11 @@
 //! The 外观 page (04-preferences' REQ-412, REQ-413, REQ-443 to REQ-447), a group each for 主题模式 with 主题色 and 自定义颜色,
-//! 外观主题 with what 我的图片 is made of, 固定区样式, and 动画帧率 with what it costs. As the 常规 page, it holds no value of its
+//! 外观主题 with what 我的图片 is made of, 固定区样式, 输入窗宽度, and 动画帧率 with what it costs. As the 常规 page, it holds no value of its
 //! own: what it shows comes from the app through [`AppearanceHooks`], and an edit goes back through them.
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
-use ft_launcher_core::settings::PinLook;
+use ft_launcher_core::settings::{LauncherWidth, PinLook};
 use ft_plugin_core::theme::Corner;
 use ft_prefs_core::palette::{colour_refusal_text, parse_colour_text, AccentUse, BadColour, Shade};
 use ft_prefs_core::prefs::{Accent, FrameRate, Preset, ThemeMode};
@@ -30,6 +30,7 @@ pub const ID_CORNER: Id = 152;
 pub const ID_SHOW_CHARACTER: Id = 153;
 pub const ID_FRAMES: Id = 154;
 pub const ID_MEASURE: Id = 155;
+pub const ID_WIDTH: Id = 156;
 
 /// 外观主题 as the page has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,6 +112,7 @@ pub struct AppearanceNow {
     /// The accent the person chose, if they did.
     pub chosen: Option<Accent>,
     pub pins: PinLook,
+    pub width: LauncherWidth,
     pub frames: FrameRate,
     pub look: Look,
     pub own: OwnNow,
@@ -123,12 +125,13 @@ pub struct AppearanceNow {
 }
 
 /// The stored part of what the page shows: the theme mode and the accent chosen, which the colour field's typed edit is about,
-/// the pinned area's look, 动画帧率, 外观主题 and 显示人物. An edit is applied against the values it was made on (R13, S5).
+/// the pinned area's look, 输入窗宽度, 动画帧率, 外观主题 and 显示人物. An edit is applied against the values it was made on (R13, S5).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stored {
     pub theme: ThemeMode,
     pub accent: Option<Accent>,
     pub pins: PinLook,
+    pub width: LauncherWidth,
     pub frames: FrameRate,
     pub look: Look,
     pub character: bool,
@@ -138,7 +141,7 @@ impl AppearanceNow {
     /// R13: what the preferences store, the only part a stale check compares. `ground` and `high_contrast` follow
     /// the system and never make an edit stale.
     pub fn stored(&self) -> Stored {
-        Stored { theme: self.theme, accent: self.chosen, pins: self.pins, frames: self.frames, look: self.look, character: self.character }
+        Stored { theme: self.theme, accent: self.chosen, pins: self.pins, width: self.width, frames: self.frames, look: self.look, character: self.character }
     }
 
     /// The accent in force and what is drawn for it on [`Self::ground`].
@@ -152,6 +155,7 @@ pub enum AppearanceEdit {
     Theme(ThemeMode),
     Accent(Accent),
     Pins(PinLook),
+    Width(LauncherWidth),
     Frames(FrameRate),
     Look(Look),
     /// 显示人物.
@@ -320,6 +324,7 @@ pub fn choose(
         AppearanceEdit::Theme(t) => t == base.theme,
         AppearanceEdit::Accent(a) => Some(a) == base.accent,
         AppearanceEdit::Pins(p) => p == base.pins,
+        AppearanceEdit::Width(w) => w == base.width,
         AppearanceEdit::Frames(f) => f == base.frames,
         AppearanceEdit::Look(l) => l == base.look,
         AppearanceEdit::Character(on) => on == base.character,
@@ -331,6 +336,7 @@ pub fn choose(
         AppearanceEdit::Theme(_) => ID_THEME,
         AppearanceEdit::Accent(_) => ID_ACCENT,
         AppearanceEdit::Pins(_) => ID_PINS,
+        AppearanceEdit::Width(_) => ID_WIDTH,
         AppearanceEdit::Frames(_) => ID_FRAMES,
         AppearanceEdit::Look(_) => ID_LOOK,
         AppearanceEdit::Character(_) => ID_SHOW_CHARACTER,
@@ -417,6 +423,18 @@ pub mod text {
         Text::new("没有底色，最近使用的条目分成两栏。", "No background, with recent items in two columns."),
         Text::new("选中的图标放大，名称显示在它下面。", "The selected icon is larger, with its name below."),
     ];
+    pub const WIDTH: Text = Text::new("输入窗宽度", "Launcher width");
+    /// In the order of `LauncherWidth::ALL`.
+    pub const WIDTH_ROWS: [Text; 3] = [Text::new("窄", "Narrow"), Text::new("适中", "Medium"), Text::new("宽", "Wide")];
+    pub const WIDTH_NOTES: [Text; 3] = [
+        Text::new("占的地方最小。", "Takes the least space."),
+        Text::new("大小和内容都适中。", "Between the two in size and room."),
+        Text::new("名称显示得更完整，文件预览也更大。", "Shows more of each name, and larger file previews."),
+    ];
+    pub const WIDTH_NOTE: Text = Text::new(
+        "数字是缩放 100% 时的像素。扩展的面板和文件预览跟着一起变；屏幕没有这么宽时，以屏幕为准。",
+        "The numbers are pixels at 100% scaling. Extension panels and file previews change with it. On a narrower display, the launcher is as wide as the display.",
+    );
     pub const FRAMES: Text = Text::new("动画帧率", "Animation frame rate");
     /// In the order of `FrameRate::ALL`.
     pub const FRAME_ROWS: [Text; 3] = [Text::new("省电", "Save power"), Text::new("平衡", "Balanced"), Text::new("极致", "Smoothest")];
@@ -584,6 +602,10 @@ pub fn said(event: &Event, now: &AppearanceNow) -> AppearanceSaid {
             Some(l) if *l != now.pins => AppearanceSaid::Edit(AppearanceEdit::Pins(*l)),
             _ => AppearanceSaid::Nothing,
         },
+        Event::Choose(ID_WIDTH, r) => match LauncherWidth::ALL.get(*r) {
+            Some(w) if *w != now.width => AppearanceSaid::Edit(AppearanceEdit::Width(*w)),
+            _ => AppearanceSaid::Nothing,
+        },
         Event::Choose(ID_FRAMES, r) => match FrameRate::ALL.get(*r) {
             Some(f) if *f != now.frames => AppearanceSaid::Edit(AppearanceEdit::Frames(*f)),
             _ => AppearanceSaid::Nothing,
@@ -732,6 +754,14 @@ fn pins(now: &AppearanceNow) -> Group {
     Group { warns: reason(ID_PINS), note: text::PIN_NOTES[look].to_string(), ..kit::group(text::PINS.s(), [kit::row(ID_PINS, "", Set::Styles(drawn, Some(look)))]) }
 }
 
+/// 输入窗宽度, each with how wide it is.
+fn width(now: &AppearanceNow) -> Group {
+    let wide = LauncherWidth::ALL.map(|w| w.dip().to_string());
+    let options = offers(text::WIDTH_ROWS.map(|t| t.s()), wide.each_ref().map(String::as_str), text::WIDTH_NOTES.map(|t| t.s()));
+    let row = kit::row(ID_WIDTH, "", Set::Offers(options, LauncherWidth::ALL.iter().position(|w| *w == now.width)));
+    Group { warns: reason(ID_WIDTH), note: text::WIDTH_NOTE.to_string(), ..kit::group(text::WIDTH.s(), [row]) }
+}
+
 /// 动画帧率, and what the one in use costs on this computer.
 fn frames(now: &AppearanceNow) -> Group {
     let options = offers(text::FRAME_ROWS.map(|t| t.s()), text::FRAME_COSTS.map(|t| t.s()), text::FRAME_NOTES.map(|t| t.s()));
@@ -745,7 +775,7 @@ fn frames(now: &AppearanceNow) -> Group {
 }
 
 pub fn items(now: &AppearanceNow, last_custom: Option<ft_actions_core::tools::Rgb>, out: &mut Vec<Item>) {
-    out.extend([colours(now, last_custom), looks(now), pins(now), frames(now)].map(Item::Group));
+    out.extend([colours(now, last_custom), looks(now), pins(now), width(now), frames(now)].map(Item::Group));
 }
 
 #[cfg(test)]
@@ -753,11 +783,11 @@ mod tests {
     use super::*;
 
     fn now(theme: ThemeMode, accent: Accent, shade: Shade, high_contrast: bool) -> AppearanceNow {
-        AppearanceNow { theme, accent, chosen: Some(accent), pins: PinLook::Tray, frames: FrameRate::Screen, look: Look::Default, own: OwnNow::default(), character: true, has_character: false, ground: Ground::plain(shade), high_contrast }
+        AppearanceNow { theme, accent, chosen: Some(accent), pins: PinLook::Tray, width: LauncherWidth::Medium, frames: FrameRate::Screen, look: Look::Default, own: OwnNow::default(), character: true, has_character: false, ground: Ground::plain(shade), high_contrast }
     }
 
     fn stored(theme: ThemeMode, accent: Option<Accent>) -> Stored {
-        Stored { theme, accent, pins: PinLook::Tray, frames: FrameRate::Screen, look: Look::Default, character: true }
+        Stored { theme, accent, pins: PinLook::Tray, width: LauncherWidth::Medium, frames: FrameRate::Screen, look: Look::Default, character: true }
     }
 
     const BLUE: Accent = Accent::Preset(Preset::Blue);
@@ -793,6 +823,19 @@ mod tests {
         items(&shown, None, &mut page);
         let page = kit::plain(page);
         assert!(page.iter().any(|i| matches!(i, Item::Choice { id: ID_FRAMES, selected: Some(0), .. })));
+    }
+
+    #[test]
+    fn the_width_is_chosen_with_its_number_beside_its_name() {
+        let mut shown = now(ThemeMode::System, BLUE, Shade::Light, false);
+        assert_eq!(said(&Event::Choose(ID_WIDTH, 1), &shown), AppearanceSaid::Nothing);
+        assert_eq!(said(&Event::Choose(ID_WIDTH, 2), &shown), AppearanceSaid::Edit(AppearanceEdit::Width(LauncherWidth::Wide)));
+        let base = shown.stored();
+        shown.width = LauncherWidth::Narrow;
+        assert_eq!(after_drain(base, &shown), AfterDrain::Conflict, "changed in the file meanwhile");
+        let row = groups(&shown).into_iter().flat_map(|g| g.rows).find(|r| r.id == ID_WIDTH).unwrap();
+        let Set::Offers(offers, chosen) = row.set else { panic!("{:?}", row.set) };
+        assert_eq!((offers.iter().map(|o| o.cost.as_str()).collect::<Vec<_>>(), chosen), (vec!["640", "760", "860"], Some(0)));
     }
 
     /// R13: a change of the system's shade or of high contrast alone leaves the stored values: retry.
@@ -1104,7 +1147,7 @@ mod tests {
         let mut f = FakeApply::new(&[Some(stored(ThemeMode::Dark, Some(BLUE)))]);
         assert_eq!(f.run(Commit::Nothing, AppearanceEdit::Theme(ThemeMode::Dark), shown.stored(), None), Chose::Applied(true));
         assert_eq!(warned(), [(ID_CUSTOM, why)]);
-        for (edit, id) in [(AppearanceEdit::Theme(ThemeMode::Dark), ID_THEME), (AppearanceEdit::Accent(GREEN), ID_ACCENT), (AppearanceEdit::Pins(PinLook::Focus), ID_PINS), (AppearanceEdit::Frames(FrameRate::Sixty), ID_FRAMES), (AppearanceEdit::Look(Look::Own), ID_LOOK)] {
+        for (edit, id) in [(AppearanceEdit::Theme(ThemeMode::Dark), ID_THEME), (AppearanceEdit::Accent(GREEN), ID_ACCENT), (AppearanceEdit::Pins(PinLook::Focus), ID_PINS), (AppearanceEdit::Width(LauncherWidth::Wide), ID_WIDTH), (AppearanceEdit::Frames(FrameRate::Sixty), ID_FRAMES), (AppearanceEdit::Look(Look::Own), ID_LOOK)] {
             assert_eq!(FakeApply::new(&[None]).run(Commit::Nothing, edit, shown.stored(), None), Chose::Applied(false));
             say("not saved");
             assert_eq!(warned(), [(id, "not saved".to_string())]);

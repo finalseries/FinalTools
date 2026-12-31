@@ -2805,6 +2805,8 @@ pub struct Plugins {
     /// The plug-ins the store is changing or has changed on disk ([`Plugins::withdraw`]), each with the last rescan
     /// started before: their rows are not shown and cannot be opened until a list read after that comes.
     withheld: Vec<(String, u64)>,
+    /// How wide the launcher is, in logical units: a panel's height is told from it.
+    wide: u32,
     /// The plug-ins whose panel is gone and that may still run, by id: a withdraw stops them at once, and one opened
     /// again waits for them.
     closing: Vec<(String, Stop)>,
@@ -2906,6 +2908,7 @@ impl Plugins {
             opened: Vec::new(),
             own: None,
             own_news: false,
+            wide: ft_common::placement::LAUNCHER_SURFACE.width_dip,
             preview: preview::Preview::default(),
             sessions: 0,
             dark: false,
@@ -3724,13 +3727,13 @@ impl Plugins {
     pub fn panel_scene(&self) -> Option<PanelScene> {
         let open = self.open.as_ref()?;
         if let Some(question) = self.question() {
-            return Some(PanelScene { tree: Rc::new(question), pictures: Vec::new(), notice: None, room: None, least: 0.0 });
+            return Some(PanelScene { tree: Rc::new(question), pictures: Vec::new(), notice: None, wide: self.wide as f32, room: None, least: 0.0 });
         }
         // Where the plug-in's window is gone, as with one that stopped, the keys are nobody's.
         let Some(tree) = open.tree.clone().filter(|t| !t.is_window() || self.window().is_some()) else {
             let text = if open.calls.is_some() && open.tree.is_none() { STARTING.s() } else { "" };
             let root = Node { id: "starting".into(), kind: Kind::Text { text: text.into(), style: TextStyle::Hint } };
-            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), room: None, least: 0.0 });
+            return Some(PanelScene { tree: Rc::new(Tree { root }), pictures: Vec::new(), notice: open.notice.clone(), wide: self.wide as f32, room: None, least: 0.0 });
         };
         let mut pictures = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
@@ -3744,12 +3747,17 @@ impl Plugins {
                 }
             }
         });
-        Some(PanelScene { tree, pictures, notice: open.notice.clone(), room: None, least: open.stood })
+        Some(PanelScene { tree, pictures, notice: open.notice.clone(), wide: self.wide as f32, room: None, least: open.stood })
     }
 
     /// The plug-in's own window that is the open panel, if it is one, still there and not in the place of a question.
     pub fn window(&self) -> Option<Hosted> {
         self.open.as_ref().filter(|o| o.calls.is_some() && o.asking.is_none())?.own.filter(|w| w.is_there())
+    }
+
+    /// The launcher is so wide from now on, in logical units.
+    pub fn set_wide(&mut self, dip: u32) {
+        self.wide = dip;
     }
 
     /// Whether the open panel's plug-in asked for a large one, from the moment it opens.
