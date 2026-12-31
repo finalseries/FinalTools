@@ -94,7 +94,9 @@ pub(super) fn end() {
 impl Kept {
     fn open(data_dir: &Path, now: u64) -> Kept {
         let mut kept = Kept { folder: data_dir.join(notes::FOLDER), records: Vec::new(), taken: Vec::new(), unsaved: false, unread: true };
-        let _ = notes::patiently(|| read(&kept.folder.join(FILE)));
+        if let Ok((records, taken)) = notes::patiently(|| read(&kept.folder.join(FILE))) {
+            (kept.records, kept.taken, kept.unread) = (records, taken, false);
+        }
         notes::tidy(data_dir);
         kept.take(notes::collect(data_dir), now);
         kept

@@ -58,6 +58,9 @@ fn a_quit_is_told_once_and_reported_by_the_person_alone() {
     summons(&l, &setup, "drawn\t1");
     // K-470: it is in nobody's way.
     l.search("shezhi");
+    // The first Esc takes the text.
+    tap(VK_ESCAPE);
+    l.wait("no text", |s| s.text.is_empty());
     away(&l);
     summons(&l, &setup, "none\t1");
     away(&l);

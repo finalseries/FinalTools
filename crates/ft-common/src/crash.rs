@@ -202,12 +202,12 @@ pub fn take(records: &mut Vec<Record>, new: Crash, now: u64) {
     match records.iter_mut().find(|r| r.crash.same(&new)) {
         Some(r) => {
             r.times = r.times.saturating_add(1);
-            // One from the future was noted before the clock was set back.
-            if r.crash.at <= new.at || r.crash.at > now {
+            if rank(&r.crash, now) <= rank(&new, now) {
                 (r.crash, r.told) = (new, told);
             }
         }
-        None => records.push(Record { crash: new, times: 1, told }),
+        // Before those of the same second.
+        None => records.insert(0, Record { crash: new, times: 1, told }),
     }
     tidy(records, now);
 }
@@ -217,10 +217,15 @@ fn too_old(crash: &Crash, now: u64) -> bool {
     now.saturating_sub(crash.at) > KEPT_SECS
 }
 
-/// Drops what is too old or too many. Those from the future are from before the clock was set back, so they come last.
+/// The later one is the greater. One from the future was noted before the clock was set back, so before all others.
+fn rank(crash: &Crash, now: u64) -> (bool, u64) {
+    (crash.at <= now, crash.at)
+}
+
+/// Drops what is too old or too many.
 pub fn tidy(records: &mut Vec<Record>, now: u64) {
     records.retain(|r| !too_old(&r.crash, now));
-    records.sort_by_key(|r| std::cmp::Reverse((r.crash.at <= now, r.crash.at)));
+    records.sort_by_key(|r| std::cmp::Reverse(rank(&r.crash, now)));
     records.truncate(KEPT);
 }
 
@@ -469,6 +474,13 @@ mod tests {
         // The clock was set back since: what comes now is the last one.
         take(&mut all, crash(1, 30 * DAY), 30 * DAY);
         assert_eq!((all[0].crash.at, all[0].times, all[0].told), (30 * DAY, 3, false));
+        for order in [[500, 1000], [1000, 500]] {
+            let mut all = Vec::new();
+            for at in order {
+                take(&mut all, crash(1, at), 500);
+            }
+            assert_eq!((all[0].crash.at, all[0].times), (500, 2), "{order:?}");
+        }
     }
 
     #[test]
@@ -527,6 +539,11 @@ mod tests {
         }
         take(&mut all, crash(99, 500), 500);
         assert_eq!((all.len(), all[0].crash.at, all[0].told, all[KEPT - 1].crash.at), (KEPT, 500, false, 1001), "a new one has its place then too");
+        let mut all = Vec::new();
+        for i in 0..21 {
+            take(&mut all, crash(i, 500), 500);
+        }
+        assert!(all.len() == KEPT && all[0].crash.same(&crash(20, 500)) && all[KEPT - 1].crash.same(&crash(1, 500)), "all in one second");
     }
 
     #[test]

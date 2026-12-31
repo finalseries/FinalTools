@@ -56,6 +56,11 @@ fn the_one_that_fails() {
             assert!(clear(Path::new(&dir)));
             std::thread::sleep(Duration::from_secs(4));
         }
+        "caught, then fault" => {
+            let _ = std::panic::catch_unwind(|| panic!("{secret}"));
+            // SAFETY: none; it is meant to fail.
+            unsafe { std::ptr::null_mut::<u32>().with_addr(8).write_volatile(1) };
+        }
         // Again and again, and then it ends with one.
         "many" => {
             for _ in 0..130 {
@@ -124,6 +129,15 @@ fn a_failure_that_was_caught_went_on() {
 }
 
 #[test]
+fn what_it_caught_just_before_it_ended_with_another_went_on() {
+    let dir = folder("caught-fault");
+    assert!(!fails("caught, then fault", &dir));
+    let all = collect(&dir);
+    let how: Vec<_> = all.iter().map(|c| (c.fault == Fault::Panic, c.outcome)).collect();
+    assert!(how.len() == 2 && how.contains(&(true, Outcome::WentOn)) && how.contains(&(false, Outcome::Ended)), "{how:?}");
+}
+
+#[test]
 fn one_that_fails_again_and_again_notes_so_many_and_what_it_ends_with() {
     let dir = folder("many");
     assert!(!fails("many", &dir));
@@ -158,8 +172,10 @@ fn a_helper_notes_where_it_was_told() {
         std::panic::set_hook(Box::new(|_| std::process::exit(7)));
         install_as_told(Program::Files);
         let quoted: Vec<String> = tells().iter().map(|w| format!(" \"{}\"", w.display())).collect();
-        assert!(quoted.len() == 3 && tells_line().display().to_string() == quoted.concat());
-        assert_eq!(how, "panic");
+        // Not by a panic: that is what the case is about.
+        if quoted.len() != 3 || tells_line().display().to_string() != quoted.concat() || how != "panic" {
+            std::process::exit(8);
+        }
         panic!("secret-原文");
     }
     let dir = folder("helper 名");

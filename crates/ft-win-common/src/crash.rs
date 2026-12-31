@@ -137,16 +137,22 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
     };
     let (settle, settles) = channel::<Waiting>();
     let settler = std::thread::Builder::new().name("crash settle".into()).spawn(move || {
+        let mut extras: Vec<PathBuf> = Vec::new();
         for w in settles {
             std::thread::sleep(SETTLES.saturating_sub(w.from.elapsed()));
-            if w.extra {
-                let _ = std::fs::remove_file(&w.path);
-                if let Some(notes) = NOTES.get() {
+            if !w.extra {
+                went_on(&w.path, w.crash);
+                continue;
+            }
+            extras.push(w.path);
+            // One that cannot be removed keeps its place among the [`EXTRA`] until it can.
+            extras.retain(|path| {
+                let stays = std::fs::remove_file(path).is_err_and(|e| e.kind() != ErrorKind::NotFound);
+                if let Some(notes) = NOTES.get().filter(|_| !stays) {
                     notes.waiting.fetch_sub(1, Ordering::Relaxed);
                 }
-            } else {
-                went_on(&w.path, w.crash);
-            }
+                stays
+            });
         }
     });
     let notes = Notes {
@@ -175,9 +181,14 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
 
 /// This program ends as it should, so whatever it noted of itself it has caught ([`SETTLES`] may not be over yet).
 pub fn ends_well() {
-    let Some(notes) = NOTES.get().filter(|n| n.written.load(Ordering::Relaxed) > 0) else { return };
+    if let Some(notes) = NOTES.get().filter(|n| n.written.load(Ordering::Relaxed) > 0) {
+        panics_went_on(notes);
+    }
+}
+
+fn panics_went_on(notes: &Notes) {
     for path in found(&notes.folder, NOTE).filter(|p| notes.wrote(p)) {
-        if let Some(crash) = read(&path) {
+        if let Some(crash) = read(&path).filter(|c| c.fault == Fault::Panic && c.outcome == Outcome::Ended) {
             went_on(&path, crash);
         }
     }
@@ -415,6 +426,8 @@ fn note_fault() {
     let calls = CALLS.iter().map(|c| c.load(Ordering::Relaxed)).take_while(|c| !c.is_null()).map(|c| place(c)).collect();
     let at = place(ADDRESS.load(Ordering::Relaxed));
     write(notes, &crash(notes, Fault::Exception(CODE.load(Ordering::Relaxed)), at, calls));
+    // It is this that the program ends with, so it had caught what came before.
+    panics_went_on(notes);
 }
 
 fn place(address: *const c_void) -> Place {
