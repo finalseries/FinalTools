@@ -82,6 +82,7 @@ fn now() -> u64 {
 pub(super) fn start(data_dir: &Path, version: &str) {
     let kept = Kept::open(data_dir, now());
     notes::install(data_dir, version, Program::Main);
+    kept.tell_eras();
     let quit = kept.untold().is_some();
     log(&format!("crashes: {} record(s) kept{}", kept.records.len(), if quit { ", the last run quit unexpectedly" } else { "" }));
     KEPT.with(|k| *k.borrow_mut() = Some(kept));
@@ -101,6 +102,12 @@ impl Kept {
         notes::tidy(data_dir);
         kept.take(notes::collect(data_dir), now);
         kept
+    }
+
+    /// So that what is noted from here on is later than all of it, though the clock was set back while no program of ours
+    /// was there to see it.
+    fn tell_eras(&self) {
+        notes::knows(self.records.iter().map(|r| (r.era, r.crash.at)));
     }
 
     /// Whether the file was read, by now.
@@ -123,13 +130,12 @@ impl Kept {
         let mut more = false;
         // Asked before any of them goes: it is not in the list any more then.
         let new: Vec<_> = new.into_iter().filter(|n| !self.taken.contains(&n.name)).collect();
-        let eras = crash::Eras::of(&self.records, new.iter().map(|n| n.crash.at), now);
         for n in new {
             // Those before it may go first. When none can, the rest wait as files, in the order they came in.
             if self.taken.len() >= TAKEN && !(self.save() && self.taken.len() < TAKEN) {
                 break;
             }
-            crash::take(&mut self.records, n.crash, n.turn, eras, now);
+            crash::take(&mut self.records, n.crash, n.turn, n.era, now);
             self.taken.push(n.name);
             more = true;
         }
@@ -243,6 +249,7 @@ fn look() {
         let Some(data_dir) = k.folder.parent() else { return };
         let new = notes::collect(data_dir);
         k.take(new, now());
+        k.tell_eras();
     });
     keep_line();
 }
@@ -295,9 +302,13 @@ pub(super) fn draw(a: &App, scene: &mut ft_ui::input_window::Scene) {
     if !free || LINE.get() == Line::None {
         return;
     }
-    // SAFETY: posting a number to our own window. When it does not get there, the next frame tries again.
-    if LINE.get() == Line::Waits && unsafe { PostMessageW(Some(handles().hwnd), WM_CRASH_TOLD, WPARAM(0), LPARAM(0)) }.is_ok() {
-        LINE.set(Line::Drawn);
+    if LINE.replace(Line::Drawn) == Line::Waits {
+        // SAFETY: posting a number to our own window.
+        let sent = unsafe { PostMessageW(Some(handles().hwnd), WM_CRASH_TOLD, WPARAM(0), LPARAM(0)) };
+        if sent.is_err() {
+            // This frame takes longer then, but there may be no other.
+            told();
+        }
     }
     scene.footer.renewal = Some(Renewal::Tells { says: text::QUIT.to_string(), verb: text::VIEW.to_string() });
     scene.footer.asks = ASKS;
@@ -414,8 +425,8 @@ mod tests {
     #[test]
     fn a_quit_is_to_be_told_once_and_the_records_outlive_the_program() {
         let dir = folder("told");
-        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW - 10));
-        note(&dir, "2-1-0-0.txt", &crash(Program::Screenshot, Outcome::Ended, 2, NOW - 9));
+        note(&dir, "1-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW - 10));
+        note(&dir, "2-1-0-0-0-0.txt", &crash(Program::Screenshot, Outcome::Ended, 2, NOW - 9));
         let mut kept = Kept::open(&dir, NOW);
         assert!(kept.untold().is_some() && kept.records.len() == 2);
         // A start whose window never came up: the next one still has it to tell.
@@ -425,7 +436,7 @@ mod tests {
         let again = Kept::open(&dir, NOW);
         assert!(again.untold().is_none() && again.records == kept.records);
         // Too old by the next start: no record, so nothing to tell of (K-476).
-        note(&dir, "3-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        note(&dir, "3-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         assert!(Kept::open(&dir, NOW).untold().is_some());
         let late = Kept::open(&dir, NOW + 31 * 24 * 60 * 60);
         assert!(late.records.is_empty() && late.untold().is_none());
@@ -435,9 +446,9 @@ mod tests {
     #[test]
     fn what_others_noted_or_was_caught_has_no_line() {
         let dir = folder("others");
-        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        note(&dir, "1-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         std::fs::write(dir.join(notes::FOLDER).join("1-1.run"), "ft-crash run 1\n0\n").unwrap();
-        note(&dir, "2-1-0-0.txt", &crash(Program::Files, Outcome::Ended, 2, NOW));
+        note(&dir, "2-1-0-0-0-0.txt", &crash(Program::Files, Outcome::Ended, 2, NOW));
         let mut kept = Kept::open(&dir, NOW);
         assert!(kept.records.len() == 2 && kept.untold().is_none());
         // Whatever the file says of them.
@@ -463,7 +474,7 @@ mod tests {
         let dir = folder("later");
         let (file, later) = (dir.join(notes::FOLDER).join(FILE), r#"{"v":2,"kept":[]}"#);
         std::fs::write(&file, later).unwrap();
-        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        note(&dir, "1-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         let mut kept = Kept::open(&dir, NOW);
         kept.take(notes::collect(&dir), NOW);
         assert!(kept.records.is_empty() && !kept.save() && !kept.drop_if(|_| true) && notes::collect(&dir).len() == 1);
@@ -479,7 +490,7 @@ mod tests {
         std::fs::write(&file, vec![b' '; READS as usize + 1]).unwrap();
         let mut kept = Kept::open(&dir, NOW);
         assert!(kept.unread && kept.clear() && !file.exists());
-        note(&dir, "2-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        note(&dir, "2-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         kept.take(notes::collect(&dir), NOW);
         assert_eq!(kept.records.len(), 1);
     }
@@ -487,7 +498,7 @@ mod tests {
     #[test]
     fn a_record_that_cannot_be_removed_from_the_file_stays() {
         let dir = folder("locked");
-        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        note(&dir, "1-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         let mut kept = Kept::open(&dir, NOW);
         // A folder in the file's place can be neither replaced nor removed as a file.
         let file = dir.join(notes::FOLDER).join(FILE);
@@ -501,22 +512,22 @@ mod tests {
     #[test]
     fn clearing_takes_the_notes_along_and_says_when_one_stays() {
         let dir = folder("clear");
-        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        note(&dir, "1-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         let mut kept = Kept::open(&dir, NOW);
         // Its thread has not said yet how it went.
-        note(&dir, "2-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW));
+        note(&dir, "2-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW));
         assert!(kept.clear() && kept.records.is_empty());
         assert_eq!(std::fs::read_dir(dir.join(notes::FOLDER)).unwrap().count(), 0);
-        std::fs::create_dir(dir.join(notes::FOLDER).join("3-1-0-0.txt")).unwrap();
+        std::fs::create_dir(dir.join(notes::FOLDER).join("3-1-0-0-0-0.txt")).unwrap();
         assert!(!kept.clear());
     }
 
     #[test]
     fn a_note_goes_once_the_records_are_written_and_counts_once() {
         let dir = folder("once");
-        let (file, first) = (dir.join(notes::FOLDER).join(FILE), dir.join(notes::FOLDER).join("1-1-0-0.txt"));
+        let (file, first) = (dir.join(notes::FOLDER).join(FILE), dir.join(notes::FOLDER).join("1-1-0-0-0-0.txt"));
         let again = || notes::collect(&dir);
-        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        note(&dir, "1-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         std::fs::create_dir(&file).unwrap();
         let mut kept = Kept::open(&dir, NOW);
         assert!(kept.unsaved && first.exists());
@@ -536,7 +547,7 @@ mod tests {
         assert!(kept.drop_if(|_| true) && kept.records.is_empty() && !first.exists());
         assert!(!file.exists() && Kept::open(&dir, NOW).taken.is_empty());
         // More than can be kept in mind wait their turn as files.
-        let many = |n: usize| -> Vec<_> { (0..n).map(|i| notes::Note { name: format!("1-1-0-{i}.txt"), crash: crash(Program::Main, Outcome::Ended, 1, NOW), turn: (1, i as u64) }).collect() };
+        let many = |n: usize| -> Vec<_> { (0..n).map(|i| notes::Note { name: format!("1-1-0-{i}-0-0.txt"), crash: crash(Program::Main, Outcome::Ended, 1, NOW), turn: (1, i as u64), era: 0 }).collect() };
         std::fs::create_dir(&file).unwrap();
         kept.take(many(TAKEN + 1), NOW);
         assert!(kept.taken.len() == TAKEN && kept.records[0].times == TAKEN as u32);
@@ -545,7 +556,7 @@ mod tests {
         kept.take(many(3 * TAKEN), NOW);
         assert!(kept.taken.is_empty() && !kept.unsaved && kept.records[0].times == 3 * TAKEN as u32);
         // One that is in the records already is among the last of them.
-        kept.taken.push(format!("1-1-0-{TAKEN}.txt"));
+        kept.taken.push(format!("1-1-0-{TAKEN}-0-0.txt"));
         kept.take(many(TAKEN + 1), NOW);
         assert_eq!(kept.records[0].times, 4 * TAKEN as u32);
         // The longest list there can be is one that is read again.
@@ -557,9 +568,9 @@ mod tests {
     fn a_file_that_cannot_be_read_yet_loses_nothing() {
         let dir = folder("unread");
         let file = dir.join(notes::FOLDER).join(FILE);
-        note(&dir, "1-1-0-0.txt", &crash(Program::Files, Outcome::Ended, 1, NOW));
+        note(&dir, "1-1-0-0-0-0.txt", &crash(Program::Files, Outcome::Ended, 1, NOW));
         Kept::open(&dir, NOW);
-        note(&dir, "2-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW));
+        note(&dir, "2-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW));
         let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 0).open(&file).unwrap();
         let mut kept = Kept::open(&dir, NOW);
         assert!(kept.unread && kept.records.is_empty() && !kept.save() && !kept.drop_if(|_| true));
@@ -573,7 +584,7 @@ mod tests {
     fn what_became_too_old_while_it_ran_leaves_the_file_too() {
         let dir = folder("old");
         let file = dir.join(notes::FOLDER).join(FILE);
-        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::WentOn, 1, NOW));
+        note(&dir, "1-1-0-0-0-0.txt", &crash(Program::Main, Outcome::WentOn, 1, NOW));
         let mut kept = Kept::open(&dir, NOW);
         assert!(file.exists());
         // It cannot go now, and goes at the next look.

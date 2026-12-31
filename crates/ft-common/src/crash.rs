@@ -215,22 +215,21 @@ pub struct Record {
     /// Which of one second is the later ([`take`]).
     #[serde(default)]
     pub turn: (u64, u64),
-    /// How often the clock was set back before it, as far as anyone could see: what the clock said after that is the later
-    /// one, though it is less.
+    /// How often the clock was set back before it, as far as the program that failed knew: what the clock said after that
+    /// is the later, though it is less.
     #[serde(default)]
-    pub era: i32,
+    pub era: u32,
 }
 
 /// Takes `new` into the records, the newest first (REQ-455 ④). One that is too old already changes nothing, and one that
 /// comes late only counts: the record keeps what the last one said. The clock knows no more than the second; within one the
-/// greater `turn` is the later. `eras` are those of all that are taken now ([`Eras::of`]).
-pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), eras: Eras, now: u64) {
+/// greater `turn` is the later, and whatever the clock said, the one of the later `era` is.
+pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), era: u32, now: u64) {
     tidy(records, now);
     if too_old(&new, now) {
         return;
     }
     let told = !(new.program == Program::Main && new.outcome == Outcome::Ended);
-    let era = if new.at > now { eras.before } else { eras.now };
     let mut record = Record { crash: new, times: 1, told, turn, era };
     if let Some(at) = records.iter().position(|r| r.crash.same(&record.crash)) {
         if rank(&records[at]) > rank(&record) {
@@ -269,26 +268,8 @@ fn too_old(crash: &Crash, now: u64) -> bool {
 }
 
 /// The later one is the greater.
-fn rank(r: &Record) -> (i32, u64, (u64, u64)) {
+fn rank(r: &Record) -> (u32, u64, (u64, u64)) {
     (r.era, r.crash.at, r.turn)
-}
-
-/// The eras of what is taken at one time.
-#[derive(Clone, Copy)]
-pub struct Eras {
-    /// Of what comes from the future: the last thing before the clock was set back.
-    before: i32,
-    now: i32,
-}
-
-impl Eras {
-    /// What is noted `at` these times is about to be taken. One of them from the future, or a record of the last era that
-    /// is, shows that the clock was set back since.
-    pub fn of(records: &[Record], mut at: impl Iterator<Item = u64>, now: u64) -> Eras {
-        let last = records.iter().map(|r| r.era).max().unwrap_or(0);
-        let back = at.any(|at| at > now) || records.iter().any(|r| r.era == last && r.crash.at > now);
-        Eras { before: last, now: last.saturating_add(back.into()) }
-    }
 }
 
 /// Drops what is too old or too many.
@@ -487,8 +468,12 @@ mod tests {
     }
 
     fn take(records: &mut Vec<Record>, new: Crash, now: u64) {
-        let eras = Eras::of(records, [new.at].into_iter(), now);
-        super::take(records, new, (0, 0), eras, now);
+        super::take(records, new, (0, 0), 0, now);
+    }
+
+    /// Since the clock was set back once.
+    fn take_after(records: &mut Vec<Record>, new: Crash, now: u64) {
+        super::take(records, new, (0, 0), 1, now);
     }
 
     fn record(c: Crash) -> Record {
@@ -577,25 +562,16 @@ mod tests {
         take(&mut all, Crash { calls: Vec::new(), ..crash(1, 20 * DAY) }, 40 * DAY);
         assert_eq!(all, [Record { times: 2, ..before[0].clone() }]);
         // The clock was set back since: what comes now is the last one.
-        take(&mut all, crash(1, 30 * DAY), 30 * DAY);
+        take_after(&mut all, crash(1, 30 * DAY), 30 * DAY);
         assert_eq!((all[0].crash.at, all[0].times, all[0].told), (30 * DAY, 3, false));
-        for order in [[500, 1000], [1000, 500]] {
+        // One of before that comes only now, whatever order they come in, and whether it is from the future or not.
+        for order in [[(500, 1), (1000, 0)], [(1000, 0), (500, 1)], [(500, 1), (450, 0)]] {
             let mut all = Vec::new();
-            // Told of before all this.
-            take(&mut all, crash(1, 400), 400);
-            all[0].told = true;
-            let eras = Eras::of(&all, order.into_iter(), 500);
-            for at in order {
-                super::take(&mut all, crash(1, at), (0, 0), eras, 500);
+            for (at, era) in order {
+                super::take(&mut all, crash(1, at), (0, 0), era, 550);
             }
-            assert_eq!((all[0].crash.at, all[0].times, all[0].told), (500, 3, false), "{order:?}");
+            assert_eq!((all[0].crash.at, all[0].times), (500, 2), "{order:?}");
         }
-        // It failed, the clock was set back, and then it started again.
-        let mut all = Vec::new();
-        take(&mut all, crash(1, 400), 400);
-        all[0].told = true;
-        take(&mut all, crash(1, 1000), 500);
-        assert_eq!((all[0].crash.at, all[0].times, all[0].told), (1000, 2, false));
     }
 
     #[test]
@@ -603,7 +579,7 @@ mod tests {
         for turns in [[(7, 9), (7, 10)], [(7, 10), (7, 9)]] {
             let mut all = Vec::new();
             for turn in turns {
-                super::take(&mut all, Crash { fault: Fault::Exception(turn.1 as u32), ..crash(1, 500) }, turn, Eras { before: 0, now: 0 }, 500);
+                super::take(&mut all, Crash { fault: Fault::Exception(turn.1 as u32), ..crash(1, 500) }, turn, 0, 500);
             }
             assert_eq!((all.len(), all[0].times, all[0].crash.fault), (1, 2, Fault::Exception(10)));
         }
@@ -669,18 +645,18 @@ mod tests {
         for i in 0..20 {
             take(&mut all, crash(i, 1000 + u64::from(i)), 2000);
         }
-        take(&mut all, crash(99, 500), 500);
+        take_after(&mut all, crash(99, 500), 500);
         assert_eq!((all.len(), all[0].crash.at, all[0].told, all[KEPT - 1].crash.at), (KEPT, 500, false, 1001), "a new one has its place then too");
         // The clock comes to that time again, which changes nothing about which was first.
         for i in 0..19 {
-            take(&mut all, crash(200 + i, 1100 + u64::from(i)), 2000);
+            take_after(&mut all, crash(200 + i, 1100 + u64::from(i)), 2000);
         }
         assert!(all.len() == KEPT && all[KEPT - 1].crash.same(&crash(99, 500)));
         // One place again after the clock was set back, which is only taken when that has come to the first time again.
         let mut all = Vec::new();
         take(&mut all, crash(1, 1000), 1000);
-        take(&mut all, crash(2, 500), 500);
-        take(&mut all, crash(1, 600), 1001);
+        take_after(&mut all, crash(2, 500), 500);
+        take_after(&mut all, crash(1, 600), 1001);
         assert!(all.iter().map(|r| (r.crash.at, r.times)).eq([(600, 2), (500, 1)]), "{all:?}");
         let mut all = Vec::new();
         for i in 0..21 {

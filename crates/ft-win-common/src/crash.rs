@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HMODULE};
-use windows::Win32::Storage::FileSystem::{MoveFileExW, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS};
+use windows::Win32::Storage::FileSystem::{MoveFileExW, DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS};
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -54,9 +54,7 @@ const WELL: &str = "well ";
 const ENDED: &str = "ended ";
 /// Before the number of a note beyond [`MOST`] that could not be removed.
 const BEYOND: &str = "beyond ";
-/// Before the part of the second, in a note after what every reader of one knows.
-const NANOS: &str = "nanos ";
-/// Before the folder and the version in the command line of a program that notes for another.
+/// Before the folder, the version and the era in the command line of a program that notes for another.
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
 const READS: u64 = 64 * 1024;
@@ -74,10 +72,44 @@ struct Notes {
     kept: AtomicU64,
     /// The run's own file, from the first note on.
     says: Mutex<Says>,
+    clock: Mutex<Clock>,
     settle: Mutex<Sender<(Noted, Instant)>>,
     /// The thread a panic of which ends the program, unless it is caught.
     main: ThreadId,
     faults: Thread,
+}
+
+/// The clock on the wall can be set back, and then says less of what is later. How often that was is the era.
+struct Clock {
+    era: u32,
+    /// What it said when it was asked last, and when that was.
+    wall: Duration,
+    then: Instant,
+}
+
+impl Clock {
+    /// The era now, and what the clock says.
+    fn now(&mut self) -> (u32, Duration) {
+        self.at(since_1970(), Instant::now())
+    }
+
+    fn at(&mut self, wall: Duration, then: Instant) -> (u32, Duration) {
+        /// Less is a clock that is kept right.
+        const BACK: Duration = Duration::from_secs(1);
+        if wall + BACK < self.wall + then.saturating_duration_since(self.then) {
+            self.era += 1;
+        }
+        (self.wall, self.then) = (wall, then);
+        (self.era, wall)
+    }
+
+    /// There is something of each of these eras and seconds.
+    fn knows(&mut self, there: impl Iterator<Item = (u32, u64)>) {
+        let (era, wall) = self.now();
+        if let Some((last, at)) = there.max().filter(|(last, _)| *last >= era) {
+            self.era = last.saturating_add((at > wall.as_secs()).into());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -193,13 +225,29 @@ static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 /// Notes this program's failures from here on, under `data_dir`. For the main thread to call. The hook that was there before still
 /// runs, after ours, and the filter before ours. Without the threads nothing is noted: the program works as well without.
 pub fn install(data_dir: &Path, version: &str, program: Program) {
-    install_in(data_dir.join(FOLDER), version, program);
+    let folder = data_dir.join(FOLDER);
+    // As they are named, for one may not be readable now.
+    let there: Vec<_> = found(&folder, NOTE).unwrap_or_default().iter().filter_map(|p| era_of(&numbers(p)?)).collect();
+    install_in(folder, version, program, 0);
+    knows(there.into_iter());
+}
+
+/// What there is already, as eras and seconds since 1970: what is noted from here on is later.
+pub fn knows(there: impl Iterator<Item = (u32, u64)>) {
+    if let Some(notes) = NOTES.get() {
+        lock(&notes.clock).knows(there);
+    }
+}
+
+/// The era and the second that a note's name says.
+fn era_of(n: &[u64]) -> Option<(u32, u64)> {
+    Some((u32::try_from(n[4]).ok()?, Duration::from_nanos(n[5]).as_secs()))
 }
 
 /// What the command line of a program that comes with this one ends with, for [`install_as_told`] there; nothing while
 /// this one notes nothing.
 pub fn tells() -> Vec<OsString> {
-    NOTES.get().map_or_else(Vec::new, |n| vec![TOLD.into(), n.folder.clone().into(), n.version.clone().into()])
+    NOTES.get().map_or_else(Vec::new, |n| vec![TOLD.into(), n.folder.clone().into(), n.version.clone().into(), lock(&n.clock).now().0.to_string().into()])
 }
 
 /// The same as a command line has it after what is there: a folder's name holds no quote, and this one does not end with
@@ -217,12 +265,12 @@ pub fn tells_line() -> OsString {
 /// As the program that started this one said ([`tells`]); nothing is noted where it said nothing.
 pub fn install_as_told(program: Program) {
     let mut words = std::env::args_os().skip_while(|w| w != TOLD).skip(1);
-    if let (Some(folder), Some(version)) = (words.next(), words.next()) {
-        install_in(folder.into(), &version.to_string_lossy(), program);
+    if let (Some(folder), Some(version), Some(era)) = (words.next(), words.next(), words.next()) {
+        install_in(folder.into(), &version.to_string_lossy(), program, era.to_string_lossy().parse().unwrap_or(0));
     }
 }
 
-fn install_in(folder: PathBuf, version: &str, program: Program) {
+fn install_in(folder: PathBuf, version: &str, program: Program, era: u32) {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -259,6 +307,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         next: AtomicU64::new(0),
         kept: AtomicU64::new(0),
         says: Mutex::default(),
+        clock: Mutex::new(Clock { era, wall: since_1970(), then: Instant::now() }),
         settle: Mutex::new(settle),
         main: std::thread::current().id(),
         faults: faults.thread().clone(),
@@ -310,9 +359,9 @@ fn found(folder: &Path, kind: &str) -> std::io::Result<Vec<PathBuf>> {
     Ok(all)
 }
 
-/// `<when the run began>-<process>-<1 for the main thread>-<number>`; the run's own file has the first two.
+/// `<when the run began>-<process>-<1 for the main thread>-<number>-<era>-<when it was>`; the run's own file has the first two.
 fn named(path: &Path, kind: &str) -> bool {
-    path.extension().is_some_and(|x| x == kind) && numbers(path).is_some_and(|n| if kind == RUN { n.len() == 2 } else { matches!(n[..], [_, _, 0 | 1, _]) })
+    path.extension().is_some_and(|x| x == kind) && numbers(path).is_some_and(|n| if kind == RUN { n.len() == 2 } else { matches!(n[..], [_, _, 0 | 1, _, _, _]) })
 }
 
 fn numbers(path: &Path) -> Option<Vec<u64>> {
@@ -332,7 +381,7 @@ fn is_note(path: &Path) -> std::io::Result<bool> {
 pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..10 {
         match f() {
-            Err(e) if ![ErrorKind::NotFound, ErrorKind::InvalidData].contains(&e.kind()) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if ![ErrorKind::NotFound, ErrorKind::InvalidData, ErrorKind::Unsupported].contains(&e.kind()) => std::thread::sleep(Duration::from_millis(20)),
             done => return done,
         }
     }
@@ -370,6 +419,8 @@ pub fn clear(data_dir: &Path) -> bool {
                 }
                 notes.iter().zip(whys).filter_map(|(p, why)| why.map(|_| p)).collect()
             }
+            // A later version may still judge them, so either all go or none.
+            Err(e) if e.kind() == ErrorKind::Unsupported && notes.iter().all(|p| patiently(|| may_go(p)).is_ok()) => Vec::new(),
             Err(_) => {
                 all = false;
                 continue;
@@ -381,10 +432,17 @@ pub fn clear(data_dir: &Path) -> bool {
     all
 }
 
-/// With the part of its second. None when it is gone or no note; an error when that cannot be told now.
-fn read(path: &Path) -> std::io::Result<Option<(Crash, u64)>> {
-    let nanos = |text: &str| text.lines().find_map(|l| l.strip_prefix(NANOS)?.parse().ok()).unwrap_or(0);
-    match text(path)?.and_then(|t| Some((Crash::decode(&t)?, nanos(&t)))) {
+/// An error while somebody has it open in a way that it cannot be removed.
+fn may_go(path: &Path) -> std::io::Result<()> {
+    match OpenOptions::new().access_mode(DELETE.0).open(path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
+}
+
+/// None when it is gone or no note; an error when that cannot be told now.
+fn read(path: &Path) -> std::io::Result<Option<Crash>> {
+    match text(path)?.as_deref().and_then(Crash::decode) {
         // A later version's, or a broken one: what it was is not known.
         None if is_note(path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) })? => Err(ErrorKind::InvalidData.into()),
         crash => Ok(crash),
@@ -429,8 +487,10 @@ pub fn tidy(data_dir: &Path) {
 pub struct Note {
     pub name: String,
     pub crash: Crash,
-    /// Which of one second is the later: the part of the second, and its number in its run.
+    /// Which of one second is the later: when it was, to the clock's last digit, and its number in its run.
     pub turn: (u64, u64),
+    /// How often the clock was set back before.
+    pub era: u32,
 }
 
 /// The notes there are, each with how it went. They stay until [`forget`]. While a run lives, only what it went on after is
@@ -477,8 +537,6 @@ struct Judged<'a> {
     caught: bool,
     /// What the run ended with, if it is over.
     last: bool,
-    /// The part of the second.
-    nanos: u64,
     /// It is none to keep.
     beyond: bool,
 }
@@ -544,14 +602,14 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<Said>> {
 fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result<Vec<Judged<'a>>> {
     let wanted = notes.iter().filter_map(|p| Some(numbers(p)?[3])).collect();
     // A later version's says nothing to this one.
-    let Some(Said { told, well, ended, beyond, mut kept }) = said(run, &wanted)? else { return Ok(Vec::new()) };
+    let Some(Said { told, well, ended, beyond, mut kept }) = said(run, &wanted)? else { return Err(ErrorKind::Unsupported.into()) };
     let (mut all, mut open) = (Vec::new(), Vec::new());
     for path in notes {
         let crash = match read(path) {
             Err(e) if !passes => return Err(e),
             found => found.ok().flatten(),
         };
-        if let (Some((crash, nanos)), Some(n)) = (crash, numbers(path)) {
+        if let (Some(crash), Some(n)) = (crash, numbers(path)) {
             let (mains, number) = (n[2] == 1, n[3]);
             let ends = crash.fault != Fault::Panic || ended.contains(&number);
             let beyond = beyond.contains(&number);
@@ -559,7 +617,7 @@ fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result
             if !caught {
                 open.push((all.len(), ends, mains, number));
             }
-            all.push(Judged { path, number, crash, caught, last: false, nanos, beyond });
+            all.push(Judged { path, number, crash, caught, last: false, beyond });
         }
     }
     if let Some(at) = ended_with(open) {
@@ -596,7 +654,8 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
             continue;
         }
         let outcome = if ended { Outcome::Ended } else { Outcome::WentOn };
-        found.push(Note { name: j.path.file_name()?.to_str()?.to_string(), crash: Crash { outcome, ..j.crash }, turn: (j.nanos, j.number) });
+        let n = numbers(j.path)?;
+        found.push(Note { name: j.path.file_name()?.to_str()?.to_string(), crash: Crash { outcome, ..j.crash }, turn: (n[5], j.number), era: era_of(&n)?.0 });
     }
     Some(found)
 }
@@ -626,10 +685,10 @@ pub fn forget(data_dir: &Path, name: &str) -> bool {
     }
 }
 
-fn write(notes: &Notes, (crash, nanos): &(Crash, u32), mains: bool, number: u64) -> Option<Noted> {
+fn write(notes: &Notes, (crash, era, nanos): &(Crash, u32, u128), mains: bool, number: u64) -> Option<Noted> {
     std::fs::create_dir_all(&notes.folder).ok()?;
-    let path = notes.folder.join(format!("{}-{}-{number}.{NOTE}", notes.run, u8::from(mains)));
-    (notes.begins() && put(&path, &format!("{}{NANOS}{nanos}\n", crash.encode())).is_ok()).then_some(Noted { number, path })
+    let path = notes.folder.join(format!("{}-{}-{number}-{era}-{nanos}.{NOTE}", notes.run, u8::from(mains)));
+    (notes.begins() && put(&path, &crash.encode()).is_ok()).then_some(Noted { number, path })
 }
 
 /// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
@@ -656,8 +715,8 @@ fn since_1970() -> Duration {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
-fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> (Crash, u32) {
-    let now = since_1970();
+fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> (Crash, u32, u128) {
+    let (era, now) = lock(&notes.clock).now();
     let crash = Crash {
         version: notes.version.clone(),
         program: notes.program,
@@ -668,7 +727,7 @@ fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> (Crash
         place,
         calls,
     };
-    (crash, now.subsec_nanos())
+    (crash, era, now.as_nanos())
 }
 
 fn is_cores(file: &str) -> bool {

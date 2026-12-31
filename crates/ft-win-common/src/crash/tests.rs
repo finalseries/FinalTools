@@ -156,7 +156,7 @@ fn the_one_that_fails() {
             assert!(collect(dir).is_empty(), "it is still here");
             // One of an earlier run is not, though that one had the same number.
             let note = found(&dir.join(FOLDER), NOTE).unwrap().remove(0);
-            let earlier = format!("5-{}-0-0.txt", std::process::id());
+            let earlier = format!("5-{}-0-0-0-0.txt", std::process::id());
             std::fs::copy(&note, note.with_file_name(&earlier)).unwrap();
             assert!(collect(dir).iter().map(|n| &n.name).eq([&earlier]) && forget(dir, &earlier));
             ends_well();
@@ -349,13 +349,13 @@ fn one_that_fails_again_and_again_keeps_so_many_and_what_it_ends_with() {
 fn those_of_one_second_come_as_they_were_written() {
     let dir = folder("order");
     std::fs::create_dir_all(dir.join("crashes")).unwrap();
-    let names = ["100-7-0-9.txt", "100-7-0-10.txt", "200-7-0-1.txt"];
+    let names = ["100-7-0-9-0-7.txt", "100-7-0-10-2-0.txt", "200-7-0-1-0-9.txt"];
     for (n, name) in names.iter().enumerate().rev() {
         let at = 5;
-        std::fs::write(dir.join("crashes").join(name), format!("ft-crash 1\nversion 1\nprogram main\nwindows 10.0.1.1\nat {at}\noutcome ended\nfault panic\nplace a.exe\ta.rs:{n}\nnanos {}\n", [7, 0, 9][n])).unwrap();
+        std::fs::write(dir.join("crashes").join(name), format!("ft-crash 1\nversion 1\nprogram main\nwindows 10.0.1.1\nat {at}\noutcome ended\nfault panic\nplace a.exe\ta.rs:{n}\n")).unwrap();
     }
     let all = collect(&dir);
-    assert!(all.iter().map(|n| n.name.as_str()).eq(names) && all.iter().map(|n| n.turn).eq([(7, 9), (0, 10), (9, 1)]), "{all:?}");
+    assert!(all.iter().map(|n| n.name.as_str()).eq(names) && all.iter().map(|n| n.turn).eq([(7, 9), (0, 10), (9, 1)]) && all.iter().map(|n| n.era).eq([0, 2, 0]), "{all:?}");
 }
 
 #[test]
@@ -363,12 +363,12 @@ fn what_says_how_one_went_waits_until_that_one_can_be_read() {
     let dir = folder("unread");
     std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
     let put = |name: &str| std::fs::write(dir.join(FOLDER).join(name), a_crash().encode()).unwrap();
-    ["1-2-0-0.txt", "1-2-1-1.txt", "3-2-0-0.txt"].iter().for_each(|name| put(name));
-    let held = alone(&dir.join(FOLDER).join("1-2-0-0.txt"));
-    assert!(collect(&dir).iter().map(|n| n.name.as_str()).eq(["3-2-0-0.txt"]));
+    ["1-2-0-0-0-0.txt", "1-2-1-1-0-0.txt", "3-2-0-0-0-0.txt"].iter().for_each(|name| put(name));
+    let held = alone(&dir.join(FOLDER).join("1-2-0-0-0-0.txt"));
+    assert!(collect(&dir).iter().map(|n| n.name.as_str()).eq(["3-2-0-0-0-0.txt"]));
     drop(held);
     let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
-    assert_eq!(how, [("1-2-0-0.txt".into(), Outcome::WentOn), ("1-2-1-1.txt".into(), Outcome::Ended), ("3-2-0-0.txt".into(), Outcome::Ended)]);
+    assert_eq!(how, [("1-2-0-0-0-0.txt".into(), Outcome::WentOn), ("1-2-1-1-0-0.txt".into(), Outcome::Ended), ("3-2-0-0-0-0.txt".into(), Outcome::Ended)]);
 }
 
 #[test]
@@ -376,19 +376,19 @@ fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
     let dir = folder("beyond");
     std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
     let put = |name: &str| std::fs::write(dir.join(FOLDER).join(name), a_crash().encode()).unwrap();
-    ["1-2-0-3.txt", "1-2-1-5.txt", "1-2-0-100.txt"].iter().for_each(|name| put(name));
+    ["1-2-0-3-0-0.txt", "1-2-1-5-0-0.txt", "1-2-0-100-0-0.txt"].iter().for_each(|name| put(name));
     std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n3\nbeyond 100\n").unwrap();
     // It can be read, and not removed.
-    let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(dir.join(FOLDER).join("1-2-0-100.txt")).unwrap();
+    let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(dir.join(FOLDER).join("1-2-0-100-0-0.txt")).unwrap();
     assert!(collect(&dir).is_empty());
     drop(held);
     let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
-    assert_eq!(how, [("1-2-0-3.txt".into(), Outcome::WentOn), ("1-2-1-5.txt".into(), Outcome::Ended)]);
+    assert_eq!(how, [("1-2-0-3-0-0.txt".into(), Outcome::WentOn), ("1-2-1-5-0-0.txt".into(), Outcome::Ended)]);
     // A run that lives and could not remove one of these itself.
-    put("1-2-0-101.txt");
+    put("1-2-0-101-0-0.txt");
     std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n3\nbeyond 101\n").unwrap();
     let writes = OpenOptions::new().append(true).open(dir.join(FOLDER).join("1-2.run")).unwrap();
-    assert!(collect(&dir).iter().map(|n| n.name.as_str()).eq(["1-2-0-3.txt"]) && !dir.join(FOLDER).join("1-2-0-101.txt").exists());
+    assert!(collect(&dir).iter().map(|n| n.name.as_str()).eq(["1-2-0-3-0-0.txt"]) && !dir.join(FOLDER).join("1-2-0-101-0-0.txt").exists());
     drop(writes);
     // That nobody may write what the run said does not mean that it lives.
     let run = dir.join(FOLDER).join("1-2.run");
@@ -401,14 +401,19 @@ fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
     assert_eq!(collect(&dir).len(), 2);
     may(false);
     // Two of one number are two, and one ends it at most.
-    put("1-2-0-5.txt");
+    put("1-2-0-5-0-0.txt");
     let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
-    assert!(how.len() == 3 && how.iter().filter(|h| h.1 == Outcome::Ended).eq([&("1-2-1-5.txt".into(), Outcome::Ended)]), "{how:?}");
+    assert!(how.len() == 3 && how.iter().filter(|h| h.1 == Outcome::Ended).eq([&("1-2-1-5-0-0.txt".into(), Outcome::Ended)]), "{how:?}");
     // What a later version says there is for that one to read.
     for later in ["ft-crash run 2\n", "ft-crash run 10\n"] {
         std::fs::write(dir.join(FOLDER).join("1-2.run"), later).unwrap();
         assert!(collect(&dir).is_empty());
     }
+    // That one needs all of them to judge them.
+    let held = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(dir.join(FOLDER).join("1-2-0-5-0-0.txt")).unwrap();
+    let there = count(&dir, NOTE);
+    assert!(!clear(&dir) && count(&dir, NOTE) == there);
+    drop(held);
     assert!(clear(&dir) && std::fs::read_dir(dir.join(FOLDER)).unwrap().count() == 0);
 }
 
@@ -417,10 +422,10 @@ fn what_could_not_be_cleared_is_still_what_it_was() {
     let dir = folder("half");
     std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
     // Another thread's that did not settle, and the main one's, which the program ended with.
-    ["1-2-0-0.txt", "1-2-1-1.txt"].iter().for_each(|name| std::fs::write(dir.join(FOLDER).join(name), a_crash().encode()).unwrap());
+    ["1-2-0-0-0-0.txt", "1-2-1-1-0-0.txt"].iter().for_each(|name| std::fs::write(dir.join(FOLDER).join(name), a_crash().encode()).unwrap());
     std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n").unwrap();
     let before = collect(&dir);
-    let reads = |share: u32| OpenOptions::new().read(true).share_mode(share).open(dir.join(FOLDER).join("1-2-0-0.txt")).unwrap();
+    let reads = |share: u32| OpenOptions::new().read(true).share_mode(share).open(dir.join(FOLDER).join("1-2-0-0-0-0.txt")).unwrap();
     // It can be read or not, and not be removed either way.
     for share in [0, FILE_SHARE_READ.0] {
         let held = reads(share);
@@ -429,7 +434,7 @@ fn what_could_not_be_cleared_is_still_what_it_was() {
         assert_eq!(collect(&dir), before);
     }
     // Nothing is said of the others while one of them cannot be understood, not even after a half clearing.
-    let broken = dir.join(FOLDER).join("1-2-1-1.txt");
+    let broken = dir.join(FOLDER).join("1-2-1-1-0-0.txt");
     for text in [&b"ft-crash 2\nnew"[..], b"ft-crash 1\n\xff", b"ft-crash 1\nversion"] {
         std::fs::write(&broken, text).unwrap();
         let held = reads(FILE_SHARE_READ.0);
@@ -437,7 +442,7 @@ fn what_could_not_be_cleared_is_still_what_it_was() {
         drop(held);
     }
     // The broken one, one that cannot be read now, and what the run ended with: that one stays for the second.
-    std::fs::write(dir.join(FOLDER).join("1-2-1-2.txt"), a_crash().encode()).unwrap();
+    std::fs::write(dir.join(FOLDER).join("1-2-1-2-0-0.txt"), a_crash().encode()).unwrap();
     let held = reads(0);
     assert!(!clear(&dir) && count(&dir, NOTE) == 3 && size(&dir) > 3 * 20);
     drop(held);
@@ -481,7 +486,7 @@ fn what_was_cleared_stays_away() {
     assert!(collect(&dir).is_empty());
     assert_eq!(std::fs::read_dir(dir.join("crashes")).unwrap().count(), 0);
     // A folder in a note's place cannot be removed as a file.
-    std::fs::create_dir(dir.join("crashes").join("1-2-0-3.txt")).unwrap();
+    std::fs::create_dir(dir.join("crashes").join("1-2-0-3-0-0.txt")).unwrap();
     assert!(!clear(&dir));
 }
 
@@ -505,7 +510,7 @@ fn a_helper_notes_where_it_was_told() {
         install_as_told(Program::Files);
         let quoted: Vec<String> = tells().iter().map(|w| format!(" \"{}\"", w.display())).collect();
         // Not by a panic: that is what the case is about.
-        if quoted.len() != 3 || tells_line().display().to_string() != quoted.concat() || how != "panic" {
+        if quoted.len() != 4 || tells_line().display().to_string() != quoted.concat() || how != "panic" {
             std::process::exit(8);
         }
         panic!("secret-原文");
@@ -516,11 +521,12 @@ fn a_helper_notes_where_it_was_told() {
     let run = Command::new(me)
         .args(["crash::tests::a_helper_notes_where_it_was_told", "--exact", "--nocapture", "--", "--crash-notes"])
         .arg(dir.join("crashes"))
-        .arg("9.8.7")
+        .args(["9.8.7", "6"])
         .env("FT_CRASH_HELPER", "panic")
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(7), "{run:?}");
+    assert_eq!(collect(&dir)[0].era, 6);
     let all = taken(&dir);
     assert_eq!(all.len(), 1);
     assert_eq!((all[0].program, all[0].outcome, all[0].version.as_str()), (Program::Files, Outcome::Ended, "9.8.7"));
@@ -538,7 +544,7 @@ fn the_main_threads_own_went_on_once_it_is_said_to_be_caught_and_not_by_time() {
         assert!(!fails(how, &dir));
         let all = collect(&dir);
         let ended: Vec<_> = all.iter().filter(|n| n.crash.outcome == Outcome::Ended).collect();
-        assert!(ended.len() == 1 && ended[0].name.contains("-1-"), "{how}: {ended:?}");
+        assert!(ended.len() == 1 && numbers(Path::new(&ended[0].name)).unwrap()[2] == 1, "{how}: {ended:?}");
         assert_eq!(all.len(), match how { "thrown on within" => 1, how if how.contains("many") => 101, _ => 2 }, "{how}");
     }
     let dir = folder("slowly");
@@ -581,24 +587,24 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     assert!(collect(&dir).is_empty());
     let notes = dir.join("crashes");
     std::fs::create_dir_all(&notes).unwrap();
-    std::fs::write(notes.join("1-2-0-0.part"), "ft-crash 1\nver").unwrap();
+    std::fs::write(notes.join("1-2-0-0-0-0.part"), "ft-crash 1\nver").unwrap();
     // Even one that is named as a note is.
     let strangers = ["2026-12-31-1.txt", "2026-12-31-2.txt", "2026-12-31-2.part", "2026-12-01-2.txt", "2026-12-31-1.part", "2026-12-31.txt", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt", "3-4.run", "1.run"];
     for name in strangers {
         std::fs::write(notes.join(name), if name.contains("1-2.") { "ft-crash 1\n" } else { "hello" }).unwrap();
     }
     // A note of another version is left for the version that knows it, until all are cleared.
-    std::fs::write(notes.join("1-2-0-1.txt"), "ft-crash 2\nnew").unwrap();
+    std::fs::write(notes.join("1-2-0-1-0-0.txt"), "ft-crash 2\nnew").unwrap();
     assert!(collect(&dir).is_empty());
     tidy(&dir);
-    assert!(notes.join("1-2-0-1.txt").exists() && !notes.join("1-2-0-0.part").exists());
+    assert!(notes.join("1-2-0-1-0-0.txt").exists() && !notes.join("1-2-0-0-0-0.part").exists());
     assert!(clear(&dir));
     // Nothing outside the folder, and nothing that is no note, by whatever name.
-    std::fs::write(dir.join("1-2-0-1.txt"), "ft-crash 1\n").unwrap();
-    for name in [r"..\1-2-0-1.txt", "../1-2-0-1.txt", "2026-12-31.txt"] {
+    std::fs::write(dir.join("1-2-0-1-0-0.txt"), "ft-crash 1\n").unwrap();
+    for name in [r"..\1-2-0-1-0-0.txt", "../1-2-0-1-0-0.txt", "2026-12-31.txt"] {
         assert!(forget(&dir, name));
     }
-    assert!(dir.join("1-2-0-1.txt").exists());
+    assert!(dir.join("1-2-0-1-0-0.txt").exists());
     let mut left: Vec<_> = std::fs::read_dir(&notes).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     left.sort();
     let mut all = strangers.to_vec();
@@ -622,7 +628,7 @@ fn a_crash() -> Crash {
 #[test]
 fn a_note_takes_no_other_files_place() {
     let dir = folder("put");
-    let (path, part) = (dir.join("1-2-0-0.txt"), dir.join("1-2-0-0.part"));
+    let (path, part) = (dir.join("1-2-0-0-0-0.txt"), dir.join("1-2-0-0-0-0.part"));
     let crash = a_crash();
     for there in [&part, &path] {
         std::fs::write(there, "mine").unwrap();
@@ -632,12 +638,12 @@ fn a_note_takes_no_other_files_place() {
         std::fs::remove_file(there).unwrap();
     }
     put(&path, &crash.encode()).unwrap();
-    assert!(read(&path).unwrap() == Some((crash.clone(), 0)) && !part.exists());
+    assert!(read(&path).unwrap() == Some(crash.clone()) && !part.exists());
     // Beyond what Windows takes without more ado.
     let deep = dir.join("a".repeat(120)).join("b".repeat(120));
     std::fs::create_dir_all(&deep).unwrap();
-    put(&deep.join("1-2-0-0.txt"), &crash.encode()).unwrap();
-    assert_eq!(read(&deep.join("1-2-0-0.txt")).unwrap(), Some((crash, 0)));
+    put(&deep.join("1-2-0-0-0-0.txt"), &crash.encode()).unwrap();
+    assert_eq!(read(&deep.join("1-2-0-0-0-0.txt")).unwrap(), Some(crash));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -664,6 +670,27 @@ fn only_the_core_library_reports_a_panic_twice() {
     }
 }
 
+#[test]
+fn what_is_noted_after_the_clock_was_set_back_is_of_a_later_era() {
+    let (start, second) = (Instant::now(), Duration::from_secs(1));
+    let mut clock = Clock { era: 0, wall: second * 1000, then: start };
+    assert_eq!(clock.at(second * 1010, start + second * 10).0, 0);
+    // Put right by less than a second, and then forward.
+    assert_eq!(clock.at(second * 1010, start + second / 2 + second * 10).0, 0);
+    assert_eq!(clock.at(second * 5000, start + second * 11).0, 0);
+    // Set back, but not to before the last time it was asked.
+    assert_eq!(clock.at(second * 5010, start + second * 100).0, 1);
+    assert_eq!(clock.at(second * 400, start + second * 101).0, 2);
+    // While no program of ours was there to see it.
+    let mut era = |there: &[(u32, u64)]| {
+        clock = Clock { era: 1, wall: since_1970(), then: Instant::now() };
+        clock.knows(there.iter().copied());
+        clock.era
+    };
+    let (past, future) = (5, since_1970().as_secs() + 1000);
+    assert_eq!([era(&[]), era(&[(1, past)]), era(&[(1, past), (1, future)]), era(&[(0, future)]), era(&[(3, past), (1, future)]), era(&[(3, future)])], [1, 1, 2, 1, 3, 4]);
+}
+
 /// The build that Windows shows, which its files need not have.
 #[test]
 fn the_version_of_windows_is_the_one_it_shows() {
@@ -677,7 +704,7 @@ fn the_version_of_windows_is_the_one_it_shows() {
 fn a_note_that_is_being_written_is_not_cleared() {
     let dir = folder("writing");
     std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
-    let writes = OpenOptions::new().write(true).create_new(true).share_mode(0).open(dir.join(FOLDER).join("1-2-0-0.part")).unwrap();
+    let writes = OpenOptions::new().write(true).create_new(true).share_mode(0).open(dir.join(FOLDER).join("1-2-0-0-0-0.part")).unwrap();
     assert!(!clear(&dir));
     drop(writes);
 }
