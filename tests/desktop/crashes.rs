@@ -143,7 +143,7 @@ fn what_it_goes_on_after_and_the_screenshot_programs_end_are_only_recorded() {
     assert!(wait_until(WAIT, || l.command(WM_TEST_SHOT, 14) > 0), "the screenshot program ended");
     // A note settles after two seconds.
     std::thread::sleep(Duration::from_secs(3));
-    summons(&l, &setup, "none\t0");
+    summons(&l, &setup, "none\t2");
     super::update::open_page_from(&l, &setup, "关于");
     let m = query(&l, &setup, "both records", |m| m.values().any(|v| v.starts_with("截图意外退出，")) && m.values().any(|v| v.starts_with("主程序出错后继续运行，")));
     assert!(m.values().any(|v| v.contains("共 3 次")), "{m:?}");

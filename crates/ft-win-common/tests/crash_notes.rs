@@ -25,7 +25,7 @@ fn collect(dir: &Path) -> Vec<Crash> {
     assert_eq!(all, again, "a note stays until it is forgotten");
     all.into_iter()
         .map(|(name, crash)| {
-            assert!(forget(dir, &name, &crash) && forget(dir, &name, &crash));
+            assert!(forget(dir, &name) && forget(dir, &name));
             crash
         })
         .collect()
@@ -55,6 +55,22 @@ fn the_one_that_fails() {
             let _ = std::panic::catch_unwind(|| panic!("{secret}"));
             assert!(clear(Path::new(&dir)));
             std::thread::sleep(Duration::from_secs(4));
+        }
+        // Again and again, and then it ends with one.
+        "many" => {
+            for _ in 0..130 {
+                let _ = std::panic::catch_unwind(|| panic!("{secret}"));
+            }
+            let count = || std::fs::read_dir(Path::new(&dir).join("crashes")).unwrap().count();
+            assert!((100..=110).contains(&count()), "{}", count());
+            // Those beyond the hundred go once it is clear that it went on.
+            let from = std::time::Instant::now();
+            while count() > 100 {
+                assert!(from.elapsed() < Duration::from_secs(60), "{}", count());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            // SAFETY: none; it is meant to fail.
+            unsafe { std::ptr::null_mut::<u32>().with_addr(8).write_volatile(1) };
         }
         // Before the note could settle.
         "well after all" => {
@@ -105,6 +121,15 @@ fn a_failure_that_was_caught_went_on() {
     assert_eq!(all.len(), 2, "each time it comes: {all:?}");
     assert!(all.iter().all(|c| c.outcome == Outcome::WentOn && c.fault == Fault::Panic), "{all:?}");
     assert!(all[0].encode().contains("crash_notes.rs:"));
+}
+
+#[test]
+fn one_that_fails_again_and_again_notes_so_many_and_what_it_ends_with() {
+    let dir = folder("many");
+    assert!(!fails("many", &dir));
+    let all = collect(&dir);
+    let ended: Vec<_> = all.iter().filter(|c| c.outcome == Outcome::Ended).map(|c| c.fault).collect();
+    assert_eq!((all.len(), ended), (101, vec![Fault::Exception(0xC000_0005)]), "a hundred and the end");
 }
 
 #[test]
@@ -196,16 +221,10 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     tidy(&dir);
     assert!(notes.join("1-2-1.txt").exists() && !notes.join("1-2-0.part").exists());
     assert!(clear(&dir));
-    // One that has the name of another by now stays; how it went makes no other of it.
-    let crash = |line: &str, outcome: &str| format!("ft-crash 1\nversion 1\nprogram main\nwindows 10.0.1.1\nat 1\noutcome {outcome}\nfault panic\nplace a.exe\ta.rs:{line}\n");
-    let other = Crash::decode(&crash("2", "ended")).unwrap();
-    std::fs::write(notes.join("1-2-3.txt"), crash("1", "wenton")).unwrap();
-    assert!(forget(&dir, "1-2-3.txt", &other) && notes.join("1-2-3.txt").exists());
-    assert!(forget(&dir, "1-2-3.txt", &Crash::decode(&crash("1", "ended")).unwrap()) && !notes.join("1-2-3.txt").exists());
     // Nothing outside the folder, and nothing that is no note, by whatever name.
     std::fs::write(dir.join("1-2-1.txt"), "ft-crash 1\n").unwrap();
     for name in [r"..\1-2-1.txt", "../1-2-1.txt", "2026-12-31.txt"] {
-        assert!(forget(&dir, name, &other));
+        assert!(forget(&dir, name));
     }
     assert!(dir.join("1-2-1.txt").exists());
     let mut left: Vec<_> = std::fs::read_dir(&notes).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();

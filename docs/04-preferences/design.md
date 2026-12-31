@@ -1480,14 +1480,15 @@ made two days before, was the look to follow. Every settings page is now cards o
   run right at once. While the main program runs it leaves the notes of its own run that say "ended" alone.
   清空日志 removes them all the same, and the thread that writes again brings none back.
   It opens the file that is there and never makes one, so this holds between programs too.
-- **A note goes once the records are written.** `records.json` also holds the notes in it whose files could not be removed
+- **A note goes once the records are written.** `records.json` also names the notes in it whose files could not be removed
   yet (`taken`), so a note is neither lost nor counted twice, whatever fails in between. While the file is there and
-  cannot be read, nothing is written and no note is taken; the next look tries again.
-- **Only a file named as a note is** (`<seconds>-<process>-<number>`) that also begins as one is taken or removed;
+  cannot be read, nothing is written and no note is taken; the next look tries again. A record is not said to be deleted
+  while such a note is still there.
+- **Only a file named as a note is** (`<when the run began>-<process>-<number>`) that also begins as one is taken or removed;
   anything else in `crashes/` stays. `records.json` is held to the same limits as a note when it is read.
 - **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
   one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
-- **Limits:** 48 calls in a note, 100 notes a run, 64 KB read of a note, 20 records, 30 days. The address of a report is at
+- **Limits:** 48 calls in a note, 100 notes a run of what it went on after (what it ends with has its note beyond these), 64 KB read of a note, 20 records, 30 days. The address of a report is at
   most 7000 characters: the last calls go until it fits, and the page shows the text after that. Windows handed an address of
   8000 characters to the program for it whole (tried 2026-12-31 on Windows 11).
 - **The line** shows in the first input window a person calls up after the main program ended by its own failure, as long as

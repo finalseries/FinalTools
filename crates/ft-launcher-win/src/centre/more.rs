@@ -1578,9 +1578,12 @@ mod tests {
         forget();
     }
 
+    /// What the page asked of the records, with the report as it was handed over.
+    type Asked = Vec<(CrashAct, String)>;
+
     thread_local! {
-        /// What the page asked of the records, with the report as it was handed over; the hook's records are these.
-        static CRASHES: RefCell<(Vec<(CrashAct, String)>, Vec<Record>)> = const { RefCell::new((Vec::new(), Vec::new())) };
+        /// Beside what was asked, the records the hook has.
+        static CRASHES: RefCell<(Asked, Vec<Record>)> = const { RefCell::new((Vec::new(), Vec::new())) };
     }
 
     /// REQ-456 ② and ③: the page says when there is no record; one opened shows the very text that is copied and handed

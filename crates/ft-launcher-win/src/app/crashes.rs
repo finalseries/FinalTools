@@ -24,6 +24,8 @@ const FILE: &str = "records.json";
 const FORMAT: u32 = 1;
 /// More than this in the file is not read.
 const READS: u64 = 4 * 1024 * 1024;
+/// The most notes that are in the records and still there. Twenty records and these stay well below [`READS`].
+const TAKEN: usize = 500;
 /// What a press on the line brings back (`Footer::asks`).
 pub(super) const ASKS: u64 = u64::MAX;
 /// The line was drawn: that it was told is kept.
@@ -41,15 +43,12 @@ mod text {
     pub const NOT_DELETED: Text = Text::new("没能删除，请稍后重试。", "It couldn’t be deleted. Try again later.");
 }
 
-/// What each file is called, and what it says.
-type Taken = Vec<(String, crash::Crash)>;
-
 struct Kept {
     folder: PathBuf,
     records: Vec<Record>,
     /// The notes that are in the records and still there as files. They go once the records are written, and the list is
     /// written with these: a note counts once, whatever could not be written or removed.
-    taken: Taken,
+    taken: Vec<String>,
     /// The file says something else: the next look tries again.
     unsaved: bool,
     /// The file is there and could not be read, so what it holds is not known: it is not written, and no note is taken,
@@ -95,6 +94,7 @@ pub(super) fn end() {
 impl Kept {
     fn open(data_dir: &Path, now: u64) -> Kept {
         let mut kept = Kept { folder: data_dir.join(notes::FOLDER), records: Vec::new(), taken: Vec::new(), unsaved: false, unread: true };
+        let _ = notes::patiently(|| read(&kept.folder.join(FILE)));
         notes::tidy(data_dir);
         kept.take(notes::collect(data_dir), now);
         kept
@@ -119,9 +119,9 @@ impl Kept {
         crash::tidy(&mut self.records, now);
         let mut more = false;
         for (name, c) in new {
-            if !self.taken.iter().any(|(n, t)| *n == name && t.is_note_of(&c)) {
-                crash::take(&mut self.records, c.clone(), now);
-                self.taken.push((name, c));
+            if !self.taken.contains(&name) && self.taken.len() < TAKEN {
+                crash::take(&mut self.records, c, now);
+                self.taken.push(name);
                 more = true;
             }
         }
@@ -136,7 +136,7 @@ impl Kept {
     fn forget(&mut self) {
         let before = self.taken.len();
         if let Some(data_dir) = self.folder.parent() {
-            self.taken.retain(|(name, crash)| !notes::forget(data_dir, name, crash));
+            self.taken.retain(|name| !notes::forget(data_dir, name));
         }
         if self.taken.len() != before {
             self.unsaved = !self.write();
@@ -178,9 +178,10 @@ impl Kept {
         self.drop_if(|_| true) && self.folder.parent().is_none_or(notes::clear)
     }
 
-    /// `gone` of the records go, unless the file cannot be written: then nothing changes.
+    /// `gone` of the records go, unless the file cannot be written, or a note that may be of one is still there: then
+    /// nothing changes.
     fn drop_if(&mut self, gone: impl Fn(&Record) -> bool) -> bool {
-        if !self.known() {
+        if !self.known() || !self.save() || !self.taken.is_empty() {
             return false;
         }
         let before = self.records.clone();
@@ -194,20 +195,21 @@ impl Kept {
 }
 
 /// The records and the notes in them. No file, or one with something else in it, holds none; one that cannot be read now
-/// is an error.
-fn read(file: &Path) -> std::io::Result<(Vec<Record>, Taken)> {
-    let bytes = notes::patiently(|| match std::fs::metadata(file) {
-        Ok(m) if m.is_file() && m.len() <= READS => std::fs::read(file),
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-        _ => Ok(Vec::new()),
-    })?;
+/// or is longer than this program writes it, is an error.
+fn read(file: &Path) -> std::io::Result<(Vec<Record>, Vec<String>)> {
+    let bytes = match std::fs::metadata(file) {
+        Ok(m) if m.is_file() && m.len() > READS => return Err(std::io::ErrorKind::FileTooLarge.into()),
+        Ok(m) if m.is_file() => std::fs::read(file)?,
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => Vec::new(),
+    };
     let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Default::default()) };
     if all["v"] != FORMAT {
         return Ok(Default::default());
     }
     let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
     let records = list("records").into_iter().filter_map(|r| serde_json::from_value::<Record>(r).ok()?.checked()).collect();
-    let taken = list("taken").into_iter().filter_map(|t| serde_json::from_value(t).ok()).collect();
+    let taken = list("taken").into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
     Ok((records, taken))
 }
 
@@ -469,19 +471,20 @@ mod tests {
         assert!(!kept.unsaved && first.exists());
         kept.take(again(), NOW);
         assert_eq!(Kept::open(&dir, NOW).records[0].times, 1);
-        // All records are deleted, and it still does not come back.
-        assert!(kept.drop_if(|_| true) && Kept::open(&dir, NOW).records.is_empty());
+        // It still holds what is to be deleted, so nothing was.
+        assert!(!kept.drop_if(|_| true) && kept.records.len() == 1);
         drop(held);
-        kept.take(again(), NOW);
-        assert!(kept.records.is_empty() && kept.taken.is_empty() && !first.exists());
+        assert!(kept.drop_if(|_| true) && kept.records.is_empty() && !first.exists());
         assert!(!file.exists() && Kept::open(&dir, NOW).taken.is_empty());
-        // Its name with another failure in it is another note.
-        note(&dir, "1-1-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
-        let stale = vec![("1-1-0.txt".to_string(), crash(Program::Main, Outcome::Ended, 2, NOW))];
-        std::fs::write(&file, serde_json::json!({ "v": 1, "records": [], "taken": stale }).to_string()).unwrap();
-        let kept = Kept::open(&dir, NOW);
-        assert!(kept.records.len() == 1 && kept.taken.is_empty() && !first.exists());
-        assert!(!std::fs::read_to_string(&file).unwrap().contains("1-1-0"));
+        // More than can be kept in mind wait their turn as files.
+        let many: Vec<_> = (0..TAKEN + 1).map(|i| (format!("1-1-{i}.txt"), crash(Program::Main, Outcome::Ended, 1, NOW))).collect();
+        std::fs::create_dir(&file).unwrap();
+        kept.take(many, NOW);
+        assert!(kept.taken.len() == TAKEN && kept.records[0].times == TAKEN as u32);
+        std::fs::remove_dir(&file).unwrap();
+        // The longest list there can be is one that is read again.
+        std::fs::write(&file, vec![b' '; READS as usize + 1]).unwrap();
+        assert!(Kept::open(&dir, NOW).unread && std::fs::metadata(&file).unwrap().len() > READS);
     }
 
     #[test]

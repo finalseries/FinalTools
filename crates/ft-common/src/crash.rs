@@ -176,11 +176,6 @@ impl Crash {
         Some(Crash { version: version.to_string(), program, windows, at, outcome, fault, place, calls })
     }
 
-    /// Whether both are the same failure, of which one may say by now that the program went on.
-    pub fn is_note_of(&self, other: &Crash) -> bool {
-        *self == Crash { outcome: self.outcome, ..other.clone() }
-    }
-
     /// Whether both are kept as one record (REQ-455 ④).
     pub fn same(&self, other: &Crash) -> bool {
         (&self.version, self.program, self.outcome, &self.place) == (&other.version, other.program, other.outcome, &other.place)
@@ -222,10 +217,10 @@ fn too_old(crash: &Crash, now: u64) -> bool {
     now.saturating_sub(crash.at) > KEPT_SECS
 }
 
-/// Drops what is too old or too many.
+/// Drops what is too old or too many. Those from the future are from before the clock was set back, so they come last.
 pub fn tidy(records: &mut Vec<Record>, now: u64) {
     records.retain(|r| !too_old(&r.crash, now));
-    records.sort_by_key(|r| std::cmp::Reverse(r.crash.at));
+    records.sort_by_key(|r| std::cmp::Reverse((r.crash.at <= now, r.crash.at)));
     records.truncate(KEPT);
 }
 
@@ -526,6 +521,12 @@ mod tests {
         assert!(all.is_empty());
         take(&mut all, crash(1, 5000), 10);
         assert_eq!(all.len(), 1, "the clock was set back");
+        let mut all = Vec::new();
+        for i in 0..20 {
+            take(&mut all, crash(i, 1000 + u64::from(i)), 2000);
+        }
+        take(&mut all, crash(99, 500), 500);
+        assert_eq!((all.len(), all[0].crash.at, all[0].told, all[KEPT - 1].crash.at), (KEPT, 500, false, 1001), "a new one has its place then too");
     }
 
     #[test]

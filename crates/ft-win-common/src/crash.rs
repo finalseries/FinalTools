@@ -33,8 +33,10 @@ pub const FOLDER: &str = "crashes";
 const SETTLES: Duration = Duration::from_secs(2);
 /// The longest a failing thread waits for its note.
 const WAITS: Duration = Duration::from_secs(2);
-/// The most notes one run writes: a failure that comes again and again fills no disk.
+/// The most notes one run leaves of what it went on after, and the most that wait beyond these: a failure that comes
+/// again and again fills no disk, and the one the program ends with has its note all the same.
 const MOST: usize = 100;
+const EXTRA: usize = 10;
 /// What a note's name ends with, and that of one that is being written.
 const NOTE: &str = "txt";
 const PART: &str = "part";
@@ -50,18 +52,27 @@ struct Notes {
     version: String,
     program: Program,
     windows: [u32; 4],
-    /// When this run began, in seconds since 1970.
-    since: u64,
+    /// What the names of this run's notes begin with: when it began, to the clock's last digit, and its process. It stays
+    /// the same when the clock is set back, and no other run has it.
+    run: String,
     written: AtomicUsize,
-    settle: Mutex<Sender<(PathBuf, Crash, Instant)>>,
+    /// How many beyond [`MOST`] wait for how it went.
+    waiting: AtomicUsize,
+    settle: Mutex<Sender<Waiting>>,
     faults: Thread,
 }
 
+struct Waiting {
+    path: PathBuf,
+    crash: Crash,
+    from: Instant,
+    /// There are [`MOST`] already: it is only for the case that the program ends with it.
+    extra: bool,
+}
+
 impl Notes {
-    /// Whether this run wrote the note. An earlier one may have had the same number.
     fn wrote(&self, note: &Path) -> bool {
-        let mut parts = note.file_stem().and_then(|n| n.to_str()).unwrap_or_default().split('-').map(str::parse::<u64>);
-        matches!((parts.next(), parts.next()), (Some(Ok(at)), Some(Ok(process))) if at >= self.since && process == std::process::id().into())
+        note.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&self.run))
     }
 }
 
@@ -124,11 +135,18 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
     }) else {
         return;
     };
-    let (settle, settles) = channel::<(PathBuf, Crash, Instant)>();
+    let (settle, settles) = channel::<Waiting>();
     let settler = std::thread::Builder::new().name("crash settle".into()).spawn(move || {
-        for (path, crash, at) in settles {
-            std::thread::sleep(SETTLES.saturating_sub(at.elapsed()));
-            went_on(&path, crash);
+        for w in settles {
+            std::thread::sleep(SETTLES.saturating_sub(w.from.elapsed()));
+            if w.extra {
+                let _ = std::fs::remove_file(&w.path);
+                if let Some(notes) = NOTES.get() {
+                    notes.waiting.fetch_sub(1, Ordering::Relaxed);
+                }
+            } else {
+                went_on(&w.path, w.crash);
+            }
         }
     });
     let notes = Notes {
@@ -136,8 +154,9 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         version: version.to_string(),
         program,
         windows: windows_version(),
-        since: now(),
+        run: format!("{}-{}-", since_1970().as_nanos(), std::process::id()),
         written: AtomicUsize::new(0),
+        waiting: AtomicUsize::new(0),
         settle: Mutex::new(settle),
         faults: faults.thread().clone(),
     };
@@ -170,7 +189,7 @@ fn found(folder: &Path, kind: &'static str) -> impl Iterator<Item = PathBuf> {
     entries.map(|e| e.path()).filter(move |p| named(p, kind))
 }
 
-/// `<seconds>-<process>-<number>`.
+/// `<when the run began>-<process>-<number>`.
 fn named(path: &Path, kind: &str) -> bool {
     let number = |n: &str| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit());
     let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or_default();
@@ -244,37 +263,32 @@ pub fn collect(data_dir: &Path) -> Vec<(String, Crash)> {
     all
 }
 
-/// Removes this note, which is kept elsewhere by now, however it went since; false when it is still there. Another one
-/// that has its name by now stays.
-pub fn forget(data_dir: &Path, name: &str, crash: &Crash) -> bool {
+/// Removes the note of this name, which is kept elsewhere by now; false when it is still there. No other note ever has
+/// its name.
+pub fn forget(data_dir: &Path, name: &str) -> bool {
     let path = data_dir.join(FOLDER).join(name);
     let plain = Path::new(name).file_name().is_some_and(|n| n == name);
     if !plain || !named(&path, NOTE) {
         return true;
     }
-    let gone = |e: std::io::Error| e.kind() == ErrorKind::NotFound;
-    match std::fs::File::open(&path) {
-        Err(e) => return gone(e),
-        Ok(_) if !read(&path).is_some_and(|there| there.is_note_of(crash)) => return true,
-        Ok(_) => {}
+    match is_note(&path).and_then(|is| if is { std::fs::remove_file(&path) } else { Ok(()) }) {
+        Ok(()) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound,
     }
-    std::fs::remove_file(&path).map_or_else(gone, |()| true)
 }
 
 fn write(notes: &Notes, crash: &Crash) -> Option<PathBuf> {
-    loop {
+    std::fs::create_dir_all(&notes.folder).ok()?;
+    for _ in 0..EXTRA {
         let n = notes.written.fetch_add(1, Ordering::Relaxed);
-        if n >= MOST {
-            return None;
-        }
-        std::fs::create_dir_all(&notes.folder).ok()?;
-        let path = notes.folder.join(format!("{}-{}-{n}.{NOTE}", crash.at, std::process::id()));
+        let path = notes.folder.join(format!("{}{n}.{NOTE}", notes.run));
         match put(&path, crash) {
             Ok(()) => return Some(path),
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
             Err(_) => return None,
         }
     }
+    None
 }
 
 /// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
@@ -313,8 +327,8 @@ fn went_on(path: &Path, crash: Crash) {
     });
 }
 
-fn now() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+fn since_1970() -> Duration {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default()
 }
 
 fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> Crash {
@@ -322,7 +336,7 @@ fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> Crash 
         version: notes.version.clone(),
         program: notes.program,
         windows: notes.windows,
-        at: now(),
+        at: since_1970().as_secs(),
         outcome: Outcome::Ended,
         fault,
         place,
@@ -338,6 +352,10 @@ fn note_panic(at: Option<(&str, u32)>) {
     if again && last.is_some_and(|l| l.elapsed() < SETTLES) {
         return;
     }
+    let extra = notes.written.load(Ordering::Relaxed) >= MOST;
+    if extra && notes.waiting.load(Ordering::Relaxed) >= EXTRA {
+        return;
+    }
     let mut found = [std::ptr::null_mut(); FRAMES];
     // SAFETY: the buffer is as long as the call is told.
     let n = unsafe { RtlCaptureStackBackTrace(1, &mut found, None) };
@@ -346,8 +364,11 @@ fn note_panic(at: Option<(&str, u32)>) {
     let place = at.map_or_else(|| calls.first().cloned().unwrap_or_else(|| Place::offset(&own, 0)), |(file, line)| Place::line(&own, file, line));
     let crash = crash(notes, Fault::Panic, place, calls);
     if let Some(path) = write(notes, &crash) {
+        if extra {
+            notes.waiting.fetch_add(1, Ordering::Relaxed);
+        }
         if let Ok(settle) = notes.settle.lock() {
-            let _ = settle.send((path, crash, Instant::now()));
+            let _ = settle.send(Waiting { path, crash, from: Instant::now(), extra });
         }
     }
 }
