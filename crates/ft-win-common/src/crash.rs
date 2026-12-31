@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,7 +20,7 @@ use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, MoveFileExW, VerQueryValueW, MOVE_FILE_FLAGS, VS_FIXEDFILEINFO,
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, MoveFileExW, VerQueryValueW, MOVEFILE_REPLACE_EXISTING, MOVE_FILE_FLAGS, VS_FIXEDFILEINFO,
 };
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
@@ -33,10 +33,9 @@ pub const FOLDER: &str = "crashes";
 const SETTLES: Duration = Duration::from_secs(2);
 /// The longest a failing thread waits for its note.
 const WAITS: Duration = Duration::from_secs(2);
-/// The most notes one run leaves of what it went on after, and the most that wait beyond these: a failure that comes
-/// again and again fills no disk, and the one the program ends with has its note all the same.
+/// The most notes one run keeps of what it went on after: a failure that comes again and again fills no disk. Beyond
+/// these the last one alone has a file, numbered so, in case the program ends with it.
 const MOST: usize = 100;
-const EXTRA: usize = 10;
 /// What a note's name ends with, and that of one that is being written.
 const NOTE: &str = "txt";
 const PART: &str = "part";
@@ -55,11 +54,9 @@ struct Notes {
     /// What the names of this run's notes begin with: when it began, to the clock's last digit, and its process. It stays
     /// the same when the clock is set back, and no other run has it.
     run: String,
-    /// The number in the next note's name.
-    next: AtomicUsize,
-    /// How many there are of the [`MOST`], and of the [`EXTRA`] now.
-    kept: AtomicUsize,
-    waiting: AtomicUsize,
+    /// How many panics there were, and how many notes were begun.
+    panics: AtomicUsize,
+    written: AtomicUsize,
     settle: Mutex<Sender<Waiting>>,
     faults: Thread,
 }
@@ -68,8 +65,6 @@ struct Waiting {
     path: PathBuf,
     crash: Crash,
     from: Instant,
-    /// There are [`MOST`] already: it is only for the case that the program ends with it.
-    extra: bool,
 }
 
 impl Notes {
@@ -139,29 +134,11 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
     };
     let (settle, settles) = channel::<Waiting>();
     let settler = std::thread::Builder::new().name("crash settle".into()).spawn(move || {
-        let mut extras: Vec<PathBuf> = Vec::new();
-        loop {
-            // With one left that could not be removed it does not wait for the next to come.
-            match if extras.is_empty() { settles.recv().map_err(RecvTimeoutError::from) } else { settles.recv_timeout(SETTLES) } {
-                Ok(w) => {
-                    std::thread::sleep(SETTLES.saturating_sub(w.from.elapsed()));
-                    if w.extra {
-                        extras.push(w.path);
-                    } else {
-                        went_on(&w.path, w.crash);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
-            }
-            // One that cannot be removed keeps its place among the [`EXTRA`] until it can.
-            extras.retain(|path| {
-                let stays = std::fs::remove_file(path).is_err_and(|e| e.kind() != ErrorKind::NotFound);
-                if let Some(notes) = NOTES.get().filter(|_| !stays) {
-                    notes.waiting.fetch_sub(1, Ordering::Relaxed);
-                }
-                stays
-            });
+        for w in settles {
+            std::thread::sleep(SETTLES.saturating_sub(w.from.elapsed()));
+            #[cfg(test)]
+            tests::held();
+            went_on(&w.path, w.crash);
         }
     });
     let notes = Notes {
@@ -170,9 +147,8 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         program,
         windows: windows_version(),
         run: format!("{}-{}-", since_1970().as_nanos(), std::process::id()),
-        next: AtomicUsize::new(0),
-        kept: AtomicUsize::new(0),
-        waiting: AtomicUsize::new(0),
+        panics: AtomicUsize::new(0),
+        written: AtomicUsize::new(0),
         settle: Mutex::new(settle),
         faults: faults.thread().clone(),
     };
@@ -191,7 +167,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
 
 /// This program ends as it should, so whatever it noted of itself it has caught ([`SETTLES`] may not be over yet).
 pub fn ends_well() {
-    if let Some(notes) = NOTES.get().filter(|n| n.next.load(Ordering::Relaxed) > 0) {
+    if let Some(notes) = NOTES.get().filter(|n| n.written.load(Ordering::Relaxed) > 0) {
         panics_went_on(notes);
     }
 }
@@ -269,20 +245,33 @@ pub fn tidy(data_dir: &Path) {
     }
 }
 
-/// The notes there are and what each file is called, oldest first. They stay until [`forget`]. One of this very run that
-/// says it ended waits: this program is still here, and the note will say so in a moment.
-pub fn collect(data_dir: &Path) -> Vec<(String, Crash)> {
-    let mut all: Vec<(String, Crash)> = found(&data_dir.join(FOLDER), NOTE)
+/// A note as it is found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Note {
+    pub name: String,
+    pub crash: Crash,
+    /// Which of one second is the later: when its run began, and its number there.
+    pub turn: (u64, u64),
+}
+
+/// The notes there are, oldest first. They stay until [`forget`]. One of this very run that says it ended waits: this
+/// program is still here, and the note will say so in a moment.
+pub fn collect(data_dir: &Path) -> Vec<Note> {
+    let mut all: Vec<Note> = found(&data_dir.join(FOLDER), NOTE)
         .filter_map(|p| {
             let crash = read(&p)?;
             let waits = crash.outcome == Outcome::Ended && NOTES.get().is_some_and(|n| n.wrote(&p));
             let name = p.file_name()?.to_str()?.to_string();
-            (!waits).then_some((name, crash))
+            (!waits).then_some(Note { name, crash, turn: turn(&p) })
         })
         .collect();
-    // Those of one second as they were written: by the run and the number in their names.
-    all.sort_by_cached_key(|(name, c)| (c.at, name.split(['-', '.']).map_while(|n| n.parse().ok()).collect::<Vec<u128>>()));
+    all.sort_by_key(|n| (n.crash.at, n.turn));
     all
+}
+
+fn turn(note: &Path) -> (u64, u64) {
+    let mut numbers = note.file_stem().and_then(|n| n.to_str()).unwrap_or_default().split('-').map(|n| n.parse().unwrap_or(0));
+    (numbers.next().unwrap_or(0), numbers.nth(1).unwrap_or(0))
 }
 
 /// Removes the note of this name, which is kept elsewhere by now; false when it is still there. No other note ever has
@@ -299,41 +288,48 @@ pub fn forget(data_dir: &Path, name: &str) -> bool {
     }
 }
 
-fn write(notes: &Notes, crash: &Crash) -> Option<PathBuf> {
+/// The note with this number. Only the last one's place is taken again.
+fn write(notes: &Notes, crash: &Crash, number: usize) -> Option<PathBuf> {
     std::fs::create_dir_all(&notes.folder).ok()?;
-    for _ in 0..EXTRA {
-        let n = notes.next.fetch_add(1, Ordering::Relaxed);
-        let path = notes.folder.join(format!("{}{n}.{NOTE}", notes.run));
-        match put(&path, crash) {
-            Ok(()) => return Some(path),
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-            Err(_) => return None,
-        }
-    }
-    None
+    let path = notes.folder.join(format!("{}{number}.{NOTE}", notes.run));
+    let part = notes.folder.join(format!("{}{}.{PART}", notes.run, notes.written.fetch_add(1, Ordering::Relaxed)));
+    put(&part, &path, crash).is_ok().then_some(path)
 }
 
-/// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
-fn put(path: &Path, crash: &Crash) -> std::io::Result<()> {
-    let part = path.with_extension(PART);
-    let mut file = std::fs::File::create_new(&part)?;
+/// The note is there whole or not at all: another program may be reading. What is there and is no note stays as it is.
+fn put(part: &Path, path: &Path, crash: &Crash) -> std::io::Result<()> {
+    let mut file = std::fs::File::create_new(part)?;
     let done = file.write_all(crash.encode().as_bytes());
     drop(file);
     let done = done.and_then(|()| {
         let (from, to) = (HSTRING::from(part.as_os_str()), HSTRING::from(path.as_os_str()));
-        // SAFETY: both names live until the call is over. Without a flag it replaces nothing.
-        unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.map_err(|_| std::io::Error::last_os_error())
+        patiently(|| {
+            let how = if is_last(path) && is_note(path).unwrap_or(false) { MOVEFILE_REPLACE_EXISTING } else { MOVE_FILE_FLAGS(0) };
+            // SAFETY: both names live until the call is over.
+            unsafe { MoveFileExW(&from, &to, how) }.map_err(|_| std::io::Error::last_os_error())
+        })
     });
     if done.is_err() {
-        let _ = std::fs::remove_file(&part);
+        let _ = std::fs::remove_file(part);
     }
     done
 }
 
+/// Whether it is the file for what comes after [`MOST`] others.
+fn is_last(note: &Path) -> bool {
+    turn(note).1 == MOST as u64
+}
+
 /// The program still runs. A note that was taken or cleared meanwhile, by whichever program, stays away: the file is
 /// opened, never made, and nobody can remove or read it while it is open here. Anything but this very note in it, as
-/// through a link to another file, is not touched.
+/// through a link to another file, is not touched. The one beyond [`MOST`] goes, unless a later one has its place.
 fn went_on(path: &Path, crash: Crash) {
+    if is_last(path) {
+        if read(path).is_some_and(|there| there == crash) {
+            let _ = patiently(|| std::fs::remove_file(path));
+        }
+        return;
+    }
     let before = crash.encode();
     let text = Crash { outcome: Outcome::WentOn, ..crash }.encode();
     let _ = patiently(|| {
@@ -374,11 +370,6 @@ fn note_panic(at: Option<(&str, u32)>) {
     if again && last.is_some_and(|l| l.elapsed() < SETTLES) {
         return;
     }
-    let has_room = |of: &AtomicUsize, most: usize| of.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < most).then_some(n + 1)).is_ok();
-    let extra = !has_room(&notes.kept, MOST);
-    if extra && !has_room(&notes.waiting, EXTRA) {
-        return;
-    }
     let mut found = [std::ptr::null_mut(); FRAMES];
     // SAFETY: the buffer is as long as the call is told.
     let n = unsafe { RtlCaptureStackBackTrace(1, &mut found, None) };
@@ -386,14 +377,10 @@ fn note_panic(at: Option<(&str, u32)>) {
     let own = module_at(note_panic as *const c_void).0;
     let place = at.map_or_else(|| calls.first().cloned().unwrap_or_else(|| Place::offset(&own, 0)), |(file, line)| Place::line(&own, file, line));
     let crash = crash(notes, Fault::Panic, place, calls);
-    let written = write(notes, &crash);
-    if written.is_none() {
-        let of = if extra { &notes.waiting } else { &notes.kept };
-        of.fetch_sub(1, Ordering::Relaxed);
-    }
-    if let Some(path) = written {
+    let number = notes.panics.fetch_add(1, Ordering::Relaxed).min(MOST);
+    if let Some(path) = write(notes, &crash, number) {
         if let Ok(settle) = notes.settle.lock() {
-            let _ = settle.send(Waiting { path, crash, from: Instant::now(), extra });
+            let _ = settle.send(Waiting { path, crash, from: Instant::now() });
         }
     }
 }
@@ -439,7 +426,7 @@ fn note_fault() {
     let Some(notes) = NOTES.get() else { return };
     let calls = CALLS.iter().map(|c| c.load(Ordering::Relaxed)).take_while(|c| !c.is_null()).map(|c| place(c)).collect();
     let at = place(ADDRESS.load(Ordering::Relaxed));
-    write(notes, &crash(notes, Fault::Exception(CODE.load(Ordering::Relaxed)), at, calls));
+    write(notes, &crash(notes, Fault::Exception(CODE.load(Ordering::Relaxed)), at, calls), MOST + 1);
     // It is this that the program ends with, so it had caught what came before.
     panics_went_on(notes);
 }
@@ -493,64 +480,4 @@ pub fn windows_version() -> [u32; 4] {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn one() -> Crash {
-        Crash {
-            version: "1.2.3".into(),
-            program: Program::Main,
-            windows: [10, 0, 1, 1],
-            at: 1,
-            outcome: Outcome::Ended,
-            fault: Fault::Panic,
-            place: Place::offset("a.dll", 1),
-            calls: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn a_note_takes_no_other_files_place() {
-        let dir = std::env::temp_dir().join(format!("ft-crash-put-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (path, part) = (dir.join("1-2-0.txt"), dir.join("1-2-0.part"));
-        let crash = one();
-        for there in [&part, &path] {
-            std::fs::write(there, "mine").unwrap();
-            assert_eq!(put(&path, &crash).unwrap_err().kind(), ErrorKind::AlreadyExists);
-            assert_eq!(std::fs::read_to_string(there).unwrap(), "mine");
-            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-            std::fs::remove_file(there).unwrap();
-        }
-        put(&path, &crash).unwrap();
-        assert!(read(&path) == Some(crash) && !part.exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn only_the_note_itself_is_written_again() {
-        let dir = std::env::temp_dir().join(format!("ft-crash-again-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (note, other) = (dir.join("1-2-0.txt"), dir.join("other.txt"));
-        let crash = one();
-        std::fs::write(&note, crash.encode()).unwrap();
-        went_on(&note, crash.clone());
-        assert_eq!(read(&note), Some(Crash { outcome: Outcome::WentOn, ..crash.clone() }));
-        std::fs::remove_file(&note).unwrap();
-        went_on(&note, crash.clone());
-        assert!(!note.exists());
-        std::fs::write(&other, "mine").unwrap();
-        std::fs::hard_link(&other, &note).unwrap();
-        went_on(&note, crash);
-        assert_eq!(std::fs::read_to_string(&other).unwrap(), "mine");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_path_that_was_cut_off_has_no_name() {
-        let path: Vec<u16> = r"C:\secret\a.dll".encode_utf16().chain([0]).collect();
-        assert_eq!(name_in(&path, path.len() - 1).as_deref(), Some("a.dll"));
-        assert_eq!(name_in(&path[..8], 8), None);
-        assert_eq!(name_in(&path, 0), None);
-    }
-}
+mod tests;

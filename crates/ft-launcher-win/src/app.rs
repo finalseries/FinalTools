@@ -3170,8 +3170,9 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         #[cfg(feature = "desktop-tests")]
         WM_TEST_CRASH => {
             if wp.0 == 2 {
-                // SAFETY: none; the program is meant to end here.
-                unsafe { std::ptr::null_mut::<u32>().with_addr(8).write_volatile(1) };
+                const NONCONTINUABLE: u32 = 1;
+                // SAFETY: it takes numbers alone. The program ends here, by an exception nobody handles.
+                unsafe { windows::Win32::System::Diagnostics::Debug::RaiseException(0xC000_0005, NONCONTINUABLE, None) };
             }
             panic!("secret-words");
         }

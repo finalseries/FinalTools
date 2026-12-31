@@ -113,17 +113,17 @@ impl Kept {
     }
 
     /// Takes `new` in and drops what is too old by now, in the file too.
-    fn take(&mut self, new: Vec<(String, crash::Crash)>, now: u64) {
+    fn take(&mut self, new: Vec<notes::Note>, now: u64) {
         if !self.known() {
             return;
         }
         let before = self.records.clone();
         crash::tidy(&mut self.records, now);
         let mut more = false;
-        for (name, c) in new {
-            if !self.taken.contains(&name) && self.taken.len() < TAKEN {
-                crash::take(&mut self.records, c, now);
-                self.taken.push(name);
+        for n in new {
+            if !self.taken.contains(&n.name) && self.taken.len() < TAKEN {
+                crash::take(&mut self.records, n.crash, n.turn, now);
+                self.taken.push(n.name);
                 more = true;
             }
         }
@@ -422,7 +422,7 @@ mod tests {
             std::fs::write(&file, text).unwrap();
             assert!(read(&file).unwrap().0.is_empty(), "{text}");
         }
-        let good = serde_json::to_value(Record { crash: crash(Program::Main, Outcome::Ended, 1, NOW), times: 3, told: true }).unwrap();
+        let good = serde_json::to_value(Record { crash: crash(Program::Main, Outcome::Ended, 1, NOW), times: 3, told: true, turn: (0, 0) }).unwrap();
         std::fs::write(&file, serde_json::json!({ "v": 1, "records": [7, good] }).to_string()).unwrap();
         assert_eq!(read(&file).unwrap().0.len(), 1);
     }
@@ -479,7 +479,7 @@ mod tests {
         assert!(kept.drop_if(|_| true) && kept.records.is_empty() && !first.exists());
         assert!(!file.exists() && Kept::open(&dir, NOW).taken.is_empty());
         // More than can be kept in mind wait their turn as files.
-        let many: Vec<_> = (0..TAKEN + 1).map(|i| (format!("1-1-{i}.txt"), crash(Program::Main, Outcome::Ended, 1, NOW))).collect();
+        let many: Vec<_> = (0..TAKEN + 1).map(|i| notes::Note { name: format!("1-1-{i}.txt"), crash: crash(Program::Main, Outcome::Ended, 1, NOW), turn: (1, i as u64) }).collect();
         std::fs::create_dir(&file).unwrap();
         kept.take(many, NOW);
         assert!(kept.taken.len() == TAKEN && kept.records[0].times == TAKEN as u32);

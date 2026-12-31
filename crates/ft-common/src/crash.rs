@@ -187,19 +187,23 @@ pub struct Record {
     pub times: u32,
     /// The person was told of it, or it is none to tell of.
     pub told: bool,
+    /// Which of one second is the later ([`take`]).
+    #[serde(default)]
+    pub turn: (u64, u64),
 }
 
 /// Takes `new` into the records, the newest first (REQ-455 ④). One that is too old already changes nothing, and one that
-/// comes late only counts: the record keeps what the last one said.
-pub fn take(records: &mut Vec<Record>, new: Crash, now: u64) {
+/// comes late only counts: the record keeps what the last one said. The clock knows no more than the second; within one the
+/// greater `turn` is the later.
+pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
     tidy(records, now);
     if too_old(&new, now) {
         return;
     }
     let told = !(new.program == Program::Main && new.outcome == Outcome::Ended);
-    let mut record = Record { crash: new, times: 1, told };
+    let mut record = Record { crash: new, times: 1, told, turn };
     if let Some(at) = records.iter().position(|r| r.crash.same(&record.crash)) {
-        if rank(&records[at].crash, now) > rank(&record.crash, now) {
+        if rank(&records[at], now) > rank(&record, now) {
             records[at].times = records[at].times.saturating_add(1);
             return;
         }
@@ -216,21 +220,21 @@ fn too_old(crash: &Crash, now: u64) -> bool {
 }
 
 /// The later one is the greater. One from the future was noted before the clock was set back, so before all others.
-fn rank(crash: &Crash, now: u64) -> (bool, u64) {
-    (crash.at <= now, crash.at)
+fn rank(r: &Record, now: u64) -> (bool, u64, (u64, u64)) {
+    (r.crash.at <= now, r.crash.at, r.turn)
 }
 
 /// Drops what is too old or too many.
 pub fn tidy(records: &mut Vec<Record>, now: u64) {
     records.retain(|r| !too_old(&r.crash, now));
-    records.sort_by_key(|r| std::cmp::Reverse(rank(&r.crash, now)));
+    records.sort_by_key(|r| std::cmp::Reverse(rank(r, now)));
     records.truncate(KEPT);
 }
 
 impl Record {
     /// A record read from a file, held to what a note may hold; none when it is no such record.
     pub fn checked(self) -> Option<Record> {
-        Some(Record { crash: Crash::decode(&self.crash.encode())?, times: self.times.max(1), told: self.told })
+        Some(Record { crash: Crash::decode(&self.crash.encode())?, times: self.times.max(1), ..self })
     }
 
     /// What is reported, to the letter. The time and the names of modules that are not [`KNOWN`] are not in it.
@@ -410,6 +414,10 @@ mod tests {
         }
     }
 
+    fn take(records: &mut Vec<Record>, new: Crash, now: u64) {
+        super::take(records, new, (0, 0), now);
+    }
+
     fn record(c: Crash) -> Record {
         let mut all = Vec::new();
         let at = c.at;
@@ -484,6 +492,17 @@ mod tests {
     }
 
     #[test]
+    fn of_one_second_the_greater_turn_is_the_last_whenever_it_comes() {
+        for turns in [[(7, 9), (7, 10)], [(7, 10), (7, 9)]] {
+            let mut all = Vec::new();
+            for turn in turns {
+                super::take(&mut all, Crash { fault: Fault::Exception(turn.1 as u32), ..crash(1, 500) }, turn, 500);
+            }
+            assert_eq!((all.len(), all[0].times, all[0].crash.fault), (1, 2, Fault::Exception(10)));
+        }
+    }
+
+    #[test]
     fn a_record_from_a_file_holds_no_more_than_a_note_may() {
         let good = record(crash(1, 1));
         assert_eq!(good.clone().checked(), Some(good.clone()));
@@ -497,12 +516,12 @@ mod tests {
         }
         let mut calls = vec![Place { module: r"C:\Users\me\a.dll".into(), at: "0x1".into() }; 10_000];
         calls[0].at = long;
-        let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true }.checked().unwrap();
+        let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true, turn: (0, 0) }.checked().unwrap();
         assert_eq!((read.crash.calls.len(), read.times), (FRAMES - 1, 1));
         assert!(read.crash.calls.iter().all(|c| c.module == "a.dll"));
         // The longest a note may hold still fits, with no call left to leave out.
         let most = Crash { version: "9".repeat(32), place: Place { module: "a.dll".into(), at: "𠀀".repeat(WORD) }, windows: [u32::MAX; 4], ..crash(1, 1) };
-        let most = Record { crash: most, times: u32::MAX, told: true }.checked().unwrap();
+        let most = Record { crash: most, times: u32::MAX, told: true, turn: (0, 0) }.checked().unwrap();
         for lang in [Lang::Zh, Lang::En] {
             with(lang, || assert!(address(&most.report()).len() <= ADDRESS));
         }

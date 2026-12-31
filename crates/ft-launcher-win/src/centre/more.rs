@@ -1623,8 +1623,8 @@ mod tests {
         assert_eq!(open_crash(&quit), None);
         CRASHES.with(|c| {
             let all = &mut c.borrow_mut().1;
-            take(all, quit.clone(), 100);
-            take(all, crash(Program::Main, Outcome::WentOn, 200), 200);
+            take(all, quit.clone(), (0, 0), 100);
+            take(all, crash(Program::Main, Outcome::WentOn, 200), (0, 0), 200);
         });
         refresh();
         let id = |at: Id, what: Id| ids::CRASHES + ids::CRASH_IDS * at + what;
