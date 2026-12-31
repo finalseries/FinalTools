@@ -448,6 +448,9 @@ fn what_could_not_be_cleared_is_still_what_it_was() {
         assert!(!clear(&dir) && count(&dir, NOTE) == 3, "{share}");
         drop(held);
     }
+    let writes = OpenOptions::new().append(true).open(dir.join(FOLDER).join("1-2-0-0-0.txt")).unwrap();
+    assert!(!clear(&dir) && count(&dir, NOTE) == 3);
+    drop(writes);
     std::fs::remove_file(dir.join(FOLDER).join("1-2-1-3-0.txt")).unwrap();
     // The broken one, one that cannot be read now, and what the run ended with: that one stays for the second.
     std::fs::write(dir.join(FOLDER).join("1-2-1-2-0.txt"), a_crash().encode()).unwrap();
@@ -722,6 +725,20 @@ fn a_file_elsewhere_that_one_here_stands_for_stays() {
     }
     assert!(collect(&dir).is_empty() && clear(&dir) && removed(&link));
     assert!(elsewhere.exists() && link.is_symlink());
+}
+
+#[test]
+fn a_folder_elsewhere_that_the_notes_folder_stands_for_stays_as_it_is() {
+    let dir = folder("junction");
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    let note = elsewhere.join("1-2-0-0-0.txt");
+    std::fs::write(&note, a_crash().encode()).unwrap();
+    let made = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).args([dir.join(FOLDER), elsewhere]).output().unwrap();
+    assert!(made.status.success() && dir.join(FOLDER).join("1-2-0-0-0.txt").exists(), "{made:?}");
+    tidy(&dir);
+    assert!(collect(&dir).is_empty() && clear(&dir) && forget(&dir, "1-2-0-0-0.txt") && note.exists());
+    std::fs::remove_dir(dir.join(FOLDER)).unwrap();
 }
 
 #[test]

@@ -221,11 +221,14 @@ fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, boo
         _ if bytes.len() as u64 > READS => return Err(ErrorKind::FileTooLarge.into()),
         _ => {}
     }
-    // Before the rest, which may be more than this version can read.
-    if serde_json::from_slice::<crash::Version>(&bytes).is_ok_and(|all| all.v > FORMAT.into()) {
-        return Err(ErrorKind::Unsupported.into());
-    }
-    let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Default::default()) };
+    // Before the rest, which may be more than this version can read. Where only the version can be read, it is none it wrote.
+    let version = serde_json::from_slice::<crash::Version>(&bytes);
+    let all = match (serde_json::from_slice::<serde_json::Value>(&bytes), version) {
+        (Ok(all), Ok(version)) if version.v <= FORMAT.into() => all,
+        (_, Ok(_)) => return Err(ErrorKind::Unsupported.into()),
+        (Ok(all), Err(_)) => all,
+        (Err(_), Err(_)) => return Ok(Default::default()),
+    };
     let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
     let records = list("records");
     let taken = list("taken");
@@ -489,11 +492,13 @@ mod tests {
         assert!(kept.unread && std::fs::read_to_string(&file).unwrap() == later);
         assert!(kept.clear() && !file.exists() && notes::collect(&dir).is_empty());
         // One that this version cannot even read stays too.
-        let deep = format!(r#"{{"new":{}{},"v":2}}"#, "[".repeat(500), "]".repeat(500));
-        std::fs::write(&file, &deep).unwrap();
-        note(&dir, "3-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
-        let mut kept = Kept::open(&dir, NOW);
-        assert!(kept.unread && std::fs::read_to_string(&file).unwrap() == deep && kept.clear());
+        for v in [1, 2] {
+            let deep = format!(r#"{{"records":[{}{}],"v":{v}}}"#, "[".repeat(500), "]".repeat(500));
+            std::fs::write(&file, &deep).unwrap();
+            note(&dir, "3-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+            let mut kept = Kept::open(&dir, NOW);
+            assert!(kept.unread && std::fs::read_to_string(&file).unwrap() == deep && kept.clear());
+        }
         // So does what is too long to be read, and then there is room for the next one.
         std::fs::write(&file, vec![b' '; READS as usize + 1]).unwrap();
         let mut kept = Kept::open(&dir, NOW);

@@ -315,8 +315,16 @@ fn found(folder: &Path, kind: &str) -> std::io::Result<Vec<PathBuf>> {
     Ok(all)
 }
 
+/// The folder of the notes is one that this program made, and stands for none elsewhere: what is there is not ours.
+fn is_ours(folder: &Path) -> bool {
+    !folder.is_symlink()
+}
+
 /// The files, without folders and what stands for a file elsewhere: neither is made by this program.
 fn everything(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    if !is_ours(folder) {
+        return Err(ErrorKind::NotFound.into());
+    }
     let mut all = Vec::new();
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
@@ -387,14 +395,18 @@ fn rename(file: &File, to: &Path) -> std::io::Result<()> {
     }
 }
 
+fn to_go(path: &Path) -> std::io::Result<File> {
+    let mut how = OpenOptions::new();
+    how.access_mode((DELETE | FILE_GENERIC_READ).0).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+    how.open(path)
+}
+
 /// It is gone then, or was none.
 fn remove_note(path: &Path, until: Instant) -> std::io::Result<()> {
     // What is looked at and what goes is one file, whatever gets its name meanwhile, and nobody writes something else into it.
     // One that stands for another is not followed to that.
     let remove = || {
-        let mut how = OpenOptions::new();
-        how.access_mode((DELETE | FILE_GENERIC_READ).0).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-        let file = how.open(path)?;
+        let file = to_go(path)?;
         if file.metadata()?.is_file() && begins(&file)? { delete(&file) } else { Ok(()) }
     };
     match patiently_until(until, remove) {
@@ -462,7 +474,7 @@ pub fn clear(data_dir: &Path) -> bool {
 /// An error while somebody has it open in a way that [`remove_note`] cannot do its work. Else it can, as long as what comes
 /// back is held.
 fn may_go(path: &Path) -> std::io::Result<Option<File>> {
-    match OpenOptions::new().access_mode((DELETE | FILE_GENERIC_READ).0).open(path) {
+    match to_go(path) {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         file => file.map(Some),
     }
@@ -707,14 +719,14 @@ fn ended_with(open: Vec<(usize, [bool; 3], u64)>) -> Option<usize> {
 pub fn forget(data_dir: &Path, name: &str) -> bool {
     let path = data_dir.join(FOLDER).join(name);
     let plain = Path::new(name).file_name().is_some_and(|n| n == name);
-    if !plain || !named(&path, NOTE) {
+    if !plain || !named(&path, NOTE) || !is_ours(&data_dir.join(FOLDER)) {
         return true;
     }
     removed(&path)
 }
 
 fn write(notes: &Notes, (crash, nanos): &(Crash, u128), mains: bool, number: u64) -> Option<Noted> {
-    std::fs::create_dir_all(&notes.folder).ok()?;
+    std::fs::create_dir_all(&notes.folder).ok().filter(|()| is_ours(&notes.folder))?;
     let path = notes.folder.join(format!("{}-{}-{number}-{nanos}.{NOTE}", notes.run, u8::from(mains)));
     (notes.begins() && put(&path, &crash.encode()).is_ok()).then_some(Noted { number, path })
 }
