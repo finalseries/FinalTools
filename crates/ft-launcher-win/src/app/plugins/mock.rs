@@ -128,7 +128,7 @@ impl Running for Mock {
         Ok(vec![Action::Ui(self.tree())])
     }
 
-    /// Words beginning with `love` mean something, `offer` is something it can do, over `crash` it goes, and to `slow` it never
+    /// Words beginning with `love` mean something, as does the sum `20/3`, `offer` is something it can do, over `crash` it goes, and to `slow` it never
     /// says anything.
     fn ask(&mut self, text: &str, _from: AskFrom) -> Result<(Option<u32>, Vec<Action>), Fault> {
         self.asks += 1;
@@ -137,6 +137,7 @@ impl Running for Mock {
             "slow" => return Ok((Some(self.asks), Vec::new())),
             "offer" => Some(Answer { title: "翻译".into(), text: "按 Enter 才会发送".into(), offer: true, ..Answer::default() }),
             word if word.starts_with("love") => Some(Answer { title: word.into(), note: "/lʌv/".into(), text: "爱".into(), enter: "细看".into(), offer: false }),
+            "20/3" => Some(Answer { title: "20/3".into(), text: "三分之二十".into(), ..Answer::default() }),
             _ => None,
         };
         Ok((Some(self.asks), vec![Action::Answer { ask: self.asks, answer }]))
