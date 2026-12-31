@@ -1638,7 +1638,11 @@ mod tests {
     /// over, and apart from it what is only for this computer.
     #[test]
     fn the_about_page_shows_a_crash_record_as_it_is_reported() {
-        use ft_common::crash::{take, Fault, Place, Program};
+        use ft_common::crash::{Eras, Fault, Place, Program};
+        fn take(all: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
+            let eras = Eras::of(all, std::iter::once(new.at), now);
+            ft_common::crash::take(all, new, turn, eras, now);
+        }
         install(MoreHooks {
             about: || AboutNow { version: "1.2.3", licence: "MIT", notices: "a 1\n\ntext" },
             crashes: || CrashesNow { notice: true, crashes: CRASHES.with(|c| c.borrow().1.iter().map(|r| CrashNow { record: r.clone(), when: format!("at {}", r.crash.at) }).collect()) },

@@ -123,12 +123,13 @@ impl Kept {
         let mut more = false;
         // Asked before any of them goes: it is not in the list any more then.
         let new: Vec<_> = new.into_iter().filter(|n| !self.taken.contains(&n.name)).collect();
+        let eras = crash::Eras::of(&self.records, new.iter().map(|n| n.crash.at), now);
         for n in new {
             // Those before it may go first. When none can, the rest wait as files, in the order they came in.
             if self.taken.len() >= TAKEN && !(self.save() && self.taken.len() < TAKEN) {
                 break;
             }
-            crash::take(&mut self.records, n.crash, n.turn, now);
+            crash::take(&mut self.records, n.crash, n.turn, eras, now);
             self.taken.push(n.name);
             more = true;
         }

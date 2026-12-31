@@ -1499,6 +1499,8 @@ made two days before, was the look to follow. Every settings page is now cards o
 - **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
   one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
   A filter that was there before is asked first: where it lets the program go on, nothing failed.
+- **The version of Windows** is the one it shows (`ver`), also in 复制诊断信息. Until 2026-12-31 that took it from `kernel32.dll`,
+  which stays at an earlier build where an update only switches on what was there.
 - **Limits:** 48 calls in a note, 100 notes a run of what it went on after (one beyond these goes as soon as it is known that the run went on after it), 64 KB read of a note, 20 records, 30 days. The address of a report is at
   most 7000 characters: the last calls go until it fits, and the page shows the text after that. Windows handed an address of
   8000 characters to the program for it whole (tried 2026-12-31 on Windows 11).

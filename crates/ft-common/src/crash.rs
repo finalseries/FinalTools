@@ -223,14 +223,14 @@ pub struct Record {
 
 /// Takes `new` into the records, the newest first (REQ-455 ④). One that is too old already changes nothing, and one that
 /// comes late only counts: the record keeps what the last one said. The clock knows no more than the second; within one the
-/// greater `turn` is the later.
-pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
+/// greater `turn` is the later. `eras` are those of all that are taken now ([`Eras::of`]).
+pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), eras: Eras, now: u64) {
     tidy(records, now);
     if too_old(&new, now) {
         return;
     }
     let told = !(new.program == Program::Main && new.outcome == Outcome::Ended);
-    let era = era(records, new.at, now);
+    let era = if new.at > now { eras.before } else { eras.now };
     let mut record = Record { crash: new, times: 1, told, turn, era };
     if let Some(at) = records.iter().position(|r| r.crash.same(&record.crash)) {
         if rank(&records[at]) > rank(&record) {
@@ -273,15 +273,21 @@ fn rank(r: &Record) -> (i32, u64, (u64, u64)) {
     (r.era, r.crash.at, r.turn)
 }
 
-/// The era of a crash `at` this time. A record of the last one from the future shows that the clock was set back since,
-/// and a crash from the future was before that.
-fn era(records: &[Record], at: u64, now: u64) -> i32 {
-    let Some(last) = records.iter().map(|r| r.era).max() else { return 0 };
-    let over = records.iter().any(|r| r.era == last && r.crash.at > now);
-    match (over, at > now) {
-        (true, false) => last.saturating_add(1),
-        (false, true) => last.saturating_sub(1),
-        _ => last,
+/// The eras of what is taken at one time.
+#[derive(Clone, Copy)]
+pub struct Eras {
+    /// Of what comes from the future: the last thing before the clock was set back.
+    before: i32,
+    now: i32,
+}
+
+impl Eras {
+    /// What is noted `at` these times is about to be taken. One of them from the future, or a record of the last era that
+    /// is, shows that the clock was set back since.
+    pub fn of(records: &[Record], mut at: impl Iterator<Item = u64>, now: u64) -> Eras {
+        let last = records.iter().map(|r| r.era).max().unwrap_or(0);
+        let back = at.any(|at| at > now) || records.iter().any(|r| r.era == last && r.crash.at > now);
+        Eras { before: last, now: last.saturating_add(back.into()) }
     }
 }
 
@@ -481,7 +487,8 @@ mod tests {
     }
 
     fn take(records: &mut Vec<Record>, new: Crash, now: u64) {
-        super::take(records, new, (0, 0), now);
+        let eras = Eras::of(records, [new.at].into_iter(), now);
+        super::take(records, new, (0, 0), eras, now);
     }
 
     fn record(c: Crash) -> Record {
@@ -574,11 +581,21 @@ mod tests {
         assert_eq!((all[0].crash.at, all[0].times, all[0].told), (30 * DAY, 3, false));
         for order in [[500, 1000], [1000, 500]] {
             let mut all = Vec::new();
+            // Told of before all this.
+            take(&mut all, crash(1, 400), 400);
+            all[0].told = true;
+            let eras = Eras::of(&all, order.into_iter(), 500);
             for at in order {
-                take(&mut all, crash(1, at), 500);
+                super::take(&mut all, crash(1, at), (0, 0), eras, 500);
             }
-            assert_eq!((all[0].crash.at, all[0].times), (500, 2), "{order:?}");
+            assert_eq!((all[0].crash.at, all[0].times, all[0].told), (500, 3, false), "{order:?}");
         }
+        // It failed, the clock was set back, and then it started again.
+        let mut all = Vec::new();
+        take(&mut all, crash(1, 400), 400);
+        all[0].told = true;
+        take(&mut all, crash(1, 1000), 500);
+        assert_eq!((all[0].crash.at, all[0].times, all[0].told), (1000, 2, false));
     }
 
     #[test]
@@ -586,7 +603,7 @@ mod tests {
         for turns in [[(7, 9), (7, 10)], [(7, 10), (7, 9)]] {
             let mut all = Vec::new();
             for turn in turns {
-                super::take(&mut all, Crash { fault: Fault::Exception(turn.1 as u32), ..crash(1, 500) }, turn, 500);
+                super::take(&mut all, Crash { fault: Fault::Exception(turn.1 as u32), ..crash(1, 500) }, turn, Eras { before: 0, now: 0 }, 500);
             }
             assert_eq!((all.len(), all[0].times, all[0].crash.fault), (1, 2, Fault::Exception(10)));
         }

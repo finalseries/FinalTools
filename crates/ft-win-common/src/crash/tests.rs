@@ -664,6 +664,24 @@ fn only_the_core_library_reports_a_panic_twice() {
     }
 }
 
+/// The build that Windows shows, which its files need not have.
+#[test]
+fn the_version_of_windows_is_the_one_it_shows() {
+    let shown = Command::new("cmd").args(["/d", "/c", "ver"]).output().unwrap().stdout;
+    let version = windows_version().map(|n| n.to_string()).join(".");
+    assert!(String::from_utf8_lossy(&shown).contains(&version), "{version}");
+}
+
+/// Whoever clears cannot take one away that is not whole yet, and says so.
+#[test]
+fn a_note_that_is_being_written_is_not_cleared() {
+    let dir = folder("writing");
+    std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+    let writes = OpenOptions::new().write(true).create_new(true).share_mode(0).open(dir.join(FOLDER).join("1-2-0-0.part")).unwrap();
+    assert!(!clear(&dir));
+    drop(writes);
+}
+
 #[test]
 fn a_path_that_was_cut_off_has_no_name() {
     let path: Vec<u16> = r"C:\secret\a.dll".encode_utf16().chain([0]).collect();

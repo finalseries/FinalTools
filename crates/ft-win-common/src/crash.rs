@@ -25,13 +25,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HMODULE};
-use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, MoveFileExW, VerQueryValueW, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS, VS_FIXEDFILEINFO,
-};
+use windows::Win32::Storage::FileSystem::{MoveFileExW, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS};
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
 /// The folder of the notes, in the data folder.
 pub const FOLDER: &str = "crashes";
@@ -636,7 +635,8 @@ fn write(notes: &Notes, (crash, nanos): &(Crash, u32), mains: bool, number: u64)
 /// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
 fn put(path: &Path, text: &str) -> std::io::Result<()> {
     let part = path.with_extension(PART);
-    let mut file = File::create_new(&part)?;
+    // Nobody else reads it before it is whole: who clears waits for it, or says that something may stay.
+    let mut file = OpenOptions::new().write(true).create_new(true).share_mode(0).open(&part)?;
     let done = file.write_all(text.as_bytes());
     drop(file);
     let done = done.and_then(|()| {
@@ -686,6 +686,8 @@ fn note_panic(at: Option<(&str, u32)>) {
             return;
         }
     }
+    // Before anything that takes time, in which the program may end well and say of how many panics that is.
+    let number = notes.next.fetch_add(1, Ordering::Relaxed);
     let mains = std::thread::current().id() == notes.main;
     let mut found = [std::ptr::null_mut(); FRAMES];
     // SAFETY: the buffer is as long as the call is told.
@@ -694,7 +696,6 @@ fn note_panic(at: Option<(&str, u32)>) {
     let own = module_at(note_panic as *const c_void).0;
     let place = at.map_or_else(|| calls.first().cloned().unwrap_or_else(|| Place::offset(&own, 0)), |(file, line)| Place::line(&own, file, line));
     let crash = crash(notes, Fault::Panic, place, calls);
-    let number = notes.next.fetch_add(1, Ordering::Relaxed);
     let noted = write(notes, &crash, mains, number);
     let _ = OPEN.try_with(|o| {
         let mut open = o.borrow_mut();
@@ -779,25 +780,22 @@ fn name_in(buf: &[u16], n: usize) -> Option<String> {
     path.rsplit('\\').next().filter(|name| !name.is_empty()).map(str::to_string)
 }
 
-/// The version of Windows as its own kernel32.dll says it; zeros when it cannot be read.
+/// The version of Windows as it says it of itself; zeros for what cannot be read. Its files may all be of an earlier build,
+/// where an update only switched on what was there.
 pub fn windows_version() -> [u32; 4] {
-    let file = w!("kernel32.dll");
-    // SAFETY: the buffer is sized by the system's own answer, and the fixed info read stays inside it.
-    unsafe {
-        let n = GetFileVersionInfoSizeW(file, None);
-        let mut buf = vec![0u8; n as usize];
-        if n == 0 || GetFileVersionInfoW(file, None, n, buf.as_mut_ptr().cast()).is_err() {
-            return [0; 4];
-        }
-        let mut info: *mut c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        let found = VerQueryValueW(buf.as_ptr().cast(), w!("\\"), &mut info, &mut len).as_bool();
-        if !found || info.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
-            return [0; 4];
-        }
-        let f = &*(info as *const VS_FIXEDFILEINFO);
-        [f.dwProductVersionMS >> 16, f.dwProductVersionMS & 0xFFFF, f.dwProductVersionLS >> 16, f.dwProductVersionLS & 0xFFFF]
-    }
+    let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let number = |name: PCWSTR| {
+        let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
+        // SAFETY: the value is as large as the call is told.
+        let done = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut size)) };
+        if done.is_ok() { value } else { 0 }
+    };
+    let mut text = [0u16; 16];
+    let mut size = size_of_val(&text) as u32;
+    // SAFETY: the buffer is as large as the call is told.
+    let done = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
+    let build = String::from_utf16_lossy(&text).trim_end_matches('\0').parse().ok().filter(|_| done.is_ok()).unwrap_or(0);
+    [number(w!("CurrentMajorVersionNumber")), number(w!("CurrentMinorVersionNumber")), build, number(w!("UBR"))]
 }
 
 #[cfg(test)]
