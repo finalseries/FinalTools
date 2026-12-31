@@ -2,18 +2,28 @@ use super::*;
 
 /// The plug-in rows over the session's lines for the typed text ([`plugins::Plugins::rows`]), a line always left
 /// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
-/// in a confirm step or while a panel is open.
+/// in a confirm step, while a panel is open, or over what a sum comes to (03's REQ-338).
 pub(super) fn plugin_rows(a: &App) -> plugins::Rows {
-    if a.session.confirm().is_some() || a.plugins.is_open() {
+    rows_over(&a.session, &a.plugins)
+}
+
+pub(super) fn rows_over(session: &Session, plugins: &plugins::Plugins) -> plugins::Rows {
+    if session.confirm().is_some() || plugins.is_open() || session.view().leads_with_sum() {
         return plugins::Rows::default();
     }
-    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    a.plugins.rows(a.session.text(), max)
+    let max = session.placement().map_or(1, |p| p.max_lines as usize);
+    plugins.rows(session.text(), max)
 }
 
 /// How many of them the window shows.
 pub(super) fn plugin_lines(a: &App) -> usize {
     plugin_rows(a).shown
+}
+
+/// The lines that are not the session's: the plug-in rows over them, and the room of a question under them.
+pub(super) fn reserve_lines(a: &mut App) {
+    let lines = plugin_lines(a) + files::question_lines(a);
+    a.session.set_reserved_lines(lines);
 }
 
 /// The selected plug-in row, if it is one the arrow keys reach.
@@ -124,9 +134,9 @@ fn plugin_footer(a: &App) -> Footer {
     Footer { plugin, back: esc_closes(a.plugins.panel_scene().as_ref()), ..Footer::default() }
 }
 
-/// Esc closes the open plug-in, and is not its own window's.
+/// Esc closes the open plug-in, and is neither its own window's nor for one of its actions.
 pub(super) fn esc_closes(panel: Option<&ft_ui::plugin_panel::PanelScene>) -> bool {
-    !panel.is_some_and(|s| matches!(s.tree.root.kind, ft_plugin_core::ui::Kind::Window { back, keys, .. } if back || keys))
+    !panel.is_some_and(|s| matches!(s.tree.root.kind, ft_plugin_core::ui::Kind::Window { back, keys, .. } if back || keys) || s.tree.esc_action().is_some())
 }
 
 /// What Enter does with the selected line, and whether it has a menu.
@@ -135,8 +145,9 @@ fn launcher_footer(a: &App) -> Footer {
     let (enter, more) = match v.selected.and_then(|n| v.pick(n)) {
         _ if plugin_selected(a).is_some() => (tr!("打开", "Open"), true),
         None => return Footer::default(),
-        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_) | Pick::File(_)) => (tr!("打开", "Open"), true),
-        Some(Pick::MoreFiles) => (tr!("显示", "Show"), false),
+        Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_) | Pick::File(_) | Pick::Shot(_)) => (tr!("打开", "Open"), true),
+        Some(Pick::MoreFiles | Pick::MoreShots(_)) => (tr!("显示", "Show"), false),
+        Some(Pick::ReadAnswer(on)) => (shot_results::answer_label(on), false),
         Some(Pick::Action(row)) => match &row.action {
             Action::Named(_) => (tr!("执行", "Run"), true),
             // It has no menu (03).
@@ -168,9 +179,12 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let chip = chip_label(a);
     let rows = plugin_rows(a);
     let plugin_rows = rows.shown;
+    // Once: what it leaves room for is what is drawn.
+    let question = files::question(a);
+    let over = if question.is_some() { ft_ui::input_window::QUESTION_LINES } else { 0 };
     let shown = Shown {
         step: a.session.confirm_unshown(),
-        front: a.session.front_unshown(lines_inside(height_px, dpi, shown_lines(a)).saturating_sub(plugin_rows)),
+        front: a.session.front_unshown(lines_inside(height_px - px(dpi, over as u32 * LINE_HEIGHT_DIP), dpi, shown_lines(a)).saturating_sub(plugin_rows)),
         files: a.session.files_unshown(),
         showing: None,
     };
@@ -194,7 +208,10 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     // The pick each visible row or action line is: picks above the first visible line come first.
     let mut pick = v.picks().take_while(|(l, _)| *l < v.top).count();
     for (at, line) in v.lines.iter().enumerate().skip(v.top).take(n) {
-        let one_pick = matches!(line, Line::Row(_) | Line::Action(_) | Line::Extension(_) | Line::Note(_) | Line::File(_) | Line::MoreFiles);
+        let one_pick = matches!(
+            line,
+            Line::Row(_) | Line::Action(_) | Line::Extension(_) | Line::Note(_) | Line::File(_) | Line::MoreFiles | Line::Shot(_) | Line::MoreShots(_) | Line::ReadAnswer(_)
+        );
         let selected = one_pick && v.selected == Some(pick) && !plugin_selected;
         if one_pick {
             pick += 1;
@@ -224,7 +241,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                                 (name.text, Face::Glyph(glyph), false)
                             }
                             // It has no key to be pinned by.
-                            Pick::Note(_) | Pick::File(_) | Pick::MoreFiles => return None,
+                            Pick::Note(_) | Pick::File(_) | Pick::MoreFiles | Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => return None,
                         };
                         Some(Pin { key: key.as_str().into(), selected: v.selected == Some(k) && !plugin_selected, name, detail: v.pinned_detail(k).map(str::to_string), face, gone })
                     })
@@ -248,8 +265,9 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 let n = v.files_total;
                 SceneLine::Header(trf!("文件（共找到 {n} 个）", "Files ({n} found)"))
             }
+            Line::Header(section @ (Section::Shots | Section::Films | Section::OtherPictures)) => SceneLine::Header(shot_results::heading(*section, v)),
             Line::Header(
-                Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
+                Section::Sum | Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
             ) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
             Line::Extension(j) => {
@@ -297,6 +315,16 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 let name = Marked::plain(tr!("显示更多文件", "Show More Files"));
                 SceneLine::Action { selected, name, second: None, glyph: '\u{E712}', pinned: false }
             }
+            Line::Shot(j) => shot_results::row(&v.shots[*j], selected, dpi),
+            Line::MoreShots(_) => {
+                let name = Marked::plain(tr!("显示更多", "Show More"));
+                SceneLine::Action { selected, name, second: None, glyph: '\u{E712}', pinned: false }
+            }
+            Line::ReadPictures => SceneLine::Explains(shot_results::explains_reading().into()),
+            Line::ReadAnswer(on) => {
+                let glyph = if *on { '\u{E73E}' } else { '\u{E711}' };
+                SceneLine::Action { selected, name: Marked::plain(shot_results::answer_label(*on)), second: None, glyph, pinned: false }
+            }
             Line::Row(r) => {
                 let row = &v.rows[*r];
                 let e = &row.entry;
@@ -340,7 +368,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let room = a.session.text().is_empty() && chip.is_none();
     let gauges = if room { a.plugins.gauges() } else { Vec::new() };
     let stickers = if room { shot::launcher::stickers() } else { None };
-    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), footer: launcher_footer(a), ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, footer: launcher_footer(a), ..Scene::default() }
 }
 
 /// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`, over the bar at its
@@ -392,6 +420,26 @@ mod tests {
         assert_eq!(name.text, "系统截图工具");
         let marked: String = name.marks.iter().map(|&i| name.text.chars().nth(i as usize).unwrap()).collect();
         assert!(name.marks.is_empty() || marked == original, "marks {:?} spell {marked:?} in {:?}", name.marks, name.text);
+    }
+
+    /// 03's REQ-338, REQ-345: the first line is the result over the sum, on one line where it was attached.
+    #[test]
+    fn a_sum_is_the_first_line() {
+        let first = |s: &Session| {
+            let v = s.view();
+            let Some(Line::Action(first)) = v.lines.first() else { panic!("{:?}", v.lines) };
+            let (name, second, glyph) = displayed_action(s, &v.actions[*first]);
+            assert_eq!((v.selected, glyph), (Some(0), content_glyph(ft_actions_core::registry::ContentKind::Calculate)));
+            (name.text, shown_target(second.text, s.attachment().is_some()))
+        };
+        let (mut s, _) = shown_session();
+        s.handle(3, Event::TextChanged("1200*1.5".into()));
+        assert_eq!(first(&s), ("1,800".into(), "1200*1.5 =".into()));
+        s.handle(4, Event::TextChanged(String::new()));
+        s.handle(5, Event::Hotkey { focused: true, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        s.handle(6, Event::LastCopy(ft_launcher_core::session::Copied { age_ms: 100, content: ft_launcher_core::session::Attachment::text(" 20/3\r\n".into()) }));
+        s.handle(7, Event::Hotkey { focused: false, at: PlaceInput { pointer_monitor: 0, foreground_monitor: 0 } });
+        assert_eq!(first(&s), ("6.66666666666667".into(), "20/3 ≈".into()));
     }
 
     /// Only lines wholly inside the client area count as shown: a short area lowers the count.

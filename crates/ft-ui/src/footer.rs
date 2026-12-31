@@ -6,10 +6,11 @@ use std::time::Duration;
 
 use ft_common::placement::LAUNCHER_SURFACE;
 use gpui::{
-    canvas, div, img, prelude::*, px, Animation, AnimationExt, AnyElement, App, ClickEvent, Div,
+    canvas, div, img, prelude::*, px, AnyElement, App, ClickEvent, Div,
     ElementId, FontWeight, Hsla, ImageSource, SharedString, Stateful, Window,
 };
 
+use crate::pace::{Move, Moves};
 use crate::bar::MARGIN;
 use crate::centre::sign::{self, Lines, Told};
 use crate::glass;
@@ -267,7 +268,7 @@ fn turning(t: &Theme, still: bool) -> AnyElement {
     let t = *t;
     div()
         .flex_none()
-        .with_animation("ft-renewal-turns", Animation::new(sign::TURN).repeat().with_max_fps(60.0), move |d, gone| {
+        .moves("ft-renewal-turns", Move::again(sign::TURN), move |d, gone| {
             let part = (vec![sign::arc(RING, gone * 360.0 - 90.0, TURNS)], RING_WEIGHT, t.selected_background.into());
             d.child(lines(vec![(vec![sign::arc(RING, 0.0, 360.0)], RING_WEIGHT, t.blank), part]))
         })

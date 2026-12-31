@@ -31,10 +31,11 @@ mod roster;
 mod setting;
 mod shop;
 pub(crate) mod sign;
+mod sketch;
 
 pub use offers::Offer;
 pub use roster::{Entering, Member, PickRow, Roster, RosterLine, Token};
-pub use setting::{Bar, Comes, Group, Set, Setting, Stage, View};
+pub use setting::{Bar, Comes, Group, Set, Setting, Sketch, Stage, View};
 pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Strip, Ware, SHEET};
 pub use sign::Sign;
 
@@ -174,8 +175,6 @@ pub enum Item {
     Switch { id: Id, label: String, on: bool, enabled: bool },
     /// One of a few options, all shown.
     Choice { id: Id, label: String, options: Vec<Opt>, selected: Option<usize>, enabled: bool },
-    /// One of a few options, each with what is to be known of it: [`Event::Choose`].
-    Offers { id: Id, offers: Vec<Offer>, selected: Option<usize>, enabled: bool },
     /// A one-line text field. The window puts `value` in it when it is made and whenever `epoch` changes; what the
     /// person types in between stays (the host hears it as [`Event::Typed`]). `hint` stands beside it. `limit` is
     /// the field's length in UTF-16 units: an insertion past it is refused whole and told as [`Event::Cut`].
@@ -320,6 +319,9 @@ pub struct Scene {
     /// The button, the text field or the column's rows to give the keyboard to and bring into view, once for each new number: a
     /// question's 取消, as it is asked.
     pub focus: Option<(Id, u32)>,
+    /// The row of a [`Group`] with this title, or the first under this name, is brought into sight and lit for a moment, once for each new number: what the
+    /// box's text found on the page.
+    pub seek: Option<(String, u32)>,
     /// Over the page and not scrolled with it.
     pub bar: Option<Bar>,
     /// How this page takes the place of the one before.
@@ -342,6 +344,11 @@ impl Scene {
 
     fn groups(&self) -> impl Iterator<Item = &Group> {
         self.items.iter().filter_map(|i| if let Item::Group(group) = i { Some(group) } else { None })
+    }
+
+    /// The lists on the page: those by themselves and those on a group's card.
+    fn lists(&self) -> impl Iterator<Item = &Item> {
+        self.items.iter().chain(self.groups().flat_map(Group::lists)).filter(|i| matches!(i, Item::List { .. }))
     }
 
     /// Whether shelf `id` has a row with this key.
@@ -450,6 +457,8 @@ pub trait CentreHost {
     fn travel(&self) -> Option<Travel> {
         None
     }
+    /// The window draws a picture; for a host that counts them. The same limits as [`CentreHost::event`]'s.
+    fn drawn(&self) {}
 }
 
 struct FieldSlot {
@@ -716,7 +725,7 @@ pub fn open(cx: &mut App, host: Rc<dyn CentreHost>, title: &str, ready: impl FnO
         is_resizable: true,
         is_minimizable: true,
         window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
-        ..Default::default()
+        ..crate::pace::options()
     };
     let opening = cx.open_window(options, move |window, cx| {
         window.on_window_should_close(cx, |_, _| false);
@@ -890,7 +899,13 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 flush(&mut run, &mut apart, items, &mut out);
                 apart = true;
             }
-            Item::List { .. } | Item::Box { .. } | Item::Offers { .. } | Item::Group(_) | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
+            Item::Group(_) => {
+                flush(&mut run, &mut apart, items, &mut out);
+                // Each has a name or a note of its own, which is to be seen to be its.
+                let after = std::mem::take(&mut apart) || !out.is_empty();
+                out.push((after, Part::Own(at)));
+            }
+            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -1008,7 +1023,7 @@ impl Centre {
 
     /// The rows list `id` has in `scene`.
     fn rows_of(scene: &Scene, id: Id) -> Option<&Vec<Row>> {
-        scene.items.iter().find_map(|i| match i {
+        scene.lists().find_map(|i| match i {
             Item::List { id: l, rows, .. } if *l == id => Some(rows),
             _ => None,
         })
@@ -1731,150 +1746,157 @@ impl Centre {
         div().w_full().flex().flex_col().gap(px(4.0)).px(px(CARD_PAD)).py(px(CARD_ROW_PAD)).children(first).children(notes).into_any_element()
     }
 
+    /// A list with its own scrolling: a card of its own, or a part of one. One that is `off` still scrolls.
+    fn list(&mut self, item: &Item, (on_card, off): (bool, bool), scene: &Rc<Scene>, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Item::List { id, rows, selected, visible, two_lines, empty, sortable } = item else { return None };
+        let t = look.t;
+        let host = self.host.clone();
+        let (id, selected, two_lines, sortable) = (*id, *selected, *two_lines, *sortable && !off);
+        let row_height = if two_lines { ROW_TWO } else { ROW };
+        let shown = if rows.is_empty() { (*visible).min(EMPTY_ROWS) } else { *visible };
+        let height = row_height * f32::from(shown.max(1)) + 2.0;
+        let frame = |d: Stateful<Div>| d.debug_selector(move || format!("ft-item-{id}")).w_full().h(px(height)).flex_none().overflow_hidden().when(!on_card, |d| d.rounded(px(glass::CARD_RADIUS)).raised(&t));
+        if rows.is_empty() {
+            return Some(
+                frame(div().id(("ft-list-empty", id as usize)))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(t.secondary)
+                    .child(shared(empty))
+                    .into_any_element(),
+            );
+        }
+        let count = rows.len();
+        let (handle, shown) = self.lists.entry(id).or_insert_with(|| (UniformListScrollHandle::new(), None));
+        // A selection that moved comes into view; one that stayed leaves the list where the person scrolled it.
+        if *shown != selected {
+            *shown = selected;
+            if let Some(row) = selected {
+                handle.scroll_to_item(row, ScrollStrategy::Nearest);
+            }
+        }
+        let handle = handle.clone();
+        let (for_rows, for_keys, for_icons) = (scene.clone(), host.clone(), host.clone());
+        let look = *look;
+        // The drag of this list, if one is on: the row it took. The slot it would land in is read as the rows
+        // are laid out, when the list's place in this frame is known (the page may have scrolled with the
+        // same wheel that scrolled the list), with the pointer where it is.
+        let taken_row = self.drag.as_ref().filter(|d| d.id == id).map(|d| d.from);
+        let view = cx.entity();
+        let for_drop = view.clone();
+        let for_slot = handle.clone();
+        let drawn = self.icons.clone();
+        let icon_side = if two_lines { ICON_TWO } else { ICON };
+        let list = uniform_list(("ft-list-rows", id as usize), count, move |range, window, _| {
+            let Some(rows) = Self::rows_of(&for_rows, id) else { return Vec::new() };
+            let dragging = taken_row.map(|from| (from, slot_in(&for_slot, count, window.mouse_position())));
+            range
+                .filter_map(|r| {
+                    let row = rows.get(r)?;
+                    let host = host.clone();
+                    let chosen = selected == Some(r);
+                    let (first, second) = if chosen { (look.on_accent, look.on_accent) } else { (look.t.text.into(), look.t.secondary.into()) };
+                    let line = |text: &str, colour: Hsla, size: f32| {
+                        div().text_size(px(size)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(shared(text))
+                    };
+                    // Where the dragged row would land: a line along this row's top edge, or along the last
+                    // row's bottom edge for the slot after it, in colours that show on the selected row too.
+                    let marker = |top: bool| {
+                        let (core, edge) = marker_colours(&look.t);
+                        div().absolute().left_0().right_0().h(px(4.0)).border_y_1().border_color(edge).bg(core).when(top, |d| d.top_0()).when(!top, |d| d.bottom_0())
+                    };
+                    let lands_above = dragging.is_some_and(|(_, slot)| slot == Some(r));
+                    let lands_below = r + 1 == count && dragging.is_some_and(|(_, slot)| slot == Some(count));
+                    let taken = dragging.is_some_and(|(from, _)| from == r);
+                    let (view, scene) = (view.clone(), for_rows.clone());
+                    Some(
+                        div()
+                            .id(("ft-list-row", r))
+                            .relative()
+                            .w_full()
+                            .h(px(row_height))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(14.0))
+                            .rounded(px(glass::ROW_RADIUS))
+                            .when(chosen, |d| d.child(glass::row_mark(&look.t)))
+                            .when(!chosen && !taken && !off, |d| d.hover(|s| glass::lit(s, &look.t, look.hover)))
+                            .when(taken, |d| glass::lit(d, &look.t, look.hover))
+                            .when(!off, |d| d.cursor_pointer().on_click(move |_, _, _| host.event(Event::Select(id, r))))
+                            .when(sortable, |d| {
+                                // The picture that follows the pointer is made the moment GPUI makes the
+                                // drag (the move past its threshold, in the bubble phase): the window puts
+                                // the drag on record there, with the rows as they stand.
+                                d.on_drag(DragRow { id, from: r, text: shared(&row.first) }, move |d, _, _, cx| {
+                                    let rows = Centre::rows_of(&scene, id).cloned().unwrap_or_default();
+                                    let (id, from) = (d.id, d.from);
+                                    view.update(cx, |this, cx| this.drag_begun(id, from, rows, cx));
+                                    cx.new(|_| Ghost { text: d.text.clone(), look })
+                                })
+                            })
+                            .when(lands_above, |d| d.child(marker(true)))
+                            .when(lands_below, |d| d.child(marker(false)))
+                            .children(row.icon.as_ref().map(|icon| {
+                                let made = Self::row_icon(icon, icon_side, second, &look.t, &for_icons, &drawn, window.scale_factor());
+                                div().flex_none().debug_selector(move || format!("ft-list-icon-{id}-{r}")).child(made)
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .child(line(&row.first, first, FONT))
+                                    .children((two_lines && !row.second.is_empty()).then(|| line(&row.second, second, SMALL))),
+                            )
+                            .children((!row.mark.is_empty()).then(|| div().flex_none().text_size(px(SMALL)).text_color(second).child(shared(&row.mark)))),
+                    )
+                })
+                .collect()
+        })
+        .track_scroll(&handle)
+        .size_full();
+        let scrolled = handle.0.borrow().base_handle.clone();
+        Some(
+        frame(if off { div().id(("ft-list", id as usize)).opacity(0.5) } else { pressable(("ft-list", id as usize), &look, |_| {}) })
+                .cursor_default()
+                .when(sortable, |d| {
+                    // The list takes the drop of its own row, where the pointer is then; outside the list no
+                    // element takes it, so letting go there drops nothing.
+                    d.can_drop(move |value, _, _| value.downcast_ref::<DragRow>().is_some_and(|d| d.id == id)).on_drop::<DragRow>(move |d, window, cx| {
+                        let from = d.from;
+                        for_drop.update(cx, |this, cx| this.dropped(id, from, window, cx));
+                    })
+                })
+                .on_key_down(move |event: &KeyDownEvent, _, cx| {
+                    let to = match (event.keystroke.key.as_str(), selected) {
+                        _ if off => return,
+                        ("down", None) | ("home", _) => 0,
+                        ("down", Some(s)) => (s + 1).min(count - 1),
+                        ("up", Some(s)) => s.saturating_sub(1),
+                        ("end", _) => count - 1,
+                        _ => return,
+                    };
+                    cx.stop_propagation();
+                    if selected != Some(to) {
+                        for_keys.event(Event::Select(id, to));
+                    }
+                })
+                .child(list)
+                .child(listing::bar_of_scroll(scrolled, &t))
+                .into_any_element(),
+        )
+    }
+
     /// A list or a box of text: a card of its own.
     fn own(&mut self, at: usize, scene: &Rc<Scene>, look: &Look, cx: &mut Context<Self>) -> Option<AnyElement> {
         let t = look.t;
-        let host = self.host.clone();
         let made = match &scene.items[at] {
-            Item::List { id, rows, selected, visible, two_lines, empty, sortable } => {
-                let (id, selected, two_lines, sortable) = (*id, *selected, *two_lines, *sortable);
-                let row_height = if two_lines { ROW_TWO } else { ROW };
-                let shown = if rows.is_empty() { (*visible).min(EMPTY_ROWS) } else { *visible };
-                let height = row_height * f32::from(shown.max(1)) + 2.0;
-                let frame = |d: Stateful<Div>| d.debug_selector(move || format!("ft-item-{id}")).w_full().h(px(height)).flex_none().rounded(px(glass::CARD_RADIUS)).raised(&t).overflow_hidden();
-                if rows.is_empty() {
-                    return Some(
-                        frame(div().id(("ft-list-empty", id as usize)))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(t.secondary)
-                            .child(shared(empty))
-                            .into_any_element(),
-                    );
-                }
-                let count = rows.len();
-                let (handle, shown) = self.lists.entry(id).or_insert_with(|| (UniformListScrollHandle::new(), None));
-                // A selection that moved comes into view; one that stayed leaves the list where the person scrolled it.
-                if *shown != selected {
-                    *shown = selected;
-                    if let Some(row) = selected {
-                        handle.scroll_to_item(row, ScrollStrategy::Nearest);
-                    }
-                }
-                let handle = handle.clone();
-                let (for_rows, for_keys, for_icons) = (scene.clone(), host.clone(), host.clone());
-                let look = *look;
-                // The drag of this list, if one is on: the row it took. The slot it would land in is read as the rows
-                // are laid out, when the list's place in this frame is known (the page may have scrolled with the
-                // same wheel that scrolled the list), with the pointer where it is.
-                let taken_row = self.drag.as_ref().filter(|d| d.id == id).map(|d| d.from);
-                let view = cx.entity();
-                let for_drop = view.clone();
-                let for_slot = handle.clone();
-                let drawn = self.icons.clone();
-                let icon_side = if two_lines { ICON_TWO } else { ICON };
-                let list = uniform_list(("ft-list-rows", id as usize), count, move |range, window, _| {
-                    let Some(Item::List { rows, .. }) = for_rows.items.get(at) else { return Vec::new() };
-                    let dragging = taken_row.map(|from| (from, slot_in(&for_slot, count, window.mouse_position())));
-                    range
-                        .filter_map(|r| {
-                            let row = rows.get(r)?;
-                            let host = host.clone();
-                            let chosen = selected == Some(r);
-                            let (first, second) = if chosen { (look.on_accent, look.on_accent) } else { (look.t.text.into(), look.t.secondary.into()) };
-                            let line = |text: &str, colour: Hsla, size: f32| {
-                                div().text_size(px(size)).text_color(colour).whitespace_nowrap().overflow_hidden().text_ellipsis().child(shared(text))
-                            };
-                            // Where the dragged row would land: a line along this row's top edge, or along the last
-                            // row's bottom edge for the slot after it, in colours that show on the selected row too.
-                            let marker = |top: bool| {
-                                let (core, edge) = marker_colours(&look.t);
-                                div().absolute().left_0().right_0().h(px(4.0)).border_y_1().border_color(edge).bg(core).when(top, |d| d.top_0()).when(!top, |d| d.bottom_0())
-                            };
-                            let lands_above = dragging.is_some_and(|(_, slot)| slot == Some(r));
-                            let lands_below = r + 1 == count && dragging.is_some_and(|(_, slot)| slot == Some(count));
-                            let taken = dragging.is_some_and(|(from, _)| from == r);
-                            let (view, scene) = (view.clone(), for_rows.clone());
-                            Some(
-                                div()
-                                    .id(("ft-list-row", r))
-                                    .relative()
-                                    .w_full()
-                                    .h(px(row_height))
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .px(px(14.0))
-                                    .cursor_pointer()
-                                    .rounded(px(glass::ROW_RADIUS))
-                                    .when(chosen, |d| d.child(glass::row_mark(&look.t)))
-                                    .when(!chosen && !taken, |d| d.hover(|s| glass::lit(s, &look.t, look.hover)))
-                                    .when(taken, |d| glass::lit(d, &look.t, look.hover))
-                                    .on_click(move |_, _, _| host.event(Event::Select(id, r)))
-                                    .when(sortable, |d| {
-                                        // The picture that follows the pointer is made the moment GPUI makes the
-                                        // drag (the move past its threshold, in the bubble phase): the window puts
-                                        // the drag on record there, with the rows as they stand.
-                                        d.on_drag(DragRow { id, from: r, text: shared(&row.first) }, move |d, _, _, cx| {
-                                            let rows = Centre::rows_of(&scene, id).cloned().unwrap_or_default();
-                                            let (id, from) = (d.id, d.from);
-                                            view.update(cx, |this, cx| this.drag_begun(id, from, rows, cx));
-                                            cx.new(|_| Ghost { text: d.text.clone(), look })
-                                        })
-                                    })
-                                    .when(lands_above, |d| d.child(marker(true)))
-                                    .when(lands_below, |d| d.child(marker(false)))
-                                    .children(row.icon.as_ref().map(|icon| {
-                                        let made = Self::row_icon(icon, icon_side, second, &look.t, &for_icons, &drawn, window.scale_factor());
-                                        div().flex_none().debug_selector(move || format!("ft-list-icon-{id}-{r}")).child(made)
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .flex_col()
-                                            .justify_center()
-                                            .child(line(&row.first, first, FONT))
-                                            .children((two_lines && !row.second.is_empty()).then(|| line(&row.second, second, SMALL))),
-                                    )
-                                    .children((!row.mark.is_empty()).then(|| div().flex_none().text_size(px(SMALL)).text_color(second).child(shared(&row.mark)))),
-                            )
-                        })
-                        .collect()
-                })
-                .track_scroll(&handle)
-                .size_full();
-                let scrolled = handle.0.borrow().base_handle.clone();
-                frame(pressable(("ft-list", id as usize), &look, |_| {}))
-                    .cursor_default()
-                    .when(sortable, |d| {
-                        // The list takes the drop of its own row, where the pointer is then; outside the list no
-                        // element takes it, so letting go there drops nothing.
-                        d.can_drop(move |value, _, _| value.downcast_ref::<DragRow>().is_some_and(|d| d.id == id)).on_drop::<DragRow>(move |d, window, cx| {
-                            let from = d.from;
-                            for_drop.update(cx, |this, cx| this.dropped(id, from, window, cx));
-                        })
-                    })
-                    .on_key_down(move |event: &KeyDownEvent, _, cx| {
-                        let to = match (event.keystroke.key.as_str(), selected) {
-                            ("down", None) | ("home", _) => 0,
-                            ("down", Some(s)) => (s + 1).min(count - 1),
-                            ("up", Some(s)) => s.saturating_sub(1),
-                            ("end", _) => count - 1,
-                            _ => return,
-                        };
-                        cx.stop_propagation();
-                        if selected != Some(to) {
-                            for_keys.event(Event::Select(id, to));
-                        }
-                    })
-                    .child(list)
-                    .child(listing::bar_of_scroll(scrolled, &t))
-                    .into_any_element()
-            }
+            Item::List { .. } => return self.list(&scene.items[at], (false, false), scene, look, cx),
             Item::Box { text, rows } => div()
                 .id(("ft-box", at))
                 .w_full()
@@ -1925,10 +1947,9 @@ impl Centre {
                 Some(div().w_full().flex().flex_col().gap(px(6.0)).px(px(2.0)).children(made).into_any_element())
             }
             Part::Own(at) => match &scene.items[*at] {
-                Item::Offers { id, offers, selected, enabled } => Some(self.offers(*id, offers, *selected, *enabled, look)),
                 Item::Shelf { id, rows, empty } => Some(self.shelf(*id, rows, empty, look, window, cx)),
                 Item::Strip(strip) => Some(self.strip(strip, look, window, cx)),
-                Item::Group(group) => Some(self.group(group, look, window, cx)),
+                Item::Group(group) => Some(self.group(group, scene, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
                 Item::Shots { id, shots } => Some(self.shots(*id, shots, look, window.scale_factor())),
                 Item::About { blocks, facts } => Some(self.about(blocks, facts, look, f32::from(window.viewport_size().width) - NAV)),
@@ -2008,6 +2029,7 @@ impl Render for Centre {
         let look = Look::of(Theme::of(cx));
         let t = look.t;
         self.backdrop.follow(&t, window);
+        self.host.drawn();
         let scene = self.host.scene();
         // A drag that ended with nothing dropped (let go outside the list, or GPUI ended it) is over; so is one whose
         // rows are no longer those it began on (the host refreshed the list: a drop would move another row).
@@ -2040,7 +2062,7 @@ impl Render for Centre {
         if travel.is_some() {
             // The next frame starts after this one was put on the screen.
             let host = self.host.clone();
-            window.on_next_frame(move |_, _| host.event(Event::Frame));
+            crate::pace::next(window, move || host.event(Event::Frame));
         }
         let top = self.top(&scene, &look, travel.map_or(1.0, |t| t.seen), scale, cx);
         let nav = self.nav(&scene, &look, scale).into_any_element();
@@ -2062,6 +2084,7 @@ impl Render for Centre {
             }
         }
         self.reveal = scene.focus.filter(|_| asked).map(|(id, _)| id);
+        self.rows.seek(scene.seek.as_ref());
         // The page's children, top to bottom: the title, then each part that draws something.
         let lead = self.buttons_as(&scene.lead, Kind::Ground, &look, window, cx);
         let (bar, title) = match &scene.bar {
@@ -2236,7 +2259,6 @@ mod tests {
     const CANCEL: Id = 9;
     const OK: Id = 10;
     const ASK: Id = 11;
-    const OFFERS: Id = 12;
 
     impl CentreHost for Pages {
         fn scene(&self) -> Rc<Scene> {
@@ -2265,8 +2287,6 @@ mod tests {
             items.splice(1..1, more);
             if self.asks.get() {
                 items.insert(1, Item::Choice { id: ASK, label: "选择".to_string(), options: ["甲", "乙"].map(Opt::plain).to_vec(), selected: Some(1), enabled: !self.fixed.get() });
-                let offers = ["甲", "乙"].map(|label| Offer { label: label.to_string(), text: "说明".to_string(), ..Offer::default() });
-                items.insert(1, Item::Offers { id: OFFERS, offers: offers.to_vec(), selected: Some(1), enabled: !self.fixed.get() });
             }
             Rc::new(Scene { chip: "设置".to_string(), search: "搜索".to_string(), home: Some("管理中心".to_string()), in_settings: true, nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get(), ..Scene::default() })
         }
@@ -2409,13 +2429,11 @@ mod tests {
         host.asks.set(true);
         redraw(&view, &mut cx);
         click(&mut cx, "ft-option-11-0");
-        assert_eq!(host.told(), [Event::Choose(ASK, 0)]);
-        click(&mut cx, "ft-option-12-0");
         enter(&mut cx);
-        assert_eq!(host.told(), [Event::Choose(OFFERS, 0), Event::Choose(OFFERS, 0)]);
+        assert_eq!(host.told(), [Event::Choose(ASK, 0), Event::Choose(ASK, 0)]);
         host.fixed.set(true);
         redraw(&view, &mut cx);
-        for option in ["ft-option-11-0", "ft-option-11-1", "ft-option-12-0", "ft-option-12-1"] {
+        for option in ["ft-option-11-0", "ft-option-11-1"] {
             click(&mut cx, option);
             enter(&mut cx);
         }

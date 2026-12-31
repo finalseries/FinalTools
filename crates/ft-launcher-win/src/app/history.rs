@@ -100,6 +100,7 @@ pub(super) fn attach_engine() {
     // 04's PR 9: the stored settings reach it through the hold, as at any arrival; the pages refresh after.
     pr9::attached(&engine, start.settings);
     engine.notify(handles().hwnd.0 as isize, WM_HISTORY_CHANGED);
+    shots::history(engine.clone());
     let remembered = engine.remembered();
     let ops = Ops::start(engine.clone(), (handles().hwnd.0 as isize, WM_HISTORY_OPS));
     if ops.is_none() {
@@ -473,6 +474,29 @@ pub(super) fn history_click(x: i32, y: i32, row: Option<u64>) {
 /// Where the item a row was drawn for is in the list now; `None` once it has left the list.
 pub(super) fn history_row_of(id: u64) -> Option<usize> {
     with(|a| crate::history::row_of(a.history.session.view(), ft_clip_core::model::ItemId(id))).flatten()
+}
+
+/// Opens the history window on this item, in the way of its hotkey (15's REQ-1522). One that is not there any more is
+/// told, and the input window stays.
+pub(super) fn open_clip(clip: u64) {
+    let id = ft_clip_core::model::ItemId(clip);
+    let there = with(|a| a.history.engine.clone()).flatten().is_some_and(|e| {
+        let all = e.snapshot();
+        all.pinned.iter().chain(&all.normal).any(|i| i.id() == id)
+    });
+    if there {
+        summon_by(HotkeySlot::History);
+        if !history_shown() {
+            // The summon gate or a dialog refused.
+            return;
+        }
+        if let Some(row) = history_row_of(clip) {
+            return history_dispatch(clip::Event::RowClicked(row));
+        }
+    }
+    // It may also have gone while the window opened.
+    show_notice(&notice_text(&Notice::ShotGone));
+    shots::gone(ft_shots_core::Place::Clip(clip));
 }
 
 /// The window menu, as Ctrl+M opens it.

@@ -27,13 +27,13 @@ use ft_prefs_core::actionfields::{self, ActionsEdit};
 use ft_clip_win::engine::Engine;
 use ft_prefs_core::clipfields::ClipEdit;
 use ft_prefs_core::cliphold::{self, Arrival, Host, Limits, NotDone, Outcome, Record};
-use ft_prefs_core::diagnostics::{self, readout, ClipCounts, Counts, Facts, Monitor, Os};
+use ft_prefs_core::diagnostics::{self, readout, ClipCounts, Counts, Facts, Monitor, Os, ShotCounts};
 use ft_prefs_core::groups::{Group, Holder, Value};
 use ft_prefs_core::notice::Report;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
-use crate::centre::more::{self, AboutNow, ClipNow, Clearing, DataNow, Done, Folder, MoreHooks};
+use crate::centre::more::{self, AboutNow, ClipNow, Clearing, DataNow, Done, Folder, MoreHooks, Went};
 use crate::storage::SaveRefusal;
 use crate::util::log;
 
@@ -57,6 +57,8 @@ thread_local! {
 /// The log's file names, in the data folder ([`ft_win_common::util::open_log`]'s).
 const LOG: &str = "launcher.log";
 const LOG_KEPT: &str = "launcher.log.1";
+/// 15's folder in the data folder: the records and the recognized text.
+const SHOTS: &str = "shots";
 
 pub(super) mod text {
     use ft_common::lang::Text;
@@ -584,6 +586,25 @@ fn size_of(p: &Path) -> u64 {
     std::fs::metadata(p).map_or(0, |m| m.len())
 }
 
+/// What the files in this folder and under it take; nothing when there is no such folder.
+fn folder_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries
+        .flatten()
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => folder_bytes(&e.path()),
+            Ok(m) if m.is_file() => m.len(),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// `None` while they are not searched.
+fn shot_counts() -> Option<ShotCounts> {
+    let now = crate::centre::shots_now().filter(|n| n.choice.on)?;
+    Some(ShotCounts { shots: now.counts.shots, films: now.counts.films, pictures: now.counts.pictures, read: now.read })
+}
+
 fn clip_readouts() -> Option<(ClipCounts, u64, u64)> {
     let engine = super::with(|a| a.history.engine.clone()).flatten()?;
     let r = engine.readouts()?;
@@ -592,7 +613,20 @@ fn clip_readouts() -> Option<(ClipCounts, u64, u64)> {
 
 fn counts(clip: Option<ClipCounts>) -> Option<Counts> {
     let notes = super::notes::facts().map(|n| n.counts);
-    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip, notes))
+    let shots = shot_counts();
+    super::with(|a| Counts::of(a.session.user(), &a.prefs, a.session.action_settings(), clip, notes, shots))
+}
+
+/// What the index of the file search holds; none in a program that has none.
+fn files_reading() -> Option<String> {
+    use crate::files::Health;
+    use ft_files_core::wire::State;
+    Some(match super::files::current()?.health {
+        Health::Running(s) if s.state != State::NoFolder => readout::files(s.names, s.disk),
+        Health::Starting => ft_common::tr!("正在启动", "Starting").to_string(),
+        Health::Running(_) | Health::Stopped(_) => ft_common::tr!("已停止", "Stopped").to_string(),
+        Health::Off => ft_common::tr!("没有开启", "Off").to_string(),
+    })
 }
 
 fn data_current() -> DataNow {
@@ -613,8 +647,10 @@ fn data_current() -> DataNow {
         settings: readout::settings(&c, files),
         usage: readout::usage(&c, usage),
         clipboard: readout::clipboard(clip),
+        files: files_reading(),
         notes: readout::notes(c.notes, notes.and_then(|n| n.size)),
         exporting_notes: notes.map(|n| n.exporting),
+        shots: crate::centre::shots_now().map(|_| readout::shots(c.shots, folder_bytes(&dir.join(SHOTS)))),
         log: readout::log(logs.len(), log_bytes),
         verbose: super::with(|a| a.prefs.verbose_log).unwrap_or(false),
     }
@@ -633,20 +669,21 @@ pub(super) fn clear_log(dir: &Path) -> std::io::Result<()> {
     }
 }
 
-fn clear(what: Clearing) -> (String, bool) {
+fn clear(what: Clearing) -> Went {
+    let cancelled = Ok(String::new());
     match what {
         Clearing::Usage => {
             if !confirm(text::USAGE_TITLE.s(), text::USAGE.s(), text::CLEAR_OK.s()) {
-                return (String::new(), false);
+                return cancelled;
             }
             // 01's REQ-58, as its window menu's 清空历史 does.
             super::dispatch(super::Event::Command(super::Command::ClearHistory));
             log("settings: usage history cleared");
-            (text::USAGE_DONE.to_string(), true)
+            Ok(text::USAGE_DONE.to_string())
         }
         Clearing::Clipboard => {
             let Some(engine) = super::with(|a| a.history.engine.clone()).flatten() else {
-                return (text::CLIPBOARD_NONE.to_string(), false);
+                return Err(text::CLIPBOARD_NONE.to_string());
             };
             let (owner, dpi, font) = dialog_parts();
             #[cfg(feature = "desktop-tests")]
@@ -661,35 +698,35 @@ fn clear(what: Clearing) -> (String, bool) {
                 super::with(|a| a.dialog_open = None);
                 super::write_test_state();
             }
-            let Some(pinned_too) = answer else { return (String::new(), false) };
+            let Some(pinned_too) = answer else { return cancelled };
             match engine.clear(Clear { kind: None, pinned_too }) {
                 Ok(n) => {
                     log(&format!("settings: clipboard history cleared ({n} items, pinned too: {pinned_too})"));
                     // T3 after a clear: a hold with nothing left to remove ends.
                     reconcile();
-                    (text::clipboard_done(n), true)
+                    Ok(text::clipboard_done(n))
                 }
                 Err(r) => {
                     log(&format!("settings: clipboard history not cleared ({r:?})"));
-                    (text::CLIPBOARD_FAILED.to_string(), false)
+                    Err(text::CLIPBOARD_FAILED.to_string())
                 }
             }
         }
         Clearing::Log => {
             if !confirm(text::LOG_TITLE.s(), text::LOG.s(), text::CLEAR_OK.s()) {
-                return (String::new(), false);
+                return cancelled;
             }
-            let Some(dir) = data_dir() else { return (text::LOG_FAILED.to_string(), false) };
+            let Some(dir) = data_dir() else { return Err(text::LOG_FAILED.to_string()) };
             // What was waiting reaches the file first, so the clear takes it too.
             crate::util::flush_log(std::time::Duration::from_secs(1));
             match clear_log(&dir) {
                 Ok(()) => {
                     log("settings: the log was cleared");
-                    (text::LOG_DONE.to_string(), true)
+                    Ok(text::LOG_DONE.to_string())
                 }
                 Err(e) => {
                     log(&format!("settings: the log was not cleared ({e})"));
-                    (text::LOG_FAILED.to_string(), false)
+                    Err(text::LOG_FAILED.to_string())
                 }
             }
         }
@@ -810,8 +847,8 @@ fn facts() -> Option<Facts> {
     })
 }
 
-fn copy_diagnostics() -> String {
-    let Some(f) = facts() else { return text::COPY_FAILED.to_string() };
+fn copy_diagnostics() -> Went {
+    let Some(f) = facts() else { return Err(text::COPY_FAILED.to_string()) };
     let body = diagnostics::text(&f);
     #[cfg(feature = "desktop-tests")]
     let copied = hand("copy", &body);
@@ -833,9 +870,9 @@ fn copy_diagnostics() -> String {
     };
     log(&format!("settings: diagnostics {}", if copied { "copied" } else { "not copied" }));
     if copied {
-        text::COPIED.to_string()
+        Ok(text::COPIED.to_string())
     } else {
-        text::COPY_FAILED.to_string()
+        Err(text::COPY_FAILED.to_string())
     }
 }
 
@@ -915,6 +952,17 @@ mod tests {
         w.write_all(b"next\n").unwrap();
         drop(w);
         assert_eq!(std::fs::read_to_string(d.join(LOG)).unwrap(), "next\n", "the next line lands at the start");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_takes_what_is_in_it_and_under_it() {
+        let d = temp("folder");
+        assert_eq!((folder_bytes(&d), folder_bytes(&d.join(SHOTS))), (0, 0), "empty, and not there");
+        std::fs::create_dir_all(d.join("texts")).unwrap();
+        std::fs::write(d.join("records"), [0; 10]).unwrap();
+        std::fs::write(d.join("texts").join("1"), [0; 7]).unwrap();
+        assert_eq!(folder_bytes(&d), 17);
         let _ = std::fs::remove_dir_all(&d);
     }
 

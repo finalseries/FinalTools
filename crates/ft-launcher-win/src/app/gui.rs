@@ -93,6 +93,24 @@ pub(super) fn let_go(hwnd: HWND) -> Option<(RECT, bool)> {
     Some((r, from.is_some_and(|at| at != (r.left, r.top))))
 }
 
+/// Puts an event in the queue, for the app's own message.
+pub(super) fn tell(event: InputEvent) {
+    // A frame's report is stamped now: no input made before this moment saw the frame. Anything else carries
+    // the time of the input message being handled, which is when the key or button was made.
+    // SAFETY: plain queries.
+    let at = unsafe {
+        match event {
+            InputEvent::Presented(_) => GetTickCount(),
+            _ => GetMessageTime() as u32,
+        }
+    };
+    EVENTS.with(|q| q.borrow_mut().push_back((event, at)));
+    // SAFETY: posting to our own window.
+    if unsafe { PostMessageW(Some(handles().hwnd), WM_UI, WPARAM(0), LPARAM(0)) }.is_err() {
+        log("input window: an event is queued; its message could not be posted");
+    }
+}
+
 struct Host;
 
 impl InputHost for Host {
@@ -104,6 +122,7 @@ impl InputHost for Host {
         let drawn = |a: &mut App| {
             let mut scene = input_scene(a, height_px, dpi);
             renew::draw(a, &mut scene);
+            files::draw(a, &mut scene);
             scene
         };
         match with(drawn) {
@@ -120,20 +139,10 @@ impl InputHost for Host {
     }
 
     fn event(&self, event: InputEvent) {
-        // A frame's report is stamped now: no input made before this moment saw the frame. Anything else carries
-        // the time of the input message being handled, which is when the key or button was made.
-        // SAFETY: plain queries.
-        let at = unsafe {
-            match event {
-                InputEvent::Presented(_) => GetTickCount(),
-                _ => GetMessageTime() as u32,
-            }
-        };
-        EVENTS.with(|q| q.borrow_mut().push_back((event, at)));
-        // SAFETY: posting to our own window.
-        if unsafe { PostMessageW(Some(handles().hwnd), WM_UI, WPARAM(0), LPARAM(0)) }.is_err() {
-            log("input window: an event is queued; its message could not be posted");
+        if matches!(event, InputEvent::Frame) && crate::centre::Step::takes(handles().input) {
+            return;
         }
+        tell(event);
     }
 
     fn window_stands(&self) -> bool {
@@ -632,6 +641,9 @@ fn plugin_results() {
     if let Some(out) = with(|a| a.plugins.poll()).flatten() {
         plugin_outcome(out);
     }
+    for asked in with(|a| a.plugins.take_asks()).unwrap_or_default() {
+        plugins::stay(&asked);
+    }
     for text in with(|a| a.plugins.take_said()).unwrap_or_default() {
         super::show_notice(&text);
     }
@@ -661,8 +673,7 @@ fn plugin_outcome(out: plugins::Outcome) {
                     let text = a.session.text().to_string();
                     a.plugins.text_changed(&text);
                 }
-                let rows = plugin_lines(a);
-                a.session.set_reserved_lines(rows);
+                reserve_lines(a);
             });
         }
         plugin_resize();
@@ -803,7 +814,7 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
     write_test_state();
 }
 
-/// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc and Backspace close it and
+/// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc (unless an action has it) and Backspace close it and
 /// Enter is told to the plug-in and the arrows do nothing of the session's; while plug-in rows show, the arrows walk them with the picks as
 /// one column and Enter on a selected row opens it. `true` when the session is not to see the key.
 fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
@@ -827,8 +838,11 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     if open {
         match key {
             ui::Key::Escape | ui::Key::Backspace => {
-                if !held {
-                    leave_panel();
+                let does = if key == ui::Key::Escape { with(|a| a.plugins.on_esc()).flatten() } else { None };
+                match does {
+                    _ if held => {}
+                    Some(event) => plugin_step(|a| a.plugins.panel_event(event)),
+                    None => leave_panel(),
                 }
             }
             ui::Key::Enter | ui::Key::Ask => {
@@ -946,6 +960,7 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::FooterMenu => footer_menu(),
         InputEvent::RenewClicked(asks) => renew::pressed(asks),
+        InputEvent::Answered(which) => files::answered(which),
         // As Enter would, on what is selected now.
         InputEvent::FooterEnter => {
             if !panel_open {

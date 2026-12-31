@@ -26,6 +26,7 @@ use crate::footer::{self, Footer};
 use crate::gauge::{self, Gauge, Stickers};
 use crate::glass::{self, Backdrop, Glassy};
 use crate::listing::{self, Extent, Pointer, Wheel};
+use crate::pace::{self, Again};
 use crate::picture::Picture;
 use crate::plugin_panel::{chat, first_slider, for_window, glows, Panel, PanelEvent, PanelScene, Stroke, Took};
 use crate::scenery::{self, Around, Decor};
@@ -43,6 +44,8 @@ pub use crate::bar::LOGO;
 pub const ICON: f32 = 24.0;
 /// Where a line's texts start.
 const TEXT_LEFT: f32 = 52.0;
+/// The room of a [`Line::Shot`]'s picture, around the middle of where other lines have their icon.
+pub const THUMB: (f32, f32) = (36.0, 28.0);
 /// The box of a pinned icon, in the middle of its cell, and how far it stands off the top of its line.
 const PIN_CELL: f32 = PIN_CELL_DIP as f32;
 const PIN_BOX: f32 = 36.0;
@@ -51,6 +54,7 @@ const PIN_TOP: f32 = 1.0;
 const MARK: f32 = 13.0;
 const DOWN: &str = "\u{E74B}";
 const PLUS: &str = "\u{E710}";
+const PLAY: &str = "\u{E768}";
 /// The tray the pinned icons lie on: what it leaves free under its last line.
 const PIN_TRAY_GAP: f32 = 2.0;
 /// From the row to the card that says what a gauge is.
@@ -102,6 +106,11 @@ pub enum Line {
     Row { selected: bool, name: Marked, second: Option<Marked>, flag: Option<String>, icon: Option<Picture>, pinned: bool },
     /// An action (03's REQ-304): a glyph of the system's icon font where an entry has its icon.
     Action { selected: bool, name: Marked, second: Option<Marked>, glyph: char, pinned: bool },
+    /// A screenshot, a recording (`film`) or a picture (15's REQ-1520): the picture as it is, not stretched, where another line
+    /// has its icon. Until there is one, `glyph` stands in the same room.
+    Shot { selected: bool, name: Marked, second: Marked, picture: Option<Picture>, glyph: char, film: bool },
+    /// What the lines under it are about, on up to two rows.
+    Explains(String),
     /// Pinned icons side by side (01's REQ-61, REQ-66), the first of them pinned pick `from`. The longest of these lines
     /// holds `across`; `first` and `last` say where the tray under all of them starts and ends.
     Pins { from: usize, across: usize, icons: Vec<Pin>, first: bool, last: bool },
@@ -161,6 +170,9 @@ pub use crate::centre::Travel;
 
 mod cards;
 mod fresh;
+mod question;
+
+pub use question::{Question, LINES as QUESTION_LINES};
 
 /// Everything one frame draws below and beside the input box.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -177,6 +189,8 @@ pub struct Scene {
     /// Another number whenever other icons are pinned or in another order, also on lines that are scrolled away.
     pub pins_stamp: u64,
     pub pin_look: PinLook,
+    /// What the program asks the person, over the bar. The host leaves [`QUESTION_LINES`] result lines free for it.
+    pub question: Option<Question>,
     /// The bar at the bottom.
     pub footer: Footer,
     /// What plug-ins show at the end of the input row, the host's word that the box is empty and its own; not in a window too
@@ -266,6 +280,8 @@ pub enum InputEvent {
     /// A click on 立即更新, in that bar.
     /// With [`Footer::asks`] as it was drawn.
     RenewClicked(u64),
+    /// An answer to [`Scene::question`], by its place.
+    Answered(usize),
     /// A click on what Enter does, in that bar.
     FooterEnter,
     /// Ctrl+K with no panel drawn, or a click on what says so in the bar: the selected line's menu.
@@ -563,8 +579,8 @@ pub struct InputWindow {
     pins_stamp: u64,
     /// The box each result line of the last frame was drawn in.
     frames: Rc<RefCell<Vec<Bounds<Pixels>>>>,
-    /// The next picture of what glows is on its way.
-    glowing: bool,
+    /// The next picture of what glows.
+    again: Again,
     fronts: gauge::Fronts,
     /// The plug-in panel's state, kept by component id across trees; empty while no panel is open.
     pub(crate) panel: Panel,
@@ -676,7 +692,7 @@ pub fn open(cx: &mut App, host: Rc<dyn InputHost>, ready: impl FnOnce(gpui::Resu
         is_movable: true,
         is_resizable: false,
         is_minimizable: false,
-        ..Default::default()
+        ..crate::pace::options()
     };
     let for_view = shared.clone();
     let opening = cx.open_window(options, move |window, cx| cx.new(|cx| InputWindow::new(host, for_view, window, cx)));
@@ -692,21 +708,6 @@ pub fn open(cx: &mut App, host: Rc<dyn InputHost>, ready: impl FnOnce(gpui::Resu
 }
 
 impl InputWindow {
-    /// Draws what glows once more in a moment. A hidden window is not drawn, so nothing goes on there.
-    fn glow_on(&mut self, after: std::time::Duration, cx: &mut Context<Self>) {
-        if std::mem::replace(&mut self.glowing, true) {
-            return;
-        }
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(after).await;
-            let _ = this.update(cx, |this, cx| {
-                this.glowing = false;
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
     fn new(host: Rc<dyn InputHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> InputWindow {
         let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx));
         window.focus(&field.focus_handle(cx), cx);
@@ -733,7 +734,7 @@ impl InputWindow {
         });
         let panel = Panel::new(field.focus_handle(cx), cx);
         let host: Rc<dyn InputHost> = Rc::new(Heard { host, shared: shared.clone() });
-        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), glowing: false, fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
+        InputWindow { host, shared, field, logo: None, chip: false, pins: false, cells: false, pin_icons: Rc::default(), pins_stamp: 0, frames: Rc::default(), again: Again::default(), fronts: gauge::Fronts::default(), panel, panel_tree: None, panel_kept: false, entered: false, cards: cards::Cards::default(), laid: false, spent: None, backdrop: Backdrop::default(), _field_changes: changes }
     }
 
     /// Takes what the host left in the shared state, then draws again.
@@ -835,7 +836,7 @@ impl InputWindow {
                 if !held && !matches!(event.keystroke.key.as_str(), "up" | "down" | "home" | "end") {
                     self.spent = Some(event.keystroke.key.clone());
                 }
-                if in_box && event.keystroke.key == "enter" && !held && tree.actions().is_some_and(|(_, all)| all[0].enabled) {
+                if in_box && event.keystroke.key == "enter" && !held && tree.listed_actions().is_some_and(|(_, all)| all[0].enabled) {
                     // The first action took the text as `entered` would have been told it.
                     self.entered = true;
                     self.select_entered(&tree, cx);
@@ -1035,6 +1036,44 @@ fn action_glyph(glyph: char, side: f32, colour: Hsla) -> AnyElement {
         .into_any_element()
 }
 
+/// The picture of a [`Line::Shot`], in room that is the same with and without it.
+fn thumb(picture: Option<&Picture>, glyph: char, film: bool, colour: Hsla, t: &Theme, scale: f32) -> AnyElement {
+    let room = || div().debug_selector(|| "ft-thumb-room".into()).ml(px((ICON - THUMB.0) / 2.0)).w(px(THUMB.0)).h(px(THUMB.1)).flex_none().flex().items_center().justify_center();
+    let Some(p) = picture else { return room().child(action_glyph(glyph, ICON, colour)).into_any_element() };
+    let (w, h) = p.size();
+    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
+    // One that is small already is not made larger.
+    let by = (THUMB.0 / w).min(THUMB.1 / h).min(1.0 / scale);
+    let (w, h) = ((w * by).max(1.0), (h * by).max(1.0));
+    let mark = div()
+        .debug_selector(|| "ft-film".into())
+        .absolute()
+        .right(px(-3.0))
+        .bottom(px(-3.0))
+        .size(px(MARK))
+        .rounded_full()
+        .bg(t.selected_background)
+        .border_1()
+        .border_color(t.selected_text)
+        .flex()
+        .items_center()
+        .justify_center()
+        .font_family(GLYPH_FONT)
+        .text_size(px(6.0))
+        .text_color(t.selected_text)
+        .child(PLAY);
+    let shown = div()
+        .debug_selector(|| "ft-thumb".into())
+        .relative()
+        .w(px(w))
+        .h(px(h))
+        .child(img(ImageSource::Render(p.drawn_at((w * scale).round() as u32).0)).size_full().rounded(px(3.0)))
+        // A white picture on a light window, or a dark one on a dark window, has an end.
+        .child(div().absolute().inset_0().rounded(px(3.0)).border_1().border_color(t.edge))
+        .children(film.then_some(mark));
+    room().child(shown).into_any_element()
+}
+
 fn tile(icon: &Picture, side: f32, scale: f32) -> gpui::Img {
     img(ImageSource::Render(icon.drawn_at((side * scale).round() as u32).0)).size(px(side)).flex_none().rounded(px(6.0))
 }
@@ -1230,6 +1269,21 @@ fn line(line: &Line, look: PinLook, marked: Option<&str>, t: &Theme, lights: boo
             .whitespace_nowrap()
             .child(SharedString::from(text.clone()))
             .into_any_element(),
+        Line::Explains(text) => base()
+            .flex()
+            .items_center()
+            .pl(px(MARGIN))
+            .pr(px(MARGIN))
+            .child(div().debug_selector(|| "ft-explains".into()).w_full().line_clamp(2).text_size(px(SMALL_FONT)).line_height(px(16.0)).text_color(t.secondary).child(SharedString::from(text.clone())))
+            .into_any_element(),
+        Line::Shot { selected, name, second, picture, glyph, film } => {
+            let (fg, mark, sec) = colours(*selected);
+            picked(*selected)
+                .child(thumb(picture.as_ref(), *glyph, *film, sec, t, scale))
+                .child(div().w(px(TEXT_LEFT - MARGIN - (ICON + THUMB.0) / 2.0)).flex_none())
+                .child(texts(name, None, Some(second), fg, sec, mark))
+                .into_any_element()
+        }
         Line::Row { selected, name, second, flag, icon, pinned } => {
             let (fg, mark, sec) = colours(*selected);
             picked(*selected)
@@ -1292,7 +1346,7 @@ impl Render for InputWindow {
                 if self.panel.sync(p, &self.host, window, cx) {
                     window.focus(&self.field.focus_handle(cx), cx);
                 }
-                *self.shared.first.borrow_mut() = p.tree.actions().and_then(|(id, all)| Some((id.to_string(), all.first()?.id.clone())));
+                *self.shared.first.borrow_mut() = p.tree.listed_actions().map(|(id, all)| (id.to_string(), all[0].id.clone()));
                 let before = self.panel_tree.replace(p.tree.clone());
                 if before.is_none_or(|t| first_slider(&t.root).is_none()) {
                     self.select_entered(&p.tree, cx);
@@ -1318,7 +1372,7 @@ impl Render for InputWindow {
         }
         if scene.travel.is_some() {
             let host = self.host.clone();
-            window.on_next_frame(move |_, _| host.event(InputEvent::Frame));
+            pace::next(window, move || host.event(InputEvent::Frame));
         }
         let sky = scene.panel.as_ref().and_then(|p| self.panel.sky(p, &t));
         let panel = scene.panel.as_ref().map(|p| self.panel.render(p, scene.still, &self.host, &t, window, cx));
@@ -1365,8 +1419,9 @@ impl Render for InputWindow {
             .enumerate()
             .filter_map(|(k, l)| if let Line::Cells { columns, cells } = l { Some((k, *columns, cells.iter().map(|c| c.key.clone()).collect())) } else { None })
             .collect();
-        // The bar at the bottom hides what a window too low for its lines has under it.
-        let bar_top = f32::from(client.height) - footer::HEIGHT;
+        // The bar at the bottom hides what a window too low for its lines has under it, and so does the question over the bar.
+        let foot = footer::HEIGHT + if scene.question.is_some() { question::HEIGHT } else { 0.0 };
+        let bar_top = f32::from(client.height) - foot;
         let line_at = Rc::new(move |p: gpui::Point<Pixels>| -> (Option<usize>, Option<usize>, Option<String>) {
             let frames = frames.borrow();
             let line = frames.iter().position(|b| b.contains(&p)).filter(|_| f32::from(p.y) < bar_top);
@@ -1459,9 +1514,9 @@ impl Render for InputWindow {
         };
         let moving = moving.chain(done.map(|at| fresh::pace(at, scene.still || t.high_contrast, scene.fresh.is_some()))).chain(scene.footer.renewal.as_ref().and_then(footer::pace)).min();
         if moving == Some(std::time::Duration::ZERO) {
-            window.request_animation_frame();
+            pace::frame(window);
         } else if let Some(after) = moving {
-            self.glow_on(after, cx);
+            self.again.after(after, window, cx);
         }
         let gauge_row = (gauge_count > 0).then(|| {
             let pin = stickers.map(|s| {
@@ -1481,7 +1536,7 @@ impl Render for InputWindow {
                 let (host, plugin) = (self.host.clone(), g.plugin.clone());
                 let comes = self.fronts.comes(k, now).filter(|_| !scene.still);
                 if comes.is_some() {
-                    window.request_animation_frame();
+                    pace::frame(window);
                 }
                 let gauge = match comes {
                     Some((gauge::Came::All, there)) => gauge::coming(gauge::draw(g, &t, scale, scene.still, 1.0), there),
@@ -1660,7 +1715,8 @@ impl Render for InputWindow {
             .font_family(UI_FONT)
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
-            .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+            .capture_any_mouse_down(cx.listener(|this, e, _, _| {
+                this.panel.pressed(e);
                 this.panel.touch();
             }))
             .child(scenery::ground(&ground, |d| d.input.as_ref(), Around { row: input_height, foot: footer::HEIGHT, tallest: scenery::TALLEST, by: scenery::CHARACTER_BY }, cx))
@@ -1675,7 +1731,7 @@ impl Render for InputWindow {
                         .flex()
                         .flex_col()
                         .map(|d| match scene.travel {
-                            Some(to) => d.w(px(to.width_px as f32 / scale)).h(px((to.height_px as f32 / scale - input_height - footer::HEIGHT).max(0.0))).opacity(to.seen),
+                            Some(to) => d.w(px(to.width_px as f32 / scale)).h(px((to.height_px as f32 / scale - input_height - foot).max(0.0))).opacity(to.seen),
                             None => d.size_full(),
                         })
                         .children(panel)
@@ -1693,6 +1749,10 @@ impl Render for InputWindow {
                         })),
                 ),
             )
+            .children(scene.question.as_ref().map(|q| question::draw(q, &t, {
+                let host = self.host.clone();
+                move |answer| host.event(answer)
+            })))
             .child(bottom)
             .children(under_icon.filter(|_| scene.travel.is_none()))
             .children(scene.travel.is_none().then(|| listing::bar(extent, INPUT_HEIGHT + lines.len().saturating_sub(extent.shown) as f32 * LINE_HEIGHT, extent.shown as f32 * LINE_HEIGHT, &t)).flatten())
@@ -2634,6 +2694,7 @@ mod tests {
                 extent: Extent::default(),
                 chip: tree.as_ref().map(|_| "扩展".to_string()),
                 chip_close: tree.is_some(),
+                question: None,
                 hint: None,
                 pins_stamp: 0,
                 gauges: self.gauges.borrow().clone(),
@@ -3253,6 +3314,338 @@ mod tests {
         assert_eq!(hold(cx, &["go"]), [clicked("go")]);
         assert_eq!(hold(cx, &["other"]), [], "another took its place");
         assert!(box_focused(cx, &view, window), "and the focus went back to the box");
+    }
+
+    fn slice(id: &str, within: Option<u32>, share: u32) -> pui::Slice {
+        pui::Slice { id: id.into(), within, share, label: format!("{id} 的名字"), value: "1 GB".into(), ..pui::Slice::default() }
+    }
+
+    /// `a` is a half and holds `b`, `many` is small things together, and the first ring's last quarter is empty.
+    fn some_rings(back: bool) -> pui::Rings {
+        let slices = vec![slice("a", None, 500_000), slice("b", Some(0), 300_000), pui::Slice { rest: true, ..slice("many", None, 250_000) }];
+        pui::Rings { title: "系统盘".into(), value: "934 GB".into(), note: "共 1.86 TB".into(), slices, back, ..pui::Rings::default() }
+    }
+
+    fn rings_node(rings: pui::Rings) -> Node {
+        node("r", Kind::Rings(Box::new(rings)))
+    }
+
+    /// A slice is pressed with the pointer, which has to be let go on it, and so is the middle where it leads back. Many things
+    /// together are none, and neither is a place without a slice.
+    #[gpui::test]
+    fn a_slice_of_rings_and_their_middle_are_buttons(cx: &mut TestAppContext) {
+        let host = PanelHost::open(Tree { root: rings_node(some_rings(true)) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        cx.executor().advance_clock(std::time::Duration::from_millis(500));
+        redraw(cx, &view, window);
+        let at = |cx: &TestAppContext, slice: Option<&str>| view.read_with(cx, |v, _| v.panel.ring_point("r", slice));
+        let (a, b, many, middle) = (at(cx, Some("a")), at(cx, Some("b")), at(cx, Some("many")), at(cx, None));
+        let circle = view.read_with(cx, |v, _| v.panel.drawn("r/circle")).unwrap();
+        let clicked = |slice: &str| PanelEvent::Component(pui::Event::SliceClicked { id: "r".into(), slice: slice.into() });
+        let back = PanelEvent::Component(pui::Event::Clicked { id: "r".into() });
+        host.told();
+        {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let mut told = |at| {
+                cx.simulate_click(at, Modifiers::none());
+                host.told()
+            };
+            assert_eq!((told(a), told(b)), (vec![clicked("a")], vec![clicked("b")]));
+            assert_eq!(told(middle), std::slice::from_ref(&back));
+            assert_eq!((told(many), told(circle.origin + point(px(3.0), px(3.0)))), (vec![], vec![]));
+            // Left of the top nothing is, though it is in the first ring.
+            assert_eq!(told(point(middle.x - (many.x - middle.x).abs(), middle.y - (many.y - middle.y).abs())), []);
+            cx.simulate_mouse_down(a, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_up(b, MouseButton::Left, Modifiers::none());
+            assert_eq!(host.told(), [], "let go on another");
+        }
+        assert_eq!(focused_control(cx, &view, window), None, "the box has the focus again");
+        cx.simulate_keystrokes(window, "q");
+        assert_eq!(view.read_with(cx, |v, cx| v.field.read(cx).text().to_string()), "q");
+        cx.simulate_keystrokes(window, "backspace");
+        host.told();
+        // What is pressed stays so while trees come, as long as it is there.
+        let hold = |cx: &mut TestAppContext, on, then: pui::Rings| {
+            gpui::VisualTestContext::from_window(window, cx).simulate_mouse_down(on, MouseButton::Left, Modifiers::none());
+            *host.tree.borrow_mut() = Some(Rc::new(Tree { root: rings_node(then) }));
+            redraw(cx, &view, window);
+            gpui::VisualTestContext::from_window(window, cx).simulate_mouse_up(on, MouseButton::Left, Modifiers::none());
+            host.told()
+        };
+        assert_eq!(hold(cx, a, pui::Rings { busy: true, ..some_rings(true) }), [clicked("a")]);
+        assert_eq!(hold(cx, middle, some_rings(false)), [], "it leads nowhere any more");
+    }
+
+    /// A double press goes one step, not two: the second is on what the first brought there. A press while the slices still move takes only
+    /// what is drawn there and stays.
+    #[gpui::test]
+    fn a_double_press_on_rings_goes_one_step(cx: &mut TestAppContext) {
+        let host = PanelHost::open(Tree { root: rings_node(some_rings(true)) });
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let at = |cx: &TestAppContext, slice: Option<&str>| view.read_with(cx, |v, _| v.panel.ring_point("r", slice));
+        let press = |cx: &mut TestAppContext, position, click_count| {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            cx.simulate_event(MouseDownEvent { position, modifiers: Modifiers::none(), button: MouseButton::Left, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { position, modifiers: Modifiers::none(), button: MouseButton::Left, click_count });
+            host.told()
+        };
+        let slice = |id: &str| [PanelEvent::Component(pui::Event::SliceClicked { id: "r".into(), slice: id.into() })];
+        let back = [PanelEvent::Component(pui::Event::Clicked { id: "r".into() })];
+        let later = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(std::time::Duration::from_millis(500));
+            redraw(cx, &view, window);
+        };
+        later(cx);
+        host.told();
+        let (a, middle) = (at(cx, Some("a")), at(cx, None));
+        assert_eq!((press(cx, a, 1), press(cx, a, 2)), (slice("a").to_vec(), slice("a").to_vec()), "no other tree came");
+        assert_eq!((press(cx, middle, 1), press(cx, middle, 2)), (back.to_vec(), vec![]));
+        let inside = pui::Rings { slices: vec![pui::Slice { within: None, ..self::slice("b", None, 900_000) }], ..some_rings(true) };
+        press(cx, a, 1);
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: rings_node(inside) }));
+        redraw(cx, &view, window);
+        let b = at(cx, Some("b"));
+        assert_eq!(press(cx, b, 1), [], "it is not there yet");
+        later(cx);
+        press(cx, middle, 1);
+        assert_eq!(press(cx, b, 2), [], "the first was on something else");
+        assert_eq!(press(cx, b, 1), slice("b"));
+    }
+
+    /// So does one on a row of a list: the row that comes in its place by the second press is not pressed.
+    #[gpui::test]
+    fn a_double_press_on_a_row_goes_one_step(cx: &mut TestAppContext) {
+        let of = |id: &str, ids: &[&str]| node(id, Kind::List { rows: ids.iter().map(|id| row(id, id, &[])).collect() });
+        let list = |ids: &[&str]| Tree { root: of("l", ids) };
+        let host = PanelHost::open(list(&["a", "b"]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        redraw(cx, &view, window);
+        let at = centre_of(cx, &view, "l/a");
+        let press = |cx: &mut TestAppContext, click_count| {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            cx.simulate_event(MouseDownEvent { position: at, modifiers: Modifiers::none(), button: MouseButton::Left, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { position: at, modifiers: Modifiers::none(), button: MouseButton::Left, click_count });
+            host.told()
+        };
+        let clicked = |id: &str| [PanelEvent::Component(pui::Event::RowClicked { list: "l".into(), row: id.into() })];
+        host.told();
+        assert_eq!((press(cx, 1), press(cx, 2)), (clicked("a").to_vec(), clicked("a").to_vec()), "no other tree came");
+        press(cx, 1);
+        *host.tree.borrow_mut() = Some(Rc::new(list(&["in a", "b"])));
+        redraw(cx, &view, window);
+        assert_eq!((press(cx, 2), press(cx, 3)), (vec![], vec![]), "the first was on something else");
+        assert_eq!(press(cx, 1), clicked("in a"));
+        // Nor is it the row that a press long before was on: another list is there, then a button.
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: of("m", &["x"]) }));
+        redraw(cx, &view, window);
+        press(cx, 1);
+        *host.tree.borrow_mut() = Some(Rc::new(list(&["in a"])));
+        redraw(cx, &view, window);
+        assert_eq!(press(cx, 2), vec![], "the first was in another list");
+        press(cx, 1);
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("wide", Kind::Text { text: "一".into(), style: TextStyle::Body }) }));
+        redraw(cx, &view, window);
+        assert_eq!(press(cx, 1), vec![]);
+        *host.tree.borrow_mut() = Some(Rc::new(list(&["in a"])));
+        redraw(cx, &view, window);
+        assert_eq!(press(cx, 2), vec![], "the first was on no row");
+    }
+
+    /// A list beside something leaves what is typed next to the box, after a press that is not taken too.
+    #[gpui::test]
+    fn a_double_press_on_a_row_of_a_side_list_leaves_the_box_the_focus(cx: &mut TestAppContext) {
+        let tree = |id: &str| {
+            let beside = node("c", Kind::Column { children: vec![node("t", Kind::Text { text: "一".into(), style: TextStyle::Body })] });
+            Tree { root: node("root", Kind::Row { children: vec![node("l", Kind::List { rows: vec![row(id, id, &[])] }), beside] }) }
+        };
+        let host = PanelHost::open(tree("a"));
+        host.room.set(Some(552.0));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        redraw(cx, &view, window);
+        let position = centre_of(cx, &view, "l/a");
+        let press = |cx: &mut TestAppContext, click_count| {
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            cx.simulate_event(MouseDownEvent { position, modifiers: Modifiers::none(), button: MouseButton::Left, click_count, first_mouse: false });
+            cx.simulate_event(MouseUpEvent { position, modifiers: Modifiers::none(), button: MouseButton::Left, click_count });
+            host.told()
+        };
+        host.told();
+        assert_eq!(press(cx, 1), [PanelEvent::Component(pui::Event::RowClicked { list: "l".into(), row: "a".into() })]);
+        assert!(box_focused(cx, &view, window));
+        *host.tree.borrow_mut() = Some(Rc::new(tree("in a")));
+        redraw(cx, &view, window);
+        assert_eq!(press(cx, 2), []);
+        assert!(box_focused(cx, &view, window), "a press that is not taken");
+    }
+
+    /// The rings are one stop. The arrows go round and from ring to ring, Enter and Space press, and Backspace is the middle, where
+    /// that leads back; the box has its own.
+    #[gpui::test]
+    fn rings_are_used_with_the_keyboard(cx: &mut TestAppContext) {
+        let host = PanelHost::open(column(vec![rings_node(some_rings(true)), node("go", Kind::Button { label: "x".into(), enabled: true, strong: false })]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let on = |cx: &TestAppContext| view.read_with(cx, |v, cx| v.panel.ring_state("r", cx.background_executor().now()).0);
+        let is = |id: &str| Some(crate::plugin_panel::RingsAt::Slice(id.into()));
+        let clicked = PanelEvent::Component(pui::Event::Clicked { id: "r".into() });
+        let slice = |id: &str| PanelEvent::Component(pui::Event::SliceClicked { id: "r".into(), slice: id.into() });
+        assert_eq!(on(cx), None);
+        host.told();
+        let press = |cx: &mut TestAppContext, keys: &str| {
+            cx.simulate_keystrokes(window, keys);
+            redraw(cx, &view, window);
+            (on(cx), host.told())
+        };
+        assert_eq!(press(cx, "tab"), (is("a"), vec![]));
+        assert_eq!(press(cx, "enter"), (is("a"), vec![slice("a")]));
+        assert_eq!(press(cx, "up space"), (is("b"), vec![slice("b")]));
+        assert_eq!(press(cx, "up"), (is("b"), vec![]), "there is nothing further out");
+        assert_eq!(press(cx, "down right enter"), (is("many"), vec![]), "many things together are no button");
+        assert_eq!(press(cx, "right"), (is("a"), vec![]), "round and round");
+        assert_eq!(press(cx, "down enter"), (Some(crate::plugin_panel::RingsAt::Middle), vec![clicked.clone()]));
+        assert_eq!(press(cx, "up backspace"), (is("a"), vec![clicked]));
+        assert_eq!(press(cx, "tab").0, None);
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("go"));
+        // Nowhere to go back to: the key is nobody's, and does not leave the panel.
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: rings_node(some_rings(false)) }));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "tab backspace backspace backspace");
+        assert_eq!((host.told(), host.keys()), (vec![], vec![]));
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("r"));
+    }
+
+    /// The pointer on a row of the list has the slice of the same thing on, and the other way round. A row without a slice has none.
+    #[gpui::test]
+    fn a_list_and_the_rings_beside_it_show_the_same_thing(cx: &mut TestAppContext) {
+        let row = |id: &str| ListRow { id: id.into(), icon: None, title: id.into(), subtitle: String::new(), right: String::new(), buttons: vec![] };
+        let rings = pui::Rings { list: "l".into(), ..some_rings(true) };
+        let beside = node("c", Kind::Column { children: vec![rings_node(rings)] });
+        let host = PanelHost::open(Tree { root: node("root", Kind::Row { children: vec![node("l", Kind::List { rows: vec![row("a"), row("other")] }), beside] }) });
+        host.room.set(Some(552.0));
+        let (_, view, window) = window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(980.0), px(640.0)));
+        cx.simulate_keystrokes(window, "a backspace");
+        cx.executor().advance_clock(std::time::Duration::from_millis(500));
+        redraw(cx, &view, window);
+        let circle = view.read_with(cx, |v, _| v.panel.drawn("r/circle")).unwrap();
+        assert_eq!((circle.size.width, circle.size.height), (px(460.0), px(460.0)));
+        let state = |cx: &TestAppContext| view.read_with(cx, |v, cx| v.panel.ring_state("r", cx.background_executor().now()));
+        let lit = |cx: &TestAppContext| view.read_with(cx, |v, _| v.panel.row_of_rings(&host.tree.borrow().clone().unwrap(), "l"));
+        let is = |id: &str| Some(crate::plugin_panel::RingsAt::Slice(id.into()));
+        let to = |cx: &mut TestAppContext, at| {
+            gpui::VisualTestContext::from_window(window, cx).simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            (state(cx).0, lit(cx).unwrap())
+        };
+        let (first, other) = (centre_of(cx, &view, "l/a"), centre_of(cx, &view, "l/other"));
+        assert_eq!(to(cx, first), (is("a"), Some("a".into())));
+        assert_eq!(to(cx, other), (None, None));
+        let (a, b) = (view.read_with(cx, |v, _| v.panel.ring_point("r", Some("a"))), view.read_with(cx, |v, _| v.panel.ring_point("r", Some("b"))));
+        assert_eq!(to(cx, a), (is("a"), Some("a".into())));
+        assert_eq!(to(cx, b), (is("b"), Some("a".into())), "the row of what it is in, for it has none");
+        assert_eq!(to(cx, circle.origin + point(px(3.0), px(3.0))), (None, None));
+        let marked = |chosen: &str| {
+            let mut tree = Tree::clone(host.tree.borrow().as_ref().unwrap());
+            let Kind::Row { children } = &mut tree.root.kind else { panic!() };
+            let Kind::Column { children } = &mut children[1].kind else { panic!() };
+            let Kind::Rings(rings) = &mut children[0].kind else { panic!() };
+            rings.chosen = chosen.into();
+            crate::plugin_panel::Panel::chosen_row(&tree, "l")
+        };
+        assert_eq!(["", "a", "b", "many"].map(marked), [None, Some("a".into()), Some("a".into()), None]);
+        // What comes to be under a pointer that rests after a press is there by chance.
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(first, Modifiers::none());
+        redraw(cx, &view, window);
+        assert_eq!(state(cx).0, None);
+        assert_eq!(to(cx, first + point(px(1.0), px(0.0))).0, is("a"));
+    }
+
+    /// Two circles may be of one list's things: the row is that of whichever of them the pointer is on, or that has something chosen.
+    #[gpui::test]
+    fn each_of_two_circles_shows_its_thing_in_their_list(cx: &mut TestAppContext) {
+        let circle = |id: &str, slice_id: &str, chosen: &str| {
+            let rings = pui::Rings { list: "l".into(), chosen: chosen.into(), slices: vec![slice(slice_id, None, 500_000)], ..some_rings(false) };
+            node(id, Kind::Rings(Box::new(rings)))
+        };
+        let rows = vec![row("a", "一", &[]), row("b", "二", &[])];
+        let host = PanelHost::open(Tree { root: node("root", Kind::Column { children: vec![node("l", Kind::List { rows }), circle("r", "a", ""), circle("s", "b", "b")] }) });
+        host.room.set(Some(552.0));
+        let (_, view, window) = window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(980.0), px(1400.0)));
+        cx.simulate_keystrokes(window, "a backspace");
+        cx.executor().advance_clock(std::time::Duration::from_millis(500));
+        redraw(cx, &view, window);
+        let tree = host.tree.borrow().clone().unwrap();
+        assert_eq!(crate::plugin_panel::Panel::chosen_row(&tree, "l").as_deref(), Some("b"));
+        for (circle, id) in [("r", "a"), ("s", "b")] {
+            let at = view.read_with(cx, |v, _| v.panel.ring_point(circle, Some(id)));
+            gpui::VisualTestContext::from_window(window, cx).simulate_mouse_move(at, None, Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, |v, _| v.panel.row_of_rings(&tree, "l")), Some(Some(id.into())), "{circle}");
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.panel.row_of_rings(&tree, "none")), None);
+    }
+
+    /// The row the keyboard is on stays in sight when the rings have another one chosen, which is shown once the list is left.
+    #[gpui::test]
+    fn a_marked_row_does_not_scroll_the_one_the_keyboard_is_on_away(cx: &mut TestAppContext) {
+        let tree = |chosen: &str| {
+            let rows = (0..40).map(|i| row(&format!("r{i}"), &format!("第 {i} 行"), &[])).collect();
+            let slices = (0..40).map(|i| slice(&format!("r{i}"), None, 20_000)).collect();
+            let rings = rings_node(pui::Rings { list: "l".into(), chosen: chosen.into(), slices, ..some_rings(false) });
+            Tree { root: node("root", Kind::Row { children: vec![node("l", Kind::List { rows }), node("c", Kind::Column { children: vec![rings] })] }) }
+        };
+        let host = PanelHost::open(tree(""));
+        host.room.set(Some(552.0));
+        let (_, view, window) = window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(980.0), px(640.0)));
+        redraw(cx, &view, window);
+        let seen = |cx: &mut TestAppContext, i: usize| {
+            redraw(cx, &view, window);
+            view.read_with(cx, |v, _| v.panel.row_seen("l", i))
+        };
+        cx.simulate_keystrokes(window, "down");
+        assert_eq!((focused_control(cx, &view, window).as_deref(), seen(cx, 0), seen(cx, 39)), (Some("l"), true, false));
+        *host.tree.borrow_mut() = Some(Rc::new(tree("r39")));
+        assert_eq!((seen(cx, 0), seen(cx, 39)), (true, false), "the keyboard's stays");
+        cx.simulate_keystrokes(window, "tab");
+        assert_ne!(focused_control(cx, &view, window).as_deref(), Some("l"));
+        assert!(seen(cx, 39), "and then the marked one comes");
+        *host.tree.borrow_mut() = Some(Rc::new(tree("r1")));
+        assert!(seen(cx, 1), "and at once while the list is not used");
+    }
+
+    /// As many slices as there may be are drawn, move to the next tree and are found where they are; then no more pictures are asked for.
+    #[gpui::test]
+    fn six_hundred_slices_move_and_come_to_rest(cx: &mut TestAppContext) {
+        let many = |turned: u32| {
+            let of = |i: u32| slice(&format!("s{}", (i + turned) % 150 + i / 150 * 150), i.checked_sub(150), pui::WHOLE / 150);
+            pui::Rings { slices: (0..pui::MAX_SLICES as u32).map(of).collect(), ..some_rings(true) }
+        };
+        let tree = |turned| Tree { root: rings_node(many(turned)) };
+        assert_eq!(tree(0).check(), Ok(()));
+        let host = PanelHost::open(tree(0));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let moves = |cx: &TestAppContext| view.read_with(cx, |v, cx| v.panel.ring_state("r", cx.background_executor().now()).1);
+        let rest = |cx: &mut TestAppContext| {
+            cx.executor().advance_clock(std::time::Duration::from_millis(500));
+            redraw(cx, &view, window);
+        };
+        let rests = |cx: &TestAppContext| view.read_with(cx, |v, _| v.panel.ring_rests("r"));
+        assert!(moves(cx));
+        rest(cx);
+        assert!(!moves(cx) && rests(cx));
+        let before = view.read_with(cx, |v, _| v.panel.ring_point("r", Some("s599")));
+        *host.tree.borrow_mut() = Some(Rc::new(tree(40)));
+        redraw(cx, &view, window);
+        assert!(moves(cx) && !rests(cx));
+        // The picture after the first of the movement comes when it is over.
+        rest(cx);
+        assert!(!moves(cx) && rests(cx), "drawn where they are to be");
+        let after = view.read_with(cx, |v, _| v.panel.ring_point("r", Some("s599")));
+        assert!((after - before).magnitude() > 50.0);
+        host.told();
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(after, Modifiers::none());
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::SliceClicked { id: "r".into(), slice: "s599".into() })]);
     }
 
     /// Many options with little room go on under each other and stay in the panel.
@@ -4873,6 +5266,44 @@ mod tests {
         assert_eq!(down("pageup pageup up"), 0.0);
     }
 
+    /// The action for Esc stands on the bar with that key, after the others, and is neither what Enter does nor in the menu. The key itself
+    /// goes to the host, which does it; an open menu has it first. One that is off leaves the bar and the key as they are without it.
+    #[gpui::test]
+    fn the_action_for_esc_is_on_the_bar_with_its_key(cx: &mut TestAppContext) {
+        let of = |enabled| action("out", pui::ESC, enabled);
+        let tree = |actions| column(vec![node("do", Kind::Actions { actions })]);
+        let host = PanelHost::open(tree(vec![of(true), action("send", "", true), action("copy", "ctrl+d", true)]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let place = |cx: &TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id));
+        let acted = |id: &str| PanelEvent::Component(pui::Event::Acted { id: "do".into(), action: id.into() });
+        let (send, menu, out) = (place(cx, "do/send").unwrap(), place(cx, "do/menu").unwrap(), place(cx, "do/out").unwrap());
+        assert!(send.right() < menu.left() && menu.right() < out.left(), "{send:?} {menu:?} {out:?}");
+        host.told();
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(out.center(), Modifiers::none());
+        assert_eq!(host.told(), [acted("out")]);
+        cx.simulate_keystrokes(window, "ctrl-enter");
+        assert_eq!(host.told(), [acted("send")]);
+        cx.simulate_keystrokes(window, "ctrl-k");
+        assert_eq!(view.read_with(cx, |v, _| (v.panel.menu_of().map(String::from), v.panel.menu_at().map(String::from))), (Some("do".into()), Some("send".into())));
+        let escapes = || host.events.borrow().iter().filter(|e| matches!(e, InputEvent::Key { key: Key::Escape, .. })).count();
+        let before = escapes();
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!((view.read_with(cx, |v, _| v.panel.menu_of().is_none()), escapes() - before), (true, 0), "the menu's");
+        cx.simulate_keystrokes(window, "escape");
+        assert_eq!(escapes() - before, 1);
+        // Alone it is no action for Enter, and has no menu.
+        let host = PanelHost::open(tree(vec![of(true)]));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let place = |cx: &TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id));
+        assert!(place(cx, "do/menu").is_none() && place(cx, "do/out").is_some());
+        host.told();
+        cx.simulate_keystrokes(window, "ctrl-k ctrl-enter");
+        assert!(!host.told().contains(&acted("out")));
+        let host = PanelHost::open(tree(vec![of(false)]));
+        let (_shared, view, _) = panel_window(cx, host);
+        assert_eq!(view.read_with(cx, |v, _| v.panel.drawn("do/out")), None);
+    }
+
     /// The actions are in the bar at the bottom wherever they are in the tree, and leave no gap there.
     #[gpui::test]
     fn the_actions_are_under_the_panel(cx: &mut TestAppContext) {
@@ -4896,7 +5327,7 @@ mod tests {
     impl InputHost for Shows {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
             let s = self.0.borrow();
-            Scene { lines: s.lines.clone(), extent: s.extent, footer: s.footer.clone(), pin_look: s.pin_look, ..Scene::default() }
+            Scene { lines: s.lines.clone(), extent: s.extent, footer: s.footer.clone(), pin_look: s.pin_look, question: s.question.clone(), ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -4909,6 +5340,62 @@ mod tests {
 
         fn logo(&self, _: u32) -> Option<Picture> {
             None
+        }
+    }
+
+    /// A question stands right over the bar and hides what is under it; each answer tells its place, and Enter is none.
+    #[gpui::test]
+    fn a_question_takes_a_press_and_no_key(cx: &mut TestAppContext) {
+        let row = |name: &str| Line::Row { selected: false, name: Marked::plain(name), second: None, flag: None, icon: None, pinned: false };
+        let question = Question { title: "可以搜索文件".into(), note: "说明".repeat(80), failed: None, answers: vec!["不搜索".into(), "改选…".into(), "开启".into()] };
+        let lines = (0..20).map(|k| row(&k.to_string())).collect();
+        let host = Rc::new(Shows(RefCell::new(Scene { lines, question: Some(question), ..Scene::default() }), RefCell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let place = |cx: &mut TestAppContext, id: &'static str| gpui::VisualTestContext::from_window(window, cx).debug_bounds(id).unwrap_or_else(|| panic!("{id} is drawn"));
+        let (all, bar) = (place(cx, "ft-question"), place(cx, "ft-footer"));
+        assert_eq!((all.bottom(), all.size.height, all.size.width), (bar.top(), px(QUESTION_LINES as f32 * LINE_HEIGHT), bar.size.width));
+        let note = place(cx, "ft-question-note");
+        assert!(note.top() > all.top() && note.bottom() <= all.bottom(), "{note:?} in {all:?}");
+        let mut right = note.right();
+        for (k, id) in ["ft-answer/0", "ft-answer/1", "ft-answer/2"].into_iter().enumerate() {
+            let at = place(cx, id);
+            assert!(at.left() > right && at.right() < all.right() && at.top() > all.top() && at.bottom() < all.bottom(), "{id}: {at:?}");
+            right = at.right();
+            host.1.borrow_mut().clear();
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at.center(), Modifiers::none());
+            let told = host.1.borrow().clone();
+            assert!(told.contains(&InputEvent::Answered(k)) && !told.iter().any(|e| matches!(e, InputEvent::LeftDown { line: Some(_), .. })), "{told:?}");
+        }
+        host.1.borrow_mut().clear();
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(*host.1.borrow(), [InputEvent::Key { key: Key::Enter, composing: false, held: false }]);
+    }
+
+    /// 15's REQ-1520: a picture keeps its shape, a recording has its mark, and neither the line nor its texts move when the
+    /// picture comes.
+    #[gpui::test]
+    fn a_picture_comes_into_room_that_was_there(cx: &mut TestAppContext) {
+        let shot = |picture: Option<Picture>, film| Line::Shot { selected: false, name: Marked::plain("a"), second: Marked::plain("b"), picture, glyph: '\u{E8B9}', film };
+        let after = Line::Explains("说明".repeat(80));
+        let host = Rc::new(Shows(RefCell::new(Scene { lines: vec![shot(None, true), after.clone()], ..Scene::default() }), RefCell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let place = |cx: &mut TestAppContext, id: &'static str| gpui::VisualTestContext::from_window(window, cx).debug_bounds(id);
+        let (room, under) = (place(cx, "ft-thumb-room").unwrap(), place(cx, "ft-explains").unwrap());
+        assert_eq!((room.size.width, room.size.height), (px(THUMB.0), px(THUMB.1)));
+        assert!(place(cx, "ft-thumb").is_none() && place(cx, "ft-film").is_none());
+        assert!(under.size.height <= px(LINE_HEIGHT), "{under:?}");
+        for (width, height, film) in [(400, 200, true), (100, 1000, false), (8, 8, false)] {
+            let picture = Picture::from_straight_bgra(width, height, &vec![255; (width * height * 4) as usize]).unwrap();
+            host.0.borrow_mut().lines = vec![shot(Some(picture), film), after.clone()];
+            cx.update(|cx| cx.refresh_windows());
+            cx.run_until_parked();
+            let at = place(cx, "ft-thumb").unwrap();
+            assert_eq!((place(cx, "ft-thumb-room"), place(cx, "ft-explains")), (Some(room), Some(under)));
+            assert_eq!(place(cx, "ft-film").is_some(), film);
+            let (w, h) = (f32::from(at.size.width), f32::from(at.size.height));
+            assert!(w <= THUMB.0 && h <= THUMB.1 && w <= width as f32, "{at:?}");
+            assert!((w / h - width as f32 / height as f32).abs() < 0.05, "{at:?} is not {width} x {height}");
+            assert!((at.center().x - room.center().x).abs() < px(1.0));
         }
     }
 

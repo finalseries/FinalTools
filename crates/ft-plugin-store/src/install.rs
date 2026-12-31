@@ -710,9 +710,9 @@ pub fn set_keywords(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, 
     record.set_keywords(id, keywords, mark.as_deref()).map_err(KeywordsFailure::Refused)
 }
 
-/// Whether plug-in `id` runs all the time, set in `record` for the installation on disk, as [`set_keywords`] does.
-pub fn set_background(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, on: bool) -> Result<(), KeywordsFailure> {
-    record.set_background(id, on, installed_mark(fs, plugins, id)?.as_deref());
+/// Whether `plugin` runs all the time, set in `record` for the installation on disk, as [`set_keywords`] does.
+pub fn set_background(fs: &dyn Fs, plugins: &Path, record: &mut Record, plugin: &Plugin, on: bool) -> Result<(), KeywordsFailure> {
+    record.set_background(plugin, on, installed_mark(fs, plugins, &plugin.id)?.as_deref());
     Ok(())
 }
 

@@ -3,10 +3,10 @@
 mod common;
 
 use common::*;
-use ft_clip_core::capture::{Decision, Skip, CAN_INCLUDE_IN_HISTORY};
+use ft_clip_core::capture::{web_picture, Decision, Skip, CAN_INCLUDE_IN_HISTORY};
 use ft_clip_core::content::{Alpha, Content, FilePath, FilesBody, ImageBody, PathIdentity, PathKind, TextBody, TextShape};
 use ft_clip_core::history::{file_take, Change, History, Op, Refusal, Written};
-use ft_clip_core::model::{ContentHash, ItemId, Time};
+use ft_clip_core::model::{ContentHash, FirstCopy, ItemId, Shot, ShotClass, Time};
 use ft_clip_core::settings::{ClipSettings, Setting, MB, PIN_LIMIT};
 
 fn text(s: &str) -> Content {
@@ -317,4 +317,139 @@ fn a_bitmap_with_a_side_of_zero_is_no_bitmap() {
     }
     assert!(ImageBody::new(0, 4, Vec::new(), Alpha::Declared).is_none());
     assert!(ImageBody::new(4, 0, Vec::new(), Alpha::Padding).is_none());
+}
+
+/// REQ-202: the HTML of a web page makes a web picture; HTML whose pictures are files of this computer does not.
+#[test]
+fn html_with_a_picture_is_from_a_page_unless_the_picture_is_a_local_file() {
+    let html = |body: &str| format!("Version:0.9\r\nStartHTML:00000097\r\n<html><body><!--StartFragment-->{body}<!--EndFragment--></body></html>");
+    for page in [
+        r#"<img src="https://example.com/a.png" alt="x"/>"#,
+        "<IMG alt=a\nSRC = 'HTTP://example.com/a.png'>",
+        "<img src=data:image/png;base64,AAAA>",
+        r#"<img src="blob:https://example.com/1">"#,
+        r#"<img data-src="file:///C:/a.png" src="https://example.com/a.png">"#,
+        r#"<img src="file:///C:/a.png"><img src="https://example.com/b.png">"#,
+        r#"<img alt="src=file:///C:/a.png" src="https://example.com/b.png">"#,
+        r#"<img alt='a > b src=file:///C:/a.png' src="https://example.com/b.png">"#,
+        "<img alt=none>",
+        "<p>no picture</p>",
+        r#"<!-- <img src="file:///C:/a.png"> -->"#,
+        r#"<!-- > <img src="file:///C:/a.png">"#,
+        r#"<p title='<img src="file:///C:/a.png">'>a</p>"#,
+        r#"<script>"<img src='file:///C:/a.png'>"</script>"#,
+        r#"<STYLE></p><img src="file:///C:/a.png"></style>"#,
+        r#"<imgs src="file:///C:/a.png"> < img src="file:///C:/a.png">"#,
+        r#"<!--><img src="https://example.com/b.png">"#,
+        r#"<style></style><img src="file:///C:/a.png"><img src="https://example.com/b.png">"#,
+        r#"<!--a-->text<img src="https://example.com/a.png"><img src="file:///C:/b.png">"#,
+        r#"<!--a--!><img src="https://example.com/a.png"><img src="file:///C:/b.png">"#,
+        r#"<img src="file:///C:/a.png"><textarea></textareax><style></textarea><img src="https://example.com/b.png">"#,
+        r#"</p a='<img src="file:///C:/a.png">'>"#,
+        r#"<!DOCTYPE <img src="file:///C:/a.png">"#,
+        r#"<noembed><img src="file:///C:/a.png"></noembed>"#,
+        "",
+        "<img",
+        "<img src",
+        "<img src=",
+    ] {
+        assert!(web_picture(html(page).as_bytes()), "{page}");
+        assert!(web_picture(page.as_bytes()), "{page}");
+    }
+    for local in [
+        r#"<img src="file:///C:/Users/a/AppData/Local/Temp/1.png">"#,
+        r"<img width=3 src='FILE://C:\a.png'>",
+        r"<img src=C:\a.png>",
+        r#"<img src="\\server\share\a.png">"#,
+        r#"<img alt="a > b" src="file:///C:/a.png">"#,
+        r#"<img alt=a"src="file:///C:/a.png" / src=file:///C:/a.png>"#,
+        r#"<!-- <img src="https://example.com/b.png"> --><img src="file:///C:/a.png">"#,
+        r#"<!--[if gte vml 1]><v:shape/><![endif]--><![if !vml]><img src="file:///C:/a.png"><![endif]>"#,
+        r#"<title><img></title><img/src="file:///C:/a.png">"#,
+        r#"<!--a-->text<img src="file:///C:/a.png">"#,
+        r#"<title><img></titles></TITLE ><img src="file:///C:/a.png">"#,
+        r#"<style></style/><p></p><img src="file:///C:/a.png">"#,
+        r#"<img src="file:///C:/a.png"><a href="https://example.com">https://example.com</a>"#,
+    ] {
+        assert!(!web_picture(html(local).as_bytes()), "{local}");
+    }
+    // What is too far on to be looked at may be a picture of a page.
+    let local = |more: usize| html(&format!(r#"<img src="file:///C:/a.png">{}<img src="file:///C:/b.png">"#, " ".repeat(more)));
+    assert!(!web_picture(local(60_000).as_bytes()) && web_picture(local(70_000).as_bytes()));
+    assert!(web_picture(&[0xFF, 0xFE, b'<', b'i', b'm', b'g', 0]), "bytes that are no text");
+}
+
+fn first(h: &mut H, label: &str) -> Option<FirstCopy> {
+    let id = h.id(label);
+    h.h.at(h.now, &mut h.store).entry(id).unwrap().facts().and_then(|f| f.first.clone())
+}
+
+fn shot(at: i64) -> Shot {
+    Shot { class: ShotClass::Shot, at: Time(at), program: Some("Chrome".into()) }
+}
+
+/// REQ-202: where a picture came from first stays, whoever copies it again; only an image has it.
+#[test]
+fn an_image_keeps_how_it_was_first_copied() {
+    let mut h = H::new();
+    let web = FakeClip::new().image(picture(1, 4, 4)).wrote(Some("chrome.exe"), true);
+    assert!(matches!(h.copy("W", &web), Decision::Added(_)));
+    let was = FirstCopy { at: T0, writer: Some("chrome.exe".into()), web: true };
+    assert!(first(&mut h, "W") == Some(was.clone()));
+    h.at(T0.plus(MINUTE));
+    let again = FakeClip::new().image(picture(1, 4, 4)).wrote(Some("SnippingTool.exe"), false);
+    assert_eq!(h.copy("", &again), Decision::Refreshed(h.id("W")));
+    assert!(first(&mut h, "W") == Some(was.clone()));
+    h.pin("W").unwrap();
+    assert_eq!(h.copy("", &again), Decision::Refreshed(h.id("W")));
+    h.unpin("W").unwrap();
+    assert!(first(&mut h, "W") == Some(was));
+
+    // One from before this was kept has nothing, and a later copy makes nothing up.
+    h.copy_image("O", picture(2, 4, 4));
+    assert_eq!(h.copy("", &FakeClip::new().image(picture(2, 4, 4)).wrote(Some("chrome.exe"), true)), Decision::Refreshed(h.id("O")));
+    assert!(first(&mut h, "O").is_none());
+
+    h.copy("T", &FakeClip::new().text("t").wrote(Some("chrome.exe"), true));
+    assert!(first(&mut h, "T").is_none());
+}
+
+/// 15-shots' REQ-1505: the own record is kept beside the first copy, the last word stands, and only a live image
+/// takes one.
+#[test]
+fn an_image_keeps_the_own_record() {
+    let mut h = H::new();
+    h.copy("I", &FakeClip::new().image(picture(1, 4, 4)).wrote(None, false));
+    h.copy_text("t");
+    let (i, t) = (h.id("I"), h.id("t"));
+    let kept = h.store.log.len();
+    h.h.note_shot(i, shot(5), h.now, &mut h.store).unwrap();
+    h.h.note_shot(i, shot(5), h.now, &mut h.store).unwrap();
+    assert_eq!(h.store.log.len(), kept + 1, "the same again writes nothing");
+    let long = Shot { class: ShotClass::LongShot, at: Time(6), program: None };
+    h.h.note_shot(i, long.clone(), h.now, &mut h.store).unwrap();
+    let e = h.h.at(h.now, &mut h.store).entry(i).unwrap().clone();
+    assert!(e.facts().unwrap().shot == Some(long));
+    assert!(first(&mut h, "I") == Some(FirstCopy { at: T0, writer: None, web: false }));
+    assert_eq!(e.last_used(), T0);
+    assert_eq!(h.h.note_shot(t, shot(5), h.now, &mut h.store), Err(Refusal::Gone));
+    h.store.fail = true;
+    assert_eq!(h.h.note_shot(i, shot(7), h.now, &mut h.store), Err(Refusal::StoreFailed));
+    h.store.fail = false;
+    h.delete("I").unwrap();
+    assert_eq!(h.h.note_shot(i, shot(5), h.now, &mut h.store), Err(Refusal::Gone));
+}
+
+/// 15-shots' SAFE-1505: nothing of it can be printed.
+#[test]
+fn debug_output_holds_no_name() {
+    let mut h = H::new();
+    h.copy("I", &FakeClip::new().image(picture(1, 4, 4)).wrote(Some("secret-writer.exe"), true));
+    let id = h.id("I");
+    let said = Shot { class: ShotClass::Shot, at: Time(123_456_789), program: Some("secret-program".into()) };
+    h.h.note_shot(id, said.clone(), h.now, &mut h.store).unwrap();
+    let was = first(&mut h, "I");
+    let entry = h.h.at(h.now, &mut h.store).entry(id).cloned();
+    let printed = format!("{entry:?} {:?} {said:?} {was:?}", h.store.log);
+    assert!(!printed.contains("secret") && !printed.contains("123456789"), "{printed}");
 }

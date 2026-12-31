@@ -40,6 +40,7 @@ section 4 reuses.
 | `permissions` | `files`, `net` | Gone. A manifest or index entry with any name in it is refused, also one with an empty list, so nobody takes it for a limit |
 | `panel` | | `true` by default. `false`: choosing the row starts the plug-in and hides the input window |
 | `background` | | `false` by default. `true`: kept running with FinalTools, unless the person turns that off |
+| `may_stay` | | `false` by default. `true` with `panel` `false`: the person may have it kept running, which it is not until they say so (section 4, 2026-12-30). Nothing for one that has a panel or `background`. A host from before it passes it over |
 | `gauges` | | `false` by default. `true`: shows something in the input row while it runs, unless the person turns that off (2026-12-25) |
 | `strip` | | `false` by default. `true`: shows a strip over the input window while it runs, on the same terms (2026-12-26) |
 | `hosted` | | `false` by default. `true` with `panel` `false`: its window stands in FinalTools' panel, and it is opened and closed as one (2026-12-26) |
@@ -81,10 +82,11 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 
 | Host to plug-in, new | |
 | --- | --- |
-| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, host }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `host`: the number of the host's process, the only one the SDK lets come to the front with a `front` |
+| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, rings, host, stays }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `rings`: it takes `esc` as an action's shortcut and draws the component of that name (`design.md`, section 4). `host`: the number of the host's process, the only one the SDK lets come to the front with a `front`. `stays`: whether the plug-in is kept running, only for one with `may_stay`; absent from a host that keeps no such plug-in, and then the SDK sends neither `stay` nor `opened` |
 | `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
 | `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
 | `theme { dark }` | The person changed the theme |
+| `stays { on }` | For one with `may_stay`: whether it is kept running from now on. The person said so in 我的扩展, or this answers a `stay`; then it is how it is, which is as before where the choice could not be written down |
 | `removing` | The person is about to remove the plug-in, whose manifest has a `removal`. The process was started for this alone, and no panel opens. The plug-in puts up a window of its own on a thread of its own and is `done` with the message; the answer is `removal` |
 | `quit` | End now. Follows `close` when the panel was open. A plug-in still at work gets it at once and alone: nothing but `quit` comes before its `done` |
 
@@ -92,6 +94,8 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | --- | --- |
 | `ready { api }` | Answer to `hello`. Another number ends it |
 | `done` | The last host message is handled. Sent by the SDK |
+| `stay { on }` | The person turned running in the background on or off in the plug-in's own window. The `stays` after it answers it and all before it: of several in a row only the last counts, and one `stays` may answer them all. A plug-in whose last window closes before that is not told to end until it has it |
+| `opened` | A window of the plug-in's is up that no `open` asked for, as after a click on its icon in the taskbar. It is not at rest until its next `close` |
 | `removal { go }` | The answer to `removing`, whenever the person gave theirs: whether the plug-in is to be removed. It is the last thing: what was to be deleted is, and the person was told what could not be. The host then sends `quit`. Passed over where nothing was asked |
 
 | Changed | |
@@ -280,6 +284,17 @@ count. A summon while it runs starts nothing: the panel opens in the running pro
 it hears of the close when it is done. Any end but one FinalTools asked for is a crash, whatever the exit code. The crash of one
 whose panel is open is said in the panel; its notices with no panel open go to the notice window, with its name.
 
+**One that may stay** (`may_stay`, 2026-12-30) is for a plug-in with windows of its own that is of use without them, once the person wants that. It is
+off after installing, whatever the store or an update says, and there is nothing to confirm: the person turns it on, in the plug-in's own
+window or with 在后台运行 in 我的扩展, and either shows what the other did. The answer is kept as a background plug-in's is. On, the
+plug-in goes on when its last window closes and starts with FinalTools; off, it ends with its last window, or at once when there is none.
+
+- **It ends when the person ends it.** Unlike a background plug-in it may end itself: exit code 0 is a normal end, and it starts again when the person
+  opens it or with FinalTools' next start. A crash is no reason to start it again either. That is said only where a window went with it.
+- **It has an icon in the taskbar** for as long as it runs with no window, with a way to its window and a way to end it. Where it has to
+  be closed first (`close_first`, `removal`), the person is told to look for that icon too.
+- **At rest** it holds up no update of FinalTools, which ends it with `quit` and starts it again. A window it brings up by itself is announced with `opened`.
+
 **A plug-in without a panel** (`"panel": false`) gets `open` each time it is chosen, with its record and after
 `AllowSetForegroundWindow`; chosen again while it runs, it gets `close` and `open`, and brings its window forward. What was
 typed after its keyword follows as one `input`, with no `entered`: `关键字 文字` can be all it takes here too. FinalTools
@@ -313,7 +328,7 @@ installer could not be started, the background ones are started again, but for t
   folder on it; the one FinalTools makes is on the system's drive, which is never FAT. Marks, manifest and answer are looked at once
   more right before a start, with the program held open so that neither it nor its folder is replaced until it runs. A
   `plugins.json` that cannot be read starts nothing.
-- **我的扩展** shows for each running plug-in its private memory and 结束, and for a background one the switch 在后台运行. The memory
+- **我的扩展** shows for each running plug-in its private memory and 结束, and for a background one or one that may stay the switch 在后台运行. The memory
   is read every two seconds, and only while the page is open. One ended with 结束 starts again when the person opens it, or with
   FinalTools. Switched off, 在后台运行 ends the plug-in, or lets it go on until its open panel closes; from then on it runs as if
   its manifest did not say `background`. The answer is kept in `plugins.json` (`background`) for that installation, through its

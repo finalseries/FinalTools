@@ -25,11 +25,11 @@ impl Action {
     }
 
     /// It hands its target to a window of its own (a browser, the file manager, a terminal, the system's snipping
-    /// tool); when it does not, the focus goes back to the window in front at summon (REQ-306). Copy path and save as note
+    /// tool); when it does not, the focus goes back to the window in front at summon (REQ-306). Calculate, copy path and save as note
     /// open none, and of the named actions only screenshot does (REQ-336).
     pub fn opens_window(&self) -> bool {
         match self {
-            Action::Content(ContentAction::CopyPath(_) | ContentAction::SaveAsNote(_)) => false,
+            Action::Content(ContentAction::Calculate(_) | ContentAction::CopyPath(_) | ContentAction::SaveAsNote(_)) => false,
             Action::Content(_) => true,
             Action::Named(n) => *n == Named::Screenshot,
         }

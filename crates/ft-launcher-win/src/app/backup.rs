@@ -274,35 +274,35 @@ fn with_notices_held(flow: impl FnOnce() -> Result<String, String>) -> Result<St
 }
 
 /// A button of the 数据 page: the dialog for the file over `owner`, the confirm step through `confirm` (title, question,
-/// confirming button; default 取消), then the flow. The answer is the line for the page and the notice; nothing at all
+/// confirming button; default 取消), then the flow. The answer is what the page and the notice say; nothing at all
 /// while another flow is open (L4).
 pub fn backup_ui(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> bool) -> settings::more::BackupLine {
     let Some(_open) = FlowOpen::begin() else { return settings::more::BackupLine::Busy };
     settings::more::BackupLine::Done(backup_ui_open(ask, owner, confirm))
 }
 
-fn backup_ui_open(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> bool) -> Option<String> {
+fn backup_ui_open(ask: BackupAsk, owner: HWND, confirm: fn(&str, &str, &str) -> bool) -> settings::more::Went {
     use ft_prefs_core::backup::text;
-    let dir = with(|a| a.store.dir().to_path_buf())?;
+    let cancelled = Ok(String::new());
+    let Some(dir) = with(|a| a.store.dir().to_path_buf()) else { return cancelled };
     if let Err(t) = earlier_record(ask != BackupAsk::Export) {
         let _ = with_notices_held(|| Err(t.clone()));
-        return Some(t);
+        return Err(t);
     }
     let confirm = |title: &'static str, ok: &'static str| move |q: &str| confirm(title, q, ok);
     let path = match ask {
-        BackupAsk::Export => Some(crate::backup_dialogs::save_path(owner, &dir)?),
-        BackupAsk::Import => Some(crate::backup_dialogs::open_path(owner, &dir)?),
+        BackupAsk::Export => crate::backup_dialogs::save_path(owner, &dir),
+        BackupAsk::Import => crate::backup_dialogs::open_path(owner, &dir),
         BackupAsk::Restore => None,
     };
-    let r = with_notices_held(|| match (ask, &path) {
+    if path.is_none() && ask != BackupAsk::Restore {
+        return cancelled;
+    }
+    with_notices_held(|| match (ask, &path) {
         (BackupAsk::Export, Some(p)) => export_backup(p, confirm(tr!("导出备份", "Export Backup"), text::EXPORT_ANYWAY.s())),
         (BackupAsk::Import, Some(p)) => import_backup(p, confirm(tr!("导入备份", "Import Backup"), text::IMPORT_YES.s())),
         _ => restore_defaults(confirm(tr!("恢复默认设置", "Restore Default Settings"), text::RESTORE_YES.s())),
-    });
-    let line = match r {
-        Ok(t) | Err(t) => t,
-    };
-    (!line.is_empty()).then_some(line)
+    })
 }
 
 /// A command's name in a notice: a named action's display text, an entry's name, else its key.
@@ -366,7 +366,7 @@ fn session_takes_command_data(c: ft_prefs_core::backup::CommandData) {
 /// the question (default 取消), then replaced through the journal. The answer is the notice; an empty refusal means
 /// the user cancelled.
 fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) -> Result<String, String> {
-    use ft_launcher_core::settings::FileRange;
+    use ft_launcher_core::settings::{FileRange, ReadPictures};
     use ft_prefs_core::backup::{self, ImportError};
     use ft_prefs_core::groups::Value;
     use std::io::Read;
@@ -392,6 +392,10 @@ fn import_backup(path: &std::path::Path, mut confirm: impl FnMut(&str) -> bool) 
     if launcher.files.range == FileRange::Unasked {
         // From before files were searched, or from a computer where nobody chose: the choice made here stays.
         launcher.files = with(|a| a.session.settings().files.clone()).unwrap_or_default();
+    }
+    if launcher.shots.read == ReadPictures::Unasked {
+        // The same: an old backup neither ends the recognition nor deletes the text it found (15's REQ-1530).
+        launcher.shots.read = with(|a| a.session.settings().shots.read).unwrap_or_default();
     }
     let values = vec![Value::Launcher(launcher), Value::Clipboard(b.clipboard), Value::Actions(b.actions.clone()), Value::Preferences(b.prefs.clone())];
     let commands = b.commands.clone();

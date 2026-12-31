@@ -332,6 +332,7 @@ option: Q5 (b), the other fourteen (a).
 | Menus | `dialogs.rs` | Every popup menu of ours is owner-drawn from one snapshot of the palette, three fonts and a brush taken when it opens, at the DPI of the monitor that holds it. An entry has a glyph before its label where it has one, and lines part the groups. The selected item has a rounded tint of the text colour under it, in high contrast the selected pair; the default item is bold, a label's key after a tab is right-aligned, separators are lines and cannot be selected. Each item's data starts with `MSAAMENUINFO`, so a screen reader reads its label. A change of the look while a menu is tracked ends it (`EndMenu`); the next one opens in the new look. The window of the menu is the system's: `menu_frame.rs` asks DWM for round corners and a border in the palette's colour, and paints the ring inside it in the menu's background. |
 | Prompts | `dialogs.rs` | The alias prompt and the clear dialog answer `WM_CTLCOLOR*` and paint their background in the palette; an open one is redrawn when the palette changes. The clear dialog's classic push buttons and its check box's square stay light. By the owner's ruling the clear dialog is 400 DIP wide instead of 02's 380, so its sentence is not cut; no other part of it changes. |
 | The 外观 page | `settings/appearance.rs`, `settings/mod.rs`, `settings/controls.rs` | The third page (Q12): 主题模式 (跟随系统 / 浅色 / 深色), 主题色 (the eight presets and 自定义, each row with a square in the colour drawn; while a preset is chosen, 自定义's square shows the colour choosing it would apply, the last custom colour of this opening or else the preset's colour, drawn adjusted like the other rows), 自定义颜色 with its field and 选择颜色…, then a reason line, the adjusted note and the high-contrast line. In two columns the note is a row of its own across the page under the field's block, so it stands on one line with any colour, and the high-contrast line beside that block has three lines; in one column they follow the reason line in the column. List edits apply at once. The field follows PR 2's fields: it commits at Enter, by a commit posted when it loses the focus, and at a page switch, a list edit, close and 选择颜色… when its text is still uncommitted; Esc puts back the value in effect. The button is owner-drawn from the palette's pairs. Since 2026-12-26 it has 固定区样式 too (托盘 / 简洁 / 焦点, `Prefs.pin_look`, kept as `pin_look` in `preferences.json`; `docs/01-launcher/design.md`, section 4), with a line that says what the chosen one is; it applies at once, as the lists above it do. |
+| 动画帧率, on the 外观 page (2026-12-30, the owner's request) | `ft-prefs-core/src/prefs.rs`, `ft-ui/src/pace.rs` | `Prefs.frame_rate`: `screen` (极致, as many as the screen shows, the default for everyone), `60` (平衡) or `30` (省电). On a 60 Hz screen the first two are the same. The two limits are the pace nearest to them that the screen shows evenly (71 and 28 at 143 Hz), and right between two always the higher pace (90 at 90 Hz), so that a movement does not stutter. Everything that moves in the windows of this program goes through `pace`; typing and what a window draws because its contents changed do not. It takes effect with the next picture. The page measures what a choice costs once it is made, or on 测量 (`centre/cost.rs`): for two seconds, after a moment that is not counted, the button's ring goes round, and the pictures the settings window drew and the processor time this process took are counted. The share is that of all processors, as Task Manager counts it; the share of the graphics card is that of its busiest part, from the system's `GPU Engine` counters (`centre/graphics.rs`), and is left out where there are none. What the desktop itself draws for the window is in neither. The results stay until the program ends, and fewer than 10 pictures (a hidden window) say that nothing was measured. The windows of plug-ins that are programs of their own, the screenshot one among them, have their own pace |
 | The colour dialog | `dialogs.rs` | `ChooseColorW`, full, starting on the field's colour; the custom colours made in it last until the program ends. While it is open the summon hotkey, the history hotkey, a second start and the tray do nothing and each logs one line (Q15 a). Its own look is the system's (Q6). |
 
 ### 6.1 Choices and their reasons
@@ -475,7 +476,7 @@ PR 5 builds the design of `pr5-sketch-v7.md` as the owner approved it, every own
 ### 7.3 Taking the summon hotkey back (2026-12-23)
 
 The owner's request: another program that registered Alt+Space first should not keep it. `RegisterHotKey` fails for a
-combination another program registered, so the switch 被其他程序占用时抢回呼出快捷键 on 快捷键 (`take_back_summon`, off by
+combination another program registered, so the switch 被其他程序占用时抢回 on 快捷键 (`take_back_summon`, off by
 default) uses a low-level keyboard hook (`takeback.rs`).
 
 **Against a hook of the other program (2026-12-26).** The owner reported a program that keeps Alt+Space with the switch on.
@@ -1343,8 +1344,8 @@ reparented; what the person sees is one surface changing its size:
 ## 15. 快速设置 (2026-12-23)
 
 The owner's request: what the installer's hotkey step has, for someone who installed long ago. The page is the second under
-系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐扩展, each with how it stands and the button
-that leads to where it is set; its first line says how many are open. Nothing on it has to be set. While it shows, the
+系统 in 设置 (`centre/guide.rs`): 呼出快捷键, 截图快捷键, Windows 默认截图程序 and 推荐扩展, each a row with how it stands at its end
+that leads to where it is set; the first row says how many are open. Nothing on it has to be set. While it shows, the
 registrations that failed are tried again and Windows' choice is read every two seconds, so a combination another program
 let go of appears without a click. The plug-ins and their words are the installer's (`guide::PLUGINS`; a test compares
 them with the script).
@@ -1444,3 +1445,20 @@ behaves*? Then it is a setting.
   had such a name before is kept and shown as it is.
 - **The screenshot program** is a process of its own. It gets the language as it starts and again with each change.
 - **Not translated:** the names of apps and files, what the person wrote, Windows' own dialogs and errors, and what a plug-in says.
+
+## 18. The pages are made of rows (2026-12-31)
+
+The owner's request: the settings pages were hard to read and to use, and the page of an extension (`docs/08-plugins/native.md`),
+made two days before, was the look to follow. Every settings page is now cards of rows, `Item::Group` in
+`crates/ft-ui/src/centre/setting.rs`, made with the helpers of `crates/ft-launcher-win/src/centre/kit.rs`.
+
+- **One setting, one row.** The name and one short line on the left, the control at the end. Rows that are about one thing
+  share a card, and the card has a name when there is more than one. What is wrong stands on the row it is about, not under the card.
+- **The control says what kind of answer there is.** A switch for on and off; up to four short words side by side; a menu for
+  more; a small picture for each look (主题模式, 固定区样式); a card per answer where each needs a sentence of its own
+  (动画帧率, the range and the tier of 搜索文件). A hotkey is drawn as its keys and recorded by a click on them.
+- **恢复默认 is there only when there is something to undo**, a small button on the row. It was on every row.
+- **Nothing is swapped for grey text.** A setting that cannot be used now keeps its row and its control, off, and the card says
+  once what turns it on.
+- **What cannot be taken back stands last and in red**, with what it would remove on the same row, and still asks.
+- **A setting found by the search is brought into sight** and lit for a moment (`Scene::seek`), as its page can be longer than the window.

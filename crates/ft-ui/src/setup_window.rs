@@ -167,7 +167,7 @@ pub fn open(cx: &mut App, host: Rc<dyn SetupHost>, title: &str, ready: impl FnOn
         is_movable: true,
         is_resizable: false,
         is_minimizable: true,
-        ..Default::default()
+        ..crate::pace::options()
     };
     let for_close = host.clone();
     let opening = cx.open_window(options, move |window, cx| {

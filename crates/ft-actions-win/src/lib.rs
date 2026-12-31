@@ -148,6 +148,8 @@ pub fn run(action: &Action, system: &dyn System) -> Outcome {
             Ok(_) if !system.go_ahead() => Outcome::Failed(Failure::TooLate),
             Ok(text) => system.copy_text(text),
         },
+        ContentAction::Calculate(_) if !system.go_ahead() => Outcome::Failed(Failure::TooLate),
+        ContentAction::Calculate(s) => system.copy_text(s.plain()),
         ContentAction::OpenInTerminal(t) => terminal(t, system),
         // The notes are the launcher's own: it never comes here.
         ContentAction::SaveAsNote(_) => Outcome::Failed(Failure::Refused),

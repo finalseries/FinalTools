@@ -16,8 +16,10 @@ pub mod appearance;
 pub mod apps;
 pub mod command_hotkeys;
 pub mod commands;
+mod cost;
 pub mod files;
 pub mod general;
+mod graphics;
 mod grow;
 pub mod guide;
 pub mod hotkeys;
@@ -28,6 +30,7 @@ mod own;
 pub mod page;
 pub mod plugins;
 pub mod screenshot;
+pub mod shots;
 pub mod quiet;
 pub mod row_icons;
 
@@ -57,7 +60,7 @@ use crate::theme::{Palette, Rgb};
 use crate::tool::{after_hide, check, Lost, Started};
 use crate::util::{guarded, log};
 
-pub(crate) use grow::{wanted as animates, AHEAD as FRAME_AHEAD};
+pub(crate) use grow::{wanted as animates, Step, AHEAD as FRAME_AHEAD};
 
 pub use appearance::{AppearanceDone, AppearanceEdit, AppearanceHooks, AppearanceNow};
 pub use commands::{CommandsDone, CommandsEdit, CommandsHooks, CommandsNow, UserItemsNow};
@@ -67,6 +70,8 @@ pub use general::{GeneralDone, GeneralEdit, GeneralHooks, GeneralNow};
 pub use hotkeys::{HotkeysDone, HotkeysEdit, HotkeysHooks, HotkeysNow, HotkeysSwitch};
 pub use page::{Current, PageId, Section, Side};
 pub use quiet::{QuietDone, QuietEdit, QuietHooks, QuietNow};
+pub use shots::{ShotsEdit, ShotsHooks};
+use crate::shots::ShotsNow;
 
 use kit::{Event, Item};
 use launcher::Reason;
@@ -93,6 +98,8 @@ const OWN_MS: u32 = 200;
 /// The slot of the recorder that is a hotkey of a plug-in's own: no row of the hotkey table has it.
 const OWN_KEYS: Slot = Slot::Plugin(u8::MAX);
 const RUNNING_EVERY_MS: u32 = 2000;
+/// The timer of what is measured on 外观 ([`cost`]), on until it is done.
+const COST_TIMER: usize = 0x4654_434F;
 
 /// The account's threads found something.
 const WM_CENTRE_ACCOUNT: u32 = WM_APP + 32;
@@ -185,6 +192,9 @@ thread_local! {
     static HANDLING: Cell<bool> = const { Cell::new(false) };
     /// What the window is to give the keyboard to ([`focus_on`]), with the count of such asks.
     static FOCUS: Cell<Option<(kit::Id, u32)>> = const { Cell::new(None) };
+    /// The setting the box's text found on the page gone to, and how many were gone to so.
+    static SEEK: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    static SEEKS: Cell<u32> = const { Cell::new(0) };
     static FOCUS_ASKS: Cell<u32> = const { Cell::new(0) };
 
     /// Set for the whole of an open: the window then counts as one of ours (D9).
@@ -260,6 +270,8 @@ thread_local! {
     static SHOWN_QUIET: RefCell<Option<QuietNow>> = const { RefCell::new(None) };
     static FILES: Cell<Option<FilesHooks>> = const { Cell::new(None) };
     static SHOWN_FILES: RefCell<Option<FilesNow>> = const { RefCell::new(None) };
+    static SHOTS: Cell<Option<ShotsHooks>> = const { Cell::new(None) };
+    static SHOWN_SHOTS: RefCell<Option<ShotsNow>> = const { RefCell::new(None) };
     /// Each add the 免打扰 page sent to the hub since start (8.3): session-wide, kept outside the page, so a test can
     /// read it across a page change and with the window closed.
     static QUIET_COMMITS: Cell<u64> = const { Cell::new(0) };
@@ -282,7 +294,14 @@ impl CentreHost for Host {
         scene
     }
 
+    fn drawn(&self) {
+        cost::drawn();
+    }
+
     fn event(&self, event: Event) {
+        if matches!(event, Event::Frame) && hwnd().is_some_and(Step::takes) {
+            return;
+        }
         tell(Told::Ui(event));
     }
 
@@ -492,6 +511,13 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == COST_TIMER => {
+            if cost::look() {
+                watch(COST_TIMER, cost::EVERY_MS, false);
+                dirty();
+            }
+            Some(LRESULT(0))
+        }
         // The window is never destroyed by a close: the close is this module's to carry out, in its own message.
         WM_CLOSE => {
             tell(Told::Close);
@@ -666,6 +692,7 @@ fn on_told(told: Told) {
                 go_to(*id);
             }
         }
+        Told::Ui(Event::Menu { id, at, .. }) if choose_in_menu(page, id, at) => {}
         Told::Ui(event) => page_event(page, &event),
     }
 }
@@ -675,8 +702,43 @@ fn go_to(id: PageId) {
     let first = SEARCHED.with(|s| plugins::first_found(&s.borrow())).filter(|_| id == PageId::PluginsInstalled);
     match first {
         Some(plugin) => leads_to(plugins::Way::Manage(plugin)),
-        None => switch_to(id),
+        None => {
+            // What of the page the box's text found is brought into sight there.
+            let what = found().into_iter().find(|(p, what)| *p == id && !what.is_empty()).map(|(_, what)| what.to_string());
+            switch_to(id);
+            if shows(id) {
+                seek(what);
+            }
+        }
     }
+}
+
+/// The page shown brings the setting called `what` into sight and lights it, or none.
+fn seek(what: Option<String>) {
+    let number = SEEKS.with(|n| n.replace(n.get().wrapping_add(1)));
+    SEEK.with(|s| *s.borrow_mut() = what.map(|what| (what, number)));
+    dirty();
+}
+
+/// The menu of a setting with a few options ([`ft_ui::centre::Set::Popup`]), which is told as a choice made on the page. False when no such
+/// setting asked for it.
+fn choose_in_menu(page: PageId, id: kit::Id, at: (i32, i32)) -> bool {
+    let popup_of = || {
+        let groups = build_scene().items.into_iter().filter_map(|i| if let Item::Group(g) = i { Some(g.rows) } else { None });
+        groups.flatten().find_map(|r| match r.set {
+            kit::Set::Popup(options, chosen) if r.id == id => Some((options, chosen)),
+            _ => None,
+        })
+    };
+    let Some((options, chosen)) = popup_of() else { return false };
+    // CheckMark.
+    let entry = |(i, o): (usize, &String)| if chosen == Some(i) { crate::dialogs::MenuEntry::with_glyph(o, '\u{E73E}') } else { crate::dialogs::MenuEntry::plain(o) };
+    let picked = popup(&options.iter().enumerate().map(entry).collect::<Vec<_>>(), at);
+    // While a menu is up the program goes on: what it was about may be gone, or offer something else.
+    if let Some(i) = picked.filter(|_| shows(page) && popup_of().is_some_and(|(now, _)| now == options)) {
+        page_event(page, &Event::Choose(id, i));
+    }
+    true
 }
 
 /// What the person did on page `page`.
@@ -724,6 +786,7 @@ fn page_event(page: PageId, event: &Event) {
                 appearance::AppearanceSaid::Pick => appearance_pick(),
                 appearance::AppearanceSaid::PickPicture(of) => appearance_pick_picture(of),
                 appearance::AppearanceSaid::Picture(ask) => appearance_picture(ask),
+                appearance::AppearanceSaid::Measure => measure(now.frames),
             }
         }
         PageId::Account => account::event(event),
@@ -731,9 +794,12 @@ fn page_event(page: PageId, event: &Event) {
             let said = hotkeys::said(event);
             // A click anywhere but on a hotkey field, and the keyboard going to a text field, end a recording, as the
             // focus leaving the field did: what is typed next is that field's, not a combination (REQ-414).
-            let elsewhere = matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Focus(_));
+            let elsewhere = matches!(event, Event::Click(_) | Event::Choose(..) | Event::Select(..) | Event::Press(..) | Event::Focus(_));
             if elsewhere && !matches!(said, hotkeys::HotkeysSaid::Arm(_)) {
                 cancel_recording("focus lost");
+            }
+            if said != hotkeys::HotkeysSaid::Nothing {
+                hotkeys::refuse(None);
             }
             match said {
                 hotkeys::HotkeysSaid::Nothing => {}
@@ -769,6 +835,7 @@ fn page_event(page: PageId, event: &Event) {
             let _ = more::event(event);
         }
         PageId::Files => files_event(event),
+        PageId::Shots => shots_event(event),
         PageId::Screenshot => screenshot::event(event),
         PageId::Guide => match guide::said(event) {
             guide::GuideSaid::Nothing => {}
@@ -960,6 +1027,11 @@ fn build_scene() -> Scene {
                 files::items(&now, &mut items);
             }
         }
+        PageId::Shots => {
+            if let Some(now) = SHOWN_SHOTS.with(|s| s.borrow().clone()) {
+                shots::items(&now, &mut items);
+            }
+        }
         PageId::Commands => {
             let page = commands::drawn(recording, said.filter(|(slot, _)| matches!(slot, Slot::Command(_))).map(|(_, text)| text));
             (roster, items, drawn.sheet) = (Some(page.roster), page.items, page.sheet);
@@ -967,8 +1039,7 @@ fn build_scene() -> Scene {
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::items(&mut items),
         PageId::Screenshot => screenshot::items(&mut items),
         PageId::Guide => {
-            let said = said.filter(|(slot, _)| *slot == Slot::Summon).map(|(_, text)| text);
-            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), app.as_ref(), said, &mut items);
+            guide::items(SHOWN_HOTKEYS.with(|s| s.get()).as_ref(), screenshot::current().as_ref(), app.as_ref(), &mut items);
         }
         PageId::Apps => {
             drawn = apps::drawn(app.as_ref());
@@ -1008,6 +1079,7 @@ fn build_scene() -> Scene {
         title: if named { page.title().to_string() } else { String::new() },
         items,
         focus: FOCUS.with(|f| f.get()),
+        seek: SEEK.with(|s| s.borrow().clone()),
         bar: drawn.bar,
         comes: drawn.comes,
     }
@@ -1061,6 +1133,7 @@ fn listed(id: PageId) -> bool {
         PageId::Commands => commands::installed(),
         PageId::Quiet => QUIET.with(|q| q.get().is_some()),
         PageId::Files => FILES.with(|f| f.get().is_some()),
+        PageId::Shots => SHOTS.with(|s| s.get().is_some()),
         PageId::Clipboard | PageId::Engines | PageId::ActionSettings | PageId::Data | PageId::About => more::installed(),
     }
 }
@@ -1221,9 +1294,13 @@ fn step() {
         // by then, or that frame would show nothing along the edges. What reaches past them is not seen.
         let soon = way.at(now + grow::AHEAD);
         AHEAD.with(|a| a.set((!way.back).then_some((soon.right - soon.left, soon.bottom - soon.top))));
+        let step = Step::of(hwnd);
         put(hwnd, way.at(now));
         AHEAD.with(|a| a.set(None));
         draw_now(hwnd);
+        if step.again() {
+            tell(Told::Ui(Event::Frame));
+        }
     }
 }
 
@@ -1477,12 +1554,14 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     let hotkeys = hotkeys_now();
     let quiet = quiet_now();
     let files = files_now();
+    let shots = shots_now();
     let ready = match id {
         PageId::General => general.is_some(),
         PageId::Appearance => appearance.is_some(),
         PageId::Hotkeys => hotkeys.is_some(),
         PageId::Quiet => quiet.is_some(),
         PageId::Files => files.is_some(),
+        PageId::Shots => shots.is_some(),
         PageId::Commands => commands::installed(),
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
@@ -1522,8 +1601,10 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
     SHOWN_HOTKEYS.with(|s| s.set(hotkeys));
     SHOWN_QUIET.with(|s| *s.borrow_mut() = quiet);
     SHOWN_FILES.with(|s| *s.borrow_mut() = files);
+    SHOWN_SHOTS.with(|s| *s.borrow_mut() = shots);
     let _ = APPEARANCE_TYPED.with(appearance::TypedEdit::take);
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    hotkeys::refuse(None);
     match id {
         PageId::General => general::enter(),
         PageId::Launcher => launcher::enter(&now.launcher),
@@ -1537,6 +1618,12 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         PageId::Files => {
             files::enter();
             if let Some(hooks) = FILES.with(|f| f.get()) {
+                (hooks.look)();
+            }
+        }
+        PageId::Shots => {
+            shots::enter();
+            if let Some(hooks) = SHOTS.with(|s| s.get()) {
                 (hooks.look)();
             }
         }
@@ -1560,6 +1647,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         hotkeys_retry();
     }
     watch(RUNNING_TIMER, RUNNING_EVERY_MS, id == PageId::PluginsInstalled);
+    measure_no_more();
     guide_watch(id == PageId::Guide);
     if id == PageId::Guide {
         guide_look();
@@ -1603,6 +1691,18 @@ fn watch(timer: usize, every_ms: u32, on: bool) {
     }
 }
 
+/// Finds out what 动画帧率 costs as it is now ([`cost`]).
+fn measure(rate: ft_prefs_core::prefs::FrameRate) {
+    cost::begin(rate);
+    watch(COST_TIMER, cost::EVERY_MS, cost::is_under_way());
+    dirty();
+}
+
+fn measure_no_more() {
+    cost::stop();
+    watch(COST_TIMER, cost::EVERY_MS, false);
+}
+
 fn guide_look() {
     if !shows(PageId::Guide) {
         return;
@@ -1630,6 +1730,7 @@ fn switch_to(id: PageId) {
     }
     let (Some(now), false, true) = (current(), refusal_shown(), pending(|p| p.is_empty())) else { return };
     cancel_recording("page switch");
+    SEEK.with(|s| *s.borrow_mut() = None);
     let from = (PAGE.with(|p| p.get()), VISIT.with(|v| v.get()));
     let came = TRAIL.with(|t| t.borrow().last().copied()).filter(|(up, _)| *up == id && from.0 == PageId::PluginPage);
     if enter_page(id, now, came.map(|(_, visit)| visit)) {
@@ -1666,6 +1767,7 @@ fn hide_now() {
     plugins::leave();
     apps::leave();
     guide_watch(false);
+    measure_no_more();
     own_forget();
     watch(RUNNING_TIMER, RUNNING_EVERY_MS, false);
     // Sketch 3.2: the window's going ends a recording, on every path.
@@ -1742,12 +1844,14 @@ pub fn palette_changed(p: Palette, high_contrast: bool) {
 /// what was said of an earlier step is not said again.
 pub fn language_changed() {
     HOTKEY_SAID.with(|s| *s.borrow_mut() = None);
+    hotkeys::refuse(None);
     general::language_changed();
     launcher::language_changed();
     appearance::say("");
     appearance::say_picture("");
     quiet::language_changed();
     files::language_changed();
+    shots::language_changed();
     command_hotkeys::language_changed();
     commands::language_changed();
     screenshot::language_changed();
@@ -1935,6 +2039,57 @@ fn files_edit(hooks: FilesHooks, edit: FilesEdit) {
     }
     files::say(list, made.err().unwrap_or_default());
     files_changed();
+}
+
+/// Installs the 搜索截图与录屏 page's hooks; from then on the window lists it. Called once, before the message loop.
+pub fn install_shots(hooks: ShotsHooks) {
+    SHOTS.with(|s| s.set(Some(hooks)));
+}
+
+/// How the screenshot search is now, for its page and the 数据 page.
+pub(crate) fn shots_now() -> Option<ShotsNow> {
+    SHOTS.with(|s| s.get()).and_then(|h| (h.current)())
+}
+
+/// The screenshot search is another way than its page shows, if it is shown.
+pub fn shots_changed() {
+    if shows(PageId::Shots) {
+        if let Some(now) = shots_now() {
+            SHOWN_SHOTS.with(|s| *s.borrow_mut() = Some(now));
+        }
+        dirty();
+    }
+}
+
+fn shots_event(event: &Event) {
+    let Some((hooks, now)) = SHOTS.with(|s| s.get()).zip(SHOWN_SHOTS.with(|s| s.borrow().clone())) else { return };
+    match shots::said(event, &now) {
+        shots::ShotsSaid::Nothing => dirty(),
+        shots::ShotsSaid::Edit(edit) => shots_edit(hooks, edit),
+        shots::ShotsSaid::ReadAgain => (hooks.read_again)(),
+        shots::ShotsSaid::Pick => {
+            let Some(owner) = window() else { return };
+            let Some(path) = crate::dialogs::pick_folder(owner, files::text::PICK.s()) else { return };
+            // It may be another way than before the dialog.
+            let Some(now) = shots_now().filter(|_| shows(PageId::Shots)) else { return };
+            match shots::picked(path, &now.choice) {
+                Ok(path) => shots_edit(hooks, ShotsEdit::Add(path)),
+                Err(why) => {
+                    shots::say(true, why);
+                    dirty();
+                }
+            }
+        }
+    }
+}
+
+fn shots_edit(hooks: ShotsHooks, edit: ShotsEdit) {
+    let made = (hooks.apply)(edit.clone());
+    if let (Ok(()), Some(now)) = (&made, shots_now()) {
+        shots::done(&edit, &now.choice);
+    }
+    shots::say(edit.on_list(), made.err().unwrap_or_default());
+    shots_changed();
 }
 
 /// Installs the 免打扰 page's hooks; from then on the window lists 免打扰. Called once, before the message loop.
@@ -2351,16 +2506,18 @@ fn hotkeys_apply(edit: HotkeysEdit) {
     hotkeys_changed(now);
 }
 
-/// One of the page's switches: what it is to be, from what the page shows. A refusal goes on the summon's line.
+/// One of the page's switches: what it is to be, from what the page shows. A refusal goes on its row.
 fn hotkeys_switch(to: impl FnOnce(&HotkeysNow) -> HotkeysSwitch) {
     let (Some(hooks), Some(shown)) = (HOTKEYS.with(|h| h.get()), SHOWN_HOTKEYS.with(|s| s.get())) else { return };
-    match (hooks.switch)(to(&shown)) {
+    let edit = to(&shown);
+    match (hooks.switch)(edit) {
         Ok(now) => {
+            hotkeys::refuse(None);
             hotkeys_say(Slot::Summon, None);
             hotkeys_changed(&now);
         }
         Err(reason) => {
-            hotkeys_say(Slot::Summon, Some(reason));
+            hotkeys::refuse(Some((edit.row(), reason)));
             dirty();
         }
     }
@@ -2453,6 +2610,9 @@ fn appearance_apply(edit: AppearanceEdit, base: appearance::Stored) -> Option<ap
             None if matches!(edit, AppearanceEdit::Accent(_)) => appearance::say(""),
             None if matches!(edit, AppearanceEdit::Look(_)) => appearance::say_picture(""),
             None => {}
+        }
+        if let (Some(_), AppearanceEdit::Frames(rate)) = (applied, edit) {
+            measure(rate);
         }
     }
     applied
@@ -2633,6 +2793,12 @@ fn quiet_say(text: &str) {
     }
 }
 
+/// The same for what an edit did.
+fn quiet_did(text: &str) {
+    quiet_say(text);
+    quiet::did(text);
+}
+
 /// What a refused or overtaken edit says; `None` for an applied or already-listed one, whose line the caller writes.
 fn quiet_refusal(done: &QuietDone) -> Option<String> {
     match done {
@@ -2669,7 +2835,7 @@ fn quiet_add(name: ft_prefs_core::prefs::ProgramName) -> bool {
             false
         }
         None => {
-            quiet_say(&if matches!(done, QuietDone::Already(_)) { quiet::text::already(&short) } else { quiet::text::added(&short) });
+            quiet_did(&if matches!(done, QuietDone::Already(_)) { quiet::text::already(&short) } else { quiet::text::added(&short) });
             true
         }
     }
@@ -2685,7 +2851,7 @@ fn quiet_remove() {
     let Some(done) = quiet_apply(QuietEdit::Remove(name)) else { return };
     match quiet_refusal(&done) {
         Some(why) => quiet_say(&why),
-        None => quiet_say(&quiet::text::removed(&short)),
+        None => quiet_did(&quiet::text::removed(&short)),
     }
 }
 
@@ -2977,7 +3143,7 @@ pub fn test_lines() -> String {
     for fold in scene.nav.iter().flat_map(|g| &g.pages).filter_map(|p| p.fold.as_ref()) {
         out.push_str(&format!("settings_list_{}\t{}\t{}\n", fold.id, fold.selected.map_or(-1, |r| r as i64), fold.rows.len()));
     }
-    for item in scene.items.into_iter().chain(scene.foot) {
+    for item in kit::plain(scene.items).into_iter().chain(scene.foot) {
         match item {
             Item::Shelf { id, rows, empty } => {
                 out.push_str(&format!("settings_list_{id}\t-1\t{}\n", rows.len()));
@@ -3020,7 +3186,7 @@ pub fn test_lines() -> String {
                 headings += 1;
             }
             Item::Switch { id, on, .. } => out.push_str(&format!("settings_switch_{id}\t{}\n", u8::from(*on))),
-            Item::Choice { id, selected, .. } | Item::Offers { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
+            Item::Choice { id, selected, .. } => out.push_str(&format!("settings_choice_{id}\t{}\n", selected.map_or(-1, |s| s as i64))),
             Item::Field { id, value, .. } => out.push_str(&format!("settings_field_{id}\t{}\n", esc(value))),
             Item::Hotkey { id, text, .. } => out.push_str(&format!("settings_hotkey_{id}\t{}\n", esc(text))),
             Item::List { id, rows, selected, .. } => out.push_str(&format!("settings_list_{id}\t{}\t{}\n", selected.map_or(-1, |s| s as i64), rows.len())),
@@ -3343,12 +3509,67 @@ mod tests {
             let hooks = FILES.with(|f| f.get()).unwrap();
             let at = || {
                 let is = |i: &Item| if let Item::List { rows, selected, .. } = i { Some((selected.as_ref().copied()?, rows.len())) } else { None };
-                build_scene().items.iter().find_map(is)
+                kit::plain(build_scene().items).iter().find_map(is)
             };
             assert_eq!(at(), None);
             files_edit(hooks, FilesEdit::Add(files::List::Secondary, "素材库".into()));
             let (row, rows) = at().expect("a selected row");
             assert!(row == rows - 1 && rows > 6, "{row} of {rows}");
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// REQ-454: 搜索截图与录屏 is there with its hooks, what the person does reaches the app, and the page follows what changes.
+    #[test]
+    fn the_shot_search_is_set_on_its_page() {
+        std::thread::spawn(|| {
+            use ft_launcher_core::settings::{ReadPictures, ShotSearch};
+            thread_local! {
+                static NOW: RefCell<ShotsNow> = RefCell::new(shots::tests::now());
+                static AGAIN: Cell<u32> = const { Cell::new(0) };
+                static LOOKED: Cell<u32> = const { Cell::new(0) };
+            }
+            fn choice() -> ShotSearch {
+                NOW.with(|n| n.borrow().choice.clone())
+            }
+            let apply = |edit| {
+                NOW.with(|n| {
+                    let mut n = n.borrow_mut();
+                    n.choice = shots::edited(&n.choice, &edit).ok_or("不变")?;
+                    Ok(())
+                })
+            };
+            let texts = || format!("{:?}", build_scene().items);
+            shown_on(PageId::Launcher);
+            go(PageId::Shots);
+            assert_eq!(shown_page(), Some(PageId::Launcher), "not without its hooks");
+            install_shots(ShotsHooks { current: || Some(NOW.with(|n| n.borrow().clone())), apply, read_again: || AGAIN.with(|a| a.set(a.get() + 1)), look: || LOOKED.with(|l| l.set(l.get() + 1)) });
+            go(PageId::Shots);
+            assert_eq!(LOOKED.with(|l| l.get()), 1, "the languages are asked for");
+            assert_eq!(build_scene().title, "搜索截图与录屏");
+            told(Event::Click(shots::ID_READ));
+            assert_eq!(choice().read, ReadPictures::On);
+            told(Event::Click(shots::ID_AGAIN));
+            assert_eq!(AGAIN.with(|a| a.get()), 1);
+            told(Event::Choose(shots::ID_LANGUAGE, 1));
+            assert_eq!(choice().language.as_deref(), Some("zh-Hans-CN"));
+            told(Event::Choose(shots::ID_LANGUAGE, 1));
+            assert!(texts().contains("不变"), "why it was not done");
+            // K-469: the state follows the recognition.
+            NOW.with(|n| {
+                let mut n = n.borrow_mut();
+                (n.state, n.read, n.left) = (crate::shots::State::Reading, 41, 7);
+            });
+            assert!(!texts().contains("已识别 41 张"), "not before it is told");
+            shots_changed();
+            assert!(texts().contains("已识别 41 张，还剩 7 张"));
+            shots_edit(SHOTS.with(|s| s.get()).unwrap(), ShotsEdit::Add(r"D:\素材".into()));
+            told(Event::Click(shots::ID_REMOVE));
+            assert_eq!(choice().added, [""; 0], "what was added was selected");
+            told(Event::Click(shots::ID_ON));
+            told(Event::Click(shots::ID_READ));
+            assert_eq!((choice().on, choice().read), (false, ReadPictures::On), "nothing else can be changed while it is off");
         })
         .join()
         .unwrap();

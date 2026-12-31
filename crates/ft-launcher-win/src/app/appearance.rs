@@ -17,6 +17,7 @@ pub(super) fn appearance_now(p: &Prefs, system: ft_prefs_core::palette::System, 
         accent: ft_prefs_core::skin::accent(p, system.dark, skin),
         chosen: p.own_accent.then_some(p.accent),
         pins: p.pin_look,
+        frames: p.frame_rate,
         look: settings::appearance::Look::of(&p.skin),
         own,
         character: p.show_character,
@@ -45,7 +46,7 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
         appearance_current().unwrap_or_else(|| {
             let system = theme::system();
             let defaults = Prefs::default();
-            let made_on = Prefs { theme: base.theme, accent: base.accent.unwrap_or(defaults.accent), own_accent: base.accent.is_some(), pin_look: base.pins, show_character: base.character, ..defaults };
+            let made_on = Prefs { theme: base.theme, accent: base.accent.unwrap_or(defaults.accent), own_accent: base.accent.is_some(), pin_look: base.pins, frame_rate: base.frames, show_character: base.character, ..defaults };
             appearance_now(&made_on, system, &skins::Worn::default(), Default::default())
         })
     };
@@ -65,6 +66,7 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
                 AppearanceEdit::Theme(t) => p.theme = t,
                 AppearanceEdit::Accent(c) => (p.accent, p.own_accent) = (c, true),
                 AppearanceEdit::Pins(l) => p.pin_look = l,
+                AppearanceEdit::Frames(f) => p.frame_rate = f,
                 AppearanceEdit::Look(l) => {
                     if let Some(skin) = l.choice() {
                         p.skin = skin;
@@ -79,6 +81,7 @@ pub(super) fn appearance_apply(edit: settings::AppearanceEdit, base: settings::a
         match saved {
             Ok(p) => {
                 let look = p.pin_look;
+                ft_ui::pace::set(p.frame_rate);
                 with(|a| a.prefs = p);
                 dispatch(Event::PinLookChanged(look));
                 // K-402: every window of the program in the new palette before the page shows the answer.

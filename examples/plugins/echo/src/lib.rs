@@ -30,14 +30,18 @@
 //! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
 //! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away);
 //! `!moving` shows one with a picture of its own that moves, until a `!strip`;
+//! `!rings` shows rings with a list of what is in them ([`rings`]), as while they are counted with `!rings busy`, until a `!rings off`;
 //! `!settings <n>` makes `n` pages of settings, as a thread would;
 //! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
-//! also where nothing is typed, and the one in `on-start.txt` when the process starts. Before its removal it does as
+//! also where nothing is typed, and the one in `on-start.txt` when the process starts. `!stay on` and `!stay off` ask to be kept running or not, and
+//! what came of it is a notice, as `!stays` gives one of how that is; `!opened <ms>` says that much later that a window is up,
+//! and `!leaves <ms> <code>` that it is gone, with the process's end that much later. Before its removal it does as
 //! `on-removing.txt` says: `stay` answers that it is not to go, `later` that it is, a moment after and from a thread, `exit` ends
 //! without an answer and `silent` gives none; otherwise it may go.
 
 mod blocks;
 mod comet;
+mod rings;
 mod settings;
 #[cfg(windows)]
 pub mod window;
@@ -91,6 +95,8 @@ pub struct Echo {
     loud: u16,
     player: Option<blocks::Player>,
     settings: Option<settings::Settings>,
+    /// `!rings`.
+    rings: Option<rings::Rings>,
     /// `!window`: its handle.
     window: Option<u64>,
 }
@@ -138,6 +144,10 @@ impl Plugin for Echo {
             }
         };
         self.show_strip(host);
+    }
+
+    fn stays(&mut self, on: bool, host: &mut Host) {
+        host.notify(&format!("told {on}"), Level::Info);
     }
 
     fn settings(&mut self, host: &mut Host) -> Page {
@@ -208,6 +218,7 @@ impl Plugin for Echo {
                     }
                 }
             }
+            ToPlugin::Event { event } if self.rings.as_mut().is_some_and(|r| r.event(&event)) => {}
             ToPlugin::Event { event } => match event {
                 Event::Dropped { files, .. } => {
                     for f in files {
@@ -496,6 +507,14 @@ impl Echo {
                     host.send(&FromPlugin::Picture { picture: PictureId(i) }, &bytes);
                 }
             }
+            // A host from before them shows a line in their place, and would not know what was pressed.
+            "rings" if !host.takes_rings() => self.typed = "no rings here; nothing sent".into(),
+            "rings" => {
+                self.rings = (arg != "off").then(|| self.rings.take().unwrap_or_default());
+                if let Some(rings) = &mut self.rings {
+                    rings.busy = arg == "busy";
+                }
+            }
             "reveal" => {
                 let (file, n) = file_and_count(arg);
                 for _ in 0..n {
@@ -558,6 +577,25 @@ impl Echo {
                 self.typed = "printed".into();
             }
             "close" => host.close(),
+            "stay" => host.stay(arg == "on"),
+            "stays" => host.notify(&format!("{:?}", host.stays()), Level::Info),
+            "opened" => {
+                let (remote, after) = (host.remote(), Duration::from_millis(arg.parse().unwrap_or(0)));
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    remote.opened();
+                });
+                host.close();
+            }
+            "leaves" => {
+                let (after, code) = arg.split_once(' ').unwrap_or((arg, "0"));
+                let (after, code) = (Duration::from_millis(after.parse().unwrap_or(0)), code.parse().unwrap_or(0));
+                host.close();
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    std::process::exit(code);
+                });
+            }
             "exit" => std::process::exit(arg.parse().unwrap_or(3)),
             "child" | "outlive" => {
                 // A program every Windows has that runs for a minute.
@@ -597,6 +635,12 @@ impl Echo {
             Node { id: "typed".into(), kind: Kind::Text { text: if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() }, style: TextStyle::Hint } },
             Node { id: "drop".into(), kind: Kind::DropZone { label: "把文件拖到这里".into(), accept: vec![], multiple: true, slim: false } },
         ];
+        if let Some(rings) = &self.rings {
+            // In place of the drop zone, or it is a long way down.
+            children.pop();
+            children.push(rings.node());
+            children.extend(rings.out());
+        }
         if let Some(app) = self.app {
             children.push(Node { id: "app".into(), kind: Kind::Text { text: format!("app: {app:?}"), style: TextStyle::Hint } });
             children.push(Node { id: "connect".into(), kind: Kind::Button { label: "接入".into(), enabled: app != AppState::Ready, strong: false } });

@@ -1,6 +1,7 @@
 //! Reads the chosen file once, only to read it, and closes it before anything
 //! is decoded (SC-REQ-908). Other programs may use, rename or delete it.
-use super::decode::decode;
+use super::decode::{decode, is_webp, webp};
+use ft_clip_core::store::blob::{BlobKind, PixelCheck, PixelHead, PIXEL_HEAD_LEN};
 use ft_shot_core::{
     notice::{Notice, PinError},
     source::{sniff, Error, Pixels, Stage, HEAD},
@@ -34,15 +35,72 @@ pub fn load(
     stop: &AtomicBool,
     enter: &mut dyn FnMut(Stage),
 ) -> Result<Pixels, Notice> {
-    let file = read(|| open(path), stop, &mut || enter(Stage::Loading))?;
+    load_with(path, no_picture, |file| decode(&file), stop, enter)
+}
+
+/// The same for a picture that was found, which can also be a WebP
+/// (15-shots' REQ-1503 and REQ-1523).
+pub fn load_found(
+    path: &Path,
+    stop: &AtomicBool,
+    enter: &mut dyn FnMut(Stage),
+) -> Result<Pixels, Notice> {
+    let wrong = |head: &[u8]| no_picture(head).filter(|_| !is_webp(head));
+    let decode = |file: Vec<u8>| {
+        if is_webp(&file) {
+            webp(&file)
+        } else {
+            decode(&file)
+        }
+    };
+    load_with(path, wrong, decode, stop, enter)
+}
+
+/// The same for the pixel file of an item in the clipboard history.
+pub fn load_pixels(
+    path: &Path,
+    stop: &AtomicBool,
+    enter: &mut dyn FnMut(Stage),
+) -> Result<Pixels, Notice> {
+    load_with(path, |_| None, pixels, stop, enter)
+}
+
+fn load_with(
+    path: &Path,
+    wrong: Wrong,
+    decode: fn(Vec<u8>) -> Result<Pixels, Error>,
+    stop: &AtomicBool,
+    enter: &mut dyn FnMut(Stage),
+) -> Result<Pixels, Notice> {
+    let file = read(|| open(path), wrong, stop, &mut || enter(Stage::Loading))?;
     enter(Stage::Decoding);
     // One at a time, so that their memory does not add up.
     static DECODER: Mutex<()> = Mutex::new(());
     let _turn = DECODER.lock().unwrap_or_else(|e| e.into_inner());
     go_on(stop)?;
     // A decoder that gives up on a file must not leave the job without an end.
-    let decoded = catch_unwind(AssertUnwindSafe(|| decode(&file)));
+    let decoded = catch_unwind(AssertUnwindSafe(|| decode(file)));
     decoded.unwrap_or(Err(Error::Damaged)).map_err(notice)
+}
+
+/// What is the matter with a file that begins like this.
+type Wrong = fn(&[u8]) -> Option<PinError>;
+
+fn no_picture(head: &[u8]) -> Option<PinError> {
+    sniff(head).is_none().then_some(PinError::Unsupported)
+}
+
+fn pixels(mut file: Vec<u8>) -> Result<Pixels, Error> {
+    let head = PixelHead::decode(BlobKind::Pixels, &file).ok_or(Error::Damaged)?;
+    let mut check = PixelCheck::new(head);
+    check.update(&file[PIXEL_HEAD_LEN..]);
+    if !check.matches() {
+        return Err(Error::Damaged);
+    }
+    file.drain(..PIXEL_HEAD_LEN);
+    let mut pixels = Pixels::new(head.width, head.height, file, false)?;
+    pixels.show_if_invisible();
+    Ok(pixels)
 }
 
 fn go_on(stop: &AtomicBool) -> Result<(), Notice> {
@@ -91,6 +149,7 @@ fn open(path: &Path) -> io::Result<File> {
 
 fn read<F: Read>(
     open: impl FnOnce() -> io::Result<F>,
+    wrong: Wrong,
     stop: &AtomicBool,
     progress: &mut dyn FnMut(),
 ) -> Result<Vec<u8>, Notice> {
@@ -115,8 +174,8 @@ fn read<F: Read>(
         bytes.truncate(len + got);
         progress();
         if !known && (got == 0 || bytes.len() == HEAD) {
-            if sniff(&bytes).is_none() {
-                return Err(failed(PinError::Unsupported));
+            if let Some(reason) = wrong(&bytes) {
+                return Err(failed(reason));
             }
             known = true;
         } else if got == 0 {

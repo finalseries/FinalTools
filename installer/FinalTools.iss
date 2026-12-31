@@ -1,11 +1,11 @@
 ; FinalTools installer, for Inno Setup 7 (https://jrsoftware.org/isinfo.php; a build-machine tool, not a dependency).
 ; Compiled by scripts\release.ps1:
-;   ISCC.exe /DAppVersion=<x.y.z> /DExePath=<release finaltools.exe> /DShotPath=<ft-screenshot.exe> [/DSetupIcon=<.ico>]
-;     [/DSideImages=<.png>[,<.png>]] [/DCornerImages=<.png>[,<.png>]] [/O<output folder>] installer\FinalTools.iss
+;   ISCC.exe /DAppVersion=<x.y.z> /DExePath=<release finaltools.exe> /DShotPath=<ft-screenshot.exe> /DFilesPath=<ft-files.exe>
+;     [/DSetupIcon=<.ico>] [/DSideImages=<.png>[,<.png>]] [/DCornerImages=<.png>[,<.png>]] [/O<output folder>] installer\FinalTools.iss
 ; What a person sees is FinalTools' own window, in its glass: Setup unpacks finaltools.exe into its temporary folder,
 ; starts it with --setup-ui (crates\ft-launcher-win\src\app\setup_ui.rs) and waits; that window runs this same Setup
 ; once more, silently, and Setup tells it how far it is in the file of /TOLD=. The steps: 欢迎 with the plug-ins to
-; choose, the progress, 快捷键与默认截图程序 with how each stands, 完成. Nothing has to be chosen. What is chosen goes to
+; choose, the progress, 搜索文件 at a first install, 快捷键与默认截图程序 with how each stands, 完成. Nothing has to be chosen. What is chosen goes to
 ; <data root>\launcher\setup-choices.txt, which FinalTools takes over at its next start
 ; (crates\ft-launcher-win\src\app\setup.rs); its own page 快速设置 has the same things later.
 ; Where that window cannot be shown, while a screen reader runs, or with /CLASSIC=1, the wizard below has the same steps,
@@ -38,6 +38,9 @@
 #else
   #ifndef ShotPath
     #error ShotPath is not defined: pass /DShotPath=<path to ft-screenshot.exe>
+  #endif
+  #ifndef FilesPath
+    #error FilesPath is not defined: pass /DFilesPath=<path to ft-files.exe>
   #endif
   #define MyAppId "FinalTools"
   #define ShotClass "FinalTools.Screenshot"
@@ -116,6 +119,9 @@ Source: "{#ExePath}"; DestDir: "{app}"; DestName: "finaltools.exe"; Flags: ignor
 #ifdef ShotPath
 Source: "{#ShotPath}"; DestDir: "{app}"; DestName: "ft-screenshot.exe"; Flags: ignoreversion
 #endif
+#ifdef FilesPath
+Source: "{#FilesPath}"; DestDir: "{app}"; DestName: "ft-files.exe"; Flags: ignoreversion
+#endif
 Source: "{#SourcePath}\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#SourcePath}\..\NOTICE"; DestDir: "{app}"; Flags: ignoreversion
 
@@ -171,6 +177,10 @@ en.DisplayText=Adjust the brightness, refresh rate, and HDR of your displays
 en.LocalSendText=Send files to and receive files from other devices on the same local network
 en.TinyImgText=Compress images on this PC, without uploading them
 en.ImageGenText=Create images from text. Requires a ChatGPT account or an OpenAI API key; prompts are sent to OpenAI
+en.FilesCaption=File Search
+en.FilesText=Type in the launcher to find the files and folders on this PC. Only names are searched, not what is in the files. The names are kept in an index on this PC and are not uploaded.
+en.FilesRange=Where to Search
+en.FilesTier=Memory Use
 en.KeysCaption=Shortcuts and Default Screenshot App
 en.KeysText=Check whether these are ready to use. You can skip any of them and change them later in Settings › Quick Setup.
 en.Summon=Launcher shortcut
@@ -217,6 +227,10 @@ zh_cn.DisplayText=调整显示器的亮度、刷新率和 HDR
 zh_cn.LocalSendText=和同一个局域网里的手机、平板、电脑互传文件
 zh_cn.TinyImgText=在本机压缩图片，不上传
 zh_cn.ImageGenText=用文字生成图片，需要 ChatGPT 账号或 OpenAI API 密钥，提示词会发送给 OpenAI
+zh_cn.FilesCaption=搜索文件
+zh_cn.FilesText=在输入窗直接打字，就能找到这台电脑上的文件和文件夹。只搜索名称，不读取内容；名称保存在这台电脑的索引里，不会上传。
+zh_cn.FilesRange=搜索范围
+zh_cn.FilesTier=内存档位
 zh_cn.KeysCaption=快捷键与默认截图程序
 zh_cn.KeysText=看看这几项是否可用。都可以跳过，以后在「设置 › 快速设置」里再改。
 zh_cn.Summon=呼出快捷键
@@ -726,6 +740,13 @@ begin
     Log('the plug-ins were heard: ' + IntToStr(Code));
 end;
 
+{ Where What starts in S, in characters, 0 for nowhere. Pos with one character written out in the call counts the bytes
+  of the system's code page instead, which are two for each Chinese character on a Chinese Windows. }
+function PlaceOf(const What, S: String): Integer;
+begin
+  Result := Pos(What, S);
+end;
+
 { The executable a Run value's command names: the quoted first token, or the first token up to a space (the same
   reading as ft-prefs-core's startup::exe_of). }
 function ExeOfCommand(const Command: String): String;
@@ -737,13 +758,13 @@ begin
   if (Length(S) > 0) and (S[1] = '"') then
   begin
     Delete(S, 1, 1);
-    P := Pos('"', S);
+    P := PlaceOf('"', S);
     if P > 0 then
       S := Copy(S, 1, P - 1);
   end
   else
   begin
-    P := Pos(' ', S);
+    P := PlaceOf(' ', S);
     if P > 0 then
       S := Copy(S, 1, P - 1);
   end;
@@ -826,6 +847,17 @@ var
   { The person was asked about the plug-ins here before: what is not there now they do not want. }
   AskedBefore: Boolean;
   PluginBoxes: array of TNewCheckBox;
+  { 搜索文件, asked at a first install. }
+  FilesPage: TWizardPage;
+  RangeBox, TierBox: TNewComboBox;
+  RangeText, TierHeading, TierText, FilesNote: TNewStaticText;
+  { What finaltools.exe --setup-files said, a line for each choice; none where nothing is asked. }
+  FilesLines: TArrayOfString;
+  { What the boxes hold, by the names of setup-choices.txt, and the tier recommended. }
+  RangeNames, TierNames: array of String;
+  BestTier: String;
+  { The person went on from that page: what it shows is chosen. }
+  FilesTaken: Boolean;
   KeysPage: TWizardPage;
   Summon, Capture: TKeyRow;
   { The capture's combination in force: while another program takes Windows' screenshots, and while FinalTools does. }
@@ -1440,13 +1472,169 @@ begin
   Result := Y + ScaleY(14);
 end;
 
+{ Part N of a line, from 0 on; its parts have a tab between them. }
+function PartOf(Line: String; N: Integer): String;
+var
+  P: Integer;
+begin
+  repeat
+    P := PlaceOf(#9, Line);
+    if P = 0 then
+      P := Length(Line) + 1;
+    Result := Copy(Line, 1, P - 1);
+    Delete(Line, 1, P);
+    N := N - 1;
+  until N < 0;
+end;
+
+function RangeChosen: String;
+begin
+  if RangeBox.ItemIndex < 0 then Result := '' else Result := RangeNames[RangeBox.ItemIndex];
+end;
+
+{ Of 不搜索文件, which has no tiers, the one recommended. }
+function TierChosen: String;
+begin
+  if TierBox.ItemIndex < 0 then Result := BestTier else Result := TierNames[TierBox.ItemIndex];
+end;
+
+{ What the two choices mean, each under its box, and the tiers only while something is searched. That it can be changed
+  later is said either way. }
+procedure SayFiles;
+var
+  I: Integer;
+  Line: String;
+  Searches: Boolean;
+begin
+  Searches := TierBox.Items.Count > 0;
+  for I := 0 to GetArrayLength(FilesLines) - 1 do
+  begin
+    Line := FilesLines[I];
+    if (PartOf(Line, 0) = 'range') and (PartOf(Line, 1) = RangeChosen) then
+      RangeText.Caption := PartOf(Line, 3);
+    if (PartOf(Line, 0) = 'tier') and (PartOf(Line, 1) = RangeChosen) and (PartOf(Line, 2) = TierChosen) then
+      TierText.Caption := PartOf(Line, 4);
+    if (Searches and (PartOf(Line, 0) = 'note')) or (not Searches and (PartOf(Line, 0) = 'later')) then
+      FilesNote.Caption := PartOf(Line, 1);
+  end;
+  RangeText.AdjustHeight;
+  TierHeading.Top := Below(RangeText, 16);
+  TierBox.Top := Below(TierHeading, 4);
+  TierText.Top := Below(TierBox, 6);
+  TierText.AdjustHeight;
+  if Searches then FilesNote.Top := Below(TierText, 16) else FilesNote.Top := Below(RangeText, 16);
+  FilesNote.AdjustHeight;
+  TierHeading.Visible := Searches;
+  TierBox.Visible := Searches;
+  TierText.Visible := Searches;
+end;
+
+procedure TierBoxChosen(Sender: TObject);
+begin
+  SayFiles;
+end;
+
+{ The tiers with what each takes while the range is chosen; the one that was chosen stays. }
+procedure RangeBoxChosen(Sender: TObject);
+var
+  I, N: Integer;
+  Line, Was: String;
+begin
+  Was := TierChosen;
+  TierBox.Items.Clear;
+  SetArrayLength(TierNames, 0);
+  for I := 0 to GetArrayLength(FilesLines) - 1 do
+  begin
+    Line := FilesLines[I];
+    if (PartOf(Line, 0) <> 'tier') or (PartOf(Line, 1) <> RangeChosen) then
+      Continue;
+    N := GetArrayLength(TierNames);
+    SetArrayLength(TierNames, N + 1);
+    TierNames[N] := PartOf(Line, 2);
+    TierBox.Items.Add(PartOf(Line, 3));
+    if TierNames[N] = Was then
+      TierBox.ItemIndex := N;
+  end;
+  { Kept while nothing is searched, for the way back. }
+  if TierBox.Items.Count = 0 then
+    BestTier := Was;
+  SayFiles;
+end;
+
+function NewFilesBox(Y: Integer): TNewComboBox;
+begin
+  Result := TNewComboBox.Create(WizardForm);
+  Result.Parent := FilesPage.Surface;
+  Result.Style := csDropDownList;
+  Result.SetBounds(0, Y, ScaleX(260), Result.Height);
+end;
+
+procedure MakeFilesPage;
+var
+  Heading: TNewStaticText;
+begin
+  FilesPage := CreateCustomPage(wpInfoAfter, CustomMessage('FilesCaption'), CustomMessage('FilesText'));
+  { Each box right after its heading, which a screen reader names it by. }
+  Heading := NewText(FilesPage.Surface, CustomMessage('FilesRange'), 0, 0, FilesPage.SurfaceWidth);
+  Heading.Font.Style := [fsBold];
+  Heading.AdjustHeight;
+  RangeBox := NewFilesBox(Below(Heading, 4));
+  RangeBox.OnChange := @RangeBoxChosen;
+  RangeText := NewText(FilesPage.Surface, '', 0, Below(RangeBox, 6), FilesPage.SurfaceWidth);
+  TierHeading := NewText(FilesPage.Surface, CustomMessage('FilesTier'), 0, 0, FilesPage.SurfaceWidth);
+  TierHeading.Font.Style := [fsBold];
+  TierHeading.AdjustHeight;
+  TierBox := NewFilesBox(0);
+  TierBox.OnChange := @TierBoxChosen;
+  TierText := NewText(FilesPage.Surface, '', 0, 0, FilesPage.SurfaceWidth);
+  FilesNote := NewText(FilesPage.Surface, '', 0, 0, FilesPage.SurfaceWidth);
+  Tint(FilesNote, 2);
+end;
+
+{ What can be chosen of the file search, with what suits this computer, as the installed program says; where it says
+  nothing the page is left out, and FinalTools asks at its next start. An update asks nothing here. }
+procedure ReadFiles;
+var
+  OutFile, Line, BestRange: String;
+  Code, I, N: Integer;
+begin
+  if Updating then
+    Exit;
+  OutFile := ExpandConstant('{tmp}\files.txt');
+  if not Exec(ExpandConstant('{app}\finaltools.exe'), '--data-dir "' + DataFolder + '" --setup-files "' + OutFile + '" ' + SetName(Language), '', SW_HIDE, ewWaitUntilTerminated, Code)
+    or (Code <> 0) or not LoadStringsFromFile(OutFile, FilesLines) then
+  begin
+    Log('what can be chosen of the file search could not be asked for');
+    SetArrayLength(FilesLines, 0);
+  end;
+  for I := 0 to GetArrayLength(FilesLines) - 1 do
+  begin
+    Line := FilesLines[I];
+    case PartOf(Line, 0) of
+      'range':
+        begin
+          N := GetArrayLength(RangeNames);
+          SetArrayLength(RangeNames, N + 1);
+          RangeNames[N] := PartOf(Line, 1);
+          RangeBox.Items.Add(PartOf(Line, 2));
+        end;
+      'best': begin BestRange := PartOf(Line, 1); BestTier := PartOf(Line, 2); end;
+    end;
+  end;
+  for I := 0 to GetArrayLength(RangeNames) - 1 do
+    if RangeNames[I] = BestRange then
+      RangeBox.ItemIndex := I;
+  if RangeBox.ItemIndex >= 0 then
+    RangeBoxChosen(nil);
+end;
+
 procedure MakeKeysPage;
 var
   Under: TNewStaticText;
   Button: TNewButton;
   Y: Integer;
 begin
-  KeysPage := CreateCustomPage(wpInfoAfter, CustomMessage('KeysCaption'), CustomMessage('KeysText'));
+  KeysPage := CreateCustomPage(FilesPage.ID, CustomMessage('KeysCaption'), CustomMessage('KeysText'));
   NewKeyRow(Summon, 'Summon', 'SummonText', 0);
   TakeBackBox := TNewCheckBox.Create(WizardForm);
   TakeBackBox.Parent := KeysPage.Surface;
@@ -1552,6 +1740,18 @@ begin
   end;
 end;
 
+{ The file search chosen at an earlier install that FinalTools has not taken over yet. False as with KeepHotkeys. }
+function KeepFiles(var Lines: TArrayOfString): Boolean;
+var
+  Was: TArrayOfString;
+  I: Integer;
+begin
+  Result := not FileExists(ChoicesFile) or ChoiceLines(ChoicesFile, Was);
+  for I := 0 to GetArrayLength(Was) - 1 do
+    if Pos('files' + #9, Trim(Was[I])) = 1 then
+      AddLine(Lines, Trim(Was[I]));
+end;
+
 { One choice a line, a tab between its parts; FinalTools takes the file over and removes it. Of the combinations only
   what was changed: the first of each list is what holds already. Written after the files, and whole again as the page
   is left. Of two that are the same neither: what is in force stays. A silent update leaves what an earlier install
@@ -1585,6 +1785,10 @@ begin
     if (Capture.Combo.ItemIndex > 0) and not Clash then
       AddLine(Lines, 'capture' + #9 + IntToStr(KeyOf(Capture)));
   end;
+  if FilesTaken then
+    AddLine(Lines, 'files' + #9 + RangeChosen + #9 + TierChosen)
+  else if not KeepFiles(Lines) then
+    Result := False;
   if not Result then
     Log('the choices of an earlier install could not be read; they are left')
   else if GetArrayLength(Lines) = 0 then
@@ -1607,7 +1811,10 @@ begin
     ssPostInstall:
       begin
         if not WizardSilent then
+        begin
+          ReadFiles;
           ReadKeys;
+        end;
         NotSaved := not WriteChoices;
         { With pages, the person is asked as the page is left. }
         if WizardSilent and NotSaved then
@@ -1736,7 +1943,13 @@ begin
     Exit;
   MakeWelcome;
   MakeLanguage;
+  MakeFilesPage;
   MakeKeysPage;
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := not WizardSilent and (PageID = FilesPage.ID) and (GetArrayLength(RangeNames) = 0);
 end;
 
 { What is under the text moves down with it. }
@@ -1786,7 +1999,11 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
-  if WizardSilent or (CurPageID <> KeysPage.ID) then
+  if WizardSilent then
+    Exit;
+  if CurPageID = FilesPage.ID then
+    FilesTaken := True;
+  if CurPageID <> KeysPage.ID then
     Exit;
   NotSaved := not WriteChoices;
   while NotSaved do
@@ -1914,7 +2131,7 @@ var
   App: String;
 begin
   App := ExpandConstant('{app}\');
-  Result := FileExists(App + 'finaltools.exe') or FileExists(App + 'ft-screenshot.exe') or FileExists(App + 'LICENSE-APACHE') or FileExists(App + 'NOTICE')
+  Result := FileExists(App + 'finaltools.exe') or FileExists(App + 'ft-screenshot.exe') or FileExists(App + 'ft-files.exe') or FileExists(App + 'LICENSE-APACHE') or FileExists(App + 'NOTICE')
 #ifndef TEST
     or FileExists(ExpandConstant('{userprograms}\FinalTools.lnk'))
 #endif

@@ -465,7 +465,7 @@ fn without_a_language_there_is_no_capture() {
 fn a_pin_that_ends_during_a_capture_still_gets_its_result() {
     let mut d = Desk::new(fake(TEXT));
     let image = PinImage::from_vec(2, 2, vec![255; 16]).unwrap();
-    let id = d.board.create_centered(image, true).unwrap();
+    let id = d.board.create_centered(image, None, true).unwrap();
     d.open(Selection::Toolbar);
     d.entries.provider().selected(id, 1);
     d.until(|d| d.state() == (false, 1));

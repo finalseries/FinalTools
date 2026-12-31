@@ -164,7 +164,8 @@ pub(crate) fn invoke(ticket: u64, key: &EntryKey, trigger_window: u64) -> bool {
     let Some(row) = ROWS.iter().find(|r| r.id == key.as_str()) else { return false };
     let run = if let Some(action) = row.action {
         let Some((settings, ends)) = super::super::with(|a| (a.screenshot.values.clone(), ends(a))) else { return false };
-        Some(ToHelper::Run { action, trigger_window, settings: Box::new(settings), ends })
+        super::tell_in_use(trigger_window);
+        Some(ToHelper::Run { action, trigger_window, settings: Box::new(settings), ends, program: None })
     } else {
         None
     };

@@ -8,6 +8,8 @@
 //! summon   <combination>     the summon hotkey
 //! capture  <combination>     the capture's hotkey
 //! take_back                  抢回呼出快捷键 on
+//! files    <range> <tier>    搜索文件, as chosen in the installer (14's REQ-1408); the names are those of [`RANGES`]
+//!                            and [`TIERS`]. Taken only while nothing was chosen in FinalTools itself
 //! pins                       a first install: the first plug-ins of 快速设置 are pinned; an earlier one is offered
 //!                            them once at its next start, without this line
 //! plugin   <id>              a plug-in to install from the store
@@ -23,18 +25,21 @@ use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::time::Duration;
 
+use ft_common::lang::{self, Lang};
 use ft_common::summon::Hotkey;
+use ft_files_core::tier::Tier;
+use ft_files_core::wire::Computer;
 use ft_launcher_core::catalog::EntryKey;
 use ft_launcher_core::persist::{decode_user_data, USER_DATA_FILE};
 use ft_launcher_core::session::{PIN_PLACE, PLUGIN_PREFIX};
-use ft_launcher_core::settings::Settings;
+use ft_launcher_core::settings::{FileRange, FileSearch, Settings};
 use ft_launcher_core::user::UserData;
 use ft_prefs_core::groups::{self, Group, Value};
 use ft_prefs_core::prefs::{Prefs, UiLanguage};
 use ft_prefs_core::startup::Approval;
 
 use super::shot_settings;
-use crate::centre::guide;
+use crate::centre::{files, guide};
 use crate::startup::StartupEntry;
 use crate::storage::Store;
 use crate::takeback::{pack, unpack};
@@ -63,6 +68,12 @@ const STARTUP_SET: &str = "startup-set";
 /// The languages by their names in the file, which are those of the setting.
 const LANGUAGES: [(&str, UiLanguage); 2] = [("zh-CN", UiLanguage::Chinese), ("en", UiLanguage::English)];
 
+/// The ranges and the tiers by their names in the file, in the order the settings page has them.
+const RANGES: [(&str, FileRange); 4] = [("all", FileRange::All), ("usual", FileRange::Usual), ("personal", FileRange::Personal), ("off", FileRange::Off)];
+const TIERS: [(&str, Tier); 3] = [("plain", Tier::Plain), ("packed", Tier::Packed), ("drive", Tier::Drive)];
+/// How long the installer waits for what the computer has: longer than it takes, unless a drive sleeps.
+pub(super) const LOOK: Duration = Duration::from_secs(3);
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Choices {
     /// Never 跟随系统: whoever left the installer's language alone chose none.
@@ -70,6 +81,7 @@ pub(super) struct Choices {
     pub(super) summon: Option<Hotkey>,
     pub(super) capture: Option<Hotkey>,
     pub(super) take_back: bool,
+    pub(super) files: Option<(FileRange, Tier)>,
     pub(super) pins: bool,
     pub(super) plugins: Vec<String>,
     pub(super) starts: u32,
@@ -80,12 +92,17 @@ impl Choices {
     fn parse(text: &str) -> Choices {
         let mut c = Choices::default();
         let hotkey = |v: &str| v.parse().ok().map(unpack).filter(|hk| ft_prefs_core::hotkey::form(*hk).is_ok());
+        let files = |v: &str| {
+            let (range, tier) = v.split_once('\t')?;
+            Some((RANGES.iter().find(|(name, _)| *name == range)?.1, TIERS.iter().find(|(name, _)| *name == tier)?.1))
+        };
         for line in text.trim_start_matches('\u{feff}').lines().map(str::trim) {
             match line.split_once('\t').unwrap_or((line, "")) {
                 ("language", v) => c.language = LANGUAGES.iter().find(|(name, _)| *name == v).map(|(_, l)| *l).or(c.language),
                 ("summon", v) => c.summon = hotkey(v),
                 ("capture", v) => c.capture = hotkey(v),
                 ("take_back", _) => c.take_back = true,
+                ("files", v) => c.files = files(v),
                 ("pins", _) => c.pins = true,
                 ("plugin", id) if ft_plugin_core::manifest::is_id(id) && c.plugins.len() < MAX_PLUGINS && !c.plugins.iter().any(|p| p == id) => {
                     c.plugins.push(id.to_string());
@@ -103,6 +120,12 @@ impl Choices {
         let mut text = language.unwrap_or_default() + &hotkey("summon", self.summon) + &hotkey("capture", self.capture);
         if self.take_back {
             text.push_str("take_back\n");
+        }
+        if let Some((range, tier)) = self.files {
+            let name = |of: Option<&'static str>| of.expect("every choice has a name");
+            let range = name(RANGES.iter().find(|(_, r)| *r == range).map(|(name, _)| *name));
+            let tier = name(TIERS.iter().find(|(_, t)| *t == tier).map(|(name, _)| *name));
+            text.push_str(&format!("files\t{range}\t{tier}\n"));
         }
         if self.pins {
             text.push_str("pins\n");
@@ -149,18 +172,28 @@ fn write(dir: &Path, c: &Choices) -> bool {
     saved.is_ok()
 }
 
-/// The language and the hotkeys the person chose, saved, and in `settings` and `prefs` as this start uses them. Before
+/// The language, the hotkeys and the file search the person chose, saved, and in `settings` and `prefs` as this start uses them. Before
 /// the first text is made, the hotkeys are registered and screenshot.json is read. What could not be saved is tried
 /// again at the next start.
 pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut Prefs) {
     let Some(chosen) = read(store.dir()) else { return };
-    if chosen.language.is_none() && chosen.summon.is_none() && chosen.capture.is_none() && !chosen.take_back {
+    if chosen.language.is_none() && chosen.summon.is_none() && chosen.capture.is_none() && !chosen.take_back && chosen.files.is_none() {
         return;
+    }
+    // What was chosen in FinalTools itself since holds.
+    let files = chosen.files.filter(|_| settings.files.range == FileRange::Unasked);
+    if let Some((range, tier)) = files {
+        let next = Settings { files: FileSearch { range, tier, ..settings.files.clone() }, ..settings.clone() };
+        // Refused is only what could not be read back. A write that fails is no error here: this start uses the choice,
+        // and it waits in the file (see the flush below).
+        if store.save(Value::Launcher(next.clone())).is_ok() {
+            *settings = next;
+        }
     }
     let others = others(store.dir());
     let summon = chosen.summon.filter(|hk| !others.contains(hk) && chosen.capture != Some(*hk));
     let capture = chosen.capture.filter(|hk| !others.contains(hk) && *hk != summon.unwrap_or(settings.hotkey));
-    let mut left = Choices { summon, capture, ..chosen.clone() };
+    let mut left = Choices { summon, capture, files, ..chosen.clone() };
     // The summon may get the combination that the capture gives up. Then the capture's goes first, and while that one
     // waits, so does the summon's: only one of the two would get it.
     let given_up = summon.is_some_and(|hk| [false, true].iter().any(|by_default| shot_settings::capture_of(store.dir(), *by_default) == Some(hk)));
@@ -186,6 +219,7 @@ pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut 
         left.summon = left.summon.filter(|hk| *hk != settings.hotkey);
         left.take_back = left.take_back && !prefs.take_back_summon;
         left.language = left.language.filter(|l| *l != prefs.language);
+        left.files = left.files.filter(|f| *f != (settings.files.range, settings.files.tier));
     }
     // Each gets the other's, and only the capture's is on disk: both would have one combination there. The capture's goes
     // back, and both wait.
@@ -202,7 +236,7 @@ pub(super) fn take_settings(store: &Store, settings: &mut Settings, prefs: &mut 
     if left.summon.is_none_or(|hk| hk == settings.hotkey) && left.capture.is_some_and(|hk| shot_settings::choose_capture(store, hk)) {
         left.capture = None;
     }
-    let waits = left.language.is_some() || left.summon.is_some() || left.capture.is_some() || left.take_back;
+    let waits = left.language.is_some() || left.summon.is_some() || left.capture.is_some() || left.take_back || left.files.is_some();
     log(if waits { "setup: settings chosen in the installer could not all be saved; they wait for the next start" } else { "setup: the settings chosen in the installer are taken over" });
     write(store.dir(), &left);
 }
@@ -457,6 +491,48 @@ pub fn setup_keys(dir: &Path, out: &Path) -> std::io::Result<()> {
     std::fs::write(out, text)
 }
 
+/// Whether the installer asks what of the files is to be searched (14's REQ-1408): nothing was chosen in FinalTools or at an
+/// earlier install. `app` has the program that searches, once the files are in place.
+pub(super) fn asks_files(dir: &Path) -> bool {
+    let unasked = matches!(group(dir, Group::Launcher), Value::Launcher(s) if s.files.range == FileRange::Unasked);
+    unasked && read(dir).is_some_and(|c| c.files.is_none())
+}
+
+/// What the computer has, as the search program in `app` says; one of which nothing is known where it says nothing.
+pub(super) fn look(app: &Path) -> Computer {
+    crate::files::look_with(&app.join(crate::files::PROGRAM), LOOK).unwrap_or_else(|_| files::unknown())
+}
+
+/// `finaltools.exe --setup-files <file> <zh-CN|en>`: what the installer's own pages show of 搜索文件, in that language. Writes `out`,
+/// nothing else; an empty one where there is nothing to ask.
+///
+/// One line each: `range` with its name for [`FILE`], the name to show and what it means; `tier` with the range it goes with
+/// and then the same; `best` with the range and the tier that are recommended; `note`.
+pub fn setup_files(dir: &Path, out: &Path, language: &str) -> std::io::Result<()> {
+    let program = std::env::current_exe()?;
+    let app = program.parent().unwrap_or(Path::new(""));
+    let text = if asks_files(dir) && app.join(crate::files::PROGRAM).is_file() { files_lines(&look(app), language) } else { String::new() };
+    // Setup knows by the mark that it is UTF-8.
+    std::fs::write(out, format!("\u{feff}{text}"))
+}
+
+fn files_lines(computer: &Computer, language: &str) -> String {
+    use super::setup_texts as said;
+    let language = if language == "en" { Lang::En } else { Lang::Zh };
+    lang::with(language, || {
+        let best = computer.recommended();
+        let mut text = String::new();
+        for (name, range) in RANGES {
+            text.push_str(&format!("range\t{name}\t{}\t{}\n", said::range(range), said::range_note(range)));
+            for (tier_name, tier) in TIERS.iter().filter(|_| range != FileRange::Off) {
+                text.push_str(&format!("tier\t{name}\t{tier_name}\t{}\t{}\n", said::tier(*tier, *tier == best), said::tier_note(*tier, range, computer)));
+            }
+        }
+        let best = TIERS.iter().find(|(_, t)| *t == best).map_or("", |(name, _)| *name);
+        text + &format!("best\tall\t{best}\nnote\t{}\nlater\t{}\n", said::why(computer), said::LATER.s())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +559,76 @@ mod tests {
         let c = Choices::parse(&text);
         assert_eq!(c, Choices { summon: Some(K), capture: None, take_back: true, plugins: vec!["tinyimg".into()], ..Choices::default() });
         assert_eq!(Choices::parse("summon\tx\nsummon\n"), Choices::default());
+    }
+
+    #[test]
+    fn the_file_search_of_the_installer_is_taken_once_and_never_over_a_choice() {
+        let dir = folder("files");
+        let file = dir.join(FILE);
+        assert!(asks_files(&dir));
+        std::fs::write(&file, "files\tall\tplain\nplugin\tvolume\n").unwrap();
+        assert!(!asks_files(&dir), "it was asked");
+        let store = Store::open(&dir).unwrap();
+        let (mut settings, mut prefs) = (Settings { hotkey: K, ..Settings::default() }, Prefs::default());
+        take_settings(&store, &mut settings, &mut prefs);
+        let all = FileSearch { range: FileRange::All, tier: Tier::Plain, ..FileSearch::default() };
+        assert_eq!((settings.files.clone(), settings.hotkey), (all.clone(), K));
+        assert!(matches!(group(&dir, Group::Launcher), Value::Launcher(s) if s.files == all), "on disk");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "plugin\tvolume\n");
+        assert!(!asks_files(&dir), "it was chosen");
+
+        // Chosen in FinalTools since: that holds, and the line goes.
+        std::fs::write(&file, "files\toff\tpacked\n").unwrap();
+        take_settings(&store, &mut settings, &mut prefs);
+        assert!(settings.files == all && !file.exists());
+        drop(store);
+        for wrong in ["files\tall\n", "files\tunasked\tplain\n", "files\tall\tfast\n", "files\n"] {
+            assert_eq!(Choices::parse(wrong), Choices::default(), "{wrong}");
+        }
+        for (_, range) in RANGES {
+            for (_, tier) in TIERS {
+                let c = Choices { files: Some((range, tier)), ..Choices::default() };
+                assert_eq!(Choices::parse(&c.text()), c);
+            }
+        }
+        assert_eq!(RANGES.map(|r| r.1), files::RANGES);
+        assert_eq!(TIERS.map(|t| t.1), Tier::ALL);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_search_that_could_not_be_saved_waits_for_the_next_start() {
+        let dir = folder("files-unsaved");
+        let blocked = dir.join(Group::Launcher.file());
+        block(&blocked);
+        std::fs::write(dir.join(FILE), "files\tpersonal\tdrive\n").unwrap();
+        let store = Store::open(&dir).unwrap();
+        let (mut settings, mut prefs) = (Settings::default(), Prefs::default());
+        take_settings(&store, &mut settings, &mut prefs);
+        assert_eq!(settings.files.range, FileRange::Personal, "this start has it");
+        assert_eq!(read(&dir).unwrap().files, Some((FileRange::Personal, Tier::Drive)));
+        unblock(&blocked);
+        settings = Settings::default();
+        take_settings(&store, &mut settings, &mut prefs);
+        assert!(!dir.join(FILE).exists());
+        assert!(matches!(group(&dir, Group::Launcher), Value::Launcher(s) if (s.files.range, s.files.tier) == (FileRange::Personal, Tier::Drive)));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the installer's own pages read: each line has all its parts, in either language, and a tier for each range.
+    #[test]
+    fn the_installers_pages_are_told_every_choice() {
+        let computer = Computer { memory: 16 << 30, names: Some(16_200_000), hard_disk: false, searched: Vec::new(), left_out: Vec::new() };
+        for (language, all) in [("zh-CN", "所有文件（推荐）"), ("en", "All files (recommended)")] {
+            let text = files_lines(&computer, language);
+            let lines: Vec<Vec<&str>> = text.lines().map(|l| l.split('\t').collect()).collect();
+            assert_eq!(lines[0][..3], ["range", "all", all]);
+            let of = |kind: &str, parts: usize| lines.iter().filter(|l| l[0] == kind && l.len() == parts && l.iter().all(|p| !p.is_empty())).count();
+            assert_eq!((of("range", 4), of("tier", 5), of("best", 3), of("note", 2), of("later", 2)), (4, 9, 1, 1, 1));
+            assert_eq!(lines.len(), 16);
+            assert!(text.contains("best\tall\tpacked\n"));
+        }
     }
 
     #[test]

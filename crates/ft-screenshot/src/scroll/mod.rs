@@ -20,7 +20,7 @@ use ft_shot_core::{
     notice::Notice,
     pin::PinPlacement,
     region::{DesktopRect, Layout, Point},
-    wire::State,
+    wire::{Kind, ProgramName, State, Taken},
 };
 use progress::{Progress, Status};
 use reader::{Frame, Reader};
@@ -95,6 +95,7 @@ pub struct Scrolling {
     region: DesktopRect,
     layout: Layout,
     topmost: bool,
+    taken: Taken,
     progress: Progress,
     place: Place,
     bar: Window,
@@ -120,7 +121,11 @@ impl Drop for Scrolling {
 
 impl Scrolling {
     /// Call when the capture screen is gone and the pins are hidden.
-    pub fn open(region: DesktopRect, topmost: bool) -> Result<Self, Notice> {
+    pub fn open(
+        region: DesktopRect,
+        topmost: bool,
+        program: Option<ProgramName>,
+    ) -> Result<Self, Notice> {
         let layout = snapshot()?;
         let place = placed(&layout, region).ok_or(Notice::CaptureFailed)?;
         static REGISTERED: Class = Class::new();
@@ -166,6 +171,10 @@ impl Scrolling {
             region,
             layout,
             topmost,
+            taken: Taken {
+                kind: Kind::LongShot,
+                program,
+            },
             progress,
             place,
             bar,
@@ -257,9 +266,10 @@ impl Scrolling {
             top: self.region.top,
         };
         // The board reports its own errors.
-        let pinned = self
-            .progress
-            .finish(|image| board.create_pin(image, at, self.topmost).is_ok());
+        let pinned = self.progress.finish(|image| {
+            let taken = self.taken.clone();
+            board.create_pin(image, at, taken, self.topmost).is_ok()
+        });
         pinned.unwrap_or_else(|n| {
             crate::report(crate::FromHelper::Notice(n));
             false

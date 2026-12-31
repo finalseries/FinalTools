@@ -7,6 +7,8 @@
 //!   its [`Kill`] is in [`Loaded::kills`], in the order the intents first named the ids.
 //! - **Superseded paths.** A refresh with paths that is older than the item's newest valid one, still live or
 //!   torn, is killed too (a refresh whose supersession was cut short).
+//! - **Facts of no use.** The facts of an image that are superseded, that cannot be read, or whose item is not
+//!   loaded are killed: a version that does not know their kind removes an item and leaves them behind.
 //! - **Damage.** A record whose header fails is passed over to the next valid header; one whose payload fails is
 //!   attributed to its id: killed when an intent names the id, otherwise skipped. An addition that is skipped
 //!   drops its item. A large text whose blob is missing or of the wrong length drops its item; an image whose
@@ -144,6 +146,7 @@ pub fn load(log: &[u8], listing: &[Listed]) -> Result<Loaded, Unreadable> {
     };
     let mut named_records: HashMap<ItemId, Vec<Span>> = HashMap::new();
     let mut torn_refreshes: Vec<(ItemId, Span)> = Vec::new();
+    let mut torn_facts: Vec<(ItemId, Span)> = Vec::new();
     let mut superseded: Vec<Kill> = Vec::new();
     let mut scanner = Scanner::new(log, head);
     while let Some(s) = scanner.next() {
@@ -189,6 +192,8 @@ pub fn load(log: &[u8], listing: &[Listed]) -> Result<Loaded, Unreadable> {
             out.damage.dropped += 1;
         } else if torn.header.kind == RecordKind::Refresh {
             torn_refreshes.push((id, torn));
+        } else if torn.header.kind == RecordKind::Facts {
+            torn_facts.push((id, torn));
         }
     }
 
@@ -222,6 +227,9 @@ pub fn load(log: &[u8], listing: &[Listed]) -> Result<Loaded, Unreadable> {
         }
     }
 
+    let lost = torn_facts.into_iter().filter(|(_, span)| span.at < clean_end);
+    out.kills.extend(lost.map(|(id, span)| Kill { id, records: vec![span], blobs: Vec::new() }));
+
     sweep(&mut out, &named, &blobs);
     Ok(out)
 }
@@ -231,7 +239,7 @@ fn seen(id: u64, next: &mut u64) {
     *next = (*next).max(id.saturating_add(1));
 }
 
-/// Takes one decoded live record into the load. Returns the kills of superseded records it calls for.
+/// Takes one decoded live record into the load. Returns the kills it calls for: of records it supersedes, or its own.
 fn take(
     out: &mut Loaded,
     named: &HashSet<ItemId>,
@@ -261,6 +269,9 @@ fn take(
             }
         }
         Record::Refresh { id, .. } if out.ledger.get(*id).is_none() => return None,
+        Record::Facts { id, .. } if !out.ledger.get(*id).is_some_and(|l| matches!(l.body, Where::Image { .. })) => {
+            return Some(vec![Kill { id: *id, records: vec![span], blobs: Vec::new() }]);
+        }
         Record::Source { id, name } => {
             out.sources.insert(id.0, name.clone());
             return None;

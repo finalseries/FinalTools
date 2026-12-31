@@ -2,7 +2,8 @@
 //! is `%LOCALAPPDATA%\FinalTools\launcher`. `--autostart` marks a start from the system's startup entry
 //! (04-preferences' REQ-410): a second start then hands over silently. An `ms-screenclip:` address, which the system
 //! passes when FinalTools is its screenshot program, takes a capture. `--setup-keys <file>` writes the hotkeys in force
-//! to a file for the installer and ends; `--setup-ui <file>` is the installer's window. `--before-uninstall` has the plug-ins
+//! to a file for the installer and ends, `--setup-files <file> <language>` what it asks about the file search;
+//! `--setup-ui <file>` is the installer's window. `--before-uninstall` has the plug-ins
 //! say what they have to before the uninstaller takes anything away, and ends with 1 when FinalTools is to stay.
 #![windows_subsystem = "windows"]
 
@@ -88,6 +89,13 @@ fn main() {
     // The installer's question (`installer/FinalTools.iss`): answered into a file, and nothing is started.
     if let Some(i) = args.iter().position(|a| a == "--setup-keys") {
         let told = args.get(i + 1).filter(|v| !v.is_empty()).is_some_and(|out| ft_launcher_win::app::setup_keys(&data_dir, out.as_ref()).is_ok());
+        std::process::exit(if told { 0 } else { 5 });
+    }
+    if let Some(i) = args.iter().position(|a| a == "--setup-files") {
+        let told = match (args.get(i + 1), args.get(i + 2)) {
+            (Some(out), Some(language)) if !out.is_empty() => ft_launcher_win::app::setup_files(&data_dir, out.as_ref(), language).is_ok(),
+            _ => false,
+        };
         std::process::exit(if told { 0 } else { 5 });
     }
     // The installer's own window, drawn by the copy Setup unpacked for it: no launcher is started here.

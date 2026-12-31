@@ -102,6 +102,7 @@ fn shell(n: usize, program: &[u8], releases: &str) -> (EntryFile, (String, Vec<u
         permissions: Default::default(),
         panel: true,
         background: false,
+        may_stay: false,
         large: false,
         lines: false,
         gauges: false,

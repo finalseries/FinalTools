@@ -29,7 +29,7 @@ fn main() {
     }
     let start = || {
         let (tx, woken) = channel();
-        let launch = Launch { exe: exe.clone(), data_dir: data_dir.clone(), dark: false, settings: true };
+        let launch = Launch { exe: exe.clone(), data_dir: data_dir.clone(), dark: false, settings: true, stays: None };
         let host = Host::start(&launch, Limits::default(), move || tx.send(()).unwrap_or(())).unwrap();
         (host, woken)
     };

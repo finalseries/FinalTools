@@ -19,14 +19,17 @@ use ft_actions_core::registry::{Builtin, ContentKind, Named, CONTENT, NAMED};
 use ft_actions_core::settings::BringIn;
 
 use crate::catalog::{detail_of, CatalogSnapshot, Entry, EntryKey, LaunchTarget, TargetClass};
-use crate::files::{is_enough, wanted, FileItem, FilePath, FileRow, FileUse, FilesFound, FilesShown};
+use crate::files::{is_enough, same_path, wanted, FileItem, FilePath, FileRow, FileUse, FilesFound, FilesShown};
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
 use crate::placement::{dragged, pins_across, place, primary_index, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES, WIDTH_DIP};
 use crate::search::{ranked, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet, SessionSearch};
-use crate::settings::{Hotkey, InputRetention, PinLook, Settings};
+use crate::settings::{Hotkey, InputRetention, PinLook, ReadPictures, Settings};
+use crate::shots::{self, PartShown, ShotItem, ShotPart, ShotsFound};
 use ft_common::lang::{current, with, Lang, Text};
 use ft_common::summon::SummonPosition;
+use ft_shots_core::index::{Found, Hit};
+use ft_shots_core::Place;
 use crate::text::Query;
 use crate::user::{UserData, UserItem};
 
@@ -54,6 +57,8 @@ pub enum Key {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
+    /// What the typed or attached sum comes to, above everything else (03's REQ-338).
+    Sum,
     Results,
     Pinned,
     Recent,
@@ -61,6 +66,11 @@ pub enum Section {
     Recognized,
     /// The notes that match (03's REQ-301 section 3).
     Notes,
+    /// Screenshots, or recordings, after the word for them (15's REQ-1512).
+    Shots,
+    Films,
+    /// 其他图片 (15's REQ-1514).
+    OtherPictures,
     /// Files and folders by their names (14's REQ-1413).
     Files,
     /// One web search per enabled engine (03's REQ-301 section 4).
@@ -215,6 +225,12 @@ pub enum Pick<'a> {
     File(&'a FileRow),
     /// 显示更多文件, under the first files.
     MoreFiles,
+    /// A screenshot, a recording or a picture (15-shots).
+    Shot(&'a Hit),
+    /// 显示更多, under the first ones of this part.
+    MoreShots(ShotPart),
+    /// 开启, or 不用了, for [`Line::ReadPictures`].
+    ReadAnswer(bool),
 }
 
 impl Pick<'_> {
@@ -227,7 +243,7 @@ impl Pick<'_> {
                 Action::Named(n) => Some(EntryKey::for_named(*n)),
                 Action::Content(_) => None,
             },
-            Pick::Note(_) | Pick::File(_) | Pick::MoreFiles => None,
+            Pick::Note(_) | Pick::File(_) | Pick::MoreFiles | Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => None,
         }
     }
 }
@@ -254,6 +270,12 @@ pub enum Line {
     /// An index into [`View::files`]. With all of them shown, their header says how many were found.
     File(usize),
     MoreFiles,
+    /// An index into [`View::shots`]. With all of a part shown, its header says how many were found.
+    Shot(usize),
+    MoreShots(ShotPart),
+    /// What reading the text in pictures would do (15's REQ-1518); its two [`Line::ReadAnswer`] are right under it.
+    ReadPictures,
+    ReadAnswer(bool),
     /// Pinned picks side by side as icons: `len` of [`View::pins`] from `from` on. Such lines come first (REQ-61,
     /// REQ-66).
     Pins { from: usize, len: usize },
@@ -278,6 +300,10 @@ pub struct View {
     pub files: Vec<FileRow>,
     /// How many files were found.
     pub files_total: u64,
+    /// Those of [`ShotPart::Main`], then the others.
+    pub shots: Vec<Hit>,
+    /// How many screenshots or recordings, and how many other pictures, were found, each once all of them show.
+    pub shots_totals: [Option<u64>; 2],
     pub lines: Vec<Line>,
     /// The pinned area in its order, each a [`Line::Row`], [`Line::Action`] or [`Line::Extension`] that the
     /// [`Line::Pins`] draw as an icon.
@@ -292,8 +318,8 @@ pub struct View {
     pub selected: Option<usize>,
     /// The first visible line (REQ-69).
     pub top: usize,
-    /// The first pick stands there for more than matching the typed text: it was learned for it (REQ-56), or it leads
-    /// the results for it ([`Extension::leads`]).
+    /// The first pick stands there for more than matching the typed text: it was learned for it (REQ-56), it leads
+    /// the results for it ([`Extension::leads`]), or it is what the text comes to (03's REQ-338).
     pub first_is_settled: bool,
 }
 
@@ -420,7 +446,11 @@ fn telling_part(n: usize, path: &str, small: &str, others: &[&str]) -> String {
 
 impl View {
     fn reset_selection(&mut self) {
-        self.selected = (self.pick_count() > 0).then_some(0);
+        // Nobody turns the reading of pictures on by an Enter for something else (15's REQ-1518).
+        self.selected = match self.lines.contains(&Line::ReadPictures) {
+            true => self.picks().position(|(_, p)| !matches!(p, Pick::ReadAnswer(_))),
+            false => (self.pick_count() > 0).then_some(0),
+        };
         self.top = 0;
     }
 
@@ -446,14 +476,35 @@ impl View {
         (self.files, self.files_total) = (found.files, found.total);
     }
 
-    /// How many picks stand above the files, or above where they would.
-    fn picks_above_files(&self) -> usize {
+    fn push_shots(&mut self, parts: Vec<PartShown>, ask: bool) {
+        for p in parts {
+            self.lines.extend(p.heading.map(Line::Header));
+            self.lines.extend((0..p.hits.len()).map(|n| Line::Shot(self.shots.len() + n)));
+            self.lines.extend(p.more.then_some(Line::MoreShots(p.part)));
+            self.shots_totals[p.part as usize] = p.total;
+            self.shots.extend(p.hits);
+        }
+        if ask {
+            self.lines.extend([Line::ReadPictures, Line::ReadAnswer(true), Line::ReadAnswer(false)]);
+        }
+    }
+
+    /// Whether anything stands above the files, or, for those of 15, above the first of them, or above where they would.
+    fn has_above(&self, late: LateKind) -> bool {
         let later = |p: &Pick<'_>| match p {
             Pick::File(_) | Pick::MoreFiles => true,
+            Pick::Shot(_) | Pick::MoreShots(_) => late == LateKind::Shots,
+            Pick::ReadAnswer(_) => true,
             Pick::Action(a) => matches!(a.section, Section::WebSearch | Section::SaveNote),
             _ => false,
         };
-        self.picks().take_while(|(_, p)| !later(p)).count()
+        self.picks().next().is_some_and(|(_, p)| !later(&p))
+    }
+
+    /// Whether files or anything of 15 shows.
+    fn has_late(&self) -> bool {
+        let late = |l: &Line| matches!(l, Line::File(_) | Line::MoreFiles | Line::Shot(_) | Line::MoreShots(_) | Line::ReadPictures);
+        self.lines.iter().any(late)
     }
 
     /// REQ-301 puts only web searches and Save as Note after the notes. Walk back over
@@ -470,6 +521,11 @@ impl View {
         self.notes = notes;
         self.named = false; // A resize can set this pin layout flag even without pins.
         self.reset_selection();
+    }
+
+    /// What the text comes to stands first (03's REQ-338).
+    pub fn leads_with_sum(&self) -> bool {
+        matches!(self.lines.first(), Some(Line::Action(a)) if self.actions[*a].section == Section::Sum)
     }
 
     /// Every pick in display order, with its line.
@@ -494,7 +550,10 @@ impl View {
             Line::Note(n) => Some(Pick::Note(&self.notes[n])),
             Line::File(f) => Some(Pick::File(&self.files[f])),
             Line::MoreFiles => Some(Pick::MoreFiles),
-            Line::Header(_) | Line::Status(_) | Line::Pins { .. } | Line::PinName | Line::Recents { .. } => None,
+            Line::Shot(n) => Some(Pick::Shot(&self.shots[n])),
+            Line::MoreShots(part) => Some(Pick::MoreShots(part)),
+            Line::ReadAnswer(on) => Some(Pick::ReadAnswer(on)),
+            Line::ReadPictures | Line::Header(_) | Line::Status(_) | Line::Pins { .. } | Line::PinName | Line::Recents { .. } => None,
         }
     }
 
@@ -503,8 +562,8 @@ impl View {
     }
 
     pub fn pick_count(&self) -> usize {
-        let more = usize::from(self.lines.contains(&Line::MoreFiles));
-        self.rows.len() + self.actions.len() + self.extensions.len() + self.notes.len() + self.files.len() + more
+        let more = self.lines.iter().filter(|l| matches!(l, Line::MoreFiles | Line::MoreShots(_) | Line::ReadAnswer(_))).count();
+        self.rows.len() + self.actions.len() + self.extensions.len() + self.notes.len() + self.files.len() + self.shots.len() + more
     }
 
     /// The line that shows pick `n`.
@@ -551,6 +610,7 @@ impl View {
             Line::Extension(e) => (self.extensions[e].extension.display.to_string(), self.extensions[e].extension.display.to_string()),
             // Nothing else is pinned.
             Line::Note(_) | Line::File(_) | Line::MoreFiles | Line::Header(_) | Line::Status(_) => Default::default(),
+            Line::Shot(_) | Line::MoreShots(_) | Line::ReadPictures | Line::ReadAnswer(_) => Default::default(),
             Line::Pins { .. } | Line::PinName | Line::Recents { .. } => Default::default(),
         };
         let all: &[(String, String)] = &self.pins.iter().map(whole).collect::<Vec<_>>();
@@ -788,6 +848,10 @@ pub enum Notice {
     LaunchFailed { name: String },
     /// The same for a file of the results, whose name no log holds (14's SAFE-1404).
     FileFailed { name: String },
+    /// A picture of the clipboard history is not there any more (15's REQ-1522).
+    ShotGone,
+    /// What was chosen in the menu of a screenshot, recording or picture failed (15's REQ-1523).
+    ShotFailed { item: ShotItem, failure: Failure },
     /// 03's REQ-307.
     ActionFailed { action: Action, failure: Failure },
     /// The window has no room for the whole confirm step of this action, so it neither asked nor ran (03's REQ-311;
@@ -892,7 +956,15 @@ pub enum Event {
     FilesChanged,
     /// The answer to [`Effect::FileGone`], and [`Event::FilesChanged`] in one.
     FileGoneKnown(FilePath),
-    /// A frame drew the files of `generation` ([`Session::files_unshown`]) at `at`, on the message clock.
+    /// Whether screenshots and recordings are looked for (15's REQ-1501).
+    ShotsOn(bool),
+    /// The answer to the [`Effect::FindShots`] with this `id`.
+    ShotsFound { id: u64, found: Found },
+    /// Others than before may be found: they are asked for again. Those found before stay until then.
+    ShotsChanged,
+    /// A choice from the menu of this one.
+    ShotMenuChosen { place: Place, item: ShotItem },
+    /// A frame drew the files and what is of 15 of `generation` ([`Session::files_unshown`]) at `at`, on the message clock.
     FilesShown { generation: u64, at: u32 },
     /// A choice from the menu of this file.
     FileMenuChosen { path: FilePath, item: FileItem },
@@ -1009,6 +1081,22 @@ pub enum Effect {
     /// This file turned out to be gone, which whoever finds the files may not know yet: they look at its folder, and say
     /// [`Event::FileGoneKnown`] when they have.
     FileGone { path: FilePath },
+    /// Look for screenshots, recordings and pictures by `text`; `all` after 显示更多. The answer comes back as
+    /// [`Event::ShotsFound`]; one for an earlier text is of no use any more.
+    FindShots { id: u64, text: String, all: bool },
+    /// This one turned out to be gone, which whoever finds them may not know yet: it is left out until an answer to a
+    /// question from after the next [`Event::ShotsChanged`].
+    ShotGone { place: Place },
+    /// Open the history window with this item selected (15's REQ-1522).
+    OpenClip { clip: u64 },
+    /// Show the menu of this one, at the selected row.
+    ShowShotMenu { place: Place, items: Vec<ShotItem> },
+    /// Do this with it. Its outcome comes back as [`Event::ActionFinished`] with this ticket: [`Failure::Missing`] when it
+    /// is not there any more.
+    UseShot { ticket: u64, place: Place, item: ShotItem },
+    /// 开启 or 不用了 was chosen (15's REQ-1518): 识别图里的文字 is to be that from now on. As with
+    /// [`Effect::RememberFromNow`], a change made just before may still wait outside this session.
+    ReadPictures { on: bool },
     /// Show the menu of this file, at the selected row.
     ShowFileMenu { path: FilePath, items: Vec<FileItem> },
     /// Show the item menu of this entry, at the selected row.
@@ -1057,6 +1145,7 @@ enum Ran {
     Extension(EntryKey),
     Action(Action),
     Attached { kind: ContentKind, engine: Option<Box<str>> },
+    Shot { place: Place, item: ShotItem },
 }
 
 /// The confirm step while it shows.
@@ -1132,6 +1221,8 @@ pub struct Session {
     /// The notes found last, until the next hide.
     notes: Option<NotesFound>,
     files: Files,
+    shots: Shots,
+    late: Lates,
     /// When the last press outside a confirm step was made: spent by its release, cleared by a hide and by any
     /// change of the front rows.
     last_press: Option<u32>,
@@ -1180,28 +1271,63 @@ struct Files {
     last: u64,
     counts_from: u64,
     /// Files that were found, and were gone when they were opened.
-    gone: Vec<Gone>,
+    gone: Vec<Gone<FilePath>>,
     /// 显示更多文件 was chosen.
     all: bool,
+    /// How many of those that were found show as something of 15 instead.
+    as_shots: usize,
+}
+
+/// What of 15 is among the results. Except for `on` it is all of the text in the box.
+struct Shots {
+    on: bool,
+    found: Option<ShotsFound>,
+    /// What was asked for last: the text, and whether all of them.
+    asked: Option<(String, bool)>,
+    /// As [`Files::last`] and [`Files::counts_from`].
+    last: u64,
+    counts_from: u64,
+    /// As [`Files::gone`], after the next [`Event::ShotsChanged`].
+    gone: Vec<Gone<Place>>,
+    /// 显示更多 was chosen, for each [`ShotPart`].
+    all: [bool; 2],
+    asks: fn(&str, bool) -> bool,
+}
+
+impl Default for Shots {
+    fn default() -> Shots {
+        Shots { on: false, found: None, asked: None, last: 0, counts_from: 0, gone: Vec::new(), all: [false; 2], asks: ft_shots_core::query::asks }
+    }
+}
+
+/// What comes after everything else may be on the screen.
+#[derive(Clone, Copy, PartialEq)]
+enum LateKind {
+    Shots,
+    Files,
+}
+
+/// The changes for files and what is of 15, both of which come after the rest. All of it is of the text in the box.
+#[derive(Default)]
+struct Lates {
     /// The person went to another pick than the one that was selected for the text.
     moved: bool,
     generation: u64,
-    /// The last changes for files that came after the rest, oldest first, until the text changes. Those that have shown come
-    /// first.
+    /// The last changes, oldest first, until the text changes. Those that have shown come first.
     late: Vec<Late>,
     /// The frame of the newest change that was dropped from `late`: what a key from before it was for is not known.
     dropped: Option<Frame>,
 }
 
 /// Left out until the answer to a question from `until` on, which is asked after [`Event::FileGoneKnown`].
-struct Gone {
-    path: FilePath,
+struct Gone<T> {
+    path: T,
     until: Option<u64>,
 }
 
 /// Input made before the frame that shows a change is on the screen was made against what showed before (14's REQ-1418).
 struct Late {
-    /// [`Files::generation`] since the change.
+    /// [`Lates::generation`] since the change.
     generation: u64,
     /// What showed before, with its selection.
     view: View,
@@ -1231,6 +1357,9 @@ enum PickId {
     Note([u8; 16]),
     File(FilePath),
     MoreFiles,
+    Shot(Place),
+    MoreShots(ShotPart),
+    ReadAnswer(bool),
 }
 
 /// The named actions a session can find as they show in `lang`, with their lookup names indexed once per process: they
@@ -1296,6 +1425,8 @@ impl Session {
             front: FrontRows::default(),
             notes: None,
             files: Files::default(),
+            shots: Shots::default(),
+            late: Lates::default(),
             last_press: None,
             confirm_only: None,
             reserved: 0,
@@ -1641,6 +1772,9 @@ impl Session {
             Pick::Note(n) => Some(PickId::Note(n.note)),
             Pick::File(f) => Some(PickId::File(f.path.clone())),
             Pick::MoreFiles => Some(PickId::MoreFiles),
+            Pick::Shot(h) => Some(PickId::Shot(h.place.clone())),
+            Pick::MoreShots(part) => Some(PickId::MoreShots(part)),
+            Pick::ReadAnswer(on) => Some(PickId::ReadAnswer(on)),
         }
     }
 
@@ -1649,9 +1783,8 @@ impl Session {
         self.follow_language();
         let mut out = self.act(now_ms, event);
         self.stamp_pins();
-        if let Some(ask) = self.ask_for_files() {
-            out.push(ask);
-        }
+        out.extend(self.ask_for_shots());
+        out.extend(self.ask_for_files());
         out
     }
 
@@ -1659,7 +1792,7 @@ impl Session {
     fn ask_for_files(&mut self) -> Option<Effect> {
         let (text, all) = (&self.text, self.files.all);
         // More entries than before, or more that are gone, may leave too few of the files that were found.
-        let limit = wanted(all, self.view.rows.len() + self.files.gone.len());
+        let limit = wanted(all, self.view.rows.len() + self.files.gone.len() + self.files.as_shots);
         let asked = self.files.asked.as_ref().is_some_and(|(t, a, n)| t == text && *a == all && *n >= limit);
         if asked || !self.visible || !self.shows_files() || !is_enough(text) {
             return None;
@@ -1673,28 +1806,67 @@ impl Session {
         self.files.on && self.attached.is_none() && self.confirm_only.is_none()
     }
 
-    /// The box has another text, or shows again: nothing that was found or chosen before counts.
-    fn forget_files(&mut self) {
-        let Files { on, generation, last, .. } = self.files;
-        let gone = std::mem::take(&mut self.files.gone);
-        self.files = Files { on, generation, last, counts_from: last + 1, gone, ..Files::default() };
+    /// The same for what is of 15.
+    fn ask_for_shots(&mut self) -> Option<Effect> {
+        let (text, all) = (&self.text, self.shots.all.contains(&true));
+        let asked = self.shots.asked.as_ref().is_some_and(|(t, a)| t == text && *a == all);
+        if asked || !self.visible || !self.shows_shots() || !(self.shots.asks)(text, self.settings.shots.read == ReadPictures::On) {
+            return None;
+        }
+        self.shots.asked = Some((text.clone(), all));
+        self.shots.last += 1;
+        Some(Effect::FindShots { id: self.shots.last, text: text.clone(), all })
     }
 
-    /// The files whose lines no frame has shown yet. The window says so with [`Event::FilesShown`] once one has.
+    fn shows_shots(&self) -> bool {
+        self.shots.on && self.attached.is_none() && self.confirm_only.is_none()
+    }
+
+    /// In place of [`ft_shots_core::query::asks`], for tests of the session alone.
+    #[doc(hidden)]
+    pub fn ask_for_shots_by(&mut self, asks: fn(&str, bool) -> bool) {
+        self.shots.asks = asks;
+    }
+
+    /// The box has another text, or shows again: nothing that was found or chosen before counts.
+    fn forget_found(&mut self) {
+        self.forget_files();
+        self.forget_shots();
+    }
+
+    fn forget_files(&mut self) {
+        self.forget_late();
+        let Files { on, last, .. } = self.files;
+        let gone = std::mem::take(&mut self.files.gone);
+        self.files = Files { on, last, counts_from: last + 1, gone, ..Files::default() };
+    }
+
+    fn forget_shots(&mut self) {
+        self.forget_late();
+        let Shots { on, last, asks, .. } = self.shots;
+        let gone = std::mem::take(&mut self.shots.gone);
+        self.shots = Shots { on, last, asks, counts_from: last + 1, gone, ..Shots::default() };
+    }
+
+    fn forget_late(&mut self) {
+        self.late = Lates { generation: self.late.generation, ..Lates::default() };
+    }
+
+    /// The files, or lines of 15, that no frame has shown yet. The window says so with [`Event::FilesShown`] once one has.
     pub fn files_unshown(&self) -> Option<u64> {
-        let unshown = self.files.late.last().is_some_and(|l| l.frame.0.is_none());
-        (unshown && self.asking.is_none()).then_some(self.files.generation)
+        let unshown = self.late.late.last().is_some_and(|l| l.frame.0.is_none());
+        (unshown && self.asking.is_none()).then_some(self.late.generation)
     }
 
     /// The first frame with files that came later than `made`: its [`Late::view`] is what the person saw then.
     fn frame_after(&self, made: Option<u32>) -> Option<usize> {
-        self.files.late.iter().position(|l| l.frame.is_after(made))
+        self.late.late.iter().position(|l| l.frame.is_after(made))
     }
 
     /// Whether files that came after `made` put another pick than before where pick `n` is, or scrolled it away.
     fn moved_since(&self, n: usize, made: Option<u32>) -> bool {
-        let known = !self.files.dropped.is_some_and(|f| f.is_after(made));
-        !known || self.frame_after(made).is_some_and(|i| self.differs_at(n, &self.files.late[i]))
+        let known = !self.late.dropped.is_some_and(|f| f.is_after(made));
+        !known || self.frame_after(made).is_some_and(|i| self.differs_at(n, &self.late.late[i]))
     }
 
     fn differs_at(&self, n: usize, late: &Late) -> bool {
@@ -1704,12 +1876,39 @@ impl Session {
 
     /// What was selected on the screen at `made`, where it is now.
     fn selected_at(&self, made: Option<u32>) -> Option<usize> {
-        if self.files.dropped.is_some_and(|f| f.is_after(made)) {
+        if self.late.dropped.is_some_and(|f| f.is_after(made)) {
             return None;
         }
         let Some(i) = self.frame_after(made) else { return self.view.selected };
-        let seen = &self.files.late[i].view;
-        seen.selected.and_then(|n| self.pick_id_in(seen, n)).and_then(|id| self.find_pick(&id))
+        let seen = &self.late.late[i].view;
+        seen.selected.and_then(|n| self.pick_id_in(seen, n)).and_then(|id| self.find_late(&id))
+    }
+
+    /// The pick that `id` is now, also where a file shows as something of 15 since, or the other way round. The two may
+    /// write its path in different ways.
+    fn find_late(&self, id: &PickId) -> Option<usize> {
+        let path = match id {
+            PickId::File(path) => Some(&path.0),
+            PickId::Shot(Place::File(path)) => Some(path),
+            _ => None,
+        };
+        let same = |path: &[u16]| {
+            self.view.picks().position(|(_, pick)| match pick {
+                Pick::File(f) => same_path(&f.path.0, path),
+                Pick::Shot(h) => matches!(&h.place, Place::File(p) if same_path(p, path)),
+                _ => false,
+            })
+        };
+        self.find_pick(id).or_else(|| same(path?))
+    }
+
+    /// The wheel takes the selection along, but not onto an answer about reading pictures, where Enter would give it.
+    fn leave_answers(&mut self, was: Option<usize>) {
+        let answer = |n: usize| matches!(self.view.pick(n), Some(Pick::ReadAnswer(_)));
+        let Some(n) = self.view.selected.filter(|n| was != Some(*n) && answer(*n)) else { return };
+        let shown = self.view.top..self.view.top + self.visible_lines();
+        let near = self.view.picks().enumerate().filter(|(_, (l, p))| shown.contains(l) && !matches!(p, Pick::ReadAnswer(_)));
+        self.view.selected = near.map(|(k, _)| k).min_by_key(|k| k.abs_diff(n)).or(Some(n));
     }
 
     fn row_menu(&mut self, n: usize, out: &mut Vec<Effect>) {
@@ -1725,9 +1924,17 @@ impl Session {
         if let (true, Some(Pick::File(row))) = (self.visible, self.view.pick(n)) {
             let (path, items) = (row.path.clone(), row.menu());
             self.view.selected = Some(n);
-            self.files.moved = true;
+            self.late.moved = true;
             out.push(Effect::Redraw);
             out.push(Effect::ShowFileMenu { path, items });
+            return;
+        }
+        if let (true, Some(Pick::Shot(hit))) = (self.visible, self.view.pick(n)) {
+            let (place, items) = (hit.place.clone(), shots::menu(hit, self.has_pins_of_pictures()));
+            self.view.selected = Some(n);
+            self.late.moved = true;
+            out.push(Effect::Redraw);
+            out.push(Effect::ShowShotMenu { place, items });
             return;
         }
         let shown = match (self.visible, self.view.pick(n)) {
@@ -1757,20 +1964,25 @@ impl Session {
     /// Up, down, left or right from what was selected on the screen when the key was pressed.
     fn move_selection(&mut self, key: Key, made: Option<u32>) {
         let at = self.frame_after(made);
-        let seen = at.map_or(&self.view, |i| &self.files.late[i].view);
-        let Some(from) = seen.selected else { return };
-        let to = seen.beside(from, key);
-        if to == from {
-            return;
-        }
-        self.files.moved = true;
+        let seen = at.map_or(&self.view, |i| &self.late.late[i].view);
+        let to = match (seen.selected, seen.pick_count()) {
+            (Some(from), _) => Some(seen.beside(from, key)).filter(|to| *to != from),
+            // The question about reading pictures alone: nothing is selected until the person goes there.
+            (None, n) => match key {
+                Key::Down if n > 0 => Some(0),
+                Key::Up => n.checked_sub(1),
+                _ => None,
+            },
+        };
+        let Some(to) = to else { return };
+        self.late.moved = true;
         let Some(i) = at else {
             self.view.selected = Some(to);
             return;
         };
         // The same pick is selected now, where it still is. What showed in between showed as it was.
-        let now = self.pick_id_in(seen, to).and_then(|id| self.find_pick(&id));
-        self.files.late[i].view.selected = Some(to);
+        let now = self.pick_id_in(seen, to).and_then(|id| self.find_late(&id));
+        self.late.late[i].view.selected = Some(to);
         if now.is_some() && now != self.view.selected {
             self.keep_seen(self.view.clone());
             self.view.selected = now;
@@ -1779,10 +1991,10 @@ impl Session {
 
     /// The next frame differs from `seen` by more than what the person did on it: keys made before it are for `seen`.
     fn keep_seen(&mut self, seen: View) {
-        self.files.generation += 1;
-        self.files.late.push(Late { generation: self.files.generation, view: seen, frame: Frame(None) });
-        if self.files.late.len() > MAX_LATE {
-            self.files.dropped = Some(self.files.late.remove(0).frame);
+        self.late.generation += 1;
+        self.late.late.push(Late { generation: self.late.generation, view: seen, frame: Frame(None) });
+        if self.late.late.len() > MAX_LATE {
+            self.late.dropped = Some(self.late.late.remove(0).frame);
         }
     }
 
@@ -1790,18 +2002,23 @@ impl Session {
     /// with it: until then the view before the first of them was on the screen.
     fn files_shown(&mut self, generation: u64, at: u32) {
         let shown = |l: &Late| l.frame.0.is_none() && l.generation <= generation;
-        let Some(first) = self.files.late.iter().position(shown) else { return };
-        self.files.late[first].frame = Frame(Some(at));
-        self.files.late.retain(|l| !shown(l));
-        if let Some(f) = self.files.dropped.as_mut().filter(|f| f.0.is_none()) {
+        let Some(first) = self.late.late.iter().position(shown) else { return };
+        self.late.late[first].frame = Frame(Some(at));
+        self.late.late.retain(|l| !shown(l));
+        if let Some(f) = self.late.dropped.as_mut().filter(|f| f.0.is_none()) {
             *f = Frame(Some(at));
         }
     }
 
-    /// Other files are to show, after everything else may be on the screen: what stands above them stays where it is, and so
-    /// does the selection, unless nothing stands there and the person has not moved it (14's REQ-1418).
-    fn show_files(&mut self, out: &mut Vec<Effect>) {
-        if !self.visible || !self.shows_files() {
+    /// Other files are to show, or others of 15, after everything else may be on the screen: what stands above them stays
+    /// where it is, and so does the selection, unless nothing stands there and the person has not moved it (14's REQ-1418,
+    /// 15's REQ-1519).
+    fn show_late(&mut self, late: LateKind, out: &mut Vec<Effect>) {
+        let shows = match late {
+            LateKind::Shots => self.shows_shots(),
+            LateKind::Files => self.shows_files(),
+        };
+        if !self.visible || !shows {
             return;
         }
         let was = self.view.selected.and_then(|n| self.pick_id(n));
@@ -1815,17 +2032,73 @@ impl Session {
         if old_notes {
             self.notes = None;
         }
-        let stays = self.files.moved || self.view.picks_above_files() > 0;
+        let stays = self.late.moved || self.view.has_above(late);
         if stays {
-            let n = was.as_ref().and_then(|id| self.find_pick(id)).or(before.selected).or(self.view.selected);
-            self.view.selected = n.map(|n| n.min(self.view.pick_count().saturating_sub(1))).filter(|_| self.view.pick_count() > 0);
+            let same = was.as_ref().and_then(|id| self.find_late(id));
+            // What stands in its place now, but not an answer the person did not go to.
+            let place = before.selected.map(|n| n.min(self.view.pick_count().saturating_sub(1)));
+            let place = place.filter(|n| self.view.pick(*n).is_some_and(|p| !matches!(p, Pick::ReadAnswer(_))));
+            self.view.selected = same.or(place).or(self.view.selected);
             self.view.top = before.top.min(self.view.lines.len().saturating_sub(self.visible_lines()));
             self.view.reveal(self.visible_lines());
         }
-        if before.files != self.view.files || before.lines != self.view.lines {
+        if before.files != self.view.files || before.shots != self.view.shots || before.lines != self.view.lines {
             self.keep_seen(before);
         }
         out.push(Effect::Redraw);
+    }
+
+    /// Whether 贴图 is there to be used.
+    fn has_pins_of_pictures(&self) -> bool {
+        self.screenshot_name.is_some()
+    }
+
+    /// Enter or a click on one of 15.
+    fn open_shot(&mut self, now: u64, place: Place, out: &mut Vec<Effect>) {
+        match place {
+            Place::Clip(clip) => out.push(Effect::OpenClip { clip }),
+            Place::File(_) => self.use_shot(now, place, ShotItem::Open, out),
+        }
+    }
+
+    /// Hides and does it.
+    fn use_shot(&mut self, now: u64, place: Place, item: ShotItem, out: &mut Vec<Effect>) {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.running.insert(ticket, Running { ran: Ran::Shot { place: place.clone(), item }, query: None });
+        // A copy opens no window: the one in front before gets the focus back.
+        self.hide(now, matches!(item, ShotItem::CopyPicture | ShotItem::CopyPath), out);
+        out.push(Effect::UseShot { ticket, place, item });
+    }
+
+    fn shot_failed(&mut self, place: Place, item: ShotItem, failure: Failure, out: &mut Vec<Effect>) {
+        let gone = failure == Failure::Missing;
+        out.push(Effect::Notify(match &place {
+            Place::Clip(_) if gone => Notice::ShotGone,
+            Place::File(path) if gone || matches!(item, ShotItem::Open | ShotItem::OpenLocation) => {
+                Notice::FileFailed { name: crate::pathkey::file_name(&String::from_utf16_lossy(path)).to_string() }
+            }
+            _ => Notice::ShotFailed { item, failure },
+        }));
+        if gone {
+            self.is_gone(place, out);
+        }
+    }
+
+    /// Leaves it out of what is of 15 and of the files, whichever it shows as. The window may show again already, with this
+    /// one in it (14's REQ-1424, 15's REQ-1521).
+    fn is_gone(&mut self, place: Place, out: &mut Vec<Effect>) {
+        let file = match &place {
+            Place::File(path) if self.files.on => Some(FilePath(path.clone())),
+            _ => None,
+        };
+        let shot = self.shots.on.then_some(place);
+        self.files.gone.extend(file.clone().map(|path| Gone { path, until: None }));
+        self.shots.gone.extend(shot.clone().map(|path| Gone { path, until: None }));
+        let as_file = file.as_ref().is_some_and(|p| self.view.files.iter().any(|f| same_path(&f.path.0, &p.0)));
+        self.show_late(if as_file { LateKind::Files } else { LateKind::Shots }, out);
+        out.extend(file.map(|path| Effect::FileGone { path }));
+        out.extend(shot.map(|place| Effect::ShotGone { place }));
     }
 
     /// Hides and opens a file, or the folder it is in.
@@ -1928,7 +2201,7 @@ impl Session {
             }
             Event::TextChanged(text) => {
                 if text != self.text {
-                    self.forget_files();
+                    self.forget_found();
                 }
                 self.text = text;
                 self.refresh(&mut out);
@@ -1939,7 +2212,7 @@ impl Session {
                 // Check before caching the reply. A wanted query is visible and rebuilt on
                 // summon or edits. NotesChanged leaves only the note section out of date.
                 // With an entry present, changing notes cannot add or remove NoMatch.
-                let entries = !self.view.rows.is_empty() && self.view.files.is_empty() && !self.view.lines.contains(&Line::MoreFiles) && self.view.one_per_line();
+                let entries = !self.view.rows.is_empty() && !self.view.has_late() && self.view.one_per_line();
                 let update = (shown && entries && self.notes_wanted() == Some(&found.text)).then(|| found.rows());
                 self.notes = Some(found);
                 if self.visible && shown {
@@ -1973,7 +2246,7 @@ impl Session {
                     self.files.counts_from = id + 1;
                     self.files.gone.retain(|g| g.until.is_none_or(|until| id < until));
                     self.files.found = Some(FilesFound { all: self.files.all, total, files });
-                    self.show_files(&mut out);
+                    self.show_late(LateKind::Files, &mut out);
                 }
             }
             Event::FilesChanged => self.files.asked = None,
@@ -1982,6 +2255,36 @@ impl Session {
                 let next = self.files.last + 1;
                 for g in self.files.gone.iter_mut().filter(|g| g.path == path) {
                     g.until.get_or_insert(next);
+                }
+            }
+            Event::ShotsOn(on) => {
+                if on != self.shots.on {
+                    self.shots.on = on;
+                    self.forget_shots();
+                    // While they are off nobody tells of changes.
+                    self.shots.gone.clear();
+                    self.refresh(&mut out);
+                }
+            }
+            Event::ShotsFound { id, found } => {
+                if id >= self.shots.counts_from {
+                    self.shots.counts_from = id + 1;
+                    self.shots.gone.retain(|g| g.until.is_none_or(|until| id < until));
+                    self.shots.found = Some(ShotsFound { all: self.shots.all.contains(&true), found });
+                    self.show_late(LateKind::Shots, &mut out);
+                }
+            }
+            Event::ShotsChanged => {
+                self.shots.asked = None;
+                let next = self.shots.last + 1;
+                for g in &mut self.shots.gone {
+                    g.until.get_or_insert(next);
+                }
+            }
+            Event::ShotMenuChosen { place, item } => {
+                let hit = self.view.shots.iter().find(|h| h.place == place).filter(|_| self.visible);
+                if hit.is_some_and(|h| shots::menu(h, self.has_pins_of_pictures()).contains(&item)) {
+                    self.use_shot(now_ms, place, item, &mut out);
                 }
             }
             Event::FilesShown { generation, at } => self.files_shown(generation, at),
@@ -2056,7 +2359,8 @@ impl Session {
                 if self.visible && self.asking.is_none() {
                     let was = (self.view.top, self.view.selected);
                     self.view.scroll(lines, self.visible_lines());
-                    self.files.moved |= was.1 != self.view.selected;
+                    self.leave_answers(was.1);
+                    self.late.moved |= was.1 != self.view.selected;
                     if was != (self.view.top, self.view.selected) {
                         // A press made on what was there before opens nothing that came under the pointer since.
                         self.swallow_release |= self.last_press.take().is_some();
@@ -2066,8 +2370,8 @@ impl Session {
             }
             Event::RowMenu(n) => {
                 // Another row than the one on the screen, or nobody knows which is there.
-                let unknown = self.files.dropped.is_some_and(|f| f.0.is_none());
-                if !unknown && !self.files.late.iter().find(|l| l.frame.0.is_none()).is_some_and(|l| self.differs_at(n, l)) {
+                let unknown = self.late.dropped.is_some_and(|f| f.0.is_none());
+                if !unknown && !self.late.late.iter().find(|l| l.frame.0.is_none()).is_some_and(|l| self.differs_at(n, l)) {
                     self.row_menu(n, &mut out);
                 }
             }
@@ -2197,10 +2501,7 @@ impl Session {
                     let name = crate::pathkey::file_name(&path.text()).to_string();
                     out.push(Effect::Notify(Notice::FileFailed { name }));
                     if outcome == LaunchOutcome::Gone && news {
-                        // The window may show again already, with this file in it (14's REQ-1424).
-                        self.files.gone.push(Gone { path: path.clone(), until: None });
-                        self.show_files(&mut out);
-                        out.push(Effect::FileGone { path });
+                        self.is_gone(Place::File(path.0), &mut out);
                     }
                 }
                 if let Some(p) = self.pending.remove(&ticket) {
@@ -2232,6 +2533,8 @@ impl Session {
                             self.refresh(&mut out);
                         }
                         (Ran::Extension(_), _) => {}
+                        (Ran::Shot { place, item }, ActionOutcome::Failed(failure)) => self.shot_failed(place, item, failure, &mut out),
+                        (Ran::Shot { .. }, _) => {}
                         (Ran::Action(Action::Named(n)), ActionOutcome::Done) => {
                             self.user.record_open(r.query.as_deref(), &EntryKey::for_named(n));
                             out.push(Effect::SaveUserData);
@@ -2284,10 +2587,25 @@ impl Session {
                 }
                 // Where the next summon goes is nothing that shows: a drag, which changes it, leaves the selection.
                 let shows = Settings { summon_position: self.settings.summon_position, ..settings.clone() } != self.settings;
+                let read = (self.settings.shots.read, settings.shots.read);
+                if read.0 != read.1 {
+                    self.shots.asked = None;
+                }
+                if read.0 == ReadPictures::On && read.1 != ReadPictures::On {
+                    // Perhaps nothing is to be found now, and then no answer says so.
+                    self.shots.found = None;
+                    self.shots.counts_from = self.shots.last + 1;
+                }
+                let before = (self.visible && read.0 != read.1).then(|| self.view.clone());
                 self.settings = settings;
                 out.push(Effect::SaveSettings);
                 if shows {
                     self.refresh(&mut out);
+                }
+                if let Some(before) = before {
+                    // A second Enter on the question of REQ-1518 is not for what stands there after it.
+                    self.late.moved = false;
+                    self.keep_seen(before);
                 }
             }
             Event::MonitorsChanged(monitors) => {
@@ -2481,8 +2799,8 @@ impl Session {
         self.set_front(None);
         // Nothing of the notes stays in the hidden window, and the next showing finds them as they are then.
         self.notes = None;
-        self.forget_files();
-        let had_found = !self.view.notes.is_empty() || !self.view.files.is_empty();
+        self.forget_found();
+        let had_found = !self.view.notes.is_empty() || self.view.has_late();
         if self.attached.take().is_some() || had_front || had_found {
             self.rebuild_view();
         }
@@ -2495,7 +2813,7 @@ impl Session {
     /// A key made at `made` on the message clock, `None` when its time is unknown.
     fn key_made(&mut self, now: u64, key: Key, made: Option<u32>, out: &mut Vec<Effect>) {
         let choice = !matches!(key, Key::Escape | Key::Backspace);
-        if choice && self.files.dropped.is_some_and(|f| f.is_after(made)) {
+        if choice && self.late.dropped.is_some_and(|f| f.is_after(made)) {
             return;
         }
         match key {
@@ -2507,12 +2825,13 @@ impl Session {
                 }
             }
             Key::Enter => {
-                // Files that came since did not show yet: what was selected before them is meant.
-                let target = match self.frame_after(made).map(|i| &self.files.late[i].view) {
+                // Files and what is of 15 that came since did not show yet: what was selected before them is meant.
+                let target = match self.frame_after(made).map(|i| &self.late.late[i].view) {
                     None => self.view.selected,
                     Some(seen) => match seen.selected.and_then(|n| self.pick_id_in(seen, n)) {
                         // It may not be among those that show now.
                         Some(PickId::File(path)) => return self.use_file(now, path, FileUse::Open, out),
+                        Some(PickId::Shot(place)) => return self.open_shot(now, place, out),
                         id => id.and_then(|id| self.find_pick(&id)),
                     },
                 };
@@ -2526,7 +2845,7 @@ impl Session {
                     self.hide(now, true, out);
                 } else {
                     self.text.clear();
-                    self.forget_files();
+                    self.forget_found();
                     out.push(Effect::SetText(String::new()));
                     self.refresh(out);
                 }
@@ -2545,7 +2864,8 @@ impl Session {
     fn row_query(&self, section: Section) -> Option<Box<str>> {
         match section {
             Section::Results => Query::parse(&self.text).map(|q| q.key),
-            Section::Pinned | Section::Recent | Section::Recognized | Section::Notes | Section::Files => None,
+            Section::Sum | Section::Pinned | Section::Recent | Section::Recognized | Section::Notes | Section::Files => None,
+            Section::Shots | Section::Films | Section::OtherPictures => None,
             Section::WebSearch | Section::SaveNote | Section::Front => None,
         }
     }
@@ -2571,11 +2891,28 @@ impl Session {
             Some(Pick::MoreFiles) => {
                 // The selection stays at this place, on the first of the files that come.
                 self.view.selected = Some(n);
-                self.files.moved = true;
+                self.late.moved = true;
                 if !std::mem::replace(&mut self.files.all, true) {
                     self.files.counts_from = self.files.last + 1;
                 }
             }
+            Some(Pick::Shot(hit)) => {
+                let place = hit.place.clone();
+                self.open_shot(now, place, out);
+            }
+            Some(Pick::MoreShots(part)) => {
+                self.view.selected = Some(n);
+                self.late.moved = true;
+                let asked = self.shots.all.contains(&true);
+                self.shots.all[part as usize] = true;
+                if asked {
+                    // The answer for all of them has both parts.
+                    self.show_late(LateKind::Shots, out);
+                } else {
+                    self.shots.counts_from = self.shots.last + 1;
+                }
+            }
+            Some(Pick::ReadAnswer(on)) => out.push(Effect::ReadPictures { on }),
             Some(Pick::Extension(row)) if self.is_plugin(&row.extension.key) => {
                 out.push(Effect::OpenPlugin(row.extension.key.clone()));
             }
@@ -2881,6 +3218,9 @@ impl Session {
             (PickId::Note(note), Pick::Note(n)) => n.note == *note,
             (PickId::File(path), Pick::File(f)) => f.path == *path,
             (PickId::MoreFiles, Pick::MoreFiles) => true,
+            (PickId::Shot(place), Pick::Shot(h)) => h.place == *place,
+            (PickId::MoreShots(a), Pick::MoreShots(b)) => *a == b,
+            (PickId::ReadAnswer(a), Pick::ReadAnswer(b)) => *a == b,
             _ => false,
         })
     }
@@ -3132,21 +3472,27 @@ impl Session {
                 let mut hits = self.set.search(&q, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
                 // 04-preferences' REQ-425: a disabled entry is in no result.
                 hits.retain(|h| !self.disabled.contains(&h.entry.key));
-                // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
-                let on: Vec<_> = self.named.iter().filter(|i| match i.action {
-                    Source::Builtin(n) => self.actions.enabled(n),
-                    Source::Extension(_) => true,
-                }).cloned().collect();
-                let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
                 // 03's REQ-302, REQ-303: the actions on what is attached, or else on the window in front, join the
                 // name search; with something attached nothing searches or recognizes the typed text.
                 let (searched, after) = match offer(&cx, &self.actions) {
                     Offer::Query { searched, after } => (searched, after),
                     Offer::Idle(_) | Offer::Attached(_) => (Vec::new(), Vec::new()),
                 };
+                let (sum, after): (Vec<_>, Vec<_>) = after.into_iter().partition(|c| c.kind() == ContentKind::Calculate);
+                // 03's REQ-301 section 1: entries and the named actions switched on, in one order (03's 1.3 ③).
+                // No extension stands with a sum (REQ-338).
+                let on: Vec<_> = self.named.iter().filter(|i| match i.action {
+                    Source::Builtin(n) => self.actions.enabled(n),
+                    Source::Extension(_) => sum.is_empty(),
+                }).cloned().collect();
+                let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
+                for c in sum {
+                    view.lines.push(Line::Action(view.actions.len()));
+                    view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
+                }
                 let content = search_content(&q, searched.into_iter().map(ContentItem::new).collect(), &mut self.matcher);
                 let ranked = ranked(hits, named, content);
-                view.first_is_settled = ranked.first().is_some_and(Ranked::is_learned);
+                view.first_is_settled = !view.lines.is_empty() || ranked.first().is_some_and(Ranked::is_learned);
                 for r in ranked {
                     match r {
                         Ranked::Entry(h) => {
@@ -3180,11 +3526,25 @@ impl Session {
                         }
                     }
                 }
-                // 03's REQ-301: the recognized actions, the notes, the web searches and save as note, on the typed text.
+                // 03's REQ-301: the recognized actions, the notes, what is of 15, the files, the web searches and save as
+                // note, on the typed text.
+                let found = self.shots.found.as_ref().filter(|_| self.shows_shots());
+                let mut ask = found.is_some_and(|f| f.asks_to_read()) && self.settings.shots.read == ReadPictures::Unasked;
+                let gone = |p: &Place| {
+                    self.shots.gone.iter().any(|g| match (&g.path, p) {
+                        (Place::File(a), Place::File(b)) => same_path(a, b),
+                        (a, b) => a == b,
+                    })
+                };
+                let mut shots = found.map(|f| f.shown(|part| self.shots.all[part as usize], gone)).unwrap_or_default();
                 let mut files = match &self.files.found {
-                    Some(found) if self.shows_files() => found.beside(&view.rows, |p| self.files.gone.iter().any(|g| g.path == *p)),
+                    Some(found) if self.shows_files() => {
+                        let shots = shots.iter().flat_map(|p| &p.hits);
+                        found.beside(&view.rows, shots, |p| self.files.gone.iter().any(|g| same_path(&g.path.0, &p.0)))
+                    }
                     _ => FilesShown::default(),
                 };
+                self.files.as_shots = files.as_shots;
                 let all_files = self.files.found.as_ref().is_some_and(|f| f.all);
                 let mut notes = match &self.notes {
                     Some(found) if found.text == self.text && self.shows_notes() => found.rows(),
@@ -3194,12 +3554,14 @@ impl Session {
                     let section = section_of(&c);
                     if section != Section::Recognized {
                         view.push_notes(std::mem::take(&mut notes));
+                        view.push_shots(std::mem::take(&mut shots), std::mem::take(&mut ask));
                         view.push_files(std::mem::take(&mut files), all_files);
                     }
                     view.lines.push(Line::Action(view.actions.len()));
                     view.actions.push(ActionRow { section, action: Action::Content(c), highlights: Vec::new(), matched: None });
                 }
                 view.push_notes(notes);
+                view.push_shots(shots, ask);
                 view.push_files(files, all_files);
                 let leader = view.lines.iter().position(|l| matches!(l, Line::Extension(e) if view.extensions[*e].extension.leads(&q)));
                 if let Some(at) = leader {
@@ -3271,6 +3633,7 @@ impl Session {
 /// Where a content action shows outside the name search (03's REQ-301 sections 2, 4 and 5).
 fn section_of(c: &ContentAction) -> Section {
     match c.kind() {
+        ContentKind::Calculate => Section::Sum,
         ContentKind::WebSearch => Section::WebSearch,
         ContentKind::SaveAsNote => Section::SaveNote,
         ContentKind::OpenUrl | ContentKind::GoToPath | ContentKind::CopyPath | ContentKind::OpenInTerminal => Section::Recognized,
@@ -3472,6 +3835,9 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::FilesChanged
         | Event::FileGoneKnown(_)
         | Event::FilesShown { .. }
+        | Event::ShotsOn(_)
+        | Event::ShotsFound { .. }
+        | Event::ShotsChanged
         | Event::LastCopy(_) => ToConfirm::Keeps,
         // 04-preferences' C3: the app drops a command hotkey's press while a step shows; one that came here anyway is
         // the step's, which does nothing with it.
@@ -3493,6 +3859,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::NoteMenuChosen(_)
         | Event::FileMenuChosen { .. }
         | Event::WindowMenu
+        | Event::ShotMenuChosen { .. }
         | Event::WindowMenuChosen(_) => ToConfirm::Cancels { swallowed: true },
     }
 }

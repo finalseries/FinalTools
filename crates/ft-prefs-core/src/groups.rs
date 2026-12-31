@@ -119,6 +119,12 @@ pub enum Field {
     Accent,
     /// 外观主题 names no folder.
     Skin,
+    /// 15's 识别语言 is no language tag.
+    ShotLanguage,
+    /// An entry of 15's 另外搜索的文件夹 is no full path of a folder.
+    ShotFolder { index: usize },
+    /// More of them than [`SHOT_FOLDERS`].
+    ShotFoldersFull,
     /// More command hotkeys than [`prefs::COMMAND_HOTKEY_CAP`].
     CommandHotkeysFull,
     CommandTarget { index: usize },
@@ -139,6 +145,92 @@ pub const RETENTION: [InputRetention; 6] = [
     InputRetention::After { seconds: 600 },
     InputRetention::Never,
 ];
+
+/// The most folders 15's 另外搜索的文件夹 may hold: each is followed with its subfolders.
+pub const SHOT_FOLDERS: usize = 100;
+
+/// Whether `path` can be the full path of a folder on Windows: on a drive or a share, with no part a folder cannot be
+/// called. A drive alone, `D:`, is not one: Windows takes it for the folder the program is in there. Whether it exists is
+/// not asked: its drive may not be connected now.
+pub fn is_folder(path: &str) -> bool {
+    let separator = |c: char| c == '\\' || c == '/';
+    let sound = |p: &str| !p.trim().is_empty() && !p.ends_with(['.', ' ']) && !p.contains(|c: char| c.is_control() || r#":*?"<>|"#.contains(c));
+    let part = |p: &str| sound(p) && !is_device(p);
+    let parts = |rest: &str| rest.strip_suffix(separator).unwrap_or(rest).split(separator).all(part);
+    if path.encode_utf16().count() >= 1 << 15 {
+        return false;
+    }
+    if let Some(share) = path.strip_prefix(r"\\") {
+        // The share is part of the place. A computer may be called as a device is.
+        return share.split_once(separator).is_some_and(|(computer, rest)| sound(computer) && parts(rest));
+    }
+    let Some((drive, rest)) = path.split_once(':') else { return false };
+    matches!(drive.as_bytes(), [d] if d.is_ascii_alphabetic()) && rest.strip_prefix(separator).is_some_and(|r| r.is_empty() || parts(r))
+}
+
+/// Whether Windows takes a file or folder of this name for a device, whatever its extension.
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    let number = |port: &str| stem.strip_prefix(port).is_some_and(|n| matches!(n.chars().collect::<Vec<_>>()[..], ['0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}']));
+    matches!(&*stem, "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$") || number("COM") || number("LPT")
+}
+
+/// The language tags from before that BCP 47 keeps and that do not have its form.
+const OLD_TAGS: [&str; 17] = [
+    "en-GB-oed", "i-ami", "i-bnn", "i-default", "i-enochian", "i-hak", "i-klingon", "i-lux", "i-mingo", "i-navajo", "i-pwn", "i-tao", "i-tay", "i-tsu", "sgn-BE-FR",
+    "sgn-BE-NL", "sgn-CH-DE",
+];
+
+/// Whether `tag` has the form of a language tag (BCP 47), such as `zh-Hans-CN`: language, script, region, variants,
+/// extensions and private use, in that order. Whether that language is installed is not asked: it may be again.
+pub fn is_language(tag: &str) -> bool {
+    let letters = |p: &str| p.bytes().all(|b| b.is_ascii_alphabetic());
+    let digits = |p: &str| p.bytes().all(|b| b.is_ascii_digit());
+    if tag.len() >= 85 || !tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return false;
+    }
+    if OLD_TAGS.iter().any(|t| tag.eq_ignore_ascii_case(t)) {
+        return true;
+    }
+    let mut parts = tag.split('-').peekable();
+    if tag.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("x-")) {
+        return parts.skip(1).all(|p| (1..=8).contains(&p.len()));
+    }
+    let Some(language) = parts.next().filter(|p| (2..=8).contains(&p.len()) && letters(p)) else { return false };
+    if language.len() < 4 {
+        for _ in 0..3 {
+            parts.next_if(|p| p.len() == 3 && letters(p));
+        }
+    }
+    parts.next_if(|p| p.len() == 4 && letters(p));
+    parts.next_if(|p| p.len() == 2 && letters(p) || p.len() == 3 && digits(p));
+    let mut seen: Vec<String> = Vec::new();
+    let mut again = |p: &str| {
+        let p = p.to_ascii_lowercase();
+        let again = seen.contains(&p);
+        seen.push(p);
+        again
+    };
+    while let Some(p) = parts.next_if(|p| (5..=8).contains(&p.len()) || p.len() == 4 && digits(&p[..1])) {
+        if again(p) {
+            return false;
+        }
+    }
+    while let Some(p) = parts.next() {
+        let private = p.eq_ignore_ascii_case("x");
+        if p.len() != 1 || again(p) {
+            return false;
+        }
+        let mut held = 0;
+        while parts.next_if(|p| (if private { 1 } else { 2 }..=8).contains(&p.len())).is_some() {
+            held += 1;
+        }
+        if held == 0 {
+            return false;
+        }
+    }
+    true
+}
 
 /// A group's settings from its file's text.
 pub fn decode(g: Group, text: &str) -> Result<Value, Refused> {
@@ -164,7 +256,7 @@ pub fn decode_bytes(g: Group, bytes: &[u8]) -> Result<Value, Refused> {
     decode(g, text)
 }
 
-/// 01's decoder, then D5's ranges.
+/// 01's decoder, then D5's ranges and what 15's settings may hold.
 fn decode_launcher(text: &str) -> Result<Settings, Refused> {
     let s = decode_settings(text).map_err(|e| match e {
         LoadError::Unreadable => Refused::Unreadable,
@@ -178,6 +270,15 @@ fn decode_launcher(text: &str) -> Result<Settings, Refused> {
     }
     if !RETENTION.contains(&s.input_retention) {
         return Err(Refused::Invalid(Field::InputRetention));
+    }
+    if s.shots.language.as_ref().is_some_and(|l| !is_language(l)) {
+        return Err(Refused::Invalid(Field::ShotLanguage));
+    }
+    if s.shots.added.len() > SHOT_FOLDERS {
+        return Err(Refused::Invalid(Field::ShotFoldersFull));
+    }
+    if let Some(index) = s.shots.added.iter().position(|p| !is_folder(p)) {
+        return Err(Refused::Invalid(Field::ShotFolder { index }));
     }
     Ok(s)
 }
@@ -219,6 +320,41 @@ mod tests {
         }
         assert_eq!(decode(Group::Launcher, r#"{ "v": 2, "data": {} }"#), Err(Refused::Version(2)));
         assert_eq!(decode(Group::Launcher, "{ broken"), Err(Refused::Unreadable));
+    }
+
+    /// 15's settings in a file changed by hand: what the page would not save resets the group, and a file from before has
+    /// them as they are at first.
+    #[test]
+    fn a_shot_search_that_cannot_be_is_refused() {
+        use ft_launcher_core::settings::ShotSearch;
+        let with = |shots: serde_json::Value| decode(Group::Launcher, &serde_json::json!({ "v": 1, "data": { "pinned_limit": 7, "shots": shots } }).to_string());
+        let taken = |shots: serde_json::Value| matches!(with(shots), Ok(Value::Launcher(s)) if s.pinned_limit == 7);
+        let Ok(Value::Launcher(before)) = decode(Group::Launcher, r#"{ "v": 1, "data": {} }"#) else { panic!() };
+        assert_eq!(before.shots, ShotSearch::default());
+        assert!(taken(serde_json::json!({})) && taken(serde_json::json!({ "read": "on", "language": null })));
+
+        for good in ["zh-Hans-CN", "zh-Hant-TW", "en", "en-US", "ca-ES-valencia", "sr-Cyrl-BA", "zh-yue-HK", "es-419", "de-1996", "de-DE-u-co-phonebk", "en-x-a", "en-a-bbb-x-a-ccc", "x-private", "X-a-1", "i-hak", "I-Klingon", "sgn-BE-FR", "zh-min-nan"] {
+            assert!(taken(serde_json::json!({ "language": good })), "{good}");
+        }
+        for bad in ["", "z", "zh-", "-CN", "zh_CN", "中文", "zh Hans", "zh-Hans-CN\n", "1a-US", "en-toolonggg", "en-x", "x", "x-", "x-a-", "x-toolonggg", "i", "i-other", "zh-Hans-a", "en-a-b", "en-u-x-a", "en-US-Latn", "en-a-bb-a-cc", "de-1996-1996", &["en"; 40].join("-")] {
+            assert_eq!(with(serde_json::json!({ "language": bad })), Err(Refused::Invalid(Field::ShotLanguage)), "{bad:?}");
+        }
+
+        for good in [r"C:\", "D:/", r"C:\图\a b", r"C:\console\COM10\.nul", r"\\con\share", r"c:\a\", "C:/a/b", r"\\server\share", r"\\server\share\a\"] {
+            assert!(taken(serde_json::json!({ "added": [good] })), "{good}");
+        }
+        let long = format!(r"C:\{}", "a".repeat(1 << 15));
+        for bad in ["", " ", "a", r"a\b", r"\a", "C:a", "D:", r"C:\NUL", r"C:\a\con.txt", r"C:/Lpt1 .a/b", r"C:\COM²", r"\\server\aux", r"C:\a.", r"C:\a \b", r"C:\a\..\b", r"C:\.", r"C:\a\\b", r"C:\a*", "C:\\a\nb", r"C:\a:b", r"1:\a", r"字:\a", r"\\server", r"\\server\", r"\\.\C:\a", r"\\?\C:\a", &long] {
+            assert_eq!(with(serde_json::json!({ "added": [r"C:\a", bad] })), Err(Refused::Invalid(Field::ShotFolder { index: 1 })), "{bad:?}");
+        }
+        let many = |n: usize| serde_json::json!({ "added": (0..n).map(|i| format!(r"C:\{i}")).collect::<Vec<_>>() });
+        assert!(taken(many(SHOT_FOLDERS)));
+        assert_eq!(with(many(SHOT_FOLDERS + 1)), Err(Refused::Invalid(Field::ShotFoldersFull)));
+
+        // Another shape than the setting's.
+        for odd in [serde_json::json!({ "read": "maybe" }), serde_json::json!({ "added": r"C:\a" }), serde_json::json!({ "on": 1 })] {
+            assert!(!taken(odd.clone()), "{odd}");
+        }
     }
 
     /// For fixed texts, the clipboard and actions groups decode exactly as 02's and 03's own decoders do.
@@ -280,7 +416,7 @@ mod tests {
     fn round_trip_over_accepted_values() {
         use ft_actions_core::settings::BringIn;
         use ft_common::summon::SummonPosition;
-        use ft_launcher_core::settings::{FileRange, FileSearch};
+        use ft_launcher_core::settings::{FileRange, FileSearch, ReadPictures, ShotSearch};
         let values = [
             Value::Launcher(Settings::default()),
             Value::Launcher(Settings {
@@ -291,6 +427,7 @@ mod tests {
                 show_recents: false,
                 show_notes: false,
                 files: FileSearch { range: FileRange::Off, added: vec![r"D:\工作".into()], ..FileSearch::default() },
+                shots: ShotSearch { on: false, read: ReadPictures::On, language: Some("zh-Hans-CN".into()), added: vec![r"D:\素材".into(), r"\\server\share".into()] },
                 pinned_limit: 1,
                 recents_limit: 50,
             }),

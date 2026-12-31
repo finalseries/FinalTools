@@ -380,7 +380,7 @@ fn u01_the_pages_show_the_update_and_a_manual_check_asks_once() {
     show_page(&l, &setup, "关于");
     let m = query(&l, &setup, "关于 shown", |m| says(m, &expected));
     assert!(says(&m, text::ABOUT_NOTE), "the note: {m:?}");
-    assert!(says(&m, format!("版本 {}", env!("CARGO_PKG_VERSION"))), "the version: {m:?}");
+    assert!(says(&m, env!("CARGO_PKG_VERSION")), "the version: {m:?}");
     let u = update_line(&setup).unwrap();
     assert!(u.check && !u.install && u.page, "{u:?}");
     click(&l, ids::CHECK_UPDATE);

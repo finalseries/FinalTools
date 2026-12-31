@@ -5,7 +5,9 @@ use super::*;
 use crate::files::{Files, Health, News};
 use ft_files_core::wire::Computer;
 use ft_launcher_core::files::FilePath;
-use ft_launcher_core::settings::FileSearch;
+use ft_launcher_core::settings::{FileRange, FileSearch};
+use ft_ui::footer::{Renewal, TELLS};
+use ft_ui::input_window::{Question, Scene, QUESTION_LINES};
 
 pub(super) const WM_FILES: u32 = WM_APP + 0x40;
 
@@ -18,6 +20,10 @@ struct Search {
     /// What was found out of the computer last, and where the next answer comes from while one is awaited.
     computer: Option<Computer>,
     looking: Option<Receiver<Computer>>,
+    /// What the person chose at the question, and when: the bar says so for a while.
+    chosen: Option<(FileRange, Instant)>,
+    /// The choice made there could not be saved.
+    failed: Option<&'static str>,
 }
 
 thread_local! {
@@ -35,7 +41,7 @@ pub(super) fn start(hwnd: HWND, data_dir: &std::path::Path) {
     };
     match Files::new(data_dir.join("files"), crate::files::launch(), tell) {
         Ok(files) => {
-            let search = Search { files, news, told: None, health: Health::Off, computer: None, looking: None };
+            let search = Search { files, news, told: None, health: Health::Off, computer: None, looking: None, chosen: None, failed: None };
             SEARCH.with(|s| *s.borrow_mut() = Some(search));
             if crate::files::is_there() {
                 settings::install_files(settings::FilesHooks { current, apply, rebuild, look });
@@ -57,6 +63,13 @@ pub(super) fn follow() {
             // The numbers are those of the choice before.
             s.health = if wanted.is_some() { Health::Starting } else { Health::Off };
         }
+        if now.range == FileRange::Unasked && s.told.as_ref().is_some_and(|t| t.range != FileRange::Unasked) {
+            // The settings went back to how they are at first. What is recommended is found out anew, as at the start,
+            // also when an answer from before is still on its way.
+            (s.computer, s.looking) = (None, None);
+        }
+        // Both were about the choice before.
+        (s.chosen, s.failed) = (None, None);
         s.files.choose(wanted.clone());
         s.told = Some(now);
         true
@@ -66,19 +79,28 @@ pub(super) fn follow() {
         // What shows may be out of what is searched now. The answer waits for the new choice.
         dispatch(Event::FilesChanged);
         settings::files_changed();
+        if asks() && SEARCH.with(|s| s.borrow().as_ref().is_some_and(|s| s.computer.is_none())) {
+            look();
+        }
+        question_changed();
     }
 }
 
 /// What the 搜索文件 page shows.
-fn current() -> Option<settings::FilesNow> {
+pub(super) fn current() -> Option<settings::FilesNow> {
     let choice = with(|a| a.session.settings().files.clone())?;
     SEARCH.with(|s| s.borrow().as_ref().map(|s| settings::FilesNow { choice, health: s.health.clone(), computer: s.computer.clone() }))
 }
 
 /// An edit of the page over the choice in effect, which another program may have changed in the settings file.
 fn apply(edit: settings::FilesEdit) -> Result<(), &'static str> {
-    let not_saved = settings::files::text::NOT_SAVED.s();
     drain_mailboxes();
+    apply_now(edit)
+}
+
+/// The same, once what arrived before it was taken in.
+fn apply_now(edit: settings::FilesEdit) -> Result<(), &'static str> {
+    let not_saved = settings::files::text::NOT_SAVED.s();
     let mut next = with(|a| a.session.settings().clone()).ok_or(not_saved)?;
     // It may have been switched off in the settings file meanwhile.
     if !edit.fits(&next.files) {
@@ -162,6 +184,102 @@ pub(super) fn on_news() {
     });
     if looked.is_some() {
         settings::files_changed();
+        question_changed();
+    }
+}
+
+// ---- the question after an update or a silent installation (14's REQ-1409)
+
+/// Nothing was chosen yet, and there is a program that could search.
+fn asks() -> bool {
+    crate::files::is_there() && with(|a| a.session.settings().files.range == FileRange::Unasked).unwrap_or(false)
+}
+
+/// What the recommended choice means here, while the question shows: over the bar of an empty input window, once the computer
+/// was looked at. It is out of the way of everything that is typed, attached or opened.
+fn asked_of<T>(a: &App, what: impl FnOnce(&Search, &Computer) -> T) -> Option<T> {
+    let free = a.session.text().is_empty() && a.session.attachment().is_none() && a.session.confirm().is_none() && !a.plugins.is_open();
+    let room = a.session.placement().is_some_and(|p| p.max_lines as usize > QUESTION_LINES);
+    if !free || !room || a.session.settings().files.range != FileRange::Unasked {
+        return None;
+    }
+    SEARCH.with(|s| {
+        let s = s.borrow();
+        let s = s.as_ref()?;
+        let computer = s.computer.as_ref()?;
+        // The program may have gone since the start.
+        crate::files::is_there().then(|| what(s, computer))
+    })
+}
+
+pub(super) fn question(a: &App) -> Option<Question> {
+    asked_of(a, |s, computer| {
+        use settings::files::text;
+        Question {
+            title: text::ASKS.s().into(),
+            note: text::asks_note(computer),
+            failed: s.failed.map(str::to_string),
+            answers: ANSWERS.map(|k| k.0.s().to_string()).to_vec(),
+        }
+    })
+}
+
+/// How many result lines' room it takes.
+pub(super) fn question_lines(a: &App) -> usize {
+    asked_of(a, |_, _| QUESTION_LINES).unwrap_or(0)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Answer {
+    Off,
+    Other,
+    On,
+}
+
+const ANSWERS: [(ft_common::lang::Text, Answer); 3] = {
+    use settings::files::text;
+    [(text::ASKS_OFF, Answer::Off), (text::ASKS_OTHER, Answer::Other), (text::ASKS_ON, Answer::On)]
+};
+
+/// One of its buttons was pressed.
+pub(super) fn answered(which: usize) {
+    // It may have been chosen elsewhere since that was drawn, and that may still be on its way.
+    drain_mailboxes();
+    if !with(|a| question_lines(a) > 0).unwrap_or(false) {
+        return;
+    }
+    let edit = match ANSWERS.get(which).map(|a| a.1) {
+        Some(Answer::On) => settings::FilesEdit::Recommended,
+        Some(Answer::Off) => settings::FilesEdit::Range(FileRange::Off),
+        Some(Answer::Other) => return open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::Files)),
+        None => return,
+    };
+    let made = apply_now(edit);
+    let range = with(|a| a.session.settings().files.range).unwrap_or(FileRange::Unasked);
+    SEARCH.with(|s| {
+        if let Some(s) = s.borrow_mut().as_mut() {
+            s.failed = made.err();
+            s.chosen = (made.is_ok() && range != FileRange::Unasked).then(|| (range, Instant::now()));
+        }
+    });
+    question_changed();
+}
+
+/// The window has its lines and its height with the question, or without it.
+fn question_changed() {
+    with(reserve_lines);
+    plugin_resize();
+}
+
+/// What became of the answer, in the bar for a few seconds.
+pub(super) fn draw(a: &App, scene: &mut Scene) {
+    let Some((range, at)) = SEARCH.with(|s| s.borrow().as_ref()?.chosen) else { return };
+    let at = at.elapsed().as_secs_f32();
+    // It may have been changed elsewhere since.
+    let holds = a.session.settings().files.range == range;
+    if at < TELLS && holds && !a.plugins.is_open() && scene.footer.renewal.is_none() {
+        let says = if range == FileRange::Off { settings::files::text::TURNED_OFF } else { settings::files::text::TURNED_ON };
+        scene.footer.renewal = Some(Renewal::Done { says: says.s().into(), at });
     }
 }
 
