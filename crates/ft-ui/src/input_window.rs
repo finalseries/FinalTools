@@ -732,7 +732,7 @@ pub fn open(cx: &mut App, host: Rc<dyn InputHost>, ready: impl FnOnce(gpui::Resu
 
 impl InputWindow {
     fn new(host: Rc<dyn InputHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> InputWindow {
-        let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx));
+        let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx).moves_window());
         window.focus(&field.focus_handle(cx), cx);
         let changes = cx.subscribe(&field, |this: &mut InputWindow, field, event: &TextFieldEvent, cx| {
             if let TextFieldEvent::Pasted(text) = event {

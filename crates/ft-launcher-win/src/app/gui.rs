@@ -1408,6 +1408,13 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             close_asked(false, "WM_CLOSE");
             Some(LRESULT(0))
         }
+        // What moves the window answers as a caption, most of the empty box too: a right-click there is the window's own, and
+        // brings up no menu of the system's; a double click does nothing.
+        WM_NCLBUTTONDBLCLK | WM_NCRBUTTONDOWN => Some(LRESULT(0)),
+        WM_NCRBUTTONUP => {
+            tell(InputEvent::RightUp { line: None, pin: None });
+            Some(LRESULT(0))
+        }
         // Dragged from here on: it is where it goes.
         WM_ENTERSIZEMOVE => {
             DRAGGING.with(|d| d.set(true));
