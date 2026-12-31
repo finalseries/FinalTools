@@ -262,6 +262,11 @@ impl Record {
         Some(Record { crash: Crash::decode(&self.crash.encode())?, times: self.times.max(1), ..self })
     }
 
+    /// Whether the person sees the same in both.
+    pub fn says_the_same(&self, other: &Record) -> bool {
+        (&self.crash, self.times) == (&other.crash, other.times)
+    }
+
     /// What is reported, to the letter. The time and the names of modules that are not [`KNOWN`] are not in it.
     pub fn report(&self) -> String {
         let mut calls = self.crash.calls.len();

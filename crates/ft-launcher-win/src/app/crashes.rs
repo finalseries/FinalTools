@@ -336,7 +336,8 @@ pub(super) fn act(act: CrashAct, record: &Record) -> Went {
             }
         }
         CrashAct::Delete => {
-            let gone = with_kept(|k| k.drop_if(|r| r.crash.same(&record.crash))).unwrap_or(false);
+            // One that came again since is not what the person wants gone.
+            let gone = with_kept(|k| k.records.iter().any(|r| r.says_the_same(record)) && k.drop_if(|r| r.says_the_same(record))).unwrap_or(false);
             if gone && !with_kept(|k| k.records.iter().any(|r| r.crash.outcome == Outcome::Ended && r.crash.program == Program::Main)).unwrap_or(false) {
                 // The line would have nothing to open.
                 LINE.set(Line::None);

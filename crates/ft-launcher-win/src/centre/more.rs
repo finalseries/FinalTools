@@ -390,9 +390,9 @@ struct Live {
     engine_row: Option<usize>,
     /// The crash record whose report shows.
     crash: Option<Crash>,
-    /// Every record that was in the list since the page came, in the order they were first seen: a press is about the
-    /// record it was made on, though another took its place meanwhile. One that says something else by now is another.
-    crashes_seen: Vec<Record>,
+    /// The records in the list with their numbers, and how many numbers there were since the page came: a press is about
+    /// the record it was made on, though another took its place meanwhile. One that says something else by now is another.
+    crashes_seen: (Vec<(Id, Record)>, Id),
 }
 
 /// What the person did to a control that is not a text field.
@@ -468,7 +468,7 @@ pub fn create(id: PageId) -> bool {
         PageId::About => Shown::About((h.about)(), (h.update_current)(), (h.crashes)()),
         _ => return false,
     };
-    LIVE.with(|l| *l.borrow_mut() = Some(Live { id, shown, fields, lines: BTreeMap::new(), went: None, custom_pending: false, draft: None, engine_row: None, crash: None, crashes_seen: Vec::new() }));
+    LIVE.with(|l| *l.borrow_mut() = Some(Live { id, shown, fields, lines: BTreeMap::new(), went: None, custom_pending: false, draft: None, engine_row: None, crash: None, crashes_seen: Default::default() }));
     let _ = with_live(Live::see_crashes);
     show_all();
     true
@@ -663,10 +663,6 @@ pub fn open_crash(crash: &Crash) -> Option<Id> {
         Some(id)
     })
     .flatten()
-}
-
-fn says_the_same(a: &Record, b: &Record) -> bool {
-    (&a.crash, a.times) == (&b.crash, b.times)
 }
 
 fn crash_title(c: &CrashNow) -> String {
@@ -1067,8 +1063,8 @@ fn command(id: Id, did: Did) -> bool {
                 }
                 _ if id >= ids::CRASHES => {
                     let (at, what) = ((id - ids::CRASHES) / ids::CRASH_IDS, (id - ids::CRASHES) % ids::CRASH_IDS);
-                    let Some(seen) = with_live(|l| l.crashes_seen.get(at as usize).cloned()).flatten() else { return false };
-                    let Some(CrashNow { record, .. }) = crashes.crashes.iter().find(|c| says_the_same(&c.record, &seen)) else { return false };
+                    let Some(seen) = with_live(|l| l.crashes_seen.0.iter().find(|(n, _)| *n == at).map(|(_, seen)| seen.clone())).flatten() else { return false };
+                    let Some(CrashNow { record, .. }) = crashes.crashes.iter().find(|c| c.record.says_the_same(&seen)) else { return false };
                     let base = id - what;
                     // Only what the person has before them is handed over.
                     if [ids::COPY_REPORT, ids::REPORT].contains(&what) && !with_live(|l| l.shows_crash(record)).unwrap_or(false) {
@@ -1240,15 +1236,18 @@ impl Live {
 
     fn see_crashes(&mut self) {
         let Shown::About(_, _, now) = &self.shown else { return };
+        let (seen, next) = &mut self.crashes_seen;
+        seen.retain(|(_, s)| now.crashes.iter().any(|c| c.record.says_the_same(s)));
         for c in &now.crashes {
-            if !self.crashes_seen.iter().any(|seen| says_the_same(seen, &c.record)) {
-                self.crashes_seen.push(c.record.clone());
+            if !seen.iter().any(|(_, s)| c.record.says_the_same(s)) {
+                seen.push((*next, c.record.clone()));
+                *next += 1;
             }
         }
     }
 
     fn crash_id(&self, record: &Record) -> Option<Id> {
-        (0..).zip(&self.crashes_seen).find(|(_, seen)| says_the_same(seen, record)).map(|(at, _)| ids::CRASHES + ids::CRASH_IDS * at)
+        self.crashes_seen.0.iter().find(|(_, seen)| seen.says_the_same(record)).map(|(n, _)| ids::CRASHES + ids::CRASH_IDS * n)
     }
 
     fn crashes(&self, now: &CrashesNow) -> Group {

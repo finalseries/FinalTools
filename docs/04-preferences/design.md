@@ -1482,8 +1482,8 @@ made two days before, was the look to follow. Every settings page is now cards o
   with how many notes there were, and all panics before that were caught.
 - **How the notes are read** (`collect`). While a run lives, only what it says it went on after is taken; the rest waits.
   Once it is over, at most one of its notes is what it ended with: the exception, else the main thread's first panic nobody
-  caught, else the last of another thread. All others went on. If a note of an ended run cannot be read, all of that run
-  waits. The run's file goes after its last note. 清空日志 removes the notes of a run that lives too, and only leaves its file.
+  caught, else the last of another thread. All others went on. If a note of an ended run cannot be read or understood, all of that
+  run waits. The run's file goes after its last note. 清空日志 removes the notes of a run that lives too, and only leaves its file.
   Where another note of the run cannot be removed, the one it ended with stays as well, so what is left keeps its meaning.
 - **A note goes once the records are written.** `records.json` also names the notes in it whose files could not be removed
   yet (`taken`), so a note is neither lost nor counted twice, whatever fails in between. While the file is there and
@@ -1495,7 +1495,7 @@ made two days before, was the look to follow. Every settings page is now cards o
 - **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
   one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
   A filter that was there before is asked first: where it lets the program go on, nothing failed.
-- **Limits:** 48 calls in a note, 100 notes a run of what it went on after (beyond these the main thread and all others have one each, for the last one, in case it ends the program), 64 KB read of a note, 20 records, 30 days. The address of a report is at
+- **Limits:** 48 calls in a note, 100 notes a run of what it went on after (one beyond these goes as soon as it is known that the run went on after it), 64 KB read of a note, 20 records, 30 days. The address of a report is at
   most 7000 characters: the last calls go until it fits, and the page shows the text after that. Windows handed an address of
   8000 characters to the program for it whole (tried 2026-12-31 on Windows 11).
 - **The line** shows in the first input window a person calls up after the main program ended by its own failure, as long as

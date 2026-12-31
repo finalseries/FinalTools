@@ -115,7 +115,7 @@ fn the_one_that_fails() {
             for _ in 0..130 {
                 caught();
             }
-            assert_eq!(count(dir, NOTE), 101);
+            assert_eq!(count(dir, NOTE), 130, "any of them may be the last one");
             match how.as_str() {
                 "many, then panic" => {
                     let _ = std::panic::catch_unwind(|| std::panic::panic_any(1));
@@ -131,6 +131,15 @@ fn the_one_that_fails() {
             }
             HOLDS.store(false, Ordering::Release);
             until("those beyond the hundred go", || count(dir, NOTE) == 100 && collect(dir).len() == 100);
+        }
+        // One is caught and told while the one before it did not settle, and that is what it ends with.
+        "many, then one told" => {
+            for _ in 0..130 {
+                caught();
+            }
+            std::thread::spawn(|| crate::util::guarded("a test", || -> u8 { panic!("another") })).join().unwrap();
+            assert_eq!(count(dir, NOTE), 130);
+            std::process::exit(3);
         }
         // Before the note could settle.
         "well after all" => {
@@ -292,6 +301,8 @@ fn one_that_fails_again_and_again_keeps_so_many_and_what_it_ends_with() {
     }
     let (well, on, ended) = ends("many, then fault");
     assert!(!well && on.len() == 100 && ended.len() == 1 && ended[0].fault == Fault::Exception(0xC000_0005), "{} {ended:?}", on.len());
+    let (well, on, ended) = ends("many, then one told");
+    assert!(!well && on.len() == 100 && ended.len() == 1 && ended[0].place == on[0].place, "{} {ended:?}", on.len());
     let (well, on, ended) = ends("many, then panic");
     assert!(!well && on.len() == 100 && on.iter().all(|c| c.place == on[0].place) && ended.len() == 1 && ended[0].place != on[0].place, "{} {ended:?}", on.len());
 }
@@ -372,6 +383,14 @@ fn what_could_not_be_cleared_is_still_what_it_was() {
         assert!(!clear(&dir));
         drop(held);
         assert_eq!(collect(&dir), before);
+    }
+    // Nothing is said of the others while one of them cannot be understood, not even after a half clearing.
+    let broken = dir.join(FOLDER).join("1-2-1-1.txt");
+    for text in [&b"ft-crash 2\nnew"[..], b"ft-crash 1\n\xff", b"ft-crash 1\nversion"] {
+        std::fs::write(&broken, text).unwrap();
+        let held = reads(FILE_SHARE_READ.0);
+        assert!(collect(&dir).is_empty() && !clear(&dir) && broken.exists());
+        drop(held);
     }
     assert!(clear(&dir) && std::fs::read_dir(dir.join(FOLDER)).unwrap().count() == 0);
 }

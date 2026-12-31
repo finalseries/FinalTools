@@ -39,8 +39,8 @@ pub const FOLDER: &str = "crashes";
 const SETTLES: Duration = Duration::from_secs(2);
 /// The longest a failing thread waits for its note.
 const WAITS: Duration = Duration::from_secs(2);
-/// The most notes one run keeps of what it went on after: a failure that comes again and again fills no disk. Beyond
-/// these the main thread and all others have one each, for the last one alone, in case the program ends with it.
+/// The most notes one run keeps of what it went on after: a failure that comes again and again fills no disk. A note beyond
+/// these stays only until it is known that the program went on, since it may be what the program ends with.
 const MOST: u64 = 100;
 /// What the name of a note ends with, of one that is being written, and of the file that says how they went.
 const NOTE: &str = "txt";
@@ -67,8 +67,6 @@ struct Notes {
     next: AtomicU64,
     /// The run's own file, from the first note on.
     says: Mutex<Says>,
-    /// The note of another thread than the main one beyond [`MOST`].
-    extra: Mutex<Option<Noted>>,
     settle: Mutex<Sender<(Noted, Instant)>>,
     /// The thread a panic of which ends the program, unless it is caught.
     main: ThreadId,
@@ -137,13 +135,15 @@ impl Notes {
     }
 
     fn went_on(&self, noted: &Noted) {
-        if noted.said.swap(true, Ordering::Relaxed) {
+        // Two threads may say it at once, which says no more than once.
+        if noted.said.load(Ordering::Relaxed) {
             return;
         }
         // One beyond the most is none to keep. Only one that stays has to be told of, or the file would grow and grow.
         if noted.number < MOST || !removed(&noted.path) {
             self.say(format_args!("{}", noted.number));
         }
+        noted.said.store(true, Ordering::Relaxed);
     }
 }
 
@@ -167,6 +167,7 @@ static FAILING: AtomicBool = AtomicBool::new(false);
 static CODE: AtomicU32 = AtomicU32::new(0);
 static ADDRESS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CALLS: [AtomicPtr<c_void>; FRAMES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; FRAMES];
+static INSTALLED: AtomicBool = AtomicBool::new(false);
 static READY: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
 /// The filter that was there before ours.
@@ -205,15 +206,10 @@ pub fn install_as_told(program: Program) {
 }
 
 fn install_in(folder: PathBuf, version: &str, program: Program) {
-    let Ok(faults) = std::thread::Builder::new().name("crash note".into()).spawn(|| {
-        while !READY.load(Ordering::Acquire) {
-            std::thread::park();
-        }
-        note_fault();
-        DONE.store(true, Ordering::Release);
-    }) else {
+    if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
-    };
+    }
+    // Without the second thread the first one ends, as nobody can send it anything any more.
     let (settle, settles) = channel::<(Noted, Instant)>();
     let settler = std::thread::Builder::new().name("crash settle".into()).spawn(move || {
         for (noted, from) in settles {
@@ -225,6 +221,18 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
             }
         }
     });
+    if settler.is_err() {
+        return;
+    }
+    let Ok(faults) = std::thread::Builder::new().name("crash note".into()).spawn(|| {
+        while !READY.load(Ordering::Acquire) {
+            std::thread::park();
+        }
+        note_fault();
+        DONE.store(true, Ordering::Release);
+    }) else {
+        return;
+    };
     let notes = Notes {
         folder,
         version: version.to_string(),
@@ -233,14 +241,11 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         run: format!("{}-{}", since_1970().as_nanos(), std::process::id()),
         next: AtomicU64::new(0),
         says: Mutex::default(),
-        extra: Mutex::default(),
         settle: Mutex::new(settle),
         main: std::thread::current().id(),
         faults: faults.thread().clone(),
     };
-    if settler.is_err() || NOTES.set(notes).is_err() {
-        return;
-    }
+    let _ = NOTES.set(notes);
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         // What it said is not looked at: it may hold anything the person wrote.
@@ -334,18 +339,28 @@ pub fn clear(data_dir: &Path) -> bool {
     let mut all = parts == 0;
     for (run, (lives, notes)) in &runs {
         let run = file_of(&folder, run);
-        all &= patiently(|| judged(&run, notes, false)).is_ok_and(|judged| {
-            let last: Vec<&PathBuf> = judged.iter().filter(|j| j.last).map(|j| j.path).collect();
-            let others = notes.iter().filter(|p| !last.contains(p) && !gone(p)).count() == 0;
-            others && last.iter().all(|note| gone(note)) && (*lives || gone(&run))
-        });
+        let last: Vec<&PathBuf> = match patiently(|| judged(&run, notes, false)) {
+            Ok(judged) => judged.iter().filter(|j| j.last).map(|j| j.path).collect(),
+            // One that cannot be understood keeps the others from being judged, as long as it is there.
+            Err(e) if e.kind() == ErrorKind::InvalidData => notes.iter().filter(|p| read(p).is_err()).collect(),
+            Err(_) => {
+                all = false;
+                continue;
+            }
+        };
+        let others = notes.iter().filter(|p| !last.contains(p) && !gone(p)).count() == 0;
+        all &= others && last.iter().filter(|p| !gone(p)).count() == 0 && (*lives || gone(&run));
     }
     all
 }
 
 /// None when it is gone or no note; an error when that cannot be told now.
 fn read(path: &Path) -> std::io::Result<Option<Crash>> {
-    Ok(text(path)?.as_deref().and_then(Crash::decode))
+    match text(path)?.as_deref().and_then(Crash::decode) {
+        // A later version's, or a broken one: what it was is not known.
+        None if is_note(path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) })? => Err(ErrorKind::InvalidData.into()),
+        crash => Ok(crash),
+    }
 }
 
 fn text(path: &Path) -> std::io::Result<Option<String>> {
@@ -579,23 +594,11 @@ fn note_panic(at: Option<(&str, u32)>) {
     let place = at.map_or_else(|| calls.first().cloned().unwrap_or_else(|| Place::offset(&own, 0)), |(file, line)| Place::line(&own, file, line));
     let crash = crash(notes, Fault::Panic, place, calls);
     let number = notes.next.fetch_add(1, Ordering::Relaxed);
+    let noted = write(notes, &crash, mains, number);
     if mains {
-        // On its way out for another that has the place beyond the most, that one keeps it.
-        let noted = if open && number >= MOST { None } else { write(notes, &crash, mains, number) };
         let _ = OPEN.try_with(|o| o.borrow_mut().push((number, noted)));
         return;
     }
-    let noted = if number < MOST {
-        write(notes, &crash, mains, number)
-    } else {
-        let mut extra = lock(&notes.extra);
-        // Two threads may come here in another order than they were numbered: the later one stays.
-        let noted = if extra.as_ref().is_some_and(|e| e.number > number) { None } else { write(notes, &crash, mains, number) };
-        if let Some(before) = noted.as_ref().and_then(|n| extra.replace(n.clone())) {
-            let _ = std::fs::remove_file(before.path);
-        }
-        noted
-    };
     if let Some(noted) = noted {
         let _ = OPEN.try_with(|o| {
             let mut open = o.borrow_mut();
