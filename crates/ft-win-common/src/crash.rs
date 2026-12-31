@@ -13,7 +13,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_void, OsString};
 use std::fs::{File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
@@ -76,7 +76,7 @@ struct Notes {
 #[derive(Default)]
 struct Says {
     file: Option<File>,
-    /// What there was no room for on the disk. It goes before anything else, or a later note would be judged without it.
+    /// What there was no file or no room for yet. It goes before anything else, or a later note would be judged without it.
     waits: Vec<u8>,
 }
 
@@ -127,11 +127,10 @@ impl Notes {
     }
 
     fn say(&self, what: std::fmt::Arguments) {
+        // Before the first note is there it waits for it: a thread may be about to write one that has its number already.
         let mut says = lock(&self.says);
-        if says.file.is_some() {
-            says.waits.extend(format!("{what}\n").bytes());
-            says.written();
-        }
+        says.waits.extend(format!("{what}\n").bytes());
+        says.written();
     }
 
     fn went_on(&self, noted: &Noted) {
@@ -341,8 +340,16 @@ pub fn clear(data_dir: &Path) -> bool {
         let run = file_of(&folder, run);
         let last: Vec<&PathBuf> = match patiently(|| judged(&run, notes, false)) {
             Ok(judged) => judged.iter().filter(|j| j.last).map(|j| j.path).collect(),
-            // One that cannot be understood keeps the others from being judged, as long as it is there.
-            Err(e) if e.kind() == ErrorKind::InvalidData => notes.iter().filter(|p| read(p).is_err()).collect(),
+            // One that cannot be understood keeps the others from being judged, as long as it is there. With one that cannot
+            // be read now, nobody knows which is to go last.
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                let whys: Vec<_> = notes.iter().map(|p| patiently(|| read(p)).err().map(|e| e.kind())).collect();
+                if whys.iter().flatten().any(|why| *why != ErrorKind::InvalidData) {
+                    all = false;
+                    continue;
+                }
+                notes.iter().zip(whys).filter_map(|(p, why)| why.map(|_| p)).collect()
+            }
             Err(_) => {
                 all = false;
                 continue;
@@ -380,6 +387,13 @@ fn lives(run: &Path) -> bool {
     // Together with somebody who may write it, it does not open. Any other reason is not one.
     let open = OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).open(run);
     open.is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32))
+}
+
+/// The space all of it takes.
+pub fn size(data_dir: &Path) -> u64 {
+    let folder = data_dir.join(FOLDER);
+    let all = [NOTE, PART, RUN].into_iter().flat_map(|kind| found(&folder, kind).unwrap_or_default());
+    all.filter(|p| is_note(p).unwrap_or(true)).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
 }
 
 /// Removes what a program left that ended while it wrote. At the start only, when no other is at it.
@@ -446,19 +460,43 @@ struct Judged<'a> {
     last: bool,
 }
 
+/// What a run said: which of `wanted` it went on after, and up to which number it did after every panic. None when this
+/// version does not know what it said. The file is as long as the run had it, so it is read line by line.
+fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<(HashSet<u64>, u64)>> {
+    /// No line is longer.
+    const LINE: u64 = 32;
+    let mut file = match File::open(run) {
+        Ok(file) => BufReader::new(file),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Some(Default::default())),
+        Err(e) => return Err(e),
+    };
+    let (mut told, mut well, mut begun, mut line) = (HashSet::new(), 0, false, Vec::new());
+    loop {
+        line.clear();
+        file.by_ref().take(LINE).read_until(b'\n', &mut line)?;
+        let Some(text) = line.strip_suffix(b"\n").and_then(|l| std::str::from_utf8(l).ok()) else {
+            // At the end, or cut off there.
+            return Ok((begun && (line.len() as u64) < LINE).then_some((told, well)));
+        };
+        if !begun {
+            if text != RUN_HEAD {
+                return Ok(None);
+            }
+            begun = true;
+        } else if let Some(n) = text.strip_prefix(WELL) {
+            well = well.max(n.parse().unwrap_or(0));
+        } else {
+            told.extend(text.parse().ok().filter(|n| wanted.contains(n)));
+        }
+    }
+}
+
 /// The notes of one run that this version knows. An error while something of it cannot be read, but for single notes if
 /// `passes`.
 fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result<Vec<Judged<'a>>> {
-    let says = match text(run)? {
-        // What follows the last line break was cut off.
-        Some(says) if says.lines().next() == Some(RUN_HEAD) => says,
-        None if !run.exists() => String::new(),
-        // A later version's.
-        _ => return Ok(Vec::new()),
-    };
-    let says = says.rsplit_once('\n').map_or("", |(whole, _)| whole);
-    let told: HashSet<u64> = says.lines().filter_map(|l| l.parse().ok()).collect();
-    let well: u64 = says.lines().filter_map(|l| l.strip_prefix(WELL)?.parse().ok()).max().unwrap_or(0);
+    let wanted = notes.iter().filter_map(|p| Some(numbers(p)?[3])).collect();
+    // A later version's says nothing to this one.
+    let Some((told, well)) = said(run, &wanted)? else { return Ok(Vec::new()) };
     let (mut all, mut open) = (Vec::new(), Vec::new());
     for path in notes {
         let crash = match read(path) {

@@ -1236,6 +1236,10 @@ impl Live {
 
     fn see_crashes(&mut self) {
         let Shown::About(_, _, now) = &self.shown else { return };
+        // One that comes again after it was deleted is not one the person opened.
+        if self.crash.as_ref().is_some_and(|open| !now.crashes.iter().any(|c| c.record.crash.same(open))) {
+            self.crash = None;
+        }
         let (seen, next) = &mut self.crashes_seen;
         seen.retain(|(_, s)| now.crashes.iter().any(|c| c.record.says_the_same(s)));
         for c in &now.crashes {
@@ -1694,7 +1698,11 @@ mod tests {
         assert!(CRASHES.with(|c| c.borrow().0.len() == 1 && c.borrow().1.len() == 2));
         assert!(matches!(row_of(id(3, ids::REPORT_TEXT)).set, Set::Box(text, _) if text != shown));
         assert!(event(&Event::Click(id(3, ids::COPY_REPORT))) && CRASHES.with(|c| c.borrow_mut().0.pop()).is_some());
-        assert!(event(&Event::Click(id(3, ids::DELETE))) && event(&Event::Click(id(2, ids::DELETE))));
+        assert!(event(&Event::Click(id(3, ids::DELETE))));
+        CRASHES.with(|c| take(&mut c.borrow_mut().1, quit.clone(), (0, 0), 400));
+        refresh();
+        assert!(row_of(id(4, 0)).title.contains("at 100") && groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(4, ids::REPORT_TEXT)));
+        assert!(event(&Event::Click(id(4, ids::DELETE))) && event(&Event::Click(id(2, ids::DELETE))));
         row_of(ids::NO_CRASHES);
         assert!(event(&Event::Click(ids::FEEDBACK)) && row_of(ids::FEEDBACK).detail.ends_with("\n开了"));
         forget();

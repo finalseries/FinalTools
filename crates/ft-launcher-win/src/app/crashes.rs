@@ -245,7 +245,8 @@ fn look() {
 /// How many there are, for the 数据 page, and the space they take.
 pub(super) fn count() -> (usize, u64) {
     look();
-    with_kept(|k| (k.records.len(), std::fs::metadata(k.folder.join(FILE)).map_or(0, |m| m.len()))).unwrap_or_default()
+    // The notes that could not be removed yet, or are in no record yet, take space too.
+    with_kept(|k| (k.records.len(), std::fs::metadata(k.folder.join(FILE)).map_or(0, |m| m.len()) + k.folder.parent().map_or(0, notes::size))).unwrap_or_default()
 }
 
 /// 清空日志 takes them too (REQ-432), with the notes that are in no record yet.

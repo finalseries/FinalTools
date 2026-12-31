@@ -152,6 +152,13 @@ fn the_one_that_fails() {
             assert!(collect(dir).iter().map(|n| &n.name).eq([&earlier]) && forget(dir, &earlier));
             ends_well();
         }
+        "well before" => {
+            let notes = NOTES.get().unwrap();
+            let number = notes.next.fetch_add(1, Ordering::Relaxed);
+            ends_well();
+            let calls = vec![Place::offset("a.dll", 1); 4];
+            assert!(write(notes, &crash(notes, Fault::Panic, Place::offset("a.dll", 1), calls), false, number).is_some());
+        }
         "well, then fault" => {
             caught();
             ends_well();
@@ -392,7 +399,38 @@ fn what_could_not_be_cleared_is_still_what_it_was() {
         assert!(collect(&dir).is_empty() && !clear(&dir) && broken.exists());
         drop(held);
     }
-    assert!(clear(&dir) && std::fs::read_dir(dir.join(FOLDER)).unwrap().count() == 0);
+    // The broken one, one that cannot be read now, and what the run ended with: that one stays for the second.
+    std::fs::write(dir.join(FOLDER).join("1-2-1-2.txt"), a_crash().encode()).unwrap();
+    let held = reads(0);
+    assert!(!clear(&dir) && count(&dir, NOTE) == 3 && size(&dir) > 3 * 20);
+    drop(held);
+    assert!(clear(&dir) && std::fs::read_dir(dir.join(FOLDER)).unwrap().count() == 0 && size(&dir) == 0);
+}
+
+#[test]
+fn what_a_run_said_is_read_however_long_it_is() {
+    let run = folder("long").join("1-2.run");
+    let wanted = HashSet::from([5, 99_999, 200_000]);
+    let is = |text: &str| {
+        std::fs::write(&run, text).unwrap();
+        said(&run, &wanted).unwrap()
+    };
+    let numbers: String = (0..100_000).map(|n| format!("{n}\n")).collect();
+    assert_eq!(is(&format!("ft-crash run 1\n{numbers}well 7\n")), Some((HashSet::from([5, 99_999]), 7)));
+    assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some((HashSet::from([5]), 0)), "the end was cut off");
+    for other in ["", "ft-crash run 1", "ft-crash run 2\n5\n", &format!("ft-crash run 1\n{}\n", "5".repeat(40))] {
+        assert_eq!(is(other), None, "{other}");
+    }
+    std::fs::remove_file(&run).unwrap();
+    assert_eq!(said(&run, &wanted).unwrap(), Some((HashSet::new(), 0)));
+}
+
+/// A thread has its number, and its note comes only after the program said that it ends well.
+#[test]
+fn an_end_that_was_said_before_the_first_note_counts_for_it() {
+    let dir = folder("before");
+    assert!(fails("well before", &dir));
+    assert_eq!(one(&dir).outcome, Outcome::WentOn);
 }
 
 #[test]
