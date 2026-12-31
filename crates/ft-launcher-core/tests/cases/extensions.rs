@@ -216,6 +216,56 @@ fn a_plugin_is_pinned_from_its_row_and_opened_from_its_pin() {
     assert_eq!(s.user().pinned, [volume.key]);
 }
 
+/// REQ-92: one that opened is the most recent, whether or not the window is still there, and nothing is learned from it.
+#[test]
+fn an_opened_plugin_is_the_most_recent_one() {
+    let mut s = session();
+    let (volume, disk) = (plugin("volume", "音量"), plugin("disk", "磁盘空间"));
+    s.replace_extensions([capture()], None);
+    s.replace_plugins(vec![volume.clone(), disk.clone()]);
+    let recent = |s: &Session| -> Vec<String> {
+        s.view().extensions.iter().filter(|e| e.section == Section::Recent).map(|e| e.extension.display.to_string()).collect()
+    };
+    s.handle(3, Event::TextChanged("畫面".into()));
+    let Some(Effect::RunExtension { ticket, .. }) = s.handle(4, Event::Key { key: Key::Enter, composing: false }).pop() else { panic!() };
+    s.handle(5, Event::ActionFinished { ticket, outcome: ActionOutcome::Done });
+    let learned = s.user().history.clone();
+
+    assert_eq!(s.handle(6, Event::PluginOpened(disk.key.clone())), [Effect::SaveUserData], "the window is hidden");
+    summon(&mut s);
+    assert_eq!(recent(&s), ["磁盘空间", "FinalTools 截图"]);
+    assert_eq!(s.handle(7, Event::PluginOpened(volume.key.clone())), [Effect::SaveUserData, Effect::Redraw]);
+    s.handle(8, Event::PluginOpened(disk.key.clone()));
+    assert_eq!(recent(&s), ["磁盘空间", "音量", "FinalTools 截图"], "each once");
+    assert_eq!(s.user().history, learned);
+    assert_eq!(s.handle(9, Event::Key { key: Key::Enter, composing: false }), [Effect::OpenPlugin(disk.key.clone())]);
+
+    // A pinned one is not there twice, and still counts as opened.
+    s.handle(10, Event::Command(Command::Pin(volume.key.clone())));
+    s.handle(11, Event::PluginOpened(volume.key.clone()));
+    assert_eq!(recent(&s), ["磁盘空间", "FinalTools 截图"]);
+    s.handle(12, Event::Command(Command::Unpin(volume.key.clone())));
+    assert_eq!(recent(&s), ["音量", "磁盘空间", "FinalTools 截图"]);
+
+    // One that is gone does not show, and is where it was once it is back.
+    s.replace_plugins(vec![disk.clone()]);
+    assert_eq!(recent(&s), ["磁盘空间", "FinalTools 截图"]);
+    s.replace_plugins(vec![volume.clone(), disk.clone()]);
+    assert_eq!(recent(&s), ["音量", "磁盘空间", "FinalTools 截图"]);
+    // It was switched off before the window heard that it had opened.
+    s.replace_plugins(vec![volume.clone()]);
+    assert!(s.handle(13, Event::PluginOpened(disk.key.clone())).contains(&Effect::SaveUserData));
+    assert_eq!(recent(&s), ["音量", "FinalTools 截图"]);
+    s.replace_plugins(vec![volume.clone(), disk.clone()]);
+    assert_eq!(recent(&s), ["磁盘空间", "音量", "FinalTools 截图"]);
+    s.handle(13, Event::PluginOpened(volume.key.clone()));
+
+    let menu = s.handle(14, Event::RowMenu(0));
+    assert!(matches!(menu.last(), Some(Effect::ShowMenu { items, .. }) if items == &[MenuItem::Pin, MenuItem::RemoveFromRecents]));
+    s.handle(15, Event::MenuChosen { key: volume.key, item: MenuItem::RemoveFromRecents });
+    assert_eq!(recent(&s), ["磁盘空间", "FinalTools 截图"]);
+}
+
 /// The place a first install keeps for a plug-in becomes its pin when it comes. From then on it is as every pin is: gone
 /// with the plug-in, and not a place again.
 #[test]

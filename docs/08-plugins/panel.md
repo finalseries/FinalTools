@@ -299,6 +299,12 @@ after keystrokes.
   the key `plugin|<id>`, is drawn with the plug-in's icon among them, and opens the plug-in as its row does with nothing
   typed. While the plug-in is switched off, withheld by the store or not installed the pin does not show, and keeps its
   place. A pinned plug-in's row has the mark of a pin at its end.
+- **A plug-in that was opened is a recent one** (01's REQ-92), first in 最近 with its own icon, wherever it was opened from: its
+  row, its pin, an answer of it, its gauge or strip, 我的扩展. The plug-in's thread tells the window once the plug-in answered that
+  it is open (`Back::Opened`), so one that could not start is none, nor one that runs for its settings, its answers or in the
+  background; one with windows of its own that was done at once, and ended with 0, is. The window hands it to the session as
+  `Event::PluginOpened`, which keeps it under the pin's key and learns nothing. Pinned, it shows among the pins alone; switched
+  off or not installed it does not show, and keeps its place. Its menu there has 从最近区移除 too.
 - **What a first install pins keeps its place until it is there.** 音量, 显示器亮度 and LocalSend 互传 (`guide::PINNED`)
   are pinned as `plugin|+<id>`, and show their icon faintly with the mark of a download (`Plugins::pins`; the icons are in `assets/plugins`); a press
   installs it through the store as the installer's choices are, with a notice at the start and at the end. 取消固定 takes

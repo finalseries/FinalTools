@@ -1581,6 +1581,8 @@ enum Back {
     Said { run: u64, text: String },
     /// Process `run` is over ([`background`]): it was told to end, or for this.
     Over { run: u64, fault: Option<Fault> },
+    /// Plug-in `id` answered that it is open, as the person asked: its panel, or it with windows of its own.
+    Opened { id: String },
     /// The person turned running in the background on or off in process `run`'s own window, the `asked`th time.
     Stay { run: u64, on: bool, asked: u64 },
     /// The wait before process `run`'s plug-in is started again is over.
@@ -1798,6 +1800,8 @@ struct PluginLoop {
     question: Option<(u32, u64)>,
     /// Its last window went before the answer, which decides whether it goes on: until then it counts as up.
     undecided: bool,
+    /// The person had it opened, and it is not done with that yet.
+    opening: bool,
     /// The panel is over; the plug-in is told to close and ends.
     closing: bool,
     /// What it ended for, for the window.
@@ -1826,13 +1830,12 @@ impl PluginLoop {
             });
             let app = self.service();
             let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, stays: self.status.may_stay.then(|| self.status.stays.load(Ordering::Acquire)), before: std::mem::take(&mut self.before) };
-            return match opener(start) {
-                Ok((running, actions)) => {
-                    self.running = Some(running);
-                    self.came(1, Ok(actions))
-                }
-                Err(fault) => self.came(1, Err(fault)),
-            };
+            let started = opener(start).map(|(running, actions)| {
+                self.running = Some(running);
+                actions
+            });
+            self.opening = self.gen != 0;
+            return self.came(1, started);
         }
         if !self.may_look() && !self.may_hand_on() {
             use mpsc::{RecvTimeoutError, TryRecvError};
@@ -1975,6 +1978,7 @@ impl PluginLoop {
             Call::Open { gen, books, answer } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
                 (self.owed, self.untaken, self.undecided) = (0, false, false);
+                self.opening = true;
                 self.status.windows.store(self.status.alone, Ordering::Release);
                 app.map_or(Ok(Vec::new()), |app| running.app(app)).and_then(|mut actions| {
                     actions.extend(running.open(answer, self.keeper.as_mut().map(|k| k.load()))?);
@@ -2077,10 +2081,24 @@ impl PluginLoop {
         self.may_take() && (self.look || due())
     }
 
+    /// The window hears that the plug-in is open once that is done, before what it shows then. With `over` its process ended
+    /// first: one with windows of its own that says that all is well was opened all the same.
+    fn came_open(&mut self, over: bool) {
+        if !self.opening || !over && self.at_work() {
+            return;
+        }
+        self.opening = false;
+        let opened = !over || self.status.alone && self.stop.exit_code() == Some(0);
+        if opened && self.back.send(Back::Opened { id: self.id.to_string() }).is_ok() {
+            (self.wake)();
+        }
+    }
+
     /// What the plug-in did, `calls` more of the window's calls handed to it: told to the window, those calls with it
     /// once the plug-in is done with them.
     fn came(&mut self, calls: usize, result: Result<Vec<Action>, Fault>) -> Turn {
         self.owed += calls;
+        self.came_open(result.is_err());
         let mut actions = match result {
             Ok(actions) => actions,
             Err(fault) => {
@@ -2796,6 +2814,8 @@ pub struct Plugins {
     answers: answers::Desk,
     /// What the open plug-in gave for the window the person came from, until that is seen to.
     pasting: Option<String>,
+    /// Those that opened since [`Plugins::take_opened`].
+    opened: Vec<String>,
     /// The settings of a plug-in's own that 我的扩展 shows.
     own: Option<own::Own>,
     /// They are over, or started again: the pages do not know yet.
@@ -2883,6 +2903,7 @@ impl Plugins {
             background: background::Background::default(),
             answers: answers::Desk::default(),
             pasting: None,
+            opened: Vec::new(),
             own: None,
             own_news: false,
             preview: preview::Preview::default(),
@@ -3348,6 +3369,7 @@ impl Plugins {
             answered: 0,
             question: None,
             undecided: false,
+            opening: false,
             closing: false,
             fault: None,
             ended: false,
@@ -3778,6 +3800,12 @@ impl Plugins {
         any.then_some(outcome)
     }
 
+    /// What the plug-ins that opened since the last time are pinned and recent by, in their order. One that could not be
+    /// started is none of them, nor one that runs for its settings, its answers or in the background.
+    pub fn take_opened(&mut self) -> Vec<EntryKey> {
+        self.opened.drain(..).map(|id| pin_key(&id)).collect()
+    }
+
     fn take(&mut self, back: Back) -> Outcome {
         match back {
             Back::Io(done) => self.take_io(done),
@@ -3792,6 +3820,10 @@ impl Plugins {
             }
             Back::Said { run, text } => {
                 self.said(run, &text);
+                Outcome::default()
+            }
+            Back::Opened { id } => {
+                self.opened.push(id);
                 Outcome::default()
             }
             Back::Over { run, fault } => {
@@ -5953,6 +5985,7 @@ mod panel_tests {
             assert!(p.open_row(0, typed).is_some(), "{typed}");
             assert!(!p.settle().closed && p.is_open(), "{typed}");
             assert_eq!(notice(&p).as_deref(), Some(said.s()), "{typed}");
+            assert_eq!(p.take_opened().len(), usize::from(said != NOT_STARTED), "{typed}: recent only once it opened");
             threads_end(&p, Duration::from_secs(5));
             p.close();
             assert!(!p.is_open());
@@ -6253,6 +6286,11 @@ mod panel_tests {
         p.set_dark(true);
         turns();
         assert_eq!(*seen.lock().unwrap(), [Got::Open], "its first tree is not taken yet");
+        let back = p.results.try_recv().unwrap();
+        assert!(matches!(back, Back::Opened { .. }));
+        p.take(back);
+        turns();
+        assert_eq!(*seen.lock().unwrap(), [Got::Open], "nor is it with that it opened");
         let back = p.results.try_recv().unwrap();
         p.take(back);
         turns();

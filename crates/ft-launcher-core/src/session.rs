@@ -109,7 +109,7 @@ pub fn plugin_key(id: &str) -> EntryKey {
 }
 
 /// Host-provided names are indexed just like built-ins. Keys stay stable across replacements. The host's plug-ins
-/// ([`Session::replace_plugins`]) are only to be pinned.
+/// ([`Session::replace_plugins`]) are only to be pinned, and among the recent ones once opened.
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(PartialEq))]
 pub struct Extension {
@@ -1032,6 +1032,9 @@ pub enum Event {
     PinToggled,
     /// The same for the plug-in of the host's row that is selected.
     PluginPinToggled(EntryKey),
+    /// This plug-in has opened, from wherever the person opened it: it is the most recent one, and nothing is learned
+    /// (REQ-92). One that did not start is not told.
+    PluginOpened(EntryKey),
     /// Moves the selected pinned icon one place, to the front when `back` (REQ-63).
     PinShifted { back: bool },
     /// The person dragged the pinned pick of this key to the place of the one of the key `to` (REQ-63), on pins of this
@@ -1498,8 +1501,8 @@ impl Session {
     }
 
     /// The host's plug-ins as they are now. The host finds them for the typed text and shows their rows itself; here
-    /// they are what a pin of one stands for ([`Event::PluginMenu`], [`Event::PluginPinToggled`]). A pin of one that is
-    /// not among them is kept, as [`Session::replace_extensions`] keeps it. One that is there now has its pin where its
+    /// they are what a pin of one stands for ([`Event::PluginMenu`], [`Event::PluginPinToggled`]), and a recent one
+    /// ([`Event::PluginOpened`]). Either of one that is not among them is kept, as [`Session::replace_extensions`] keeps it. One that is there now has its pin where its
     /// place was kept ([`PIN_PLACE`]); true when that changed the user data, which the host then saves.
     pub fn replace_plugins(&mut self, plugins: Vec<Extension>) -> bool {
         let same = |a: &Extension, b: &Extension| a.key == b.key && a.display == b.display;
@@ -2443,6 +2446,12 @@ impl Session {
                     let on = !self.user.pinned.contains(&key);
                     self.pin_by_hand(key, on, &mut out);
                 }
+            }
+            Event::PluginOpened(key) => {
+                // One that was switched off or removed since opened all the same: it is first once it is back.
+                self.user.note_recent(&key);
+                out.push(Effect::SaveUserData);
+                self.refresh(&mut out);
             }
             Event::MenuChosen { key, item } => {
                 if self.visible {
@@ -3872,6 +3881,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::LaunchFinished { .. }
         | Event::ActionFinished { .. }
         | Event::ToolOpened { .. }
+        | Event::PluginOpened(_)
         | Event::HotkeyRegistered { .. }
         | Event::SettingsChanged(_)
         | Event::MonitorsChanged(_)

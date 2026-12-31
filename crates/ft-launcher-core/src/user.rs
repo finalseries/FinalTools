@@ -213,6 +213,11 @@ impl UserData {
             u.count = u.count.saturating_add(1);
             u.last = h.clock;
         }
+        self.note_recent(key);
+    }
+
+    /// The most recent now, with nothing learned from it: a plug-in that was opened (REQ-92).
+    pub fn note_recent(&mut self, key: &EntryKey) {
         self.recents.retain(|k| k != key);
         self.recents.insert(0, key.clone());
     }
