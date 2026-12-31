@@ -681,6 +681,43 @@ fn only_the_core_library_reports_a_panic_twice() {
     }
 }
 
+#[test]
+fn what_is_held_to_be_removed_cannot_be_kept_by_another() {
+    let path = folder("held for removal").join("1-2-0-0-0.txt");
+    std::fs::write(&path, a_crash().encode()).unwrap();
+    let held = may_go(&path).unwrap();
+    assert!(OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&path).is_err());
+    assert!(remove_note(&path, Instant::now()).is_ok());
+    drop(held);
+    assert!(!path.exists() && may_go(&path).unwrap().is_none());
+}
+
+#[test]
+fn many_that_cannot_be_removed_take_no_longer_than_a_few() {
+    let dir = folder("many held");
+    std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+    let held: Vec<_> = (0..100).map(|n| {
+        let path = dir.join(FOLDER).join(format!("1-2-0-{n}-0.txt"));
+        std::fs::write(&path, a_crash().encode()).unwrap();
+        OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(path).unwrap()
+    }).collect();
+    let from = Instant::now();
+    assert!(!clear(&dir) && from.elapsed() < Duration::from_secs(10), "{:?}", from.elapsed());
+    drop(held);
+    assert!(clear(&dir));
+}
+
+/// Both say that the program ended with it: the exception comes last, whatever number it has.
+#[test]
+fn an_exception_goes_before_a_panic_that_ended_it() {
+    let dir = folder("both ended");
+    std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+    std::fs::write(dir.join(FOLDER).join("1-2-1-0-0.txt"), a_crash().encode()).unwrap();
+    std::fs::write(dir.join(FOLDER).join("1-2-0-1-0.txt"), Crash { fault: Fault::Exception(5), ..a_crash() }.encode()).unwrap();
+    std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\nended 0\n").unwrap();
+    assert!(collect(&dir).iter().map(|n| (n.turn.1, n.crash.outcome)).eq([(0, Outcome::WentOn), (1, Outcome::Ended)]));
+}
+
 /// The build that Windows shows, which its files need not have.
 #[test]
 fn the_version_of_windows_is_the_one_it_shows() {

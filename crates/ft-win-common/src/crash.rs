@@ -330,8 +330,8 @@ fn is_note(path: &Path) -> std::io::Result<bool> {
 }
 
 /// It is gone then, or was none.
-fn remove_note(path: &Path) -> std::io::Result<()> {
-    match patiently(|| if is_note(path)? { std::fs::remove_file(path) } else { Ok(()) }) {
+fn remove_note(path: &Path, until: Instant) -> std::io::Result<()> {
+    match patiently_until(until, || if is_note(path)? { std::fs::remove_file(path) } else { Ok(()) }) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -339,9 +339,16 @@ fn remove_note(path: &Path) -> std::io::Result<()> {
 
 /// Another program may have the file open, for a moment. That what is in it is wrong does not pass.
 pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    patiently_until(Instant::now() + Duration::from_secs(1), f)
+}
+
+/// For many files, which are not to take as many times as long: after `until` each is tried once.
+fn patiently_until<T>(until: Instant, f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
     for _ in 0..10 {
         match f() {
-            Err(e) if ![ErrorKind::NotFound, ErrorKind::InvalidData, ErrorKind::Unsupported, ErrorKind::FileTooLarge].contains(&e.kind()) => std::thread::sleep(Duration::from_millis(20)),
+            Err(e) if ![ErrorKind::NotFound, ErrorKind::InvalidData, ErrorKind::Unsupported, ErrorKind::FileTooLarge].contains(&e.kind()) && Instant::now() < until => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             done => return done,
         }
     }
@@ -353,7 +360,9 @@ pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
 /// says: what is left would be taken for something else.
 pub fn clear(data_dir: &Path) -> bool {
     let folder = data_dir.join(FOLDER);
-    let gone = |path: &Path| remove_note(path).is_ok();
+    // Somebody waits for all of it.
+    let until = Instant::now() + Duration::from_secs(1);
+    let gone = |path: &Path| remove_note(path, until).is_ok();
     // Each, whatever became of the one before. What is still being written goes first: what became a note meanwhile is
     // among the notes then.
     let parts = found(&folder, PART).map(|parts| parts.iter().filter(|p| !gone(p)).count());
@@ -366,10 +375,10 @@ pub fn clear(data_dir: &Path) -> bool {
         let run = file_of(&folder, run);
         // While they are held, nobody can open one so that it cannot be removed.
         let mut held = Vec::new();
-        let last: Vec<&PathBuf> = match patiently(|| judged(&run, notes, false)) {
+        let last: Vec<&PathBuf> = match patiently_until(until, || judged(&run, notes, false)) {
             Ok(judged) => judged.iter().filter(|j| j.last).map(|j| j.path).collect(),
             // Which is to go last is not known, but a later version may still tell: either all go or none.
-            Err(e) if [ErrorKind::InvalidData, ErrorKind::Unsupported].contains(&e.kind()) && notes.iter().all(|p| patiently(|| may_go(p)).map(|h| held.push(h)).is_ok()) => {
+            Err(e) if [ErrorKind::InvalidData, ErrorKind::Unsupported].contains(&e.kind()) && notes.iter().all(|p| patiently_until(until, || may_go(p)).map(|h| held.push(h)).is_ok()) => {
                 // One that cannot be understood keeps the others from being judged, as long as it is there.
                 notes.iter().filter(|p| read(p).is_err()).collect()
             }
@@ -571,11 +580,11 @@ fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result
         };
         if let (Some(crash), Some(n)) = (crash, numbers(path)) {
             let (mains, number) = (n[2] == 1, n[3]);
-            let ends = crash.fault != Fault::Panic || ended.contains(&number);
+            let (exception, ended) = (crash.fault != Fault::Panic, ended.contains(&number));
             let beyond = beyond.contains(&number);
-            let caught = !ends && (told.contains(&number) || beyond || number < well);
+            let caught = !exception && !ended && (told.contains(&number) || beyond || number < well);
             if !caught {
-                open.push((all.len(), ends, mains, number));
+                open.push((all.len(), [exception, ended, mains], number));
             }
             all.push(Judged { path, number, crash, caught, last: false, beyond });
         }
@@ -620,13 +629,13 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
     Some(found)
 }
 
-/// Which of the failures nobody caught ended the program: one that certainly did, or the first of the main thread, since
-/// any after it came on its way out; else the last one of another thread. Each has its place, which is what comes back.
-fn ended_with(open: Vec<(usize, bool, bool, u64)>) -> Option<usize> {
-    let first = open.into_iter().min_by_key(|(_, ends, mains, number)| match (ends, mains) {
-        (true, _) => (0, *number),
-        (false, true) => (1, *number),
-        (false, false) => (2, u64::MAX - number),
+/// Which of the failures nobody caught ended the program: an exception, else a panic that certainly did, else the first of
+/// the main thread, since any after it came on its way out; else the last one of another thread. Each has its place, which is
+/// what comes back, and says which of the first three it is.
+fn ended_with(open: Vec<(usize, [bool; 3], u64)>) -> Option<usize> {
+    let first = open.into_iter().min_by_key(|(_, how, number)| match how.iter().position(|is| *is) {
+        Some(at) => (at, *number),
+        None => (how.len(), u64::MAX - number),
     });
     first.map(|(at, ..)| at)
 }

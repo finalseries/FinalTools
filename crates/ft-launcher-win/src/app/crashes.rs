@@ -7,6 +7,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::OsStr;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -128,7 +129,7 @@ impl Kept {
             // Those before it may go first. When most cannot, the rest wait as files, in the order they came in: to write
             // all of it again for a few each time would take too long.
             if self.taken.len() >= TAKEN && !(self.save() && self.taken.len() <= TAKEN / 2) {
-                break;
+                return;
             }
             crash::take(&mut self.records, n.crash, n.turn, now);
             self.taken.push(n.name);
@@ -231,8 +232,8 @@ fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, boo
     let mut taken: BTreeSet<String> = list("taken").into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
     if taken.len() > TAKEN {
         // This program never wrote so many. Only those still there say anything, and one look tells which.
-        let there: HashSet<_> = std::fs::read_dir(file.parent().unwrap_or(file))?.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect();
-        taken.retain(|name| there.contains(name));
+        let there: HashSet<_> = std::fs::read_dir(file.parent().unwrap_or(file))?.map(|e| Ok(e?.file_name())).collect::<std::io::Result<_>>()?;
+        taken.retain(|name| there.contains(OsStr::new(name)));
     }
     let taken = taken.into_iter().collect();
     let more = there != records.len();
