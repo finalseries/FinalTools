@@ -43,7 +43,7 @@ const ALL: &[Script] = &[
 
 /// The characters of Chinese, and 々, 〆 and 〇, which are written among them.
 #[rustfmt::skip]
-const HAN: Ranges = &['\u{3005}'..='\u{3007}', '\u{3400}'..='\u{4dbf}', '\u{4e00}'..='\u{9fff}', '\u{f900}'..='\u{fa6d}', '\u{fa70}'..='\u{fad9}', '\u{20000}'..='\u{2a6df}', '\u{2a700}'..='\u{2b739}', '\u{2b740}'..='\u{2b81d}', '\u{2b820}'..='\u{2cea1}', '\u{2ceb0}'..='\u{2ebe0}', '\u{2ebf0}'..='\u{2ee5d}', '\u{2f800}'..='\u{2fa1d}', '\u{30000}'..='\u{3134a}', '\u{31350}'..='\u{323af}'];
+const HAN: Ranges = &['\u{3005}'..='\u{3007}', '\u{3400}'..='\u{4dbf}', '\u{4e00}'..='\u{9fff}', '\u{f900}'..='\u{fa6d}', '\u{fa70}'..='\u{fad9}', '\u{20000}'..='\u{2a6df}', '\u{2a700}'..='\u{2b73f}', '\u{2b740}'..='\u{2b81d}', '\u{2b820}'..='\u{2cead}', '\u{2ceb0}'..='\u{2ebe0}', '\u{2ebf0}'..='\u{2ee5d}', '\u{2f800}'..='\u{2fa1d}', '\u{30000}'..='\u{3134a}', '\u{31350}'..='\u{33479}'];
 
 /// Whether `script` is the interface's own where it is in `language`, a tag such as `zh-CN`.
 fn is_own(script: &Script, language: &str) -> bool {
@@ -146,7 +146,7 @@ mod tests {
     #[test]
     fn a_word_is_known_by_the_letters_of_its_script() {
         for (script, words) in [
-            ("kana", "食べる|ありがとう|ねこ|テレビ|ﾃﾚﾋﾞ|Tシャツ|Ｔシャツ|20歳から|スティーブ・ジョブズ|ラーメン|ﾗｰﾒﾝ|こゝろ|か\u{3099}く|は\u{309a}ん|お元気 ですか|人々の"),
+            ("kana", "食べる|ありがとう|ねこ|テレビ|ﾃﾚﾋﾞ|Tシャツ|Ｔシャツ|20歳から|スティーブ・ジョブズ|ラーメン|ﾗｰﾒﾝ|こゝろ|か\u{3099}く|は\u{309a}ん|お元気 ですか|人々の|\u{2b73a}べ|\u{323b0}べ"),
             ("hangul", "사랑|안녕하세요|한국 사람|ㅋㅋ|大韓민국"),
             ("cyrillic", "любовь|бг\u{483}ъ|Привет мир|кто-то|об'єкт|ћирилица"),
             ("greek", "αγάπη|Καλημέρα|ἀγάπη"),
@@ -154,7 +154,7 @@ mod tests {
             ("arabic", "حب|كـتاب|كِتَاب|مِن\u{6e1}|السلام عليكم|می\u{200c}خواهم|پاکستان"),
             ("devanagari", "प्यार|हिन्दी|मैं|क्‍ष"),
             ("thai", "ความรัก|ที่นี่"),
-            ("han", "爱|水|苹果树|東京|手紙|人々|〇|1日|T恤|卡拉OK|你好 世界|你好・世界|\u{20bb7}野家"),
+            ("han", "爱|水|苹果树|東京|手紙|人々|〇|1日|T恤|卡拉OK|你好 世界|你好・世界|\u{20bb7}野家|\u{2b73f}|\u{2cead}|\u{33479}"),
         ] {
             let others = Scripts::named(ALL.iter().map(|s| s.name).filter(|name| *name != script));
             for word in words.split('|') {
