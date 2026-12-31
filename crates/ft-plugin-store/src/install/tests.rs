@@ -709,6 +709,35 @@ fn the_std_fs_installs_updates_and_removes_in_a_temporary_folder() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+#[test]
+fn a_large_disk_scan_keeps_listing_order_and_leaves_an_interrupted_update_for_start() {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("ft-store-scan-{}-{now}", std::process::id()));
+    let plugins = folder(&root);
+    assert!(scan_disk(&plugins).unwrap().is_empty());
+    let echo = install(&StdFs, &plugins, &pkg("0.1.0"), "1").unwrap().target;
+    let staging = plugins.join(STAGING);
+    StdFs.rename(&echo, &staging.join("echo-2.old")).unwrap();
+    StdFs.create_dir_all(&staging.join("echo-2.new")).unwrap();
+    StdFs.create_dir_all(&plugins.join("not.an.id")).unwrap();
+    for i in 0..=MIN_PARALLEL_SCAN {
+        let dir = plugins.join(format!("plug-{i:04}"));
+        StdFs.create_dir_all(&dir).unwrap();
+        if i % 125 == 0 {
+            StdFs.write(&dir.join(manifest::FILE), br#"{"removal":"Keep this."}"#).unwrap();
+            StdFs.write(&dir.join(MARK), b"42").unwrap();
+        }
+    }
+    let before = scan(&StdFs, &plugins).unwrap();
+    assert_eq!(before.len(), MIN_PARALLEL_SCAN + 1);
+    assert_eq!(scan_disk(&plugins).unwrap(), before);
+    assert_eq!(StdFs.dir_names(&staging).unwrap(), ["echo-2.new", "echo-2.old"]);
+    let started = start(&StdFs, &plugins, None);
+    assert!(started.found[0].plugin.is_ok());
+    assert_eq!(scan_disk(&plugins).unwrap(), started.found);
+    StdFs.remove_dir_all(&root).unwrap();
+}
+
 // ------------------------------------------------------------------------------------------------ unknown
 
 /// Review round 3, item 1: a query the disk cannot answer (whether a folder is there, what staging holds) is unknown,
@@ -771,6 +800,7 @@ fn a_query_the_disk_cannot_answer_changes_nothing() {
     let bad = std::env::temp_dir().join("ft-plugin-store-a<b");
     assert!(StdFs.exists(&bad).is_err());
     assert!(StdFs.dir_names(&bad).is_err());
+    assert!(scan_disk(&bad).is_err());
     assert!(read_disabled(&StdFs, &bad).is_err());
     assert!(read_record(&StdFs, &bad.join(record::FILE)).is_err());
     assert!(!StdFs.exists(&std::env::temp_dir().join("ft-plugin-store-nowhere")).unwrap());

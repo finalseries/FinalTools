@@ -345,7 +345,7 @@ impl Installed {
         let root = install::folder(data_dir);
         let off = last.switched_off(&root);
         let record = last.settings(data_dir);
-        let listed = match install::scan(&StdFs, &root) {
+        let listed = match install::scan_disk(&root) {
             Ok(listed) => listed,
             Err(e) => {
                 if e.kind() != std::io::ErrorKind::NotFound {

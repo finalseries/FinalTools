@@ -875,6 +875,45 @@ pub fn scan(fs: &dyn Fs, plugins: &Path) -> io::Result<Vec<Found>> {
     Ok(found_in(fs, plugins, fs.dir_names(plugins)?).0)
 }
 
+// Starting threads can cost more than a small scan, especially when Windows reports more CPUs than the process can use.
+const MIN_PARALLEL_SCAN: usize = 1_000;
+
+/// The launcher's read-only [`scan`] on disk. At most four readers including the caller, all using the same listing.
+pub fn scan_disk(plugins: &Path) -> io::Result<Vec<Found>> {
+    let mut names = StdFs.dir_names(plugins)?;
+    let readers = if names.len() < MIN_PARALLEL_SCAN {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    };
+    if readers > 1 {
+        names.retain(|name| is_id(name));
+    }
+    if readers == 1 || names.len() < MIN_PARALLEL_SCAN {
+        return Ok(found_in(&StdFs, plugins, names).0);
+    }
+
+    let size = names.len().div_ceil(readers);
+    let rest = names.split_off(size);
+    let read = |part: &[String]| found_in(&StdFs, plugins, part.to_vec()).0;
+    Ok(std::thread::scope(|scope| {
+        let jobs: Vec<_> = rest
+            .chunks(size)
+            .map(|part| std::thread::Builder::new().spawn_scoped(scope, move || read(part)).map_err(|_| part))
+            .collect();
+        // The caller reads the first part and any part whose thread could not start, in listing order.
+        let mut found = found_in(&StdFs, plugins, names).0;
+        found.reserve_exact(rest.len());
+        for job in jobs {
+            found.extend(match job {
+                Ok(worker) => worker.join().unwrap(),
+                Err(part) => read(part),
+            });
+        }
+        found
+    }))
+}
+
 /// The folder of plug-in `id` as [`scan`] would give it now; one that is not there is one that does not load.
 pub fn look(fs: &dyn Fs, plugins: &Path, id: &str) -> Option<Found> {
     found_in(fs, plugins, vec![id.to_string()]).0.pop()
