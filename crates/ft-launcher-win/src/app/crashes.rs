@@ -107,22 +107,27 @@ impl Kept {
     /// So that what is noted from here on is later than all of it, though the clock was set back while no program of ours
     /// was there to see it.
     fn tell_eras(&self) {
-        notes::knows(self.records.iter().map(|r| (r.era, r.crash.at)));
+        notes::knows(self.last().into_iter());
     }
 
-    /// Whether the file was read, by now.
-    fn known(&mut self, now: u64) -> bool {
+    /// The last one's era, and when it was to the clock's last digit.
+    fn last(&self) -> Option<(u32, u64)> {
+        let at = |r: &Record| if r.turn.0 / 1_000_000_000 == r.crash.at { r.turn.0 } else { r.crash.at.saturating_mul(1_000_000_000) };
+        self.records.iter().map(|r| (r.era, at(r))).max()
+    }
+
+    /// Nothing once the file was read, else why it cannot be.
+    fn known(&mut self, now: u64) -> std::io::Result<()> {
         if self.unread {
-            if let Ok((records, taken, more)) = read(&self.folder.join(FILE), now) {
-                (self.records, self.taken, self.unsaved, self.unread) = (records, taken, more, false);
-            }
+            (self.records, self.taken, self.unsaved) = read(&self.folder.join(FILE), now)?;
+            self.unread = false;
         }
-        !self.unread
+        Ok(())
     }
 
     /// Takes `new` in and drops what is too old by now, in the file too.
     fn take(&mut self, new: Vec<notes::Note>, now: u64) {
-        if !self.known(now) {
+        if self.known(now).is_err() {
             return;
         }
         let before = self.records.clone();
@@ -168,10 +173,12 @@ impl Kept {
 
     fn write(&self) -> bool {
         let file = self.folder.join(FILE);
+        // The records are worth more than it; but with them it goes as well.
+        let last = self.folder.parent().map_or(Ok(()), |dir| notes::keep_last(dir, self.last()));
         let done = if self.records.is_empty() && self.taken.is_empty() {
             match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
+                _ => last,
             }
         } else {
             let text = serde_json::json!({ "v": FORMAT, "records": self.records, "taken": self.taken }).to_string();
@@ -189,11 +196,10 @@ impl Kept {
     }
 
     fn clear(&mut self) -> bool {
-        if !self.known(now()) {
+        if let Err(e) = self.known(now()) {
             // Those of a later version, or too many to read, are nothing this one knows, but they are to go as well.
-            let file = self.folder.join(FILE);
-            let never = read(&file, now()).is_err_and(|e| matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::FileTooLarge));
-            if !never || notes::patiently(|| std::fs::remove_file(&file)).is_err() {
+            let never = matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::FileTooLarge);
+            if !never || notes::patiently(|| std::fs::remove_file(self.folder.join(FILE))).is_err() {
                 return false;
             }
             (self.records, self.taken, self.unread) = (Vec::new(), Vec::new(), false);
@@ -204,7 +210,7 @@ impl Kept {
     /// `gone` of the records go, unless the file cannot be written, or a note that may be of one is still there: then
     /// nothing changes.
     fn drop_if(&mut self, gone: impl Fn(&Record) -> bool) -> bool {
-        if !self.known(now()) || !self.taken.is_empty() && !(self.save() && self.taken.is_empty()) {
+        if self.known(now()).is_err() || !self.taken.is_empty() && !(self.save() && self.taken.is_empty()) {
             return false;
         }
         let before = self.records.clone();
@@ -493,6 +499,20 @@ mod tests {
         note(&dir, "2-1-0-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         kept.take(notes::collect(&dir), NOW);
         assert_eq!(kept.records.len(), 1);
+    }
+
+    #[test]
+    fn when_the_last_one_was_is_known_without_the_records() {
+        let dir = folder("when");
+        let nanos = NOW * 1_000_000_000 + 7;
+        note(&dir, &format!("1-1-0-0-3-{nanos}.txt"), &crash(Program::Main, Outcome::Ended, 1, NOW));
+        note(&dir, "2-1-0-0-2-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW + 5));
+        let mut kept = Kept::open(&dir, NOW);
+        let name = dir.join(notes::FOLDER).join(format!("3-{nanos}.last"));
+        assert!(kept.last() == Some((3, nanos)) && name.exists());
+        assert!(kept.drop_if(|r| r.era == 3) && !name.exists());
+        assert_eq!(kept.last(), Some((2, (NOW + 5) * 1_000_000_000)));
+        assert!(kept.clear() && std::fs::read_dir(dir.join(notes::FOLDER)).unwrap().count() == 0);
     }
 
     #[test]

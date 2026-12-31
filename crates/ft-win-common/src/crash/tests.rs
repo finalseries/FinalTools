@@ -441,6 +441,14 @@ fn what_could_not_be_cleared_is_still_what_it_was() {
         assert!(collect(&dir).is_empty() && !clear(&dir) && broken.exists());
         drop(held);
     }
+    // Nor is any removed while another can be read and not removed, or removed and not read.
+    std::fs::write(dir.join(FOLDER).join("1-2-1-3-0-0.txt"), Crash { fault: Fault::Exception(5), ..a_crash() }.encode()).unwrap();
+    for share in [FILE_SHARE_READ.0, FILE_SHARE_DELETE.0] {
+        let held = reads(share);
+        assert!(!clear(&dir) && count(&dir, NOTE) == 3, "{share}");
+        drop(held);
+    }
+    std::fs::remove_file(dir.join(FOLDER).join("1-2-1-3-0-0.txt")).unwrap();
     // The broken one, one that cannot be read now, and what the run ended with: that one stays for the second.
     std::fs::write(dir.join(FOLDER).join("1-2-1-2-0-0.txt"), a_crash().encode()).unwrap();
     let held = reads(0);
@@ -681,14 +689,40 @@ fn what_is_noted_after_the_clock_was_set_back_is_of_a_later_era() {
     // Set back, but not to before the last time it was asked.
     assert_eq!(clock.at(second * 5010, start + second * 100).0, 1);
     assert_eq!(clock.at(second * 400, start + second * 101).0, 2);
+    // By less than a second, but to before the last time.
+    assert_eq!(clock.at(Duration::from_millis(400_900), start + Duration::from_millis(101_900)).0, 2);
+    assert_eq!(clock.at(Duration::from_millis(400_500), start + second * 102).0, 3);
+    // There is none after the last one.
+    clock.era = u32::MAX;
+    assert_eq!(clock.at(second, start + second * 103).0, u32::MAX);
     // While no program of ours was there to see it.
     let mut era = |there: &[(u32, u64)]| {
         clock = Clock { era: 1, wall: since_1970(), then: Instant::now() };
         clock.knows(there.iter().copied());
         clock.era
     };
-    let (past, future) = (5, since_1970().as_secs() + 1000);
+    let (past, future) = (5, (since_1970() + second * 1000).as_nanos() as u64);
     assert_eq!([era(&[]), era(&[(1, past)]), era(&[(1, past), (1, future)]), era(&[(0, future)]), era(&[(3, past), (1, future)]), era(&[(3, future)])], [1, 1, 2, 1, 3, 4]);
+}
+
+#[test]
+fn the_last_one_in_the_records_has_a_file_whose_name_says_it() {
+    let dir = folder("last");
+    let names = || {
+        let mut all: Vec<_> = std::fs::read_dir(dir.join(FOLDER)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        all.sort();
+        all
+    };
+    keep_last(&dir, None).unwrap();
+    for (last, there) in [(Some((1, 5)), "1-5.last"), (Some((1, 5)), "1-5.last"), (Some((0, 9)), "0-9.last")] {
+        keep_last(&dir, last).unwrap();
+        assert_eq!(names(), [there]);
+        assert_eq!(found(&dir.join(FOLDER), LAST).unwrap().iter().filter_map(|p| era_of(&numbers(p)?)).collect::<Vec<_>>(), [last.unwrap()]);
+    }
+    // Somebody else's stays.
+    std::fs::write(dir.join(FOLDER).join("3-3.last"), "mine").unwrap();
+    keep_last(&dir, None).unwrap();
+    assert_eq!(names(), ["3-3.last"]);
 }
 
 /// The build that Windows shows, which its files need not have.

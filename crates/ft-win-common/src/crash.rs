@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HMODULE};
-use windows::Win32::Storage::FileSystem::{MoveFileExW, DELETE, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS};
+use windows::Win32::Storage::FileSystem::{MoveFileExW, DELETE, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS};
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -45,9 +45,12 @@ const MOST: u64 = 100;
 const NOTE: &str = "txt";
 const PART: &str = "part";
 const RUN: &str = "run";
+/// And of the one whose name says when the last failure in the records was, for when those cannot be read ([`keep_last`]).
+const LAST: &str = "last";
 /// What each of them begins with, whatever its version.
 const BEGINS: &[u8] = b"ft-crash ";
 const RUN_HEAD: &str = "ft-crash run 1";
+const LAST_HEAD: &str = "ft-crash last 1";
 /// Before the number of notes there were when the run ended as it should.
 const WELL: &str = "well ";
 /// Before the number of a panic that the program certainly ended with, whatever was said of it before.
@@ -96,18 +99,18 @@ impl Clock {
     fn at(&mut self, wall: Duration, then: Instant) -> (u32, Duration) {
         /// Less is a clock that is kept right.
         const BACK: Duration = Duration::from_secs(1);
-        if wall + BACK < self.wall + then.saturating_duration_since(self.then) {
-            self.era += 1;
+        if wall < self.wall || wall + BACK < self.wall + then.saturating_duration_since(self.then) {
+            self.era = self.era.saturating_add(1);
         }
         (self.wall, self.then) = (wall, then);
         (self.era, wall)
     }
 
-    /// There is something of each of these eras and seconds.
+    /// There is something of each of these eras and times.
     fn knows(&mut self, there: impl Iterator<Item = (u32, u64)>) {
         let (era, wall) = self.now();
         if let Some((last, at)) = there.max().filter(|(last, _)| *last >= era) {
-            self.era = last.saturating_add((at > wall.as_secs()).into());
+            self.era = last.saturating_add((u128::from(at) > wall.as_nanos()).into());
         }
     }
 }
@@ -226,22 +229,43 @@ static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 /// runs, after ours, and the filter before ours. Without the threads nothing is noted: the program works as well without.
 pub fn install(data_dir: &Path, version: &str, program: Program) {
     let folder = data_dir.join(FOLDER);
-    // As they are named, for one may not be readable now.
-    let there: Vec<_> = found(&folder, NOTE).unwrap_or_default().iter().filter_map(|p| era_of(&numbers(p)?)).collect();
+    // As they are named, for one may not be readable now. What is known to be something else is none.
+    let there = [NOTE, LAST].into_iter().flat_map(|kind| found(&folder, kind).unwrap_or_default()).filter(|p| is_note(p).unwrap_or(true));
+    let there: Vec<_> = there.filter_map(|p| era_of(&numbers(&p)?)).collect();
     install_in(folder, version, program, 0);
     knows(there.into_iter());
 }
 
-/// What there is already, as eras and seconds since 1970: what is noted from here on is later.
+/// What there is already, as eras and nanoseconds since 1970: what is noted from here on is later.
 pub fn knows(there: impl Iterator<Item = (u32, u64)>) {
     if let Some(notes) = NOTES.get() {
         lock(&notes.clock).knows(there);
     }
 }
 
-/// The era and the second that a note's name says.
+/// The era and the time that a name ends with.
 fn era_of(n: &[u64]) -> Option<(u32, u64)> {
-    Some((u32::try_from(n[4]).ok()?, Duration::from_nanos(n[5]).as_secs()))
+    let [.., era, at] = n else { return None };
+    Some((u32::try_from(*era).ok()?, *at))
+}
+
+/// The last era and time in the records, for [`install`] to know where they cannot be read. None where there are no records.
+/// The new one is there before the old one goes.
+pub fn keep_last(data_dir: &Path, last: Option<(u32, u64)>) -> std::io::Result<()> {
+    let folder = data_dir.join(FOLDER);
+    let name = last.map(|(era, at)| folder.join(format!("{era}-{at}.{LAST}")));
+    if let Some(name) = name.as_ref().filter(|n| !n.exists()) {
+        std::fs::create_dir_all(&folder)?;
+        std::fs::write(name, LAST_HEAD)?;
+    }
+    let there = match found(&folder, LAST) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        there => there?,
+    };
+    for old in there.iter().filter(|p| Some(*p) != name.as_ref()) {
+        remove_note(old)?;
+    }
+    Ok(())
 }
 
 /// What the command line of a program that comes with this one ends with, for [`install_as_told`] there; nothing while
@@ -359,9 +383,10 @@ fn found(folder: &Path, kind: &str) -> std::io::Result<Vec<PathBuf>> {
     Ok(all)
 }
 
-/// `<when the run began>-<process>-<1 for the main thread>-<number>-<era>-<when it was>`; the run's own file has the first two.
+/// `<when the run began>-<process>-<1 for the main thread>-<number>-<era>-<when it was>`; the run's own file has the first
+/// two, and that of the last one in the records the last two.
 fn named(path: &Path, kind: &str) -> bool {
-    path.extension().is_some_and(|x| x == kind) && numbers(path).is_some_and(|n| if kind == RUN { n.len() == 2 } else { matches!(n[..], [_, _, 0 | 1, _, _, _]) })
+    path.extension().is_some_and(|x| x == kind) && numbers(path).is_some_and(|n| if [RUN, LAST].contains(&kind) { n.len() == 2 } else { matches!(n[..], [_, _, 0 | 1, _, _, _]) })
 }
 
 fn numbers(path: &Path) -> Option<Vec<u64>> {
@@ -375,6 +400,14 @@ fn is_note(path: &Path) -> std::io::Result<bool> {
     let mut begins = Vec::new();
     File::open(path)?.take(BEGINS.len() as u64).read_to_end(&mut begins)?;
     Ok(begins == BEGINS)
+}
+
+/// It is gone then, or was none.
+fn remove_note(path: &Path) -> std::io::Result<()> {
+    match patiently(|| if is_note(path)? { std::fs::remove_file(path) } else { Ok(()) }) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
+    }
 }
 
 /// Another program may have the file open, for a moment. That what is in it is wrong does not pass.
@@ -393,10 +426,7 @@ pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
 /// says: what is left would be taken for something else.
 pub fn clear(data_dir: &Path) -> bool {
     let folder = data_dir.join(FOLDER);
-    let gone = |path: &Path| match patiently(|| if is_note(path)? { std::fs::remove_file(path) } else { Ok(()) }) {
-        Ok(()) => true,
-        Err(e) => e.kind() == ErrorKind::NotFound,
-    };
+    let gone = |path: &Path| remove_note(path).is_ok();
     // Each, whatever became of the one before. What is still being written goes first: what became a note meanwhile is
     // among the notes then.
     let parts = found(&folder, PART).map(|parts| parts.iter().filter(|p| !gone(p)).count());
@@ -409,18 +439,11 @@ pub fn clear(data_dir: &Path) -> bool {
         let run = file_of(&folder, run);
         let last: Vec<&PathBuf> = match patiently(|| judged(&run, notes, false)) {
             Ok(judged) => judged.iter().filter(|j| j.last).map(|j| j.path).collect(),
-            // One that cannot be understood keeps the others from being judged, as long as it is there. With one that cannot
-            // be read now, nobody knows which is to go last.
-            Err(e) if e.kind() == ErrorKind::InvalidData => {
-                let whys: Vec<_> = notes.iter().map(|p| patiently(|| read(p)).err().map(|e| e.kind())).collect();
-                if whys.iter().flatten().any(|why| *why != ErrorKind::InvalidData) {
-                    all = false;
-                    continue;
-                }
-                notes.iter().zip(whys).filter_map(|(p, why)| why.map(|_| p)).collect()
+            // Which is to go last is not known, but a later version may still tell: either all go or none.
+            Err(e) if [ErrorKind::InvalidData, ErrorKind::Unsupported].contains(&e.kind()) && notes.iter().all(|p| patiently(|| may_go(p)).is_ok()) => {
+                // One that cannot be understood keeps the others from being judged, as long as it is there.
+                notes.iter().filter(|p| read(p).is_err()).collect()
             }
-            // A later version may still judge them, so either all go or none.
-            Err(e) if e.kind() == ErrorKind::Unsupported && notes.iter().all(|p| patiently(|| may_go(p)).is_ok()) => Vec::new(),
             Err(_) => {
                 all = false;
                 continue;
@@ -432,9 +455,9 @@ pub fn clear(data_dir: &Path) -> bool {
     all
 }
 
-/// An error while somebody has it open in a way that it cannot be removed.
+/// An error while somebody has it open in a way that [`remove_note`] cannot do its work.
 fn may_go(path: &Path) -> std::io::Result<()> {
-    match OpenOptions::new().access_mode(DELETE.0).open(path) {
+    match OpenOptions::new().access_mode((DELETE | FILE_GENERIC_READ).0).open(path) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -471,7 +494,7 @@ fn lives(run: &Path) -> bool {
 /// The space all of it takes.
 pub fn size(data_dir: &Path) -> u64 {
     let folder = data_dir.join(FOLDER);
-    let all = [NOTE, PART, RUN].into_iter().flat_map(|kind| found(&folder, kind).unwrap_or_default());
+    let all = [NOTE, PART, RUN, LAST].into_iter().flat_map(|kind| found(&folder, kind).unwrap_or_default());
     all.filter(|p| is_note(p).unwrap_or(true)).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
 }
 

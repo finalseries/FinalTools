@@ -1497,6 +1497,8 @@ made two days before, was the look to follow. Every settings page is now cards o
 - **Which is the later** is told by the clock, to its last digit, and by the `era`, which is how often the clock was set back
   before. Each program sees that by a clock that only goes forward. The main program starts from the last era there is, or
   the next one when something of it is from the future, and tells it to the other two. Both stand in the name of a note.
+  Those of the last record also stand in the name of a small file, `<era>-<when it was>.last`, for a start at which
+  `records.json` cannot be read; it goes with the last record.
 - **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
   one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
   A filter that was there before is asked first: where it lets the program go on, nothing failed.
