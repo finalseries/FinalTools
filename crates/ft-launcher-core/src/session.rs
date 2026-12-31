@@ -264,6 +264,9 @@ pub enum Line {
     Row(usize),
     /// An index into [`View::actions`].
     Action(usize),
+    /// The further lines of what a sum comes to, right under its [`Line::Action`] and counted from it, from 1 (03's REQ-345):
+    /// all of them are one pick.
+    SumRest(usize),
     Extension(usize),
     /// An index into [`View::notes`].
     Note(usize),
@@ -286,6 +289,9 @@ pub enum Line {
     Recents { from: usize, len: usize },
     Status(Status),
 }
+
+/// How many lines what a sum comes to has where the result area has more than these (03's REQ-345).
+pub const SUM_LINES: usize = 3;
 
 /// What the result area shows: lines from top to bottom, with exactly one selected pick whenever there is one (REQ-67).
 /// A pick is a selectable line, a row or an action, or one icon of a line of pinned ones; picks are counted in display
@@ -528,6 +534,19 @@ impl View {
         matches!(self.lines.first(), Some(Line::Action(a)) if self.actions[*a].section == Section::Sum)
     }
 
+    /// How many lines that has: [`SUM_LINES`], or one in a result area without room for more.
+    pub fn sum_lines(&self) -> usize {
+        self.lines.iter().take(SUM_LINES).filter(|l| matches!(l, Line::SumRest(_))).count() + usize::from(self.leads_with_sum())
+    }
+
+    fn push_sum(&mut self, c: ContentAction, room: usize) {
+        self.lines.push(Line::Action(self.actions.len()));
+        self.actions.push(ActionRow { section: Section::Sum, action: Action::Content(c), highlights: Vec::new(), matched: None });
+        if room > SUM_LINES {
+            self.lines.extend((1..SUM_LINES).map(Line::SumRest));
+        }
+    }
+
     /// Every pick in display order, with its line.
     pub fn picks(&self) -> impl Iterator<Item = (usize, Pick<'_>)> + '_ {
         self.lines.iter().enumerate().flat_map(move |(i, l)| self.parts(l).iter().filter_map(move |p| self.pick_of(p).map(|p| (i, p))))
@@ -553,7 +572,7 @@ impl View {
             Line::Shot(n) => Some(Pick::Shot(&self.shots[n])),
             Line::MoreShots(part) => Some(Pick::MoreShots(part)),
             Line::ReadAnswer(on) => Some(Pick::ReadAnswer(on)),
-            Line::ReadPictures | Line::Header(_) | Line::Status(_) | Line::Pins { .. } | Line::PinName | Line::Recents { .. } => None,
+            Line::SumRest(_) | Line::ReadPictures | Line::Header(_) | Line::Status(_) | Line::Pins { .. } | Line::PinName | Line::Recents { .. } => None,
         }
     }
 
@@ -573,6 +592,7 @@ impl View {
 
     /// The pick that line `line` shows, the first of several side by side; `None` for a header or a status line.
     pub fn pick_at_line(&self, line: usize) -> Option<usize> {
+        let line = if let Some(Line::SumRest(k)) = self.lines.get(line) { line - k } else { line };
         self.picks().position(|(l, _)| l == line)
     }
 
@@ -609,7 +629,7 @@ impl View {
             }
             Line::Extension(e) => (self.extensions[e].extension.display.to_string(), self.extensions[e].extension.display.to_string()),
             // Nothing else is pinned.
-            Line::Note(_) | Line::File(_) | Line::MoreFiles | Line::Header(_) | Line::Status(_) => Default::default(),
+            Line::SumRest(_) | Line::Note(_) | Line::File(_) | Line::MoreFiles | Line::Header(_) | Line::Status(_) => Default::default(),
             Line::Shot(_) | Line::MoreShots(_) | Line::ReadPictures | Line::ReadAnswer(_) => Default::default(),
             Line::Pins { .. } | Line::PinName | Line::Recents { .. } => Default::default(),
         };
@@ -3489,6 +3509,7 @@ impl Session {
             None => None,
         };
         let cx = Context { attached, typed: &self.text, window: self.front.window.as_ref() };
+        let room = self.placement.map_or(MAX_LINES, |p| p.max_lines) as usize;
         match Query::parse(&self.text) {
             Some(q) => {
                 let mut hits = self.set.search(&q, &self.user.history, self.settings.search_local_apps, &mut self.matcher);
@@ -3509,8 +3530,7 @@ impl Session {
                 }).cloned().collect();
                 let named = search_named(&q, &on, &self.user.history, &mut self.matcher);
                 for c in sum {
-                    view.lines.push(Line::Action(view.actions.len()));
-                    view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
+                    view.push_sum(c, room);
                 }
                 let content = search_content(&q, searched.into_iter().map(ContentItem::new).collect(), &mut self.matcher);
                 let ranked = ranked(hits, named, content);
@@ -3601,6 +3621,10 @@ impl Session {
                     _ => Vec::new(),
                 };
                 for c in list {
+                    if c.kind() == ContentKind::Calculate {
+                        view.push_sum(c, room);
+                        continue;
+                    }
                     view.lines.push(Line::Action(view.actions.len()));
                     view.actions.push(ActionRow { section: section_of(&c), action: Action::Content(c), highlights: Vec::new(), matched: None });
                 }

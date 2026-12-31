@@ -1,5 +1,8 @@
 use super::*;
 
+use ft_launcher_core::session::SUM_LINES;
+use ft_ui::input_window::SumCard;
+
 /// The plug-in rows over the session's lines for the typed text ([`plugins::Plugins::rows`]), a line always left
 /// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
 /// in a confirm step, while a panel is open, or where a typed text is a sum (03's REQ-338). What a sum that was attached comes to
@@ -10,11 +13,12 @@ pub(super) fn plugin_rows(a: &App) -> plugins::Rows {
 
 /// `room`: how many lines the window has room for.
 pub(super) fn rows_over(session: &Session, plugins: &plugins::Plugins, room: usize) -> plugins::Rows {
-    let under_sum = session.view().leads_with_sum();
-    if session.confirm().is_some() || plugins.is_open() || under_sum && session.attachment().is_none() {
+    let under = session.view().sum_lines();
+    if session.confirm().is_some() || plugins.is_open() || under > 0 && session.attachment().is_none() {
         return plugins::Rows::default();
     }
-    plugins::Rows { under_sum, ..plugins.rows(session.text(), room) }
+    // All of the sum's lines are left for it.
+    plugins::Rows { under, ..plugins.rows(session.text(), room.saturating_sub(under.saturating_sub(1))) }
 }
 
 /// How many of them the window shows.
@@ -231,6 +235,10 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         if one_pick {
             pick += 1;
         }
+        if let Some(card) = card_line(v, at, n, !plugin_selected) {
+            lines.push(card);
+            continue;
+        }
         lines.push(match line {
             Line::Pins { .. } | Line::Recents { .. } => {
                 let len = v.parts(line).len();
@@ -335,6 +343,8 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 let name = Marked::plain(tr!("显示更多", "Show More"));
                 SceneLine::Action { selected, name, second: None, glyph: '\u{E712}', pinned: false }
             }
+            // [`card_line`] has it.
+            Line::SumRest(_) => SceneLine::SumRest,
             Line::ReadPictures => SceneLine::Explains(shot_results::explains_reading().into()),
             Line::ReadAnswer(on) => {
                 let glyph = if *on { '\u{E73E}' } else { '\u{E711}' };
@@ -373,9 +383,8 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         });
     }
     // The rows were put first.
-    if rows.over(v.top) > 0 && lines.len() > plugin_rows {
-        lines[..=plugin_rows].rotate_right(1);
-    }
+    let over = rows.over(v.top).min(lines.len() - plugin_rows);
+    lines[..plugin_rows + over].rotate_right(over);
     // Plug-in rows that scroll are one list with the session's lines.
     let extent = if rows.scroll() {
         Extent { top: rows.top + v.top, shown: rows.shown + n, total: rows.reach + v.lines.len() }
@@ -388,6 +397,28 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let gauges = if room { a.plugins.gauges() } else { Vec::new() };
     let stickers = if room { shot::launcher::stickers() } else { None };
     Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, preview: preview::scene(a), footer: launcher_footer(a), ..Scene::default() }
+}
+
+/// Line `at` of the `n` in sight as a part of the card of what a sum comes to (03's REQ-345), if it is one: the first of its
+/// lines in sight has the card. Without room for the last of them the sum's own line is a line as the others. `own`: the
+/// selection is one of these lines.
+fn card_line(v: &ft_launcher_core::session::View, at: usize, n: usize, own: bool) -> Option<SceneLine> {
+    let above = match v.lines[at] {
+        Line::SumRest(k) => k,
+        Line::Action(_) if v.lines.get(at + 1) == Some(&Line::SumRest(1)) => 0,
+        _ => return None,
+    };
+    let head = at - above;
+    if head + SUM_LINES > v.top + n {
+        return (above > 0).then_some(SceneLine::SumRest);
+    }
+    if at > head.max(v.top) {
+        return Some(SceneLine::SumRest);
+    }
+    let Line::Action(j) = v.lines[head] else { return None };
+    let Action::Content(ContentAction::Calculate(s)) = &v.actions[j].action else { return None };
+    let card = SumCard { selected: own && v.selected == v.pick_at_line(head), sum: s.text().into(), result: s.shown(), rounded: s.rounded() };
+    Some(SceneLine::Sum { card, above })
 }
 
 /// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`, over the bar at its
@@ -441,7 +472,40 @@ mod tests {
         assert!(name.marks.is_empty() || marked == original, "marks {:?} spell {marked:?} in {:?}", name.marks, name.text);
     }
 
-    /// 03's REQ-338, REQ-345: the first line is the result over the sum, on one line where it was attached.
+    /// 03's REQ-345: the lines of the card, whichever of them are in sight, and what has no card.
+    #[test]
+    fn a_sum_is_a_card_over_three_lines() {
+        let (mut s, _) = shown_session();
+        let typed = |s: &mut Session, text: &str| {
+            s.handle(3, Event::TextChanged(text.into()));
+        };
+        let card = |selected, sum: &str, result: &str, rounded| SumCard { selected, sum: sum.into(), result: result.into(), rounded };
+        for (text, shown) in [("1200*1.5", card(true, "1200*1.5", "1,800", false)), ("20/3=", card(true, "20/3", "6.66666666666667", true))] {
+            typed(&mut s, text);
+            let v = s.view();
+            let n = v.lines.len();
+            assert_eq!(card_line(v, 0, n, true), Some(SceneLine::Sum { card: shown.clone(), above: 0 }), "{text}");
+            assert_eq!([1, 2].map(|at| card_line(v, at, n, true)), [Some(SceneLine::SumRest), Some(SceneLine::SumRest)], "{text}");
+            assert_eq!(card_line(v, 0, n, false), Some(SceneLine::Sum { card: SumCard { selected: false, ..shown }, above: 0 }), "a plug-in's line is selected");
+            assert!((3..n).all(|at| card_line(v, at, n, true).is_none()), "{text}");
+            assert!((1..3).all(|room| card_line(v, 0, room, true).is_none()), "there is no room for all of it");
+        }
+        // The first of them are out of sight.
+        let mut v = s.view().clone();
+        for above in 1..3 {
+            v.top = above;
+            let all: Vec<_> = (above..3).map(|at| card_line(&v, at, v.lines.len() - above, true)).collect();
+            assert_eq!(all[0], Some(SceneLine::Sum { card: card(true, "20/3", "6.66666666666667", true), above }));
+            assert!(all[1..].iter().all(|l| *l == Some(SceneLine::SumRest)), "{all:?}");
+        }
+        for text in ["128", "计算"] {
+            typed(&mut s, text);
+            let v = s.view();
+            assert!((0..v.lines.len()).all(|at| card_line(v, at, v.lines.len(), true).is_none()), "{text}");
+        }
+    }
+
+    /// 03's REQ-338, REQ-345: where it has one line, the result is over the sum, and beside it where that was attached.
     #[test]
     fn a_sum_is_the_first_line() {
         let first = |s: &Session| {

@@ -187,7 +187,7 @@ pub(super) fn write_test_state() {
         out.push_str(&format!("top\t{}\n", v.top));
         for line in v.lines.iter().flat_map(|l| v.parts(l)) {
             match line {
-                Line::Pins { .. } | Line::PinName | Line::Recents { .. } => {}
+                Line::Pins { .. } | Line::PinName | Line::Recents { .. } | Line::SumRest(_) => {}
                 Line::Header(s) => out.push_str(&format!("header\t{s:?}\n")),
                 Line::Status(s) => out.push_str(&format!("status\t{s:?}\t{}\n", status_text(*s))),
                 Line::Row(r) => {
