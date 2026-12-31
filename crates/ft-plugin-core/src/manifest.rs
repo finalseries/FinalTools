@@ -13,7 +13,7 @@ use crate::url::{self, Url};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use crate::script::Scripts;
+use crate::script::{self, Scripts};
 use crate::version::Version;
 use crate::API;
 
@@ -134,7 +134,7 @@ pub struct Answers {
     /// What is typed without a keyword, where it is of this kind. One of a later host's is as none.
     #[serde(default, deserialize_with = "known", skip_serializing_if = "Option::is_none")]
     pub typed: Option<Typed>,
-    /// What is typed without a keyword, where it is written in one of these: `["kana"]`. A field beside `typed`, since a host from
+    /// What is typed without a keyword, where it is written in one of these that the interface is not: `["kana", "han"]`. A field beside `typed`, since a host from
     /// before it takes a `typed` it does not know as none, and passes over a field.
     #[serde(default, skip_serializing_if = "Scripts::is_empty")]
     pub scripts: Scripts,
@@ -144,7 +144,7 @@ pub struct Answers {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Typed {
-    /// A word or a few in basic Latin letters.
+    /// A word or a few in basic Latin letters, where the interface is in a language of other ones.
     Latin,
 }
 
@@ -161,16 +161,17 @@ impl Answers {
         !text.is_empty() && self.attached.is_some_and(|most| text.chars().nth(most.into()).is_none())
     }
 
-    /// Whether it is asked about this text, typed without a keyword. White space at either end does not count.
-    pub fn takes_typed(&self, text: &str) -> bool {
+    /// Whether it is asked about this text, typed without a keyword where the interface is in `language`, a tag such as `zh-CN`. Not about
+    /// one in the writing of that language ([`crate::script`]). White space at either end does not count.
+    pub fn takes_typed(&self, text: &str, language: &str) -> bool {
         let text = text.trim();
         let latin = match self.typed {
-            Some(Typed::Latin) => {
+            Some(Typed::Latin) if !script::latin_is_own(language) => {
                 TYPED_LATIN.contains(&text.len()) && text.starts_with(|c: char| c.is_ascii_alphabetic()) && text.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b' ' | b'-' | b'\''))
             }
-            None => false,
+            _ => false,
         };
-        latin || self.scripts.wrote(text)
+        latin || self.scripts.foreign_to(language).wrote(text)
     }
 }
 
@@ -622,9 +623,9 @@ mod tests {
         // A host from before `scripts` reads the rest as it always did.
         let both = with(r#"{"typed":"latin","scripts":["kana","of a later host"]}"#).unwrap().unwrap();
         assert_eq!(both, Answers { typed: Some(Typed::Latin), scripts: Scripts::named(["kana"]), ..Answers::default() });
-        assert!(both.takes_typed("love") && both.takes_typed(" 食べる ") && !both.takes_typed("사랑"));
+        assert!(both.takes_typed("love", "zh-CN") && both.takes_typed(" 食べる ", "zh-CN") && !both.takes_typed("사랑", "zh-CN"));
         let kana = Answers { typed: None, ..both };
-        assert!(kana.takes_typed("食べる") && !kana.takes_typed("love"));
+        assert!(kana.takes_typed("食べる", "zh-CN") && !kana.takes_typed("love", "zh-CN"));
         for bad in [0, 2001, u16::MAX] {
             assert_eq!(with(&format!(r#"{{"attached":{bad}}}"#)), Err(Refusal::Answers), "{bad}");
         }
@@ -665,8 +666,22 @@ mod tests {
             ("give\nup", false),
             ("苹果树", false),
         ] {
-            assert_eq!(latin.takes_typed(text), asked, "{text:?}");
-            assert!(!Answers { attached: Some(2000), ..Answers::default() }.takes_typed(text), "{text:?}");
+            assert_eq!(latin.takes_typed(text, "zh-CN"), asked, "{text:?}");
+            assert!(!Answers { attached: Some(2000), ..Answers::default() }.takes_typed(text, "zh-CN"), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_typed_in_the_interface_s_own_writing_is_asked_of_nobody() {
+        let all = Answers { typed: Some(Typed::Latin), scripts: Scripts::named(["kana", "han", "hangul"]), ..Answers::default() };
+        for (language, asked, not) in [
+            ("zh-CN", "love|食べる|사랑", "爱|苹果树|東京|手紙"),
+            ("en", "爱|苹果树|東京|食べる|사랑", "love|give up"),
+            ("ja", "love|사랑", "食べる|東京|ねこ"),
+            ("ko", "love|爱|食べる", "사랑"),
+        ] {
+            assert!(asked.split('|').all(|text| all.takes_typed(text, language)), "{language}");
+            assert!(!not.split('|').any(|text| all.takes_typed(text, language)), "{language}");
         }
     }
 

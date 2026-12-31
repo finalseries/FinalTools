@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use ft_common::lang::{self, Lang};
 use ft_plugin_core::protocol::{AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
 use ft_plugin_core::process::AskFrom;
 use ft_plugin_core::settings::Value;
@@ -152,10 +153,10 @@ pub struct Native {
 
 impl Native {
     /// Starts the plug-in's program, working in `data_dir`, which is made if it is not there. The panel is opened with
-    /// [`Running::open`].
+    /// [`Running::open`]. It is told the language this thread is in; a change of it meanwhile comes as a call, as any later one does.
     pub fn start(exe: &Path, data_dir: &Path, dark: bool, stays: Option<bool>, limits: Limits, stop: Stop, wake: Wake) -> Result<Native, Fault> {
         std::fs::create_dir_all(data_dir).map_err(|e| Fault::Launch(format!("its folder could not be made: {e}")))?;
-        let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark, settings: true, stays };
+        let launch = Launch { exe: exe.to_path_buf(), data_dir: data_dir.to_path_buf(), dark, language: lang::current().tag(), settings: true, stays };
         let host = stop.start(|| Host::start(&launch, limits, move || wake()))?;
         Ok(Native { host, stop, answered: false, ended: None, quitting: false, over: false, unfinished: false })
     }
@@ -255,6 +256,10 @@ impl Running for Native {
     }
     fn theme(&mut self, dark: bool) -> Result<Vec<Action>, Fault> {
         self.host.theme(dark);
+        self.more()
+    }
+    fn language(&mut self, language: Lang) -> Result<Vec<Action>, Fault> {
+        self.host.language(language.tag());
         self.more()
     }
     fn stays(&mut self, on: bool) -> Result<Vec<Action>, Fault> {
