@@ -22,7 +22,7 @@ use crate::catalog::{detail_of, CatalogSnapshot, Entry, EntryKey, LaunchTarget, 
 use crate::files::{is_enough, same_path, wanted, FileItem, FilePath, FileRow, FileUse, FilesFound, FilesShown};
 use crate::matcher::Matcher;
 use crate::name::IndexedName;
-use crate::placement::{dragged, pins_across, place, primary_index, remembered_for, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
+use crate::placement::{centred_across, dragged, pins_across, place, primary_index, remembered_for, MonitorInfo, PlaceInput, Placement, PointPx, MAX_LINES};
 use crate::search::{ranked, search_content, search_named, ContentItem, NamedItem, Ranked, SearchSet, SessionSearch};
 use crate::settings::{Hotkey, InputRetention, LauncherWidth, PinLook, ReadPictures, Settings};
 use crate::shots::{self, PartShown, ShotItem, ShotPart, ShotsFound};
@@ -2811,8 +2811,8 @@ impl Session {
         }
     }
 
-    /// The window is as wide as [`Self::width`] from now on, `before` until now: a shown one at once, and where the person put it
-    /// still as far as the work area allows.
+    /// The window is as wide as [`Self::width`] from now on, `before` until now: a shown one at once, and in the middle of its
+    /// screen across, also where the person put it somewhere else; how high it is stays.
     fn widened(&mut self, before: LauncherWidth, out: &mut Vec<Effect>) {
         if let Some(at) = self.user.remembered_position {
             let now = remembered_for(before, self.width, at, &self.monitors);
@@ -2826,7 +2826,7 @@ impl Session {
             if p.centred {
                 place(width, SummonPosition::PointerMonitor, PlaceInput { pointer_monitor: p.monitor, foreground_monitor: p.monitor }, None, monitors)
             } else {
-                dragged(width, PointPx { x: p.x, y: p.y }, p.monitor, monitors)
+                centred_across(width, PointPx { x: p.x, y: p.y }, p.monitor, monitors)
             }
         };
         // What a cancelled step goes back to.

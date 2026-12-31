@@ -14,11 +14,13 @@ use crate::pace::{Move, Moves};
 use crate::picture::Picture;
 use crate::theme::Theme;
 
+/// The widest the launcher is, 宽 of 输入窗宽度.
+pub(crate) const WIDEST_WINDOW: f32 = 860.0;
 /// How far the place stands off the window's edges, the bar and the lines.
 const MARGIN: f32 = 12.0;
 /// The narrowest and the widest window these are for, and how wide in each of them the lines are beside it, beside it and what is
 /// known of the file, and that, which is at the window's right side. Between the two they grow with the window.
-const WINDOW: (f32, f32) = (640.0, 860.0);
+const WINDOW: (f32, f32) = (640.0, WIDEST_WINDOW);
 const LINES: (f32, f32) = (230.0, 300.0);
 const LINES_WITH_INFO: (f32, f32) = (180.0, 240.0);
 const INFO: (f32, f32) = (160.0, 200.0);

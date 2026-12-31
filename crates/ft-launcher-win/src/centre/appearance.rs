@@ -432,8 +432,8 @@ pub mod text {
         Text::new("名称显示得更完整，文件预览也更大。", "Shows more of each name, and larger file previews."),
     ];
     pub const WIDTH_NOTE: Text = Text::new(
-        "数字是缩放 100% 时的像素。扩展的面板和文件预览跟着一起变；屏幕没有这么宽时，以屏幕为准。",
-        "The numbers are pixels at 100% scaling. Extension panels and file previews change with it. On a narrower display, the launcher is as wide as the display.",
+        "上图按比例缩小，虚线是最宽的大小。换宽度后，输入窗会回到屏幕左右的正中间，高低不变。扩展的面板和文件预览跟着一起变；屏幕没有这么宽时，以屏幕为准。数字是缩放 100% 时的像素。",
+        "The image above is scaled down, and its dashed outline is the widest size. After a change, the launcher returns to the center of the display from side to side, at the same height. Extension panels and file previews change with it. On a narrower display, the launcher is as wide as the display. The numbers are pixels at 100% scaling.",
     );
     pub const FRAMES: Text = Text::new("动画帧率", "Animation frame rate");
     /// In the order of `FrameRate::ALL`.
@@ -754,12 +754,13 @@ fn pins(now: &AppearanceNow) -> Group {
     Group { warns: reason(ID_PINS), note: text::PIN_NOTES[look].to_string(), ..kit::group(text::PINS.s(), [kit::row(ID_PINS, "", Set::Styles(drawn, Some(look)))]) }
 }
 
-/// 输入窗宽度, each with how wide it is.
+/// 输入窗宽度, each with how wide it is, under the window drawn as wide as the one chosen: the window itself is not in sight while
+/// the settings are.
 fn width(now: &AppearanceNow) -> Group {
     let wide = LauncherWidth::ALL.map(|w| w.dip().to_string());
     let options = offers(text::WIDTH_ROWS.map(|t| t.s()), wide.each_ref().map(String::as_str), text::WIDTH_NOTES.map(|t| t.s()));
     let row = kit::row(ID_WIDTH, "", Set::Offers(options, LauncherWidth::ALL.iter().position(|w| *w == now.width)));
-    Group { warns: reason(ID_WIDTH), note: text::WIDTH_NOTE.to_string(), ..kit::group(text::WIDTH.s(), [row]) }
+    Group { stage: kit::sketch(Sketch::Wide(now.width.dip())), warns: reason(ID_WIDTH), note: text::WIDTH_NOTE.to_string(), ..kit::group(text::WIDTH.s(), [row]) }
 }
 
 /// 动画帧率, and what the one in use costs on this computer.
@@ -833,8 +834,10 @@ mod tests {
         let base = shown.stored();
         shown.width = LauncherWidth::Narrow;
         assert_eq!(after_drain(base, &shown), AfterDrain::Conflict, "changed in the file meanwhile");
-        let row = groups(&shown).into_iter().flat_map(|g| g.rows).find(|r| r.id == ID_WIDTH).unwrap();
-        let Set::Offers(offers, chosen) = row.set else { panic!("{:?}", row.set) };
+        let group = groups(&shown).into_iter().find(|g| g.rows.iter().any(|r| r.id == ID_WIDTH)).unwrap();
+        assert_eq!(group.stage, kit::sketch(Sketch::Wide(640)), "drawn as wide as the one chosen");
+        let Set::Offers(offers, chosen) = &group.rows[0].set else { panic!("{:?}", group.rows) };
+        let chosen = *chosen;
         assert_eq!((offers.iter().map(|o| o.cost.as_str()).collect::<Vec<_>>(), chosen), (vec!["640", "760", "860"], Some(0)));
     }
 

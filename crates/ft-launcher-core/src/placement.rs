@@ -33,6 +33,11 @@ pub fn dragged(width: LauncherWidth, top_left: PointPx, monitor: usize, monitors
     shared::dragged(surface(width), top_left, monitor, monitors)
 }
 
+/// The placement of a window the person put somewhere on `monitor`, once it is as wide as `width`.
+pub fn centred_across(width: LauncherWidth, top_left: PointPx, monitor: usize, monitors: &[MonitorInfo]) -> Placement {
+    shared::centred_across(surface(width), top_left, monitor, monitors)
+}
+
 /// The remembered position once the window is as wide as `to` instead of `from`.
 pub fn remembered_for(from: LauncherWidth, to: LauncherWidth, at: PointPx, monitors: &[MonitorInfo]) -> PointPx {
     shared::remembered_for(surface(from), surface(to), at, monitors)
