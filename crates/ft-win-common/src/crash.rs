@@ -167,10 +167,10 @@ struct Open {
     all: Vec<(u64, Option<Noted>)>,
 }
 
-impl Open {
-    /// This thread is over them, or was when another came. Time alone does not say so: it may take long on its way out,
-    /// and end the program then.
-    fn settle(&self) {
+impl Drop for Open {
+    /// This thread is over, and so are they. Neither time nor another panic says so: it may take long on its way out, catch
+    /// others there, and end the program then.
+    fn drop(&mut self) {
         let Some(notes) = NOTES.get().filter(|_| !self.mains) else { return };
         for noted in self.all.iter().filter_map(|(_, noted)| noted.clone()) {
             let _ = lock(&notes.settle).send((noted, Instant::now()));
@@ -178,11 +178,6 @@ impl Open {
     }
 }
 
-impl Drop for Open {
-    fn drop(&mut self) {
-        self.settle();
-    }
-}
 
 /// What the filter leaves for the thread that writes. Only the first failing thread writes it.
 static FAILING: AtomicBool = AtomicBool::new(false);
@@ -283,7 +278,8 @@ pub fn mark() -> u64 {
     NOTES.get().map_or(0, |notes| notes.next.load(Ordering::Relaxed))
 }
 
-/// This thread's panics since `mark` were caught and it goes on. For whoever catches one that the main thread may have. One
+/// This thread's panics since `mark` were caught and it goes on. For whoever catches one in a thread that does not end
+/// soon after. One
 /// that is thrown on ([`std::panic::resume_unwind`]) comes past no hook, so nothing may have been noted since.
 pub fn caught(mark: u64) {
     let since = OPEN.try_with(|o| {
@@ -680,7 +676,6 @@ fn note_panic(at: Option<(&str, u32)>) {
         open.mains = mains;
         if !mains {
             open.all.retain(|(_, n)| n.as_ref().is_some_and(|n| !n.said.load(Ordering::Relaxed)));
-            open.settle();
         }
         open.all.push((number, noted));
     });

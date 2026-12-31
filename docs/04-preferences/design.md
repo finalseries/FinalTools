@@ -1478,7 +1478,7 @@ made two days before, was the look to follow. Every settings page is now cards o
 - **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so a note does not decide it.
   Beside the notes of one run stands one more file, `<when the run began>-<process>.run`, made before the first note. That
   run alone writes it, and holds it open as long as it lives. It gets the numbers of the notes the run went on after:
-  `guarded` says so at once (`crash::caught`; whoever else catches one of the main thread's has to as well); a panic of any other thread ends no program by itself, so there the end of the thread says
+  `guarded` says so at once (`crash::caught`; whoever else catches one in a thread that does not end soon after has to as well); a panic of any other thread ends no program by itself, so there the end of the thread says
   it, two seconds later. A clean end adds `well`
   with how many notes there were, and all panics before that were caught. One that
   cannot unwind is reported a second time by the core library: then `ended` and its number say so, whatever was said before.

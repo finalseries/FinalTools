@@ -243,9 +243,12 @@ fn the_one_that_fails() {
                 struct Slow<'a>(&'a Path);
                 impl Drop for Slow<'_> {
                     fn drop(&mut self) {
+                        // Another one there, which is caught, says nothing of the first.
+                        assert_eq!(crate::util::guarded("a test", || -> u8 { panic!("another") }), None);
                         std::thread::sleep(SETTLES + Duration::from_millis(500));
                         // Whoever looks now takes nothing away.
-                        assert!(collect(self.0).is_empty() && count(self.0, NOTE) == 1);
+                        let all = collect(self.0);
+                        assert!(all.len() == 1 && forget(self.0, &all[0].name) && count(self.0, NOTE) == 1);
                     }
                 }
                 let _slow = Slow(dir);
