@@ -2588,10 +2588,10 @@ fn menu_point() -> MenuPlace {
             }
             _ => 60,
         };
-        // The plug-in rows come before the session's lines.
+        let rows = plugin_rows(a);
         let (slot, left) = match plugin_selected(a) {
-            Some(row) => (Some(row.saturating_sub(plugin_rows(a).top)), 60),
-            None => (line.map(|l| l.saturating_sub(v.top) + plugin_lines(a)), left),
+            Some(row) => (Some(rows.line_of(row, v.top)), 60),
+            None => (line.map(|l| rows.line_of_own(l, v.top)), left),
         };
         (a.menu_at, slot, left, a.session.placement().copied())
     })

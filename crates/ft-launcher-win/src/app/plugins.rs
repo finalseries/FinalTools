@@ -973,11 +973,42 @@ pub struct Rows {
     pub shown: usize,
     /// How many the arrow keys reach.
     pub reach: usize,
+    /// They come after the session's first line, which is what a sum comes to (03's REQ-349).
+    pub under_sum: bool,
 }
 
 impl Rows {
     pub fn scroll(self) -> bool {
         self.reach > self.shown
+    }
+
+    /// How many of the session's lines are drawn over them, where its first one in sight is `top`.
+    pub fn over(self, top: usize) -> usize {
+        usize::from(self.under_sum && top == 0 && self.shown > 0)
+    }
+
+    /// The row drawn on result line `line`, if one is.
+    pub fn row_at(self, line: usize, top: usize) -> Option<usize> {
+        line.checked_sub(self.over(top)).filter(|k| *k < self.shown).map(|k| self.top + k)
+    }
+
+    /// The session's line drawn there, if no row is.
+    pub fn own_at(self, line: usize, top: usize) -> Option<usize> {
+        if line < self.over(top) {
+            return Some(top + line);
+        }
+        line.checked_sub(self.over(top) + self.shown).map(|k| top + self.over(top) + k)
+    }
+
+    /// The result line that row `row` is drawn on.
+    pub fn line_of(self, row: usize, top: usize) -> usize {
+        self.over(top) + row.saturating_sub(self.top)
+    }
+
+    /// The result line that the session's line `own` is drawn on.
+    pub fn line_of_own(self, own: usize, top: usize) -> usize {
+        let k = own.saturating_sub(top);
+        if k < self.over(top) { k } else { k + self.shown }
     }
 }
 
@@ -1031,6 +1062,22 @@ pub fn move_selection(arrow: Arrow, selected: Option<usize>, rows: usize, picks:
     }
 }
 
+/// The same where the rows come after the session's first pick.
+pub fn move_selection_under(arrow: Arrow, selected: Option<usize>, rows: usize, picks: usize, session_selected: Option<usize>) -> Move {
+    if rows == 0 || picks == 0 {
+        return move_selection(arrow, selected, rows, picks, session_selected);
+    }
+    match (arrow, selected, session_selected) {
+        (Arrow::Down, Some(i), _) if i + 1 < rows => Move::Select(Some(i + 1)),
+        (Arrow::Down, Some(_), _) => Move::SessionThen(None),
+        (Arrow::Up, Some(i), _) => Move::Select(i.checked_sub(1)),
+        (Arrow::Down, None, Some(0)) => Move::Select(Some(0)),
+        (Arrow::Up, None, Some(0)) if picks == 1 => Move::Select(Some(rows - 1)),
+        (Arrow::Up, None, Some(1)) => Move::SessionThen(Some(rows - 1)),
+        (_, None, _) => Move::Session,
+    }
+}
+
 /// Whether `call` need not be handed on, since what waits behind it says all it says: a text before a text, and a slider's
 /// number before a newer one of the same slider with nothing but numbers between them.
 fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
@@ -1053,7 +1100,7 @@ fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
 /// changed is not handed on when it no longer fits.
 pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
     match event {
-        pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })),
+        pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) || tree.leads_back(id),
         pui::Event::Changed { id, value } | pui::Event::Submitted { id, value } => tree.takes_value(id, value),
         pui::Event::Switched { id, .. } => tree.switches(id),
         pui::Event::Acted { id, action } => tree.acts(id, action),
@@ -1062,6 +1109,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::Chosen { id, option } => tree.offers(id, option),
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),
         pui::Event::SpotClicked { id, spot } => tree.has_spot(id, spot),
+        pui::Event::SliceClicked { id, slice } => tree.has_slice(id, slice),
         pui::Event::RowClicked { list, row } => tree.small_dial(list, row) || list_row(tree, list, row).is_some(),
         pui::Event::RowButton { list, row, button } => tree.dial_has(list, row, button) || list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
@@ -2566,6 +2614,10 @@ impl Open {
         self.busy = 0;
         self.newest.clear();
         self.decoding.clear();
+        // Esc closes the panel again: what it would have done is off, for the key, the bar and the menu alike.
+        if let Some(tree) = self.tree.as_mut().filter(|t| t.esc_action().is_some()) {
+            esc_off(&mut Rc::make_mut(tree).root);
+        }
     }
 
     /// The tests' look at the books: within every limit, and the pictures counted at least as the pictures kept.
@@ -2884,13 +2936,13 @@ impl Plugins {
         let found = self.matches(text).len();
         if !asks_for_all(text) {
             let shown = rows_shown(found, max_lines);
-            return Rows { top: 0, shown, reach: shown };
+            return Rows { top: 0, shown, reach: shown, under_sum: false };
         }
         let shown = found.min(max_lines.saturating_sub(1));
         if shown == 0 {
             return Rows::default();
         }
-        Rows { top: self.top.min(found - shown), shown, reach: found }
+        Rows { top: self.top.min(found - shown), shown, reach: found, under_sum: false }
     }
 
     /// An arrow key brought the selection to this row; it is one of the `shown` then.
@@ -3433,6 +3485,14 @@ impl Plugins {
             }
         }
         Outcome::default()
+    }
+
+    /// What Esc does in the open panel in place of closing it: the action that has the key. None where there is none that is enabled, while the
+    /// person is asked something in the panel's place, and once the plug-in stopped, which could do nothing.
+    pub fn on_esc(&self) -> Option<PanelEvent> {
+        let open = self.open.as_ref().filter(|o| o.asking.is_none() && o.calls.is_some())?;
+        let (id, action) = open.tree.as_ref()?.esc_action()?;
+        Some(PanelEvent::Component(pui::Event::Acted { id: id.into(), action: action.id.clone() }))
     }
 
     /// The person closes the panel (Esc, Backspace on the empty box, the ×, Alt+F4): the session's generation ends at
@@ -4054,6 +4114,15 @@ fn names(tree: &Tree, picture: pui::Picture) -> bool {
     found
 }
 
+/// Turns off the action that Esc does, of the tree of a plug-in that stopped.
+fn esc_off(node: &mut Node) {
+    match &mut node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter_mut().for_each(esc_off),
+        Kind::Actions { actions } => actions.iter_mut().filter(|a| a.shortcut == pui::ESC).for_each(|a| a.enabled = false),
+        _ => {}
+    }
+}
+
 /// Every picture the tree names: `picture` and `icon` components, galleries' tiles, and dials' and list rows' icons.
 fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     match &node.kind {
@@ -4371,6 +4440,21 @@ mod panel_tests {
         assert_eq!(matches(&plugins, "100 users"), matches(&plugins, "100"));
     }
 
+    /// 03's REQ-338, K-34, K-37: over what a sum comes to stands no plug-in, though its first number is a keyword.
+    #[test]
+    fn no_plugin_stands_over_a_sum() {
+        let money = Plugin { amounts: vec!["usd".into()], ..plugin("fx", &["hl"]) };
+        let plugins = vec![plugin("puzzle", &["24"]), plugin("hash", &["md5"]), money];
+        let mut h = scripted_among(plugins, Box::new(|_, _| Ok(vec![])));
+        let (mut s, _) = super::super::tests::shown_session();
+        for (text, rows) in [("24", 1), ("24 * 3", 0), ("5", 1), ("5 - 3", 0), ("(100+20)*3 usd", 1), ("24 *", 1)] {
+            h.p.text_changed(text);
+            s.handle(3, ft_launcher_core::session::Event::TextChanged(text.into()));
+            assert_eq!(super::super::scene::rows_over(&s, &h.p).shown, rows, "{text}");
+            assert_eq!(s.view().leads_with_sum(), rows == 0, "{text}");
+        }
+    }
+
     /// The pin of a plug-in is its id's, on its row and back again; what else is pinned is nobody's.
     #[test]
     fn a_plugin_is_pinned_by_its_row_and_has_a_pin_there() {
@@ -4543,6 +4627,22 @@ mod panel_tests {
         assert_eq!(move_selection(Arrow::Up, None, 2, 3, Some(0)), Move::Select(Some(1)), "up into the last row");
         assert_eq!(move_selection(Arrow::Up, Some(1), 2, 3, Some(0)), Move::Select(Some(0)));
         assert_eq!(move_selection(Arrow::Up, Some(0), 2, 3, Some(0)), Move::SessionThen(None), "round to the last pick");
+        // After the first pick: down from it, round, and up again, with the session's keys going round its own picks.
+        for (rows, picks) in [(1, 1), (2, 1), (1, 2), (2, 3)] {
+            let column: Vec<(Option<usize>, usize)> = std::iter::once((None, 0)).chain((0..rows).map(|r| (Some(r), 0))).chain((1..picks).map(|p| (None, p))).collect();
+            let n = column.len();
+            for (arrow, step) in [(Arrow::Down, 1), (Arrow::Up, n - 1)] {
+                for (k, (row, pick)) in column.iter().enumerate() {
+                    let session = if arrow == Arrow::Down { (pick + 1) % picks } else { (pick + picks - 1) % picks };
+                    let to = match move_selection_under(arrow, *row, rows, picks, Some(*pick)) {
+                        Move::Select(s) => (s, *pick),
+                        Move::Session => (None, session),
+                        Move::SessionThen(s) => (s, session),
+                    };
+                    assert_eq!(to, column[(k + step) % n], "{arrow:?} from {k} of {rows} and {picks}");
+                }
+            }
+        }
         // Rows alone.
         assert_eq!(move_selection(Arrow::Down, Some(1), 2, 0, None), Move::Select(Some(0)));
         assert_eq!(move_selection(Arrow::Up, Some(0), 2, 0, None), Move::Select(Some(1)));
@@ -4842,9 +4942,9 @@ mod panel_tests {
         let rows = |h: &Harness| h.p.rows("插件", 8);
         let first = |h: &Harness| h.p.key_of_row(rows(h).top, "插件").and_then(|k| id_of(&k).map(str::to_string));
         h.p.text_changed("插件");
-        assert_eq!(rows(&h), Rows { top: 0, shown: 7, reach: 12 });
+        assert_eq!(rows(&h), Rows { top: 0, shown: 7, reach: 12, under_sum: false });
         assert_eq!(h.p.rows("插件", 1), Rows::default(), "no room beside the session's line");
-        assert_eq!(h.p.rows("kw", 8), Rows { top: 0, shown: MAX_ROWS, reach: MAX_ROWS });
+        assert_eq!(h.p.rows("kw", 8), Rows { top: 0, shown: MAX_ROWS, reach: MAX_ROWS, under_sum: false });
         for (to, top) in [(6, 0), (7, 1), (11, 5), (5, 5), (4, 4), (0, 0), (11, 5)] {
             h.p.move_to(Some(to), 7);
             assert_eq!(rows(&h).top, top, "row {to}");
@@ -4877,6 +4977,20 @@ mod panel_tests {
         assert_eq!(p.selected(false), Some(0));
         p.text_changed("");
         assert_eq!(p.selected(false), None);
+    }
+
+    /// A slice that went, or that is many things together now, is not pressed, and the middle only where it leads back.
+    #[test]
+    fn a_press_on_rings_fits_what_they_are_by_then() {
+        let rings = |rest, back| {
+            let slices = vec![pui::Slice { id: "a".into(), share: 1, rest, ..pui::Slice::default() }];
+            Tree { root: node("r", Kind::Rings(Box::new(pui::Rings { slices, back, ..pui::Rings::default() }))) }
+        };
+        let slice = |id: &str, slice: &str| pui::Event::SliceClicked { id: id.into(), slice: slice.into() };
+        let fits = |tree: Tree| [slice("r", "a"), slice("r", "b"), slice("x", "a"), pui::Event::Clicked { id: "r".into() }, pui::Event::Clicked { id: "a".into() }].map(|e| event_fits(&tree, &e));
+        assert_eq!(fits(rings(false, true)), [true, false, false, true, false]);
+        assert_eq!(fits(rings(true, false)), [false; 5]);
+        assert_eq!(fits(Tree { root: node("r", Kind::Divider) }), [false; 5]);
     }
 
     /// Fix round 1, item 7: two events queued behind each other, the first of which changed the tree: the second is
@@ -5217,6 +5331,47 @@ mod panel_tests {
         assert!(!p.is_open());
         let took = threads_end(&p, Duration::from_secs(5));
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// Esc does the action that has it while that is enabled and the plug-in runs, and closes the panel otherwise.
+    #[test]
+    fn esc_does_the_action_that_has_it() {
+        let bar = |enabled| node("do", Kind::Actions { actions: vec![pui::Action { id: "out".into(), label: "x".into(), shortcut: pui::ESC.into(), enabled, danger: false }] });
+        let mut h = scripted(Box::new(move |m, _| match m {
+            Got::Event(pui::Event::Acted { .. }) => Ok(vec![ui(bar(false))]),
+            _ => Ok(vec![ui(bar(true))]),
+        }));
+        assert_eq!(h.p.on_esc(), None, "no panel");
+        assert!(h.p.open_row(0, "p").is_some());
+        assert_eq!(h.p.on_esc(), None, "no tree yet");
+        h.p.settle();
+        assert!(!super::super::scene::esc_closes(h.p.panel_scene().as_ref()));
+        let out = pui::Event::Acted { id: "do".into(), action: "out".into() };
+        let does = h.p.on_esc();
+        assert_eq!(does, Some(PanelEvent::Component(out.clone())));
+        h.p.panel_event(does.unwrap());
+        h.p.settle();
+        assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Event(out)));
+        assert_eq!((h.p.on_esc(), super::super::scene::esc_closes(h.p.panel_scene().as_ref())), (None, true), "outermost");
+    }
+
+    /// Once the plug-in stopped, Esc closes the panel and the bar says so: the action that had it is off with it.
+    #[test]
+    fn esc_closes_the_panel_of_a_plugin_that_stopped() {
+        let out = |enabled| node("do", Kind::Actions { actions: vec![pui::Action { id: "out".into(), label: "x".into(), shortcut: pui::ESC.into(), enabled, danger: false }] });
+        let all = move || node("all", Kind::Column { children: vec![node("d", Kind::Divider), out(true)] });
+        let mut h = scripted(Box::new(move |m, _| match m {
+            Got::Event(pui::Event::Acted { .. }) => Err(Fault::Exited),
+            _ => Ok(vec![ui(all())]),
+        }));
+        assert!(h.p.open_row(0, "p").is_some());
+        h.p.settle();
+        let does = h.p.on_esc().expect("it runs");
+        h.p.panel_event(does);
+        h.p.settle();
+        let scene = h.p.panel_scene().expect("what it showed stays");
+        assert!(scene.tree.find("do").is_some());
+        assert_eq!((h.p.on_esc(), scene.tree.esc_action(), super::super::scene::esc_closes(Some(&scene))), (None, None, true));
     }
 
     /// #61, Stop: an idle plug-in is told `Close`; one that does not finish its `Close` is stopped after the grace,

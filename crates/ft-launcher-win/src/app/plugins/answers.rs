@@ -47,13 +47,16 @@ pub struct Look<'a> {
     /// The program knows what came along: an address or a path. It does something with that itself, so what a plug-in only offers to
     /// do is no row.
     pub recognized: bool,
+    /// What came along is a sum, whose result stands over the answers and is what is selected (03's REQ-349).
+    pub sum: bool,
 }
 
 impl<'a> Look<'a> {
     pub fn of(session: &'a Session) -> Look<'a> {
         let v = session.view();
         let recognized = v.actions.iter().any(|a| a.section == Section::Recognized);
-        let bare = v.rows.is_empty() && v.extensions.is_empty() && !recognized && !v.actions.iter().any(|a| a.section == Section::Results);
+        let sum = v.leads_with_sum();
+        let bare = !sum && v.rows.is_empty() && v.extensions.is_empty() && !recognized && !v.actions.iter().any(|a| a.section == Section::Results);
         Look {
             visible: session.visible(),
             free: session.confirm().is_none(),
@@ -61,6 +64,7 @@ impl<'a> Look<'a> {
             attached: session.attachment().and_then(|a| a.as_text()),
             bare: bare && session.attachment().is_none(),
             recognized,
+            sum,
         }
     }
 }
@@ -83,6 +87,8 @@ pub(super) struct Wanted {
     pub who: Vec<String>,
     /// [`Look::recognized`].
     pub recognized: bool,
+    /// [`Look::sum`].
+    pub sum: bool,
 }
 
 /// One question for one plug-in.
@@ -130,6 +136,7 @@ struct Question {
     /// What is typed since, until the window has said what that calls for.
     typed: Option<String>,
     recognized: bool,
+    sum: bool,
     /// When those that wait are asked.
     ask_at: Option<Instant>,
     /// Until when the lines are held back for the answers.
@@ -162,7 +169,7 @@ impl Question {
 
     /// The row that is selected for the person.
     fn first(&self) -> Option<usize> {
-        (!self.rows.is_empty()).then_some(0)
+        (!self.rows.is_empty() && !self.sum).then_some(0)
     }
 
     /// Whether the lines are others for it.
@@ -272,7 +279,7 @@ impl Desk {
             *selected = (!rows.is_empty()).then_some(0);
         }
         let attached = w.from == AskFrom::Attached;
-        self.question = Some(Question { from: w.from, text: w.text, typed: None, recognized: w.recognized, ask_at: Some(if attached { now } else { now + STILL }), hold: (attached && fresh).then(|| now + HOLD), each, rows });
+        self.question = Some(Question { from: w.from, text: w.text, typed: None, recognized: w.recognized, sum: w.sum, ask_at: Some(if attached { now } else { now + STILL }), hold: (attached && fresh).then(|| now + HOLD), each, rows });
         seen || self.holds()
     }
 
@@ -612,18 +619,19 @@ impl Plugins {
         };
         if text.is_empty() {
             let attached = look.attached?.trim();
-            return Some(Wanted { from: AskFrom::Attached, text: attached.to_string(), who: those(&|a| a.takes_attached(attached)), recognized: look.recognized });
+            return Some(Wanted { from: AskFrom::Attached, text: attached.to_string(), who: those(&|a| a.takes_attached(attached)), recognized: look.recognized, sum: look.sum });
         }
-        if self.answers.kept_out {
+        // Nor is there a row for a sum that is typed (03's REQ-338).
+        if self.answers.kept_out || look.sum {
             return None;
         }
         let found = self.found(look.text);
         if found.is_empty() {
-            return look.bare.then(|| Wanted { from: AskFrom::Typed, text: text.to_string(), who: those(&|a| a.takes_typed(text)), recognized: false });
+            return look.bare.then(|| Wanted { from: AskFrom::Typed, text: text.to_string(), who: those(&|a| a.takes_typed(text)), recognized: false, sum: false });
         }
         let rest = rest_of(plugins, look.text).trim().to_string();
         let who = found.iter().take(MAX_ROWS).filter_map(|m| plugins.get(m.index).filter(|p| asked_after(p, m))).map(|p| p.id.clone()).collect();
-        (!rest.is_empty()).then_some(Wanted { from: AskFrom::Keyword, text: rest, who, recognized: false })
+        (!rest.is_empty()).then_some(Wanted { from: AskFrom::Keyword, text: rest, who, recognized: false, sum: false })
     }
 
     /// What the person is about to paste in the box is marked as not to be passed on (02's REQ-210, REQ-211).
@@ -785,7 +793,7 @@ mod tests {
         }
 
         fn wants(&mut self, from: AskFrom, text: &str, who: &[&str]) -> bool {
-            let w = Wanted { from, text: text.into(), who: who.iter().map(|w| w.to_string()).collect(), recognized: false };
+            let w = Wanted { from, text: text.into(), who: who.iter().map(|w| w.to_string()).collect(), recognized: false, sum: false };
             let now = self.now();
             let changed = self.desk.wants(Some(w), &mut self.selected, now);
             self.tick() | changed
@@ -1272,7 +1280,7 @@ mod tests {
     }
 
     fn look<'a>(text: &'a str, attached: Option<&'a str>) -> Look<'a> {
-        Look { visible: true, free: true, text, attached, bare: true, recognized: false }
+        Look { visible: true, free: true, text, attached, bare: true, recognized: false, sum: false }
     }
 
     /// Takes what the plug-ins' threads sent until `done`.
@@ -1477,7 +1485,7 @@ mod tests {
         fn settle(&mut self, ms: u64) {
             self.at += ms;
             self.p.answers_settle(&Look::of(&self.s), self.start + Duration::from_millis(self.at));
-            let rows = self.p.rows(self.s.text(), 8).shown;
+            let rows = crate::app::scene::rows_over(&self.s, &self.p).shown;
             self.s.set_reserved_lines(rows);
         }
 
@@ -1530,6 +1538,29 @@ mod tests {
         d.p.close();
         assert_eq!(d.event(Event::Key { key: Key::Escape, composing: false }), [Effect::Hide { restore_previous: true }]);
         assert!(d.p.rows("", 8).shown == 0 && d.p.answers_due().is_some(), "its process goes in a while");
+    }
+
+    /// 03's REQ-349: what a sum that came along comes to stays first and selected, and the answers are right under it. A sum that is
+    /// typed is nobody's.
+    #[test]
+    fn an_answer_to_a_sum_stands_under_what_it_comes_to() {
+        let mut d = Desktop::summoned(Some("20/3"));
+        d.answered();
+        let rows = crate::app::scene::rows_over(&d.s, &d.p);
+        assert_eq!((rows.shown, rows.under_sum, d.selected(), d.s.view().selected), (1, true, None, Some(0)));
+        assert_eq!((rows.own_at(0, 0), rows.row_at(0, 0), rows.row_at(1, 0), rows.own_at(1, 0), rows.own_at(2, 0)), (Some(0), None, Some(0), None, Some(1)));
+        assert_eq!((rows.line_of_own(0, 0), rows.line_of(0, 0), rows.line_of_own(1, 0)), (0, 1, 2));
+        // The session's first line is out of sight.
+        assert_eq!((rows.row_at(0, 1), rows.own_at(1, 1), rows.line_of_own(1, 1)), (Some(0), Some(1), 1));
+        d.frame();
+        assert_eq!(d.enter(20), Enter::Session);
+        d.p.set_selected(Some(0));
+        assert_eq!((d.enter(20), d.p.open_row(0, d.s.text()).as_deref()), (Enter::Row(0), Some("20/3")));
+        for text in ["20/3", "mock - 3", "24 * 3"] {
+            let mut d = Desktop::summoned(None);
+            d.types(text);
+            assert_eq!(d.p.answers.question.is_some(), text == "mock - 3", "{text}");
+        }
     }
 
     #[test]
@@ -1665,7 +1696,7 @@ mod tests {
     fn nothing_is_offered_for_what_the_program_knows() {
         for offer in [true, false] {
             let mut b = Bench::new();
-            let w = Wanted { from: Attached, text: "example.com".into(), who: vec!["a".into(), "b".into()], recognized: true };
+            let w = Wanted { from: Attached, text: "example.com".into(), who: vec!["a".into(), "b".into()], recognized: true, sum: false };
             b.desk.wants(Some(w), &mut b.selected, b.start);
             b.tick();
             b.says("a", "x", offer);
@@ -1686,7 +1717,7 @@ mod tests {
     fn what_is_offered_goes_by_what_the_program_knows_now() {
         let mut b = Bench::new();
         let look = |b: &mut Bench, recognized| {
-            let w = Wanted { from: Attached, text: "example.com".into(), who: vec!["a".into(), "b".into()], recognized };
+            let w = Wanted { from: Attached, text: "example.com".into(), who: vec!["a".into(), "b".into()], recognized, sum: false };
             let now = b.now();
             b.desk.wants(Some(w), &mut b.selected, now)
         };

@@ -531,7 +531,7 @@ fn clicked(pressed: Option<At>, released: Option<At>) -> Option<At> {
     pressed.filter(|p| released.as_ref() == Some(p))
 }
 
-/// The pick drawn there: the session's lines come after the plug-in rows. Beside the icons of a pinned line is none.
+/// The pick drawn there: the session's lines come after the plug-in rows, but for a sum's ([`plugins::Rows::own_at`]). Beside the icons of a pinned line is none.
 fn pick_on((line, pin): At) -> Option<usize> {
     with(|a| {
         let v = a.session.view();
@@ -540,8 +540,7 @@ fn pick_on((line, pin): At) -> Option<usize> {
             let key = EntryKey::new(key);
             return v.pinned_pick(&key).or_else(|| v.recent_pick(&key));
         }
-        let k = plugin_lines(a);
-        let line = (line >= k && line < shown_lines(a)).then(|| v.top + line - k)?;
+        let line = plugin_rows(a).own_at(line, v.top).filter(|_| line < shown_lines(a))?;
         match v.lines.get(line)? {
             Line::Pins { .. } | Line::Recents { .. } => None,
             _ => v.pick_at_line(line),
@@ -586,8 +585,7 @@ fn scrolled(lines: i32) {
 /// The plug-in row drawn on the `line`-th result line, if that line is one.
 fn plugin_row_on(line: usize) -> Option<usize> {
     with(|a| {
-        let rows = plugin_rows(a);
-        (line < rows.shown).then_some(rows.top + line)
+        plugin_rows(a).row_at(line, a.session.view().top)
     })
     .flatten()
 }
@@ -898,7 +896,7 @@ fn escape_panel() {
     }
 }
 
-/// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc and Backspace close it and
+/// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc (unless an action has it) and Backspace close it and
 /// Enter is told to the plug-in and the arrows do nothing of the session's; while plug-in rows show, the arrows walk them with the picks as
 /// one column and Enter on a selected row opens it. `true` when the session is not to see the key.
 fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
@@ -927,8 +925,11 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     if open {
         match key {
             ui::Key::Escape => {
-                if !held {
-                    escape_panel();
+                let does = with(|a| a.plugins.on_esc()).flatten();
+                match does {
+                    _ if held => {}
+                    Some(event) => plugin_step(|a| a.plugins.panel_event(event)),
+                    None => escape_panel(),
                 }
             }
             ui::Key::Backspace => {
@@ -965,7 +966,8 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     match key {
         ui::Key::Up | ui::Key::Down => {
             let arrow = if key == ui::Key::Up { plugins::Arrow::Up } else { plugins::Arrow::Down };
-            match plugins::move_selection(arrow, selected, rows.reach, picks, session_selected) {
+            let move_selection = if rows.under_sum { plugins::move_selection_under } else { plugins::move_selection };
+            match move_selection(arrow, selected, rows.reach, picks, session_selected) {
                 plugins::Move::Session => return false,
                 plugins::Move::Select(s) => {
                     with(|a| a.plugins.move_to(s, rows.shown));

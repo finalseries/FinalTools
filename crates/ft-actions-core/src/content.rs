@@ -4,6 +4,7 @@ use std::fmt;
 use std::ops::RangeInclusive;
 
 use crate::recognize::{recognize_path, recognize_url, PathForm};
+use crate::sum::{reckon, Sum};
 
 /// One attached file or folder. The caller reads its kind if it knows it; this crate never touches the disk
 /// (REQ-310). Its `Debug` shows the kind, never the path.
@@ -105,6 +106,8 @@ pub enum TextForm {
     Url,
     /// REQ-318.
     Path,
+    /// REQ-338.
+    Sum,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,6 +133,7 @@ pub(crate) enum Selected<'a> {
     Whole(&'a str),
     Url(String),
     Path(PathForm, &'a str),
+    Sum(Sum),
     Files(&'a [FileRef]),
     Window(&'a FrontWindow),
 }
@@ -184,6 +188,7 @@ impl Rule {
                     TextForm::Any => Some(Selected::Text(text)),
                     TextForm::Url => recognize_url(text).map(Selected::Url),
                     TextForm::Path => recognize_path(text).map(|f| Selected::Path(f, text)),
+                    TextForm::Sum => reckon(text).map(Selected::Sum),
                 }
             }
             Rule::Whole { bytes } => {

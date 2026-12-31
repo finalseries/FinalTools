@@ -12,6 +12,7 @@ use ft_common::lang::{with, Lang};
 /// A content action as its accessors read it.
 #[derive(Clone, Debug, PartialEq)]
 enum A {
+    Calculate(String),
     OpenUrl(String),
     GoToPath(String, PathForm),
     WebSearch { engine: String, url: String },
@@ -22,6 +23,7 @@ enum A {
 
 fn view(action: &ContentAction) -> A {
     match action {
+        ContentAction::Calculate(a) => A::Calculate(a.plain().into()),
         ContentAction::OpenUrl(a) => A::OpenUrl(a.address().into()),
         ContentAction::GoToPath(a) => A::GoToPath(a.text().into(), a.form()),
         ContentAction::WebSearch(a) => A::WebSearch { engine: a.engine().into(), url: a.url().into() },
