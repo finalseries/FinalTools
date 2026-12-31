@@ -7,7 +7,7 @@ use std::time::Duration;
 use ft_common::placement::LAUNCHER_SURFACE;
 use gpui::{
     canvas, div, img, prelude::*, px, AnyElement, App, ClickEvent, Div,
-    ElementId, FontWeight, Hsla, ImageSource, SharedString, Stateful, Window,
+    ElementId, FontWeight, Hsla, ImageSource, SharedString, Stateful, Window, WindowControlArea,
 };
 
 use crate::pace::{Move, Moves};
@@ -416,7 +416,8 @@ pub(crate) fn draw(
                 .children(footer.renewal.as_ref().filter(|r| footer.says.is_none() || !matches!(r, Renewal::Offer { .. })).map(|r| renewal(r, t, still, renew))),
         )
         .children(footer.says.as_ref().map(|(keys, does)| part("ft-footer-says", does, keys, t.secondary.into(), t, None::<fn(&ClickEvent, &mut Window, &mut App)>)))
-        .child(div().flex_1())
+        // What no part takes moves the window (01's REQ-11).
+        .child(div().debug_selector(|| "ft-footer-grip".into()).flex_1().h_full().window_control_area(WindowControlArea::Drag))
         .child(
             div()
                 .min_w_0()

@@ -378,6 +378,11 @@ input window's and the history's together, so the session of the one that was dr
 and the app changes it for both, as a change made on the page (`remember_from_now`). A press on the row that leaves
 the window where it was is no drag (`moved`): nothing is stored.
 
+Both windows are taken hold of where nothing else is: the row around the box, the box itself while it is empty, what is
+more than 32 units after its text, and what the bar at the bottom leaves free. A click there still puts the caret. The price
+is that a selection cannot begin that far after the text; it begins on the text, just after it, or with the keys. These
+places answer as a caption, so the system does the move, and the pointer is an arrow over the box's part of them.
+
 **Bound to entries.** An item menu, and every action that comes back later, is bound to the entry's key and
 never to a row number: the menu shown is remembered with its entry, a choice counts only when it was offered
 for that entry in that menu, and it does nothing once the entry is gone. The alias prompt's answer and the
