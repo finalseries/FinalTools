@@ -5620,6 +5620,9 @@ mod tests {
             let whole = cx.debug_bounds("ft-sum").expect("the card");
             let line = |k: usize| px(k as f32 * LINE_HEIGHT);
             assert_eq!((whole.top() - before[0].top() + line(above), whole.size.height), (px(6.0), px(108.0)), "{above}");
+            let seen = cx.debug_bounds("ft-sum-seen").expect("what is in sight of it");
+            assert_eq!((seen.top(), seen.bottom()), (before[0].top(), before[2 - above].bottom()), "{above}");
+            assert!(["ft-sum-left", "ft-sum-right"].iter().all(|n| cx.debug_bounds(n).is_some_and(|b| b.top() >= seen.top() && b.bottom() <= seen.bottom())), "{above}");
             for (at, tells) in (0..4 - above).map(|k| (k, if k < 3 - above { 0 } else { k })) {
                 host.1.borrow_mut().clear();
                 cx.simulate_click(point(before[at].center().x, before[at].top() + px(4.0)), Modifiers::none());

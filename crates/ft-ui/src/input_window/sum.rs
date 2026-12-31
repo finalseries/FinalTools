@@ -162,8 +162,17 @@ pub(super) fn draw(card: &SumCard, above: usize, width: f32, t: &Theme, lights: 
                 .text_color(t.secondary)
                 .child(if card.rounded { "≈" } else { "=" }),
         );
-    // The first line holds the whole card, which goes on over the lines under it.
-    div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().when(above > 0, |d| d.overflow_hidden()).child(shape).into_any_element()
+    // The first line holds the whole card, which goes on over the lines under it; what is scrolled away is cut off.
+    let seen = div()
+        .debug_selector(|| "ft-sum-seen".into())
+        .absolute()
+        .top_0()
+        .left_0()
+        .w_full()
+        .h(px(HEIGHT - above as f32 * LINE_HEIGHT))
+        .overflow_hidden()
+        .child(shape);
+    div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(seen).into_any_element()
 }
 
 #[cfg(test)]
