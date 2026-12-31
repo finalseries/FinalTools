@@ -164,6 +164,9 @@ fn the_one_that_fails() {
                 assert_eq!(crate::util::guarded("a test", || -> u8 { panic!("{secret}") }), None);
             }
             assert!(collect(dir).iter().map(|n| n.crash.outcome).eq([Outcome::WentOn; 2]));
+            // Another thread that says so is not waited for either.
+            std::thread::spawn(|| crate::util::guarded("a test", || -> u8 { panic!("another") })).join().unwrap();
+            assert_eq!(collect(dir).len(), 3);
         }
         // It takes longer to go than another thread's would wait.
         "slowly out" => {
@@ -181,7 +184,7 @@ fn the_one_that_fails() {
             std::process::exit(3);
         }
         // Another thread fails and is over it while the main one is still on its way out.
-        "both" | "many, then both" | "one within" | "many, then one within" => {
+        "both" | "many, then both" | "one within" | "many, then one within" | "thrown on within" => {
             for _ in 0..if how.contains("many") { 130 } else { 0 } {
                 caught();
             }
@@ -192,7 +195,12 @@ fn the_one_that_fails() {
                 }
             }
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _last = Last(|| if how.contains("one within") { let _: Option<u8> = crate::util::guarded("a test", || panic!("{secret}")); } else { caught() });
+                let _last = Last(|| match how.as_str() {
+                    "one within" | "many, then one within" => drop(crate::util::guarded("a test", || -> u8 { panic!("{secret}") })),
+                    // No hook hears of it, so there is no note that it is about.
+                    "thrown on within" => drop(crate::util::guarded("a test", || -> u8 { std::panic::resume_unwind(Box::new(1)) })),
+                    _ => caught(),
+                });
                 std::panic::panic_any(1);
             }));
             std::process::exit(3);
@@ -201,7 +209,7 @@ fn the_one_that_fails() {
         "held" => {
             let _ = std::panic::catch_unwind(|| panic!("{secret}"));
             let open = alone(&found(&dir.join(FOLDER), NOTE).unwrap()[0]);
-            super::caught();
+            super::caught(0);
             assert!(collect(dir).is_empty());
             drop(open);
             assert!(collect(dir).iter().map(|n| n.crash.outcome).eq([Outcome::WentOn]));
@@ -425,16 +433,16 @@ fn a_helper_notes_where_it_was_told() {
 fn the_main_threads_own_went_on_once_it_is_said_to_be_caught_and_not_by_time() {
     let dir = folder("told");
     assert!(fails("caught and told", &dir));
-    assert_eq!(taken(&dir).len(), 2);
+    assert_eq!(taken(&dir).len(), 3);
     let dir = folder("held");
     assert!(fails("held", &dir));
-    for how in ["both", "many, then both", "one within", "many, then one within"] {
+    for how in ["both", "many, then both", "one within", "many, then one within", "thrown on within"] {
         let dir = folder(how);
         assert!(!fails(how, &dir));
         let all = collect(&dir);
         let ended: Vec<_> = all.iter().filter(|n| n.crash.outcome == Outcome::Ended).collect();
         assert!(ended.len() == 1 && ended[0].name.contains("-1-"), "{how}: {ended:?}");
-        assert_eq!(all.len(), if how.contains("many") { 101 } else { 2 }, "{how}");
+        assert_eq!(all.len(), match how { "thrown on within" => 1, how if how.contains("many") => 101, _ => 2 }, "{how}");
     }
     let dir = folder("slowly");
     assert!(!fails("slowly out", &dir));
@@ -527,6 +535,19 @@ fn a_note_takes_no_other_files_place() {
     put(&path, &crash).unwrap();
     assert!(read(&path).unwrap() == Some(crash) && !part.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A disk without room, as far as a file that may not be written is one.
+#[test]
+fn what_there_was_no_room_for_is_said_before_anything_later() {
+    let path = folder("room").join("1-2.run");
+    std::fs::write(&path, "ft-crash run 1\n").unwrap();
+    let mut says = Says { file: Some(File::open(&path).unwrap()), waits: b"3\n".to_vec() };
+    assert!(!says.written() && says.waits == b"3\n");
+    says.waits.extend(b"4\n");
+    says.file = Some(OpenOptions::new().append(true).open(&path).unwrap());
+    assert!(says.written() && says.waits.is_empty());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "ft-crash run 1\n3\n4\n");
 }
 
 #[test]

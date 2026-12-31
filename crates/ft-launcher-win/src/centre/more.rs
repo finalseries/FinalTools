@@ -390,9 +390,9 @@ struct Live {
     engine_row: Option<usize>,
     /// The crash record whose report shows.
     crash: Option<Crash>,
-    /// Every crash that was in the list since the page came, in the order they were first seen: a press is about the
-    /// record it was made on, though another took its place meanwhile.
-    crashes_seen: Vec<Crash>,
+    /// Every record that was in the list since the page came, in the order they were first seen: a press is about the
+    /// record it was made on, though another took its place meanwhile. One that says something else by now is another.
+    crashes_seen: Vec<Record>,
 }
 
 /// What the person did to a control that is not a text field.
@@ -658,11 +658,15 @@ pub fn open_crash(crash: &Crash) -> Option<Id> {
     with_live(|l| {
         let Shown::About(_, _, now) = &l.shown else { return None };
         let there = now.crashes.iter().find(|c| c.record.crash.same(crash))?;
-        let id = l.crash_id(&there.record.crash)?;
+        let id = l.crash_id(&there.record)?;
         l.crash = Some(there.record.crash.clone());
         Some(id)
     })
     .flatten()
+}
+
+fn says_the_same(a: &Record, b: &Record) -> bool {
+    (&a.crash, a.times) == (&b.crash, b.times)
 }
 
 fn crash_title(c: &CrashNow) -> String {
@@ -1063,8 +1067,8 @@ fn command(id: Id, did: Did) -> bool {
                 }
                 _ if id >= ids::CRASHES => {
                     let (at, what) = ((id - ids::CRASHES) / ids::CRASH_IDS, (id - ids::CRASHES) % ids::CRASH_IDS);
-                    let Some(crash) = with_live(|l| l.crashes_seen.get(at as usize).cloned()).flatten() else { return false };
-                    let Some(CrashNow { record, .. }) = crashes.crashes.iter().find(|c| c.record.crash.same(&crash)) else { return false };
+                    let Some(seen) = with_live(|l| l.crashes_seen.get(at as usize).cloned()).flatten() else { return false };
+                    let Some(CrashNow { record, .. }) = crashes.crashes.iter().find(|c| says_the_same(&c.record, &seen)) else { return false };
                     let base = id - what;
                     // Only what the person has before them is handed over.
                     if [ids::COPY_REPORT, ids::REPORT].contains(&what) && !with_live(|l| l.shows_crash(record)).unwrap_or(false) {
@@ -1237,14 +1241,14 @@ impl Live {
     fn see_crashes(&mut self) {
         let Shown::About(_, _, now) = &self.shown else { return };
         for c in &now.crashes {
-            if !self.crashes_seen.iter().any(|seen| seen.same(&c.record.crash)) {
-                self.crashes_seen.push(c.record.crash.clone());
+            if !self.crashes_seen.iter().any(|seen| says_the_same(seen, &c.record)) {
+                self.crashes_seen.push(c.record.clone());
             }
         }
     }
 
-    fn crash_id(&self, crash: &Crash) -> Option<Id> {
-        (0..).zip(&self.crashes_seen).find(|(_, seen)| seen.same(crash)).map(|(at, _)| ids::CRASHES + ids::CRASH_IDS * at)
+    fn crash_id(&self, record: &Record) -> Option<Id> {
+        (0..).zip(&self.crashes_seen).find(|(_, seen)| says_the_same(seen, record)).map(|(at, _)| ids::CRASHES + ids::CRASH_IDS * at)
     }
 
     fn crashes(&self, now: &CrashesNow) -> Group {
@@ -1253,7 +1257,7 @@ impl Live {
             rows.push(kit::row(ids::NO_CRASHES, text::NO_CRASHES.s(), kit::info("")));
         }
         for c in &now.crashes {
-            let Some(id) = self.crash_id(&c.record.crash) else { continue };
+            let Some(id) = self.crash_id(&c.record) else { continue };
             let opened = self.shows_crash(&c.record);
             let (version, times) = (&c.record.crash.version, c.record.times);
             let about = trf!(zh: ("版本 {version}，共 {times} 次"), en: ("Version {version}, {}", ft_common::lang::count(times, "time", "times")));
@@ -1681,7 +1685,17 @@ mod tests {
         assert!(matches!(row_of(id(1, ids::REPORT_TEXT)).set, Set::Box(text, _) if text == shown));
         assert!(event(&Event::Click(id(1, ids::VIEW))));
         assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(1, ids::REPORT_TEXT)));
-        assert!(event(&Event::Click(id(1, ids::DELETE))) && event(&Event::Click(id(2, ids::DELETE))));
+        // It came again: what a press was made on says something else by now, and the new text shows first.
+        assert!(event(&Event::Click(id(1, ids::VIEW))));
+        CRASHES.with(|c| take(&mut c.borrow_mut().1, crash(Program::Main, Outcome::Ended, 400), (0, 0), 400));
+        refresh();
+        for button in [ids::COPY_REPORT, ids::REPORT, ids::DELETE] {
+            assert!(!event(&Event::Click(id(1, button))));
+        }
+        assert!(CRASHES.with(|c| c.borrow().0.len() == 1 && c.borrow().1.len() == 2));
+        assert!(matches!(row_of(id(3, ids::REPORT_TEXT)).set, Set::Box(text, _) if text != shown));
+        assert!(event(&Event::Click(id(3, ids::COPY_REPORT))) && CRASHES.with(|c| c.borrow_mut().0.pop()).is_some());
+        assert!(event(&Event::Click(id(3, ids::DELETE))) && event(&Event::Click(id(2, ids::DELETE))));
         row_of(ids::NO_CRASHES);
         assert!(event(&Event::Click(ids::FEEDBACK)) && row_of(ids::FEEDBACK).detail.ends_with("\n开了"));
         forget();

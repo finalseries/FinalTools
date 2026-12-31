@@ -18,7 +18,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{Thread, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -66,7 +66,7 @@ struct Notes {
     run: String,
     next: AtomicU64,
     /// The run's own file, from the first note on.
-    says: Mutex<Option<File>>,
+    says: Mutex<Says>,
     /// The note of another thread than the main one beyond [`MOST`].
     extra: Mutex<Option<Noted>>,
     settle: Mutex<Sender<(Noted, Instant)>>,
@@ -75,10 +75,33 @@ struct Notes {
     faults: Thread,
 }
 
+#[derive(Default)]
+struct Says {
+    file: Option<File>,
+    /// What there was no room for on the disk. It goes before anything else, or a later note would be judged without it.
+    waits: Vec<u8>,
+}
+
+impl Says {
+    /// Whether all of it is in the file.
+    fn written(&mut self) -> bool {
+        let Some(file) = &mut self.file else { return false };
+        while !self.waits.is_empty() {
+            match file.write(&self.waits) {
+                Ok(n) if n > 0 => drop(self.waits.drain(..n)),
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
 #[derive(Clone)]
 struct Noted {
     number: u64,
     path: PathBuf,
+    /// That the program went on after it was said.
+    said: Arc<AtomicBool>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -89,12 +112,12 @@ impl Notes {
     /// Before the first note is there, so that none is ever without it.
     fn begins(&self) -> bool {
         let mut says = lock(&self.says);
-        if says.is_none() {
+        if says.file.is_none() {
             // Others may read it. That they can neither write nor remove it shows that this run lives.
             let path = self.folder.join(format!("{}.{RUN}", self.run));
             if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ.0).open(&path) {
                 if writeln!(file, "{RUN_HEAD}").is_ok() {
-                    *says = Some(file);
+                    says.file = Some(file);
                 } else {
                     // Out of the way of the next one: there may be room by then.
                     drop(file);
@@ -102,16 +125,21 @@ impl Notes {
                 }
             }
         }
-        says.is_some()
+        says.written()
     }
 
     fn say(&self, what: std::fmt::Arguments) {
-        if let Some(file) = lock(&self.says).as_mut() {
-            let _ = file.write_all(format!("{what}\n").as_bytes());
+        let mut says = lock(&self.says);
+        if says.file.is_some() {
+            says.waits.extend(format!("{what}\n").bytes());
+            says.written();
         }
     }
 
     fn went_on(&self, noted: &Noted) {
+        if noted.said.swap(true, Ordering::Relaxed) {
+            return;
+        }
         // One beyond the most is none to keep. Only one that stays has to be told of, or the file would grow and grow.
         if noted.number < MOST || !removed(&noted.path) {
             self.say(format_args!("{}", noted.number));
@@ -129,9 +157,9 @@ static NOTES: OnceLock<Notes> = OnceLock::new();
 thread_local! {
     /// When this thread was noted last: a panic that cannot unwind is reported to the hook a second time.
     static NOTED: Cell<Option<Instant>> = const { Cell::new(None) };
-    /// The main thread's panics that nobody is known to have caught, the last one last: while it is on its way out for
-    /// one, another may come and be caught. None is one without a note.
-    static OPEN: RefCell<Vec<Option<Noted>>> = const { RefCell::new(Vec::new()) };
+    /// This thread's panics that nobody is known to have caught, the last one last, with their numbers: while it is on its
+    /// way out for one, another may come and be caught. None is one without a note.
+    static OPEN: RefCell<Vec<(u64, Option<Noted>)>> = const { RefCell::new(Vec::new()) };
 }
 
 /// What the filter leaves for the thread that writes. Only the first failing thread writes it.
@@ -223,11 +251,21 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
     let _ = BEFORE.set(unsafe { SetUnhandledExceptionFilter(Some(filter)) });
 }
 
-/// This thread's last panic was caught and it goes on. For whoever catches one that the main thread may have.
-pub fn caught() {
-    let last = OPEN.try_with(|o| o.borrow_mut().pop()).ok().flatten().flatten();
-    if let (Some(noted), Some(notes)) = (last, NOTES.get()) {
-        notes.went_on(&noted);
+/// For [`caught`]: the panics from here on.
+pub fn mark() -> u64 {
+    NOTES.get().map_or(0, |notes| notes.next.load(Ordering::Relaxed))
+}
+
+/// This thread's panics since `mark` were caught and it goes on. For whoever catches one that the main thread may have. One
+/// that is thrown on ([`std::panic::resume_unwind`]) comes past no hook, so nothing may have been noted since.
+pub fn caught(mark: u64) {
+    let since = OPEN.try_with(|o| {
+        let mut open = o.borrow_mut();
+        let at = open.iter().position(|(number, _)| *number >= mark).unwrap_or(open.len());
+        open.split_off(at)
+    });
+    if let Some(notes) = NOTES.get() {
+        since.unwrap_or_default().iter().filter_map(|(_, noted)| noted.as_ref()).for_each(|noted| notes.went_on(noted));
     }
 }
 
@@ -311,13 +349,12 @@ fn read(path: &Path) -> std::io::Result<Option<Crash>> {
 }
 
 fn text(path: &Path) -> std::io::Result<Option<String>> {
-    let bytes = match std::fs::metadata(path) {
-        Ok(m) if m.is_file() && m.len() <= READS => std::fs::read(path),
-        Ok(_) => return Ok(None),
-        Err(e) => Err(e),
-    };
-    match bytes {
-        Ok(bytes) => Ok(String::from_utf8(bytes).ok()),
+    let mut bytes = Vec::new();
+    // A folder is none, and does not open.
+    let done = std::fs::metadata(path).and_then(|m| if m.is_file() { File::open(path)?.take(READS + 1).read_to_end(&mut bytes) } else { Ok(0) });
+    match done {
+        Ok(_) if bytes.is_empty() || bytes.len() as u64 > READS => Ok(None),
+        Ok(_) => Ok(String::from_utf8(bytes).ok()),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
@@ -398,11 +435,13 @@ struct Judged<'a> {
 /// `passes`.
 fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result<Vec<Judged<'a>>> {
     let says = match text(run)? {
+        // What follows the last line break was cut off.
         Some(says) if says.lines().next() == Some(RUN_HEAD) => says,
         None if !run.exists() => String::new(),
         // A later version's.
         _ => return Ok(Vec::new()),
     };
+    let says = says.rsplit_once('\n').map_or("", |(whole, _)| whole);
     let told: HashSet<u64> = says.lines().filter_map(|l| l.parse().ok()).collect();
     let well: u64 = says.lines().filter_map(|l| l.strip_prefix(WELL)?.parse().ok()).max().unwrap_or(0);
     let (mut all, mut open) = (Vec::new(), Vec::new());
@@ -481,7 +520,7 @@ pub fn forget(data_dir: &Path, name: &str) -> bool {
 fn write(notes: &Notes, crash: &Crash, mains: bool, number: u64) -> Option<Noted> {
     std::fs::create_dir_all(&notes.folder).ok()?;
     let path = notes.folder.join(format!("{}-{}-{number}.{NOTE}", notes.run, u8::from(mains)));
-    (notes.begins() && put(&path, crash).is_ok()).then_some(Noted { number, path })
+    (notes.begins() && put(&path, crash).is_ok()).then_some(Noted { number, path, said: Arc::default() })
 }
 
 /// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
@@ -527,7 +566,8 @@ fn note_panic(at: Option<(&str, u32)>) {
     let Ok(last) = NOTED.try_with(|n| n.replace(Some(Instant::now()))) else { return };
     // The second report comes from the core library's own file, not from where the program failed.
     let again = at.is_some_and(|(file, _)| is_cores(file));
-    let open = OPEN.try_with(|o| !o.borrow().is_empty()).unwrap_or(false);
+    let mains = std::thread::current().id() == notes.main;
+    let open = mains && OPEN.try_with(|o| !o.borrow().is_empty()).unwrap_or(false);
     if again && (open || last.is_some_and(|l| l.elapsed() < SETTLES)) {
         return;
     }
@@ -538,12 +578,11 @@ fn note_panic(at: Option<(&str, u32)>) {
     let own = module_at(note_panic as *const c_void).0;
     let place = at.map_or_else(|| calls.first().cloned().unwrap_or_else(|| Place::offset(&own, 0)), |(file, line)| Place::line(&own, file, line));
     let crash = crash(notes, Fault::Panic, place, calls);
-    let mains = std::thread::current().id() == notes.main;
     let number = notes.next.fetch_add(1, Ordering::Relaxed);
     if mains {
         // On its way out for another that has the place beyond the most, that one keeps it.
         let noted = if open && number >= MOST { None } else { write(notes, &crash, mains, number) };
-        let _ = OPEN.try_with(|o| o.borrow_mut().push(noted));
+        let _ = OPEN.try_with(|o| o.borrow_mut().push((number, noted)));
         return;
     }
     let noted = if number < MOST {
@@ -558,6 +597,11 @@ fn note_panic(at: Option<(&str, u32)>) {
         noted
     };
     if let Some(noted) = noted {
+        let _ = OPEN.try_with(|o| {
+            let mut open = o.borrow_mut();
+            open.retain(|(_, n)| n.as_ref().is_some_and(|n| !n.said.load(Ordering::Relaxed)));
+            open.push((number, Some(noted.clone())));
+        });
         let _ = lock(&notes.settle).send((noted, Instant::now()));
     }
 }

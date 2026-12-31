@@ -6,7 +6,7 @@
 //! else, and what is known then is known until this program ends.
 
 use std::cell::{Cell, RefCell};
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -197,7 +197,7 @@ impl Kept {
     /// `gone` of the records go, unless the file cannot be written, or a note that may be of one is still there: then
     /// nothing changes.
     fn drop_if(&mut self, gone: impl Fn(&Record) -> bool) -> bool {
-        if !self.known() || !self.save() || !self.taken.is_empty() {
+        if !self.known() || !self.taken.is_empty() && !(self.save() && self.taken.is_empty()) {
             return false;
         }
         let before = self.records.clone();
@@ -213,12 +213,12 @@ impl Kept {
 /// The records and the notes in them. No file, or one with something else in it, holds none; one that cannot be read now
 /// or is longer than this program writes it, is an error, and one of a later version is `Unsupported`: it stays for that one.
 fn read(file: &Path) -> std::io::Result<(Vec<Record>, Vec<String>)> {
-    let bytes = match std::fs::metadata(file) {
-        Ok(m) if m.is_file() && m.len() > READS => return Err(ErrorKind::FileTooLarge.into()),
-        Ok(m) if m.is_file() => std::fs::read(file)?,
+    let mut bytes = Vec::new();
+    match std::fs::metadata(file).and_then(|m| if m.is_file() { std::fs::File::open(file)?.take(READS + 1).read_to_end(&mut bytes) } else { Ok(0) }) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
-        _ => Vec::new(),
-    };
+        _ if bytes.len() as u64 > READS => return Err(ErrorKind::FileTooLarge.into()),
+        _ => {}
+    }
     let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Default::default()) };
     if all["v"].as_u64().is_some_and(|v| v > FORMAT.into()) {
         return Err(ErrorKind::Unsupported.into());
