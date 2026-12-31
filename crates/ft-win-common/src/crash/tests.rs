@@ -692,6 +692,23 @@ fn what_is_held_to_be_removed_cannot_be_kept_by_another() {
     assert!(!path.exists() && may_go(&path).unwrap().is_none());
 }
 
+/// By the file that is open, not by a name another may have by then.
+#[test]
+fn an_open_file_gets_its_name_and_goes() {
+    let dir = folder("by handle");
+    let new = |name: &str| OpenOptions::new().write(true).access_mode((FILE_GENERIC_WRITE | DELETE).0).create_new(true).share_mode(0).open(dir.join(name)).unwrap();
+    let whole = dir.canonicalize().unwrap();
+    std::fs::write(dir.join("there"), "mine").unwrap();
+    let file = new("a");
+    assert!(rename(&file, &whole.join("there")).is_err() && dir.join("a").exists());
+    rename(&file, &whole.join("b 名")).unwrap();
+    // Another has the first name now.
+    std::fs::write(dir.join("a"), "mine").unwrap();
+    delete(&file).unwrap();
+    drop(file);
+    assert!(!dir.join("b 名").exists() && ["a", "there"].iter().all(|n| std::fs::read_to_string(dir.join(n)).unwrap() == "mine"));
+}
+
 #[test]
 fn many_that_cannot_be_removed_take_no_longer_than_a_few() {
     let dir = folder("many held");

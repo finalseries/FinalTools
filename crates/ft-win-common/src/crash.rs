@@ -14,7 +14,9 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::{c_void, OsString};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -23,9 +25,13 @@ use std::thread::{Thread, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
-use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Storage::FileSystem::{MoveFileExW, DELETE, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS};
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HANDLE, HMODULE};
+use windows::Win32::Storage::FileSystem::{
+    FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_FLAG_DELETE,
+    FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+};
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -117,13 +123,12 @@ impl Notes {
         if says.file.is_none() {
             // Others may read it. That they can neither write nor remove it shows that this run lives.
             let path = self.folder.join(format!("{}.{RUN}", self.run));
-            if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ.0).open(&path) {
+            if let Ok(mut file) = OpenOptions::new().write(true).access_mode((FILE_GENERIC_WRITE | DELETE).0).create_new(true).share_mode(FILE_SHARE_READ.0).open(&path) {
                 if writeln!(file, "{RUN_HEAD}").is_ok() {
                     says.file = Some(file);
                 } else {
                     // Out of the way of the next one: there may be room by then.
-                    drop(file);
-                    let _ = std::fs::remove_file(&path);
+                    let _ = delete(&file);
                 }
             }
         }
@@ -327,14 +332,61 @@ fn numbers(path: &Path) -> Option<Vec<u64>> {
 
 /// Whether what is in it begins as a note does.
 fn is_note(path: &Path) -> std::io::Result<bool> {
+    begins(&File::open(path)?)
+}
+
+fn begins(file: &File) -> std::io::Result<bool> {
     let mut begins = Vec::new();
-    File::open(path)?.take(BEGINS.len() as u64).read_to_end(&mut begins)?;
+    file.take(BEGINS.len() as u64).read_to_end(&mut begins)?;
     Ok(begins == BEGINS)
+}
+
+/// Tells Windows something about an open file.
+///
+/// # Safety
+/// `what` is the structure that `class` takes, `size` bytes long.
+unsafe fn tell(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, what: *const c_void, size: usize) -> std::io::Result<()> {
+    // SAFETY: the file owns the handle and outlives the call; the rest is the caller's.
+    unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), class, what, size as u32) }.map_err(|_| std::io::Error::last_os_error())
+}
+
+/// Its name is free at once where the file system can do that, else when the last one closes it.
+/// <https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info>
+fn delete(file: &File) -> std::io::Result<()> {
+    let flags = [FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE];
+    let flags = FILE_DISPOSITION_INFO_EX_FLAGS(flags.iter().fold(0, |all, f| all | f.0));
+    let (at_once, later) = (FILE_DISPOSITION_INFO_EX { Flags: flags }, FILE_DISPOSITION_INFO { DeleteFile: true.into() });
+    // SAFETY: each is the structure of its class, with its size.
+    unsafe {
+        tell(file, FileDispositionInfoEx, (&raw const at_once).cast(), size_of_val(&at_once))
+            .or_else(|_| tell(file, FileDispositionInfo, (&raw const later).cast(), size_of_val(&later)))
+    }
+}
+
+/// Replaces nothing. `to` is as [`Path::canonicalize`] gives it, or it may be too long.
+/// <https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_rename_info>
+fn rename(file: &File, to: &Path) -> std::io::Result<()> {
+    let name: Vec<u16> = to.as_os_str().encode_wide().collect();
+    // The structure has room for the null at the end of the name.
+    let size = size_of::<FILE_RENAME_INFO>() + size_of_val(&name[..]);
+    let mut buffer = vec![0u64; size.div_ceil(size_of::<u64>())];
+    let info: *mut FILE_RENAME_INFO = buffer.as_mut_ptr().cast();
+    // SAFETY: the buffer is aligned for the structure and holds it with the whole name. All zero, it says to replace nothing.
+    unsafe {
+        (*info).FileNameLength = size_of_val(&name[..]) as u32;
+        (&raw mut (*info).FileName).cast::<u16>().copy_from_nonoverlapping(name.as_ptr(), name.len());
+        tell(file, FileRenameInfo, info.cast(), size)
+    }
 }
 
 /// It is gone then, or was none.
 fn remove_note(path: &Path, until: Instant) -> std::io::Result<()> {
-    match patiently_until(until, || if is_note(path)? { std::fs::remove_file(path) } else { Ok(()) }) {
+    // What is looked at and what goes is one file, whatever gets its name meanwhile.
+    let remove = || {
+        let file = OpenOptions::new().access_mode((DELETE | FILE_GENERIC_READ).0).open(path)?;
+        if begins(&file)? { delete(&file) } else { Ok(()) }
+    };
+    match patiently_until(until, remove) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
@@ -446,8 +498,8 @@ pub fn size(data_dir: &Path) -> u64 {
 
 /// Removes what a program left that ended while it wrote. At the start only, when no other is at it.
 pub fn tidy(data_dir: &Path) {
-    for part in found(&data_dir.join(FOLDER), PART).unwrap_or_default().iter().filter(|p| is_note(p).unwrap_or(false)) {
-        let _ = std::fs::remove_file(part);
+    for part in found(&data_dir.join(FOLDER), PART).unwrap_or_default() {
+        removed(&part);
     }
 }
 
@@ -607,8 +659,8 @@ fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result
 /// None while something of it cannot be read, or removed.
 fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
     if notes.is_empty() {
-        if !lives && is_note(run).unwrap_or(false) {
-            let _ = std::fs::remove_file(run);
+        if !lives {
+            removed(run);
         }
         return None;
     }
@@ -663,19 +715,15 @@ fn write(notes: &Notes, (crash, nanos): &(Crash, u128), mains: bool, number: u64
 /// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
 fn put(path: &Path, text: &str) -> std::io::Result<()> {
     let part = path.with_extension(PART);
-    // Nobody else reads it before it is whole: who clears waits for it, or says that something may stay.
-    let mut file = OpenOptions::new().write(true).create_new(true).share_mode(0).open(&part)?;
-    let done = file.write_all(text.as_bytes());
-    drop(file);
-    let done = done.and_then(|()| {
+    // Nobody else reads it before it is whole, or gets its name before it has its own: who clears waits for it, or says that
+    // something may stay.
+    let mut file = OpenOptions::new().write(true).access_mode((FILE_GENERIC_WRITE | DELETE).0).create_new(true).share_mode(0).open(&part)?;
+    let done = file.write_all(text.as_bytes()).and_then(|()| {
         // Unlike the calls of the standard library, this one takes a long path only in the form that comes back here.
-        let whole = |p: &Path| p.parent().and_then(|f| f.canonicalize().ok()).zip(p.file_name()).map_or_else(|| p.into(), |(f, name)| f.join(name));
-        let (from, to) = (HSTRING::from(whole(&part).as_os_str()), HSTRING::from(whole(path).as_os_str()));
-        // SAFETY: both names live until the call is over. Without a flag it replaces nothing.
-        unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.map_err(|_| std::io::Error::last_os_error())
+        rename(&file, &path.parent().and_then(|f| f.canonicalize().ok()).zip(path.file_name()).map_or_else(|| path.into(), |(f, name)| f.join(name)))
     });
     if done.is_err() {
-        let _ = std::fs::remove_file(&part);
+        let _ = delete(&file);
     }
     done
 }
