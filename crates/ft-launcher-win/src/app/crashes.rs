@@ -120,10 +120,9 @@ impl Kept {
         let before = self.records.clone();
         crash::tidy(&mut self.records, now);
         let mut more = false;
+        // Asked before any of them goes: it is not in the list any more then.
+        let new: Vec<_> = new.into_iter().filter(|n| !self.taken.contains(&n.name)).collect();
         for n in new {
-            if self.taken.contains(&n.name) {
-                continue;
-            }
             // Those before it may go first. When none can, the rest wait as files, in the order they came in.
             if self.taken.len() >= TAKEN && !(self.save() && self.taken.len() < TAKEN) {
                 break;
@@ -496,6 +495,10 @@ mod tests {
         // Once they can go, any number is taken at once.
         kept.take(many(3 * TAKEN), NOW);
         assert!(kept.taken.is_empty() && !kept.unsaved && kept.records[0].times == 3 * TAKEN as u32);
+        // One that is in the records already is among the last of them.
+        kept.taken.push(format!("1-1-0-{TAKEN}.txt"));
+        kept.take(many(TAKEN + 1), NOW);
+        assert_eq!(kept.records[0].times, 4 * TAKEN as u32);
         // The longest list there can be is one that is read again.
         std::fs::write(&file, vec![b' '; READS as usize + 1]).unwrap();
         assert!(Kept::open(&dir, NOW).unread && std::fs::metadata(&file).unwrap().len() > READS);

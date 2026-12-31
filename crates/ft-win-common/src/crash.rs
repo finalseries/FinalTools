@@ -68,13 +68,14 @@ struct Notes {
     /// The run's own file, from the first note on.
     says: Mutex<Option<File>>,
     /// The note of another thread than the main one beyond [`MOST`].
-    extra: Mutex<Option<PathBuf>>,
+    extra: Mutex<Option<Noted>>,
     settle: Mutex<Sender<(Noted, Instant)>>,
     /// The thread a panic of which ends the program, unless it is caught.
     main: ThreadId,
     faults: Thread,
 }
 
+#[derive(Clone)]
 struct Noted {
     number: u64,
     path: PathBuf,
@@ -270,21 +271,26 @@ pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
 /// file stays, which holds numbers alone.
 pub fn clear(data_dir: &Path) -> bool {
     let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
-    let entries = match std::fs::read_dir(data_dir.join(FOLDER)) {
-        Ok(entries) => entries,
-        Err(e) => return gone(&e),
-    };
+    let folder = data_dir.join(FOLDER);
     let mut all = true;
-    for entry in entries {
-        let Ok(path) = entry.map(|e| e.path()) else {
-            all = false;
-            continue;
+    // What a run says goes last, and not while one of its notes stays, which would be taken for what the run ended with.
+    let mut stays = HashSet::new();
+    for kind in [NOTE, PART, RUN] {
+        let files = match found(&folder, kind) {
+            Ok(files) => files,
+            Err(e) => return gone(&e),
         };
-        if named(&path, RUN) && lives(&path) || ![NOTE, PART, RUN].iter().any(|kind| named(&path, kind)) {
-            continue;
+        for path in files {
+            let run = numbers(&path).map(|n| n[..2].to_vec());
+            if kind == RUN && (stays.contains(&run) || lives(&path)) {
+                continue;
+            }
+            let done = patiently(|| if is_note(&path)? { std::fs::remove_file(&path) } else { Ok(()) });
+            if done.is_err_and(|e| !gone(&e)) {
+                all = false;
+                stays.insert(run);
+            }
         }
-        let done = patiently(|| if is_note(&path)? { std::fs::remove_file(&path) } else { Ok(()) });
-        all &= done.is_ok() || done.is_err_and(|e| gone(&e));
     }
     all
 }
@@ -365,7 +371,7 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
         return None;
     }
     let says = match text(run).ok()? {
-        Some(says) if says.starts_with(RUN_HEAD) => says,
+        Some(says) if says.lines().next() == Some(RUN_HEAD) => says,
         None if !run.exists() => String::new(),
         _ => return None,
     };
@@ -384,10 +390,10 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
             Err(_) => return None,
         }
     }
-    let last = if lives { None } else { ended_with(all.iter().filter(|a| !a.3).map(|(_, mains, number, _, crash)| (*mains, *number, crash.fault))) };
+    let last = if lives { None } else { ended_with(all.iter().enumerate().filter(|(_, a)| !a.3).map(|(at, (_, mains, number, _, crash))| (at, *mains, *number, crash.fault))) };
     let mut found = Vec::new();
-    for (path, _, number, caught, crash) in all {
-        let ended = Some(number) == last;
+    for (at, (path, _, number, caught, crash)) in all.into_iter().enumerate() {
+        let ended = Some(at) == last;
         if lives && !caught {
             continue;
         }
@@ -405,14 +411,14 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
 }
 
 /// Which of the failures nobody caught ended the program: an exception, or the first of the main thread, since any after
-/// it came on its way out; else the last one of another thread.
-fn ended_with(open: impl Iterator<Item = (bool, u64, Fault)>) -> Option<u64> {
-    open.min_by_key(|(mains, number, fault)| match (fault, mains) {
+/// it came on its way out; else the last one of another thread. Each has its place, which is what comes back.
+fn ended_with(open: impl Iterator<Item = (usize, bool, u64, Fault)>) -> Option<usize> {
+    open.min_by_key(|(_, mains, number, fault)| match (fault, mains) {
         (Fault::Exception(_), _) => (0, *number),
         (Fault::Panic, true) => (1, *number),
         (Fault::Panic, false) => (2, u64::MAX - number),
     })
-    .map(|(_, number, _)| number)
+    .map(|(at, ..)| at)
 }
 
 /// Removes the note of this name, which is kept elsewhere by now; false when it is still there. No other note ever has
@@ -497,9 +503,10 @@ fn note_panic(at: Option<(&str, u32)>) {
         write(notes, &crash, mains, number)
     } else {
         let mut extra = lock(&notes.extra);
-        let noted = write(notes, &crash, mains, number);
-        if let Some(before) = noted.as_ref().and_then(|n| extra.replace(n.path.clone())) {
-            let _ = std::fs::remove_file(before);
+        // Two threads may come here in another order than they were numbered: the later one stays.
+        let noted = if extra.as_ref().is_some_and(|e| e.number > number) { None } else { write(notes, &crash, mains, number) };
+        if let Some(before) = noted.as_ref().and_then(|n| extra.replace(n.clone())) {
+            let _ = std::fs::remove_file(before.path);
         }
         noted
     };

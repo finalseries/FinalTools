@@ -311,9 +311,16 @@ fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
     drop(held);
     let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
     assert_eq!(how, [("1-2-0-3.txt".into(), Outcome::WentOn), ("1-2-1-5.txt".into(), Outcome::Ended)]);
+    // Two of one number are two, and one ends it at most.
+    put("1-2-0-5.txt");
+    let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
+    assert!(how.len() == 3 && how.iter().filter(|h| h.1 == Outcome::Ended).eq([&("1-2-1-5.txt".into(), Outcome::Ended)]), "{how:?}");
     // What a later version says there is for that one to read.
-    std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 2\n").unwrap();
-    assert!(collect(&dir).is_empty() && clear(&dir) && std::fs::read_dir(dir.join(FOLDER)).unwrap().count() == 0);
+    for later in ["ft-crash run 2\n", "ft-crash run 10\n"] {
+        std::fs::write(dir.join(FOLDER).join("1-2.run"), later).unwrap();
+        assert!(collect(&dir).is_empty());
+    }
+    assert!(clear(&dir) && std::fs::read_dir(dir.join(FOLDER)).unwrap().count() == 0);
 }
 
 #[test]
@@ -332,9 +339,9 @@ fn what_was_cleared_stays_away() {
 fn a_program_that_ended_well_soon_after_went_on() {
     let dir = folder("well-after");
     assert!(fails("well after all", &dir));
-    // Though somebody had the note open then, and still has.
+    // Though somebody had the note open then, and still has, and it could not be cleared.
     let held = alone(&found(&dir.join(FOLDER), NOTE).unwrap()[0]);
-    assert!(collect(&dir).is_empty());
+    assert!(collect(&dir).is_empty() && !clear(&dir));
     drop(held);
     assert_eq!(one(&dir).outcome, Outcome::WentOn);
 }
