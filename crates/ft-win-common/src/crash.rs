@@ -1,26 +1,30 @@
 //! Writes a note when this program fails (04-preferences' REQ-455), and reads the notes back.
 //!
-//! A panic is noted by the hook, before anybody knows whether it is caught. A note says that the program ended; one
-//! that is still running [`SETTLES`] later writes it again as gone on. An exception of Windows is noted by a thread
+//! A panic is noted by the hook, before anybody knows whether it is caught, so its note says that the program ended. It is
+//! written again as gone on once that is known: by the one who caught it ([`caught`]), at a clean end ([`ends_well`]), or
+//! by a later note of the same run. One of another thread than the main one ends no program by itself, so [`SETTLES`]
+//! later is enough there; the main one may still be on its way out by then. An exception of Windows is noted by a thread
 //! made for it at the start, since the failing one may hold any lock; the failing one waits for it, [`WAITS`] at most.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_void, OsString};
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Seek, Write};
 use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Mutex, OnceLock};
-use std::thread::Thread;
+use std::thread::{Thread, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, HMODULE};
 use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, MoveFileExW, VerQueryValueW, MOVEFILE_REPLACE_EXISTING, MOVE_FILE_FLAGS, VS_FIXEDFILEINFO,
+    FileDispositionInfo, GetFileVersionInfoSizeW, GetFileVersionInfoW, MoveFileExW, SetFileInformationByHandle, VerQueryValueW, DELETE,
+    FILE_DISPOSITION_INFO, MOVEFILE_REPLACE_EXISTING, MOVE_FILE_FLAGS, VS_FIXEDFILEINFO,
 };
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
@@ -29,7 +33,7 @@ use windows::Win32::System::LibraryLoader::{
 
 /// The folder of the notes, in the data folder.
 pub const FOLDER: &str = "crashes";
-/// After this a program that still runs has caught its failure.
+/// After this a program that still runs goes on without the thread that failed, or that caught it.
 const SETTLES: Duration = Duration::from_secs(2);
 /// The longest a failing thread waits for its note.
 const WAITS: Duration = Duration::from_secs(2);
@@ -58,6 +62,8 @@ struct Notes {
     panics: AtomicUsize,
     written: AtomicUsize,
     settle: Mutex<Sender<Waiting>>,
+    /// The thread a panic of which ends the program, unless it is caught.
+    main: ThreadId,
     faults: Thread,
 }
 
@@ -78,6 +84,8 @@ static NOTES: OnceLock<Notes> = OnceLock::new();
 thread_local! {
     /// When this thread was noted last: a panic that cannot unwind is reported to the hook a second time.
     static NOTED: Cell<Option<Instant>> = const { Cell::new(None) };
+    /// The note of this thread's panic that nobody is known to have caught.
+    static OPEN: RefCell<Option<(PathBuf, Crash)>> = const { RefCell::new(None) };
 }
 
 /// What the filter leaves for the thread that writes. Only the first failing thread writes it.
@@ -90,7 +98,7 @@ static DONE: AtomicBool = AtomicBool::new(false);
 /// The filter that was there before ours.
 static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 
-/// Notes this program's failures from here on, under `data_dir`. The hook and the filter that were there before still
+/// Notes this program's failures from here on, under `data_dir`. For the main thread to call. The hook and the filter that were there before still
 /// run, after ours. Without the threads nothing is noted: the program works as well without.
 pub fn install(data_dir: &Path, version: &str, program: Program) {
     install_in(data_dir.join(FOLDER), version, program);
@@ -150,6 +158,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         panics: AtomicUsize::new(0),
         written: AtomicUsize::new(0),
         settle: Mutex::new(settle),
+        main: std::thread::current().id(),
         faults: faults.thread().clone(),
     };
     if settler.is_err() || NOTES.set(notes).is_err() {
@@ -165,7 +174,14 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
     let _ = BEFORE.set(unsafe { SetUnhandledExceptionFilter(Some(filter)) });
 }
 
-/// This program ends as it should, so whatever it noted of itself it has caught ([`SETTLES`] may not be over yet).
+/// This thread's panic was caught and the program goes on. For whoever catches one that the main thread may have.
+pub fn caught() {
+    if let Some((path, crash)) = OPEN.try_with(|o| o.take()).ok().flatten() {
+        went_on(&path, crash);
+    }
+}
+
+/// This program ends as it should, so whatever it noted of itself it has caught.
 pub fn ends_well() {
     if let Some(notes) = NOTES.get().filter(|n| n.written.load(Ordering::Relaxed) > 0) {
         panics_went_on(notes);
@@ -254,19 +270,30 @@ pub struct Note {
     pub turn: (u64, u64),
 }
 
-/// The notes there are, oldest first. They stay until [`forget`]. One of this very run that says it ended waits: this
-/// program is still here, and the note will say so in a moment.
+/// The notes there are, oldest first. They stay until [`forget`]. One that says the program ended, and has a later one of
+/// the same run, is known to have gone on; else one of this very run waits, for this program is still here.
 pub fn collect(data_dir: &Path) -> Vec<Note> {
-    let mut all: Vec<Note> = found(&data_dir.join(FOLDER), NOTE)
+    let names: Vec<PathBuf> = found(&data_dir.join(FOLDER), NOTE).collect();
+    let later = |p: &Path| names.iter().any(|other| run(other) == run(p) && turn(other).1 > turn(p).1);
+    let mut all: Vec<Note> = names
+        .iter()
         .filter_map(|p| {
-            let crash = read(&p)?;
-            let waits = crash.outcome == Outcome::Ended && NOTES.get().is_some_and(|n| n.wrote(&p));
+            let mut crash = read(p)?;
+            if crash.outcome == Outcome::Ended && later(p) {
+                crash.outcome = Outcome::WentOn;
+            }
+            let waits = crash.outcome == Outcome::Ended && NOTES.get().is_some_and(|n| n.wrote(p));
             let name = p.file_name()?.to_str()?.to_string();
-            (!waits).then_some(Note { name, crash, turn: turn(&p) })
+            (!waits).then_some(Note { name, crash, turn: turn(p) })
         })
         .collect();
     all.sort_by_key(|n| (n.crash.at, n.turn));
     all
+}
+
+/// What the names of all notes of one run begin with.
+fn run(note: &Path) -> Option<&str> {
+    note.file_stem()?.to_str()?.rsplit_once('-').map(|(run, _)| run)
 }
 
 fn turn(note: &Path) -> (u64, u64) {
@@ -324,20 +351,22 @@ fn is_last(note: &Path) -> bool {
 /// opened, never made, and nobody can remove or read it while it is open here. Anything but this very note in it, as
 /// through a link to another file, is not touched. The one beyond [`MOST`] goes, unless a later one has its place.
 fn went_on(path: &Path, crash: Crash) {
-    if is_last(path) {
-        if read(path).is_some_and(|there| there == crash) {
-            let _ = patiently(|| std::fs::remove_file(path));
-        }
-        return;
-    }
     let before = crash.encode();
     let text = Crash { outcome: Outcome::WentOn, ..crash }.encode();
     let _ = patiently(|| {
-        let mut file = OpenOptions::new().read(true).write(true).share_mode(0).open(path)?;
+        let mut file = OpenOptions::new().access_mode(GENERIC_READ.0 | GENERIC_WRITE.0 | DELETE.0).share_mode(0).open(path)?;
         let mut there = Vec::new();
         (&file).take(READS).read_to_end(&mut there)?;
         if there != before.as_bytes() {
             return Ok(());
+        }
+        if is_last(path) {
+            let gone = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+            // SAFETY: the file is open for this, and the size is that of what is handed over. It goes when it is closed.
+            return unsafe {
+                SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo, (&raw const gone).cast(), size_of::<FILE_DISPOSITION_INFO>() as u32)
+            }
+            .map_err(|_| std::io::Error::last_os_error());
         }
         file.rewind()?;
         file.write_all(text.as_bytes())?;
@@ -367,7 +396,8 @@ fn note_panic(at: Option<(&str, u32)>) {
     let Ok(last) = NOTED.try_with(|n| n.replace(Some(Instant::now()))) else { return };
     // The second report comes from the core library's own file, not from where the program failed.
     let again = at.is_some_and(|(file, _)| file.ends_with("panicking.rs"));
-    if again && last.is_some_and(|l| l.elapsed() < SETTLES) {
+    let open = OPEN.try_with(|o| o.borrow().is_some()).unwrap_or(false);
+    if again && (open || last.is_some_and(|l| l.elapsed() < SETTLES)) {
         return;
     }
     let mut found = [std::ptr::null_mut(); FRAMES];
@@ -379,6 +409,10 @@ fn note_panic(at: Option<(&str, u32)>) {
     let crash = crash(notes, Fault::Panic, place, calls);
     let number = notes.panics.fetch_add(1, Ordering::Relaxed).min(MOST);
     if let Some(path) = write(notes, &crash, number) {
+        let _ = OPEN.try_with(|o| o.replace(Some((path.clone(), crash.clone()))));
+        if std::thread::current().id() == notes.main {
+            return;
+        }
         if let Ok(settle) = notes.settle.lock() {
             let _ = settle.send(Waiting { path, crash, from: Instant::now() });
         }

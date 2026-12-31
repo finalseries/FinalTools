@@ -1476,8 +1476,9 @@ made two days before, was the look to follow. Every settings page is now cards o
   records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder and the
   version in their command line (`--crash-notes`); started by anyone else, they note nothing.
 - **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so its note says that the
-  program ended, and is written again two seconds later if the program is still there. A clean end sets the notes of its own
-  run right at once, and so does an exception that ends the program: it had caught what came before. While the main program runs it leaves the notes of its own run that say "ended" alone.
+  program ended. It is written again once it is known that it went on: `guarded`, which catches the main thread's, says so
+  at once (`crash::caught`; whoever else catches one there has to as well), a clean end says it of all of its run, and so
+  does a later note of the same run. A panic of any other thread ends no program by itself, so there two seconds are enough. While the main program runs it leaves the notes of its own run that say "ended" alone.
   清空日志 removes them all the same, and the thread that writes again brings none back.
   It opens the file that is there and never makes one, so this holds between programs too.
 - **A note goes once the records are written.** `records.json` also names the notes in it whose files could not be removed

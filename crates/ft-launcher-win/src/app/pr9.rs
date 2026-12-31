@@ -872,7 +872,7 @@ pub(super) fn copy(body: &str) -> bool {
 
 /// 反馈问题 (REQ-436): the page of a new issue, with nothing filled in.
 fn feedback() -> Went {
-    let opened = super::with(|a| a.system.clone()).is_some_and(|s| s.open_address(super::gui::FEEDBACK) == ActionOutcome::Done);
+    let opened = super::with(|a| a.system.clone()).is_some_and(|s| s.open_address(ft_common::crash::NEW_ISSUE) == ActionOutcome::Done);
     log(&format!("settings: 反馈问题 {}", if opened { "opened" } else { "failed" }));
     if opened {
         Ok(text::PAGE_OPENED.to_string())

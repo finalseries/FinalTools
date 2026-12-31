@@ -15,7 +15,8 @@ pub const KEPT_SECS: u64 = 30 * 24 * 60 * 60;
 pub const FRAMES: usize = 48;
 /// The longest address handed to the browser. The report leaves out calls until it fits (REQ-456 ④).
 pub const ADDRESS: usize = 7000;
-const NEW_ISSUE: &str = "https://github.com/finalseries/FinalTools/issues/new";
+/// Where a new report about FinalTools is written, by anyone with a GitHub account.
+pub const NEW_ISSUE: &str = "https://github.com/finalseries/FinalTools/issues/new";
 const HEAD: &str = "ft-crash 1";
 /// The longest name or position read from a note, in characters.
 const WORD: usize = 255;

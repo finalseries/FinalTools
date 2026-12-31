@@ -210,6 +210,7 @@ pub fn guarded<R>(context: &str, f: impl FnOnce() -> R) -> Option<R> {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
         Ok(r) => Some(r),
         Err(p) => {
+            crate::crash::caught();
             log(&format!("caught panic in {context}: {}", panic_text(p.as_ref())));
             None
         }

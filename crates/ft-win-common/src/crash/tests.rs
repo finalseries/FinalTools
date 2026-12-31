@@ -65,7 +65,8 @@ fn the_one_that_fails() {
     install(dir, "9.8.7", Program::Main);
     HOLDS.store(how != "caught", Ordering::Release);
     let secret = String::from("secret-原文");
-    let caught = || drop(std::panic::catch_unwind(|| panic!("{secret}")));
+    // Of another thread than the main one, which is the one that installed.
+    let caught = || std::thread::scope(|s| drop(s.spawn(|| panic!("{secret}")).join()));
     match how.as_str() {
         "caught" => {
             caught();
@@ -120,6 +121,28 @@ fn the_one_that_fails() {
         }
         "ended" => {
             caught();
+            std::process::exit(3);
+        }
+        // The main thread's, and whoever caught it says so.
+        "caught and told" => {
+            for _ in 0..2 {
+                assert_eq!(crate::util::guarded("a test", || -> u8 { panic!("{secret}") }), None);
+            }
+            assert!(collect(dir).iter().map(|n| n.crash.outcome).eq([Outcome::WentOn; 2]));
+        }
+        // It takes longer to go than another thread's would wait.
+        "slowly out" => {
+            struct Slow;
+            impl Drop for Slow {
+                fn drop(&mut self) {
+                    std::thread::sleep(SETTLES + Duration::from_millis(500));
+                }
+            }
+            HOLDS.store(false, Ordering::Release);
+            let _ = std::panic::catch_unwind(|| {
+                let _slow = Slow;
+                panic!("{secret}");
+            });
             std::process::exit(3);
         }
         "abort" => {
@@ -178,10 +201,9 @@ fn one_that_fails_again_and_again_keeps_so_many_and_what_it_ends_with() {
     assert_eq!(ends("many, then well"), (true, 100, vec![]));
     let (well, on, ended) = ends("many, then fault");
     assert!(!well && on == 100 && ended.len() == 1 && ended[0].fault == Fault::Exception(0xC000_0005), "{on} {ended:?}");
-    // Nobody can know of the others that they were caught, but the last one is there.
-    let (well, _, ended) = ends("many, then panic");
-    let places: Vec<_> = ended.iter().map(|c| c.place.clone()).collect();
-    assert!(!well && ended.len() == 101 && places[..100].iter().all(|p| *p == places[0]) && places[100] != places[0], "{places:?}");
+    // By the last one it is known of the others that they were caught.
+    let (well, on, ended) = ends("many, then panic");
+    assert!(!well && on == 100 && ended.len() == 1 && ended[0].fault == Fault::Panic, "{on} {ended:?}");
 }
 
 #[test]
@@ -243,6 +265,16 @@ fn a_helper_notes_where_it_was_told() {
     let all = taken(&dir);
     assert_eq!(all.len(), 1);
     assert_eq!((all[0].program, all[0].outcome, all[0].version.as_str()), (Program::Files, Outcome::Ended, "9.8.7"));
+}
+
+#[test]
+fn the_main_threads_own_went_on_once_it_is_said_to_be_caught_and_not_by_time() {
+    let dir = folder("told");
+    assert!(fails("caught and told", &dir));
+    assert_eq!(taken(&dir).len(), 2);
+    let dir = folder("slowly");
+    assert!(!fails("slowly out", &dir));
+    assert_eq!(one(&dir).outcome, Outcome::Ended);
 }
 
 #[test]
