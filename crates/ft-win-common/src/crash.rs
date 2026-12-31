@@ -24,9 +24,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
 use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::HMODULE;
+use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HMODULE};
 use windows::Win32::Storage::FileSystem::{
-    GetFileVersionInfoSizeW, GetFileVersionInfoW, MoveFileExW, VerQueryValueW, FILE_SHARE_READ, MOVE_FILE_FLAGS, VS_FIXEDFILEINFO,
+    GetFileVersionInfoSizeW, GetFileVersionInfoW, MoveFileExW, VerQueryValueW, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS, VS_FIXEDFILEINFO,
 };
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
@@ -91,8 +91,16 @@ impl Notes {
         let mut says = lock(&self.says);
         if says.is_none() {
             // Others may read it. That they can neither write nor remove it shows that this run lives.
-            let file = OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ.0).open(self.folder.join(format!("{}.{RUN}", self.run)));
-            *says = file.and_then(|mut f| writeln!(f, "{RUN_HEAD}").map(|()| f)).ok();
+            let path = self.folder.join(format!("{}.{RUN}", self.run));
+            if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).share_mode(FILE_SHARE_READ.0).open(&path) {
+                if writeln!(file, "{RUN_HEAD}").is_ok() {
+                    *says = Some(file);
+                } else {
+                    // Out of the way of the next one: there may be room by then.
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
         }
         says.is_some()
     }
@@ -246,7 +254,9 @@ fn named(path: &Path, kind: &str) -> bool {
 }
 
 fn numbers(path: &Path) -> Option<Vec<u64>> {
-    path.file_stem()?.to_str()?.split('-').map(|n| n.bytes().all(|b| b.is_ascii_digit()).then(|| n.parse().ok())?).collect()
+    // As they are written, so without a zero in front: a date is none of ours.
+    let number = |n: &str| n.parse::<u64>().ok().filter(|v| v.to_string() == n);
+    path.file_stem()?.to_str()?.split('-').map(number).collect()
 }
 
 /// Whether what is in it begins as a note does.
@@ -315,7 +325,9 @@ fn text(path: &Path) -> std::io::Result<Option<String>> {
 
 /// Whether the run whose own file this is still holds it.
 fn lives(run: &Path) -> bool {
-    OpenOptions::new().write(true).open(run).is_err_and(|e| e.kind() != ErrorKind::NotFound)
+    // Together with somebody who may write it, it does not open. Any other reason is not one.
+    let open = OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).open(run);
+    open.is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32))
 }
 
 /// Removes what a program left that ended while it wrote. At the start only, when no other is at it.

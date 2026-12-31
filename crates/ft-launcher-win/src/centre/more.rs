@@ -76,7 +76,8 @@ pub mod ids {
     pub const FEEDBACK: Id = 1512;
     pub const CRASH_NOTICE: Id = 1513;
     pub const NO_CRASHES: Id = 1514;
-    /// The record at `i` has the ids from `CRASHES + CRASH_IDS * i`: its row, then these.
+    /// The record that was seen as the `i`th since the page came has the ids from `CRASHES + CRASH_IDS * i`, wherever it
+    /// stands by now: its row, then these.
     pub const CRASHES: Id = 1800;
     pub const CRASH_IDS: Id = 8;
     pub const VIEW: Id = 1;
@@ -389,6 +390,9 @@ struct Live {
     engine_row: Option<usize>,
     /// The crash record whose report shows.
     crash: Option<Crash>,
+    /// Every crash that was in the list since the page came, in the order they were first seen: a press is about the
+    /// record it was made on, though another took its place meanwhile.
+    crashes_seen: Vec<Crash>,
 }
 
 /// What the person did to a control that is not a text field.
@@ -464,7 +468,8 @@ pub fn create(id: PageId) -> bool {
         PageId::About => Shown::About((h.about)(), (h.update_current)(), (h.crashes)()),
         _ => return false,
     };
-    LIVE.with(|l| *l.borrow_mut() = Some(Live { id, shown, fields, lines: BTreeMap::new(), went: None, custom_pending: false, draft: None, engine_row: None, crash: None }));
+    LIVE.with(|l| *l.borrow_mut() = Some(Live { id, shown, fields, lines: BTreeMap::new(), went: None, custom_pending: false, draft: None, engine_row: None, crash: None, crashes_seen: Vec::new() }));
+    let _ = with_live(Live::see_crashes);
     show_all();
     true
 }
@@ -611,7 +616,10 @@ pub fn refresh() {
         _ => None,
     };
     if let Some(s) = shown {
-        let _ = with_live(|l| l.shown = s);
+        let _ = with_live(|l| {
+            l.shown = s;
+            l.see_crashes();
+        });
         show_all();
     }
 }
@@ -649,9 +657,10 @@ pub fn notes_exported(how: Went) -> bool {
 pub fn open_crash(crash: &Crash) -> Option<Id> {
     with_live(|l| {
         let Shown::About(_, _, now) = &l.shown else { return None };
-        let (at, record) = (0..).zip(&now.crashes).find(|(_, c)| c.record.crash.same(crash))?;
-        l.crash = Some(record.record.crash.clone());
-        Some(ids::CRASHES + ids::CRASH_IDS * at)
+        let there = now.crashes.iter().find(|c| c.record.crash.same(crash))?;
+        let id = l.crash_id(&there.record.crash)?;
+        l.crash = Some(there.record.crash.clone());
+        Some(id)
     })
     .flatten()
 }
@@ -1054,8 +1063,13 @@ fn command(id: Id, did: Did) -> bool {
                 }
                 _ if id >= ids::CRASHES => {
                     let (at, what) = ((id - ids::CRASHES) / ids::CRASH_IDS, (id - ids::CRASHES) % ids::CRASH_IDS);
-                    let Some(CrashNow { record, .. }) = crashes.crashes.get(at as usize) else { return false };
+                    let Some(crash) = with_live(|l| l.crashes_seen.get(at as usize).cloned()).flatten() else { return false };
+                    let Some(CrashNow { record, .. }) = crashes.crashes.iter().find(|c| c.record.crash.same(&crash)) else { return false };
                     let base = id - what;
+                    // Only what the person has before them is handed over.
+                    if [ids::COPY_REPORT, ids::REPORT].contains(&what) && !with_live(|l| l.shows_crash(record)).unwrap_or(false) {
+                        return false;
+                    }
                     match what {
                         ids::VIEW => {
                             let _ = with_live(|l| l.crash = if l.shows_crash(record) { None } else { Some(record.crash.clone()) });
@@ -1065,7 +1079,6 @@ fn command(id: Id, did: Did) -> bool {
                         ids::DELETE => {
                             let how = (h.crash_act)(CrashAct::Delete, record);
                             refresh();
-                            // What was said of a row is not said of the one that takes its place.
                             went(base, how);
                         }
                         _ => return false,
@@ -1221,13 +1234,26 @@ impl Live {
         self.crash.as_ref().is_some_and(|c| c.same(&r.crash))
     }
 
+    fn see_crashes(&mut self) {
+        let Shown::About(_, _, now) = &self.shown else { return };
+        for c in &now.crashes {
+            if !self.crashes_seen.iter().any(|seen| seen.same(&c.record.crash)) {
+                self.crashes_seen.push(c.record.crash.clone());
+            }
+        }
+    }
+
+    fn crash_id(&self, crash: &Crash) -> Option<Id> {
+        (0..).zip(&self.crashes_seen).find(|(_, seen)| seen.same(crash)).map(|(at, _)| ids::CRASHES + ids::CRASH_IDS * at)
+    }
+
     fn crashes(&self, now: &CrashesNow) -> Group {
         let mut rows = vec![self.row(ids::CRASH_NOTICE, text::CRASH_NOTICE.s(), text::CRASH_NOTICE_NOTE.s(), Set::Switch(now.notice))];
         if now.crashes.is_empty() {
             rows.push(kit::row(ids::NO_CRASHES, text::NO_CRASHES.s(), kit::info("")));
         }
-        for (at, c) in (0..).zip(&now.crashes) {
-            let id = ids::CRASHES + ids::CRASH_IDS * at;
+        for c in &now.crashes {
+            let Some(id) = self.crash_id(&c.record.crash) else { continue };
             let opened = self.shows_crash(&c.record);
             let (version, times) = (&c.record.crash.version, c.record.times);
             let about = trf!(zh: ("版本 {version}，共 {times} 次"), en: ("Version {version}, {}", ft_common::lang::count(times, "time", "times")));
@@ -1641,12 +1667,21 @@ mod tests {
             assert_eq!(CRASHES.with(|c| c.borrow_mut().0.pop()), Some((act, shown.clone())));
             assert!(row_of(id(1, ids::HAND_OVER)).detail.ends_with("\n好了"));
         }
-        // The one before it goes: the opened one stays open in its new place.
+        // A report that does not show is not handed over.
+        assert!(!event(&Event::Click(id(0, ids::REPORT))) && CRASHES.with(|c| c.borrow().0.is_empty()));
+        // A newer one comes before both: a press is still about the one it was made on.
+        CRASHES.with(|c| take(&mut c.borrow_mut().1, crash(Program::Files, Outcome::Ended, 300), (0, 0), 300));
+        refresh();
+        assert!(event(&Event::Click(id(1, ids::REPORT))));
+        assert_eq!(CRASHES.with(|c| c.borrow_mut().0.pop()), Some((CrashAct::Report, shown.clone())));
         assert!(event(&Event::Click(id(0, ids::DELETE))));
-        assert!(matches!(row_of(id(0, ids::REPORT_TEXT)).set, Set::Box(text, _) if text == shown));
-        assert!(event(&Event::Click(id(0, ids::VIEW))));
-        assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(0, ids::REPORT_TEXT)));
-        assert!(event(&Event::Click(id(0, ids::DELETE))));
+        assert!(CRASHES.with(|c| c.borrow().1.iter().map(|r| r.crash.at).eq([300, 100])));
+        // What is gone is asked nothing more, and the opened one stays open.
+        assert!(!event(&Event::Click(id(0, ids::DELETE))));
+        assert!(matches!(row_of(id(1, ids::REPORT_TEXT)).set, Set::Box(text, _) if text == shown));
+        assert!(event(&Event::Click(id(1, ids::VIEW))));
+        assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(1, ids::REPORT_TEXT)));
+        assert!(event(&Event::Click(id(1, ids::DELETE))) && event(&Event::Click(id(2, ids::DELETE))));
         row_of(ids::NO_CRASHES);
         assert!(event(&Event::Click(ids::FEEDBACK)) && row_of(ids::FEEDBACK).detail.ends_with("\n开了"));
         forget();

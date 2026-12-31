@@ -327,6 +327,16 @@ fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
     drop(held);
     let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
     assert_eq!(how, [("1-2-0-3.txt".into(), Outcome::WentOn), ("1-2-1-5.txt".into(), Outcome::Ended)]);
+    // That nobody may write what the run said does not mean that it lives.
+    let run = dir.join(FOLDER).join("1-2.run");
+    let may = |not: bool| {
+        let mut may = std::fs::metadata(&run).unwrap().permissions();
+        may.set_readonly(not);
+        std::fs::set_permissions(&run, may).unwrap();
+    };
+    may(true);
+    assert_eq!(collect(&dir).len(), 2);
+    may(false);
     // Two of one number are two, and one ends it at most.
     put("1-2-0-5.txt");
     let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
@@ -466,9 +476,9 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::write(notes.join("1-2-0-0.part"), "ft-crash 1\nver").unwrap();
     // Even one that is named as a note is.
-    let strangers = ["2026-12-31-1.txt", "2026-12-31-2.txt", "2026-12-31-2.part", "2026-12-31-1.part", "2026-12-31.txt", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt", "3-4.run", "1.run"];
+    let strangers = ["2026-12-31-1.txt", "2026-12-31-2.txt", "2026-12-31-2.part", "2026-12-01-2.txt", "2026-12-31-1.part", "2026-12-31.txt", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt", "3-4.run", "1.run"];
     for name in strangers {
-        std::fs::write(notes.join(name), if name.contains("31-2") { "ft-crash 1\n" } else { "hello" }).unwrap();
+        std::fs::write(notes.join(name), if name.contains("1-2.") { "ft-crash 1\n" } else { "hello" }).unwrap();
     }
     // A note of another version is left for the version that knows it, until all are cleared.
     std::fs::write(notes.join("1-2-0-1.txt"), "ft-crash 2\nnew").unwrap();
