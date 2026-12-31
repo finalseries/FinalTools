@@ -161,20 +161,22 @@ fn fixed_file_info(v: [u16; 4]) -> Vec<u8> {
 /// The whole `VS_VERSIONINFO` tree as a .res file holding one `RT_VERSION` entry.
 fn version_res(version: &str, parts: [u16; 4]) -> Vec<u8> {
     let table_key = format!("{LANGUAGE:04X}{CODE_PAGE:04X}");
-    let strings = [
-        // No FileDescription: 02 names a copy's program by that string (`crates/ft-clip-win/src/source.rs`,
-        // `description`) and falls back to the file name, and "FinalTools" is its label for the launcher's own
-        // writes (REQ-209); with the string absent an ordinary copy made from the launcher's window keeps the
-        // file name as its source, as on main. Task Manager and Explorer show the file name where a description
-        // would be.
-        string("CompanyName", COMPANY_NAME),
+    let mut strings = vec![string("CompanyName", COMPANY_NAME)];
+    // The name Windows shows for the launcher in its list of tray icons, in Task Manager and in Explorer. 02 does
+    // not take it as the source of a copy, because there it marks the launcher's own writes (REQ-209;
+    // `crates/ft-clip-win/src/source.rs`, `display_name`). The other two programs have none, so they keep the name
+    // of their file.
+    if BIN == "finaltools" {
+        strings.push(string("FileDescription", PRODUCT_NAME));
+    }
+    strings.extend([
         string("FileVersion", version),
         string("InternalName", BIN),
         string("LegalCopyright", &format!("Copyright {COMPANY_NAME}")),
         string("OriginalFilename", &format!("{BIN}.exe")),
         string("ProductName", PRODUCT_NAME),
         string("ProductVersion", version),
-    ];
+    ]);
     let table = block(&table_key, 1, 0, &[], &strings);
     let string_file_info = block("StringFileInfo", 1, 0, &[], &[table]);
     let translation: Vec<u8> = [LANGUAGE, CODE_PAGE].iter().flat_map(|w| w.to_le_bytes()).collect();
