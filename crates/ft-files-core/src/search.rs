@@ -227,22 +227,30 @@ impl Index {
         if written {
             let (mut run, mut last) = ((0, 0), None);
             let least = Rank::INSIDE.secondary(b.zone == Zone::Secondary);
+            let quick = q.is_one() && q.kind.is_none() && b.dead == 0 && !self.moving;
             q.anchor().each(d, 0, |p| {
                 let Some(at) = entry_at(d, p).filter(|at| Some(*at) != last) else { return };
                 last = Some(at);
                 // Two letters can be in millions of names. Most are only counted.
                 let by_reading = read && d[at + 1] >= 0xE3;
-                let quick = p > at + 1 && q.is_one() && q.kind.is_none() && b.dead == 0 && !self.moving && !by_reading;
-                if quick && best.is_worse(least) && !has_folded(d, p) {
+                if quick && p > at + 1 && !by_reading && best.is_worse(least) && !has_folded(d, p) {
                     best.total += 1;
                     return;
                 }
                 let (name, folded, used) = entry(&d[at + 1..]);
+                // A matching extension contains the whole query, even with a dot or the extra x in docx.
+                // Its date rank beats both the written name and its reading, even when the date is unknown.
+                if q.kind.is_some() && d[at] != FOLDER {
+                    let date = date_of(&d[at + 1..at + 1 + used]);
+                    if let Some(rank) = q.by_date(folded.unwrap_or(name), date) {
+                        give(&mut run, at, rank, name, best);
+                        return;
+                    }
+                }
                 if let Some(rank) = q.as_written(name, folded) {
-                    let is_file = q.kind.is_some() && d[at] != FOLDER;
-                    let by_date = || q.by_date(folded.unwrap_or(name), date_of(&d[at + 1..at + 1 + used]));
-                    let rank = is_file.then(by_date).flatten().unwrap_or(rank);
-                    give(&mut run, at, q.by_reading(name).map_or(rank, |r| r.min(rank)), name, best);
+                    // A reading must start with a Han character.
+                    let reading = if d[at + 1].is_ascii() { None } else { q.by_reading(name) };
+                    give(&mut run, at, reading.map_or(rank, |r| r.min(rank)), name, best);
                 }
             });
         }
@@ -268,4 +276,51 @@ fn has_folded(d: &[u8], p: usize) -> bool {
     let is_folded = |at: Option<usize>| at.is_some_and(|at| d[at] == FOLDED);
     is_folded(d[..p].iter().rposition(|b| is_tag(*b)))
         || is_folded(d[p..].iter().position(|b| is_tag(*b)).map(|n| p + n))
+}
+
+#[test]
+fn a_type_match_has_one_place_even_when_its_reading_matches_too() {
+    use crate::block::Listing;
+    use crate::index::Root;
+    use crate::name::to_text;
+    use crate::rules::{tests::choice, Range, Rules};
+    use crate::tier::Tier;
+
+    let rules = || Rules::new(&choice(Range::All));
+    let mut ix = Index::new(rules(), Tier::Plain);
+    let root = ix.set_rules(rules(), &[Root { drive: 0, file: 1, path: "C:".encode_utf16().collect() }]).0[0];
+    let mut list = Listing::default();
+    for (name, date) in [
+        ("z.md", 7),
+        ("a.ＭＤ", 7),
+        ("名单.md", 0),
+        ("md", 0),
+        ("名单.txt", 8),
+        ("folder.md", 0),
+        ("draft.docx", 9),
+    ] {
+        list.push(name == "folder.md", &name.encode_utf16().collect::<Vec<_>>(), None);
+        if date != 0 {
+            list.date(date);
+        }
+    }
+    ix.replace(root, (0, 1), &list);
+    ix.settle();
+    let block = ix.blocks.iter().flatten().next().unwrap();
+    let Data::Open(d) = &block.data else { panic!() };
+    let ask = |text, limit| {
+        let mut best = Best { limit, total: 0, hits: BinaryHeap::new(), known: Vec::new() };
+        ix.find(d, block, (true, true), &Query::parse(text).unwrap(), &mut best);
+        (best.total, best.hits.into_sorted_vec())
+    };
+    let (total, hits) = ask("md", 10);
+    assert_eq!(total, 6);
+    assert_eq!(
+        hits.iter().map(|h| to_text(&h.name)).collect::<Vec<_>>(),
+        ["a.ＭＤ", "z.md", "名单.md", "md", "名单.txt", "folder.md"]
+    );
+    for limit in 0..=hits.len() {
+        assert_eq!(ask("md", limit), (total, hits[..limit].to_vec()));
+    }
+    assert_eq!(ask(".DOC", 1).1[0].rank.date(), Some(9));
 }
