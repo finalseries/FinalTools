@@ -6,10 +6,11 @@
 
 use std::cell::Cell;
 use std::ffi::{c_void, OsString};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,8 +31,9 @@ const SETTLES: Duration = Duration::from_secs(2);
 const WAITS: Duration = Duration::from_secs(2);
 /// The most notes one run writes: a failure that comes again and again fills no disk.
 const MOST: usize = 100;
-/// What a note's name ends with.
+/// What a note's name ends with, and that of one that is being written.
 const NOTE: &str = "txt";
+const PART: &str = "part";
 /// Before the folder and the version in the command line of a program that notes for another.
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
@@ -61,6 +63,8 @@ static ADDRESS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CALLS: [AtomicPtr<c_void>; FRAMES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; FRAMES];
 static READY: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
+/// Held while a note is written again, and while all are removed: one that was removed does not come back.
+static AGAIN: Mutex<()> = Mutex::new(());
 /// The filter that was there before ours.
 static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 
@@ -146,9 +150,32 @@ pub fn ends_well() {
     }
 }
 
+/// The notes of this kind. Whatever is not named as [`write`] names them is somebody else's and stays.
 fn found(folder: &Path, kind: &'static str) -> impl Iterator<Item = PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|e| e.path()).filter(move |p| p.extension().is_some_and(|x| x == kind))
+    entries.map(|e| e.path()).filter(move |p| p.extension().is_some_and(|x| x == kind) && p.file_stem().and_then(|n| n.to_str()).is_some_and(ours))
+}
+
+/// `<seconds>-<process>-<number>`.
+fn ours(stem: &str) -> bool {
+    let number = |n: &str| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit());
+    stem.split('-').count() == 3 && stem.split('-').all(number)
+}
+
+fn again() -> MutexGuard<'static, ()> {
+    AGAIN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Removes every note, those that wait for how it went too; false when one stays.
+pub fn clear(data_dir: &Path) -> bool {
+    let folder = data_dir.join(FOLDER);
+    let _again = again();
+    let readable = match std::fs::read_dir(&folder) {
+        Err(e) => e.kind() == ErrorKind::NotFound,
+        Ok(_) => true,
+    };
+    let stays = |p: PathBuf| std::fs::remove_file(p).is_err_and(|e| e.kind() != ErrorKind::NotFound);
+    readable && found(&folder, NOTE).chain(found(&folder, PART)).filter(|p| stays(p.clone())).count() == 0
 }
 
 fn read(path: &Path) -> Option<Crash> {
@@ -163,7 +190,7 @@ pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<Crash> {
     let folder = data_dir.join(FOLDER);
     if running.is_none() {
         // Left by a program that ended while it wrote.
-        for part in found(&folder, "part") {
+        for part in found(&folder, PART) {
             let _ = std::fs::remove_file(part);
         }
     }
@@ -187,18 +214,19 @@ fn write(notes: &Notes, crash: &Crash) -> Option<PathBuf> {
         return None;
     }
     std::fs::create_dir_all(&notes.folder).ok()?;
-    let path = notes.folder.join(format!("{}-{}-{n}.txt", crash.at, std::process::id()));
+    let path = notes.folder.join(format!("{}-{}-{n}.{NOTE}", crash.at, std::process::id()));
     put(&path, crash).then_some(path)
 }
 
 /// The note is there whole or not at all: another program may be reading.
 fn put(path: &Path, crash: &Crash) -> bool {
-    let whole = path.with_extension("part");
+    let whole = path.with_extension(PART);
     std::fs::write(&whole, crash.encode()).and_then(|()| std::fs::rename(&whole, path)).is_ok()
 }
 
 /// The program still runs. A note that was taken meanwhile stays taken.
 fn went_on(path: &Path, crash: Crash) {
+    let _again = again();
     if path.exists() {
         put(path, &Crash { outcome: Outcome::WentOn, ..crash });
     }
@@ -301,11 +329,13 @@ fn module_at(address: *const c_void) -> (String, usize) {
     let mut buf = [0u16; 1024];
     // SAFETY: the buffer is as long as the call is told.
     let n = unsafe { GetModuleFileNameW(Some(module), &mut buf) } as usize;
-    let path = String::from_utf16_lossy(&buf[..n]);
-    match path.rsplit('\\').next() {
-        Some(name) if !name.is_empty() => (name.to_string(), module.0 as usize),
-        _ => none(),
-    }
+    (name_in(&buf, n).unwrap_or_else(|| "?".to_string()), module.0 as usize)
+}
+
+/// The file name in the first `n` of `buf`. A path that fills it was cut off, and its last part may be a folder's name.
+fn name_in(buf: &[u16], n: usize) -> Option<String> {
+    let path = String::from_utf16_lossy(buf.get(..n).filter(|p| p.len() < buf.len())?);
+    path.rsplit('\\').next().filter(|name| !name.is_empty()).map(str::to_string)
 }
 
 /// The version of Windows as its own kernel32.dll says it; zeros when it cannot be read.
@@ -326,5 +356,18 @@ pub fn windows_version() -> [u32; 4] {
         }
         let f = &*(info as *const VS_FIXEDFILEINFO);
         [f.dwProductVersionMS >> 16, f.dwProductVersionMS & 0xFFFF, f.dwProductVersionLS >> 16, f.dwProductVersionLS & 0xFFFF]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_path_that_was_cut_off_has_no_name() {
+        let path: Vec<u16> = r"C:\secret\a.dll".encode_utf16().chain([0]).collect();
+        assert_eq!(name_in(&path, path.len() - 1).as_deref(), Some("a.dll"));
+        assert_eq!(name_in(&path[..8], 8), None);
+        assert_eq!(name_in(&path, 0), None);
     }
 }

@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use ft_common::crash::{Crash, Fault, Outcome, Program};
-use ft_win_common::crash::{collect, ends_well, install, install_as_told, tells, tells_line};
+use ft_win_common::crash::{clear, collect, ends_well, install, install_as_told, tells, tells_line};
 
 const HOW: &str = "FT_CRASH_HOW";
 const WHERE: &str = "FT_CRASH_WHERE";
@@ -36,6 +36,12 @@ fn the_one_that_fails() {
                 let _ = std::panic::catch_unwind(|| panic!("{secret}"));
             }
             std::thread::sleep(Duration::from_secs(5));
+        }
+        // Cleared before the note could settle: it does not come back when it does.
+        "cleared" => {
+            let _ = std::panic::catch_unwind(|| panic!("{secret}"));
+            assert!(clear(Path::new(&dir)));
+            std::thread::sleep(Duration::from_secs(4));
         }
         // Before the note could settle.
         "well after all" => {
@@ -81,6 +87,17 @@ fn a_failure_that_was_caught_went_on() {
     assert_eq!(all.len(), 2, "each time it comes: {all:?}");
     assert!(all.iter().all(|c| c.outcome == Outcome::WentOn && c.fault == Fault::Panic), "{all:?}");
     assert!(all[0].encode().contains("crash_notes.rs:"));
+}
+
+#[test]
+fn what_was_cleared_stays_away() {
+    let dir = folder("cleared");
+    assert!(clear(&dir), "nothing there yet");
+    assert!(fails("cleared", &dir));
+    assert_eq!(std::fs::read_dir(dir.join("crashes")).unwrap().count(), 0);
+    // A folder in a note's place cannot be removed as a file.
+    std::fs::create_dir(dir.join("crashes").join("1-2-3.txt")).unwrap();
+    assert!(!clear(&dir));
 }
 
 #[test]
@@ -143,15 +160,24 @@ fn an_exception_of_windows_is_noted_with_its_code() {
 }
 
 #[test]
-fn a_program_that_ended_well_leaves_nothing_and_a_stranger_is_cleared_away() {
+fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     let dir = folder("well");
     assert!(fails("well", &dir));
     assert!(collect(&dir, None).is_empty());
     let notes = dir.join("crashes");
     std::fs::create_dir_all(&notes).unwrap();
-    std::fs::write(notes.join("a.txt"), "hello").unwrap();
-    std::fs::write(notes.join("c.part"), "ft-cr").unwrap();
-    std::fs::write(notes.join("b.txt"), vec![b'x'; 100_000]).unwrap();
-    assert!(collect(&dir, None).is_empty());
-    assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
+    // Named as a note is, and none that can be read.
+    std::fs::write(notes.join("1-2-0.txt"), "hello").unwrap();
+    std::fs::write(notes.join("1-2-1.txt"), vec![b'x'; 100_000]).unwrap();
+    std::fs::write(notes.join("1-2-2.part"), "ft-cr").unwrap();
+    let strangers = ["2026-12-31.log.txt", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt"];
+    for name in strangers {
+        std::fs::write(notes.join(name), "hello").unwrap();
+    }
+    assert!(collect(&dir, None).is_empty() && clear(&dir));
+    let mut left: Vec<_> = std::fs::read_dir(&notes).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+    left.sort();
+    let mut all = strangers.to_vec();
+    all.sort();
+    assert_eq!(left, all);
 }

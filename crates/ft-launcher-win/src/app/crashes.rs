@@ -44,6 +44,8 @@ mod text {
 struct Kept {
     folder: PathBuf,
     records: Vec<Record>,
+    /// The file says something else: the next look tries again.
+    unsaved: bool,
 }
 
 /// The line in the input window: it stands for one showing of the window.
@@ -81,24 +83,25 @@ pub(super) fn end() {
 
 impl Kept {
     fn open(data_dir: &Path, now: u64) -> Kept {
-        let mut kept = Kept { folder: data_dir.join(notes::FOLDER), records: Vec::new() };
+        let mut kept = Kept { folder: data_dir.join(notes::FOLDER), records: Vec::new(), unsaved: false };
         kept.records = read(&kept.folder.join(FILE));
-        let before = kept.records.clone();
         kept.take(notes::collect(data_dir, None), now);
-        if kept.records != before {
-            kept.save();
-        }
         kept
     }
 
+    /// Takes `new` in and drops what is too old by now, in the file too.
     fn take(&mut self, new: Vec<crash::Crash>, now: u64) {
+        let before = self.records.clone();
         crash::tidy(&mut self.records, now);
         for c in new {
             crash::take(&mut self.records, c, now);
         }
+        if self.unsaved || self.records != before {
+            self.save();
+        }
     }
 
-    fn save(&self) -> bool {
+    fn save(&mut self) -> bool {
         let file = self.folder.join(FILE);
         let done = if self.records.is_empty() {
             match std::fs::remove_file(&file) {
@@ -112,11 +115,17 @@ impl Kept {
         if let Err(e) = &done {
             log(&format!("crashes: the records could not be written ({:?})", e.kind()));
         }
-        done.is_ok()
+        self.unsaved = done.is_err();
+        !self.unsaved
     }
 
     fn untold(&self) -> bool {
         self.records.iter().any(|r| !r.told)
+    }
+
+    fn clear(&mut self) -> bool {
+        let notes = self.folder.parent().is_none_or(notes::clear);
+        self.drop_if(|_| true) && notes
     }
 
     /// `gone` of the records go, unless the file cannot be written: then nothing changes.
@@ -140,7 +149,7 @@ fn read(file: &Path) -> Vec<Record> {
         return Vec::new();
     }
     let records = all["records"].take();
-    records.as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()
+    records.as_array().into_iter().flatten().filter_map(|r| serde_json::from_value::<Record>(r.clone()).ok()?.checked()).collect()
 }
 
 fn with_kept<R>(f: impl FnOnce(&mut Kept) -> R) -> Option<R> {
@@ -152,11 +161,7 @@ fn look() {
     let _ = with_kept(|k| {
         let Some(data_dir) = k.folder.parent() else { return };
         let new = notes::collect(data_dir, Some(Program::Main));
-        let before = k.records.clone();
         k.take(new, now());
-        if k.records != before {
-            k.save();
-        }
     });
 }
 
@@ -166,11 +171,10 @@ pub(super) fn count() -> (usize, u64) {
     with_kept(|k| (k.records.len(), std::fs::metadata(k.folder.join(FILE)).map_or(0, |m| m.len()))).unwrap_or_default()
 }
 
-/// 清空日志 takes them too (REQ-432).
+/// 清空日志 takes them too (REQ-432), with the notes that are in no record yet.
 pub(super) fn clear() -> bool {
-    look();
-    let cleared = with_kept(|k| k.drop_if(|_| true)).unwrap_or(true);
-    if cleared {
+    let cleared = with_kept(Kept::clear).unwrap_or(true);
+    if with_kept(|k| k.records.is_empty()).unwrap_or(true) {
         LINE.set(Line::None);
     }
     cleared
@@ -185,7 +189,7 @@ pub(super) fn called() {
     }
     let waits = with_kept(|k| {
         // It may have run for so long that the record is too old by now.
-        crash::tidy(&mut k.records, now());
+        k.take(Vec::new(), now());
         k.untold()
     });
     if waits != Some(true) {
@@ -374,6 +378,37 @@ mod tests {
         assert!(!kept.drop_if(|_| true) && kept.records.len() == 1);
         std::fs::remove_dir(&file).unwrap();
         assert!(kept.drop_if(|_| true) && kept.records.is_empty());
+    }
+
+    #[test]
+    fn clearing_takes_the_notes_along_and_says_when_one_stays() {
+        let dir = folder("clear");
+        note(&dir, "1-1-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        let mut kept = Kept::open(&dir, NOW);
+        // Its thread has not said yet how it went.
+        note(&dir, "2-1-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW));
+        assert!(kept.clear() && kept.records.is_empty());
+        assert_eq!(std::fs::read_dir(dir.join(notes::FOLDER)).unwrap().count(), 0);
+        std::fs::create_dir(dir.join(notes::FOLDER).join("3-1-0.txt")).unwrap();
+        assert!(!kept.clear());
+    }
+
+    #[test]
+    fn what_became_too_old_while_it_ran_leaves_the_file_too() {
+        let dir = folder("old");
+        let file = dir.join(notes::FOLDER).join(FILE);
+        note(&dir, "1-1-0.txt", &crash(Program::Main, Outcome::WentOn, 1, NOW));
+        let mut kept = Kept::open(&dir, NOW);
+        assert!(file.exists());
+        // It cannot go now, and goes at the next look.
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        kept.take(Vec::new(), NOW + 31 * 24 * 60 * 60);
+        assert!(kept.records.is_empty() && kept.unsaved);
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, "x").unwrap();
+        kept.take(Vec::new(), NOW + 31 * 24 * 60 * 60);
+        assert!(!file.exists() && !kept.unsaved);
     }
 
     #[test]
