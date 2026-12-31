@@ -98,7 +98,7 @@ fn on_the_drive(f: &File) -> Option<u64> {
     let seconds = |ticks| ticks / 10_000_000;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() + TO_1970;
     let m = std::fs::symlink_metadata(format!(r"\\?\{}\{}", f.folder, f.name)).ok()?;
-    kinds::changed(seconds(m.creation_time()), seconds(m.last_write_time()), now)
+    Some(kinds::changed(seconds(m.creation_time()), seconds(m.last_write_time()), now))
 }
 
 impl Drop for Program {
