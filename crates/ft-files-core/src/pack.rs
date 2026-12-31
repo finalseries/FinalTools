@@ -49,12 +49,19 @@ pub fn pack(d: &[u8]) -> Vec<u8> {
             if try_at == NONE || at - try_at as usize > usize::from(u16::MAX) {
                 break;
             }
+            // Ties keep the nearer copy. A longer one must also match the byte just past it.
+            if at + best == d.len() {
+                break;
+            }
             let t = try_at as usize;
+            try_at = earlier[t];
+            if d[at + best] != d[t + best] {
+                continue;
+            }
             let len = d[t..].iter().zip(&d[at..]).take_while(|(a, b)| a == b).count();
             if len > best {
                 (best, place) = (len, t);
             }
-            try_at = earlier[t];
         }
         let used = if best >= MIN {
             step(&mut out, &d[from..at], Some((best, (at - place) as u16)));
@@ -141,6 +148,19 @@ mod tests {
             assert_eq!(&out[..d.len()], d);
         }
         packed.len()
+    }
+
+    #[test]
+    fn nearest_tie_and_longer_match_farther_back() {
+        // The last "abcd" ties at distances 5, 10 and 15. Only the oldest copy also has the '0'.
+        for (data, last) in [(b"abcd0abcd1abcd2abcd".as_slice(), (4, 5)), (b"abcd0abcd1abcd2abcd0", (5, 15))] {
+            let mut expected = Vec::new();
+            step(&mut expected, b"abcd0", Some((4, 5)));
+            step(&mut expected, b"1", Some((4, 5)));
+            step(&mut expected, b"2", Some(last));
+            step(&mut expected, b"", None);
+            assert_eq!(pack(data), expected);
+        }
     }
 
     #[test]
