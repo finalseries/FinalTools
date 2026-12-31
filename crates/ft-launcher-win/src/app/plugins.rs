@@ -131,9 +131,11 @@ mod kept;
 pub mod mock;
 mod native;
 mod own;
+mod preview;
 mod together;
 
 pub(super) use background::Asked;
+pub(super) use preview::{Previewer, Shows};
 use kept::Keeper;
 use native::Native;
 pub use native::{Fault, Stop};
@@ -170,6 +172,10 @@ pub trait Running: Send {
         Ok(Vec::new())
     }
     fn theme(&mut self, _dark: bool) -> Result<Vec<Action>, Fault> {
+        Ok(Vec::new())
+    }
+    /// This file is to be seen beside the results; none: nothing is any more.
+    fn preview(&mut self, _file: Option<preview::File>) -> Result<Vec<Action>, Fault> {
         Ok(Vec::new())
     }
     /// Whether it is kept running from now on, for one that may be.
@@ -222,6 +228,10 @@ pub trait Running: Send {
     fn file(&self, id: FileId) -> Option<Dropped>;
     /// The window, if it is one of the plug-in's own that can stand in the panel.
     fn own(&self, _window: u64) -> Option<Hosted> {
+        None
+    }
+    /// The window, if it is one of the plug-in's own or of a program it started.
+    fn preview_window(&self, _window: u64) -> Option<Hosted> {
         None
     }
 }
@@ -1078,8 +1088,8 @@ pub fn move_selection_under(arrow: Arrow, selected: Option<usize>, rows: usize, 
     }
 }
 
-/// Whether `call` need not be handed on, since what waits behind it says all it says: a text before a text, and a slider's
-/// number before a newer one of the same slider with nothing but numbers between them.
+/// Whether `call` need not be handed on, since what waits behind it says all it says: a text before a text, a file to be seen
+/// before another or none, and a slider's number before a newer one of the same slider with nothing but numbers between them.
 fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
     fn slider(call: &Call) -> Option<&str> {
         match call {
@@ -1090,6 +1100,7 @@ fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
     match (call, slider(call)) {
         (Call::Input(_), _) => matches!(waiting.front(), Some(Call::Input(_))),
         (Call::Shown, _) => waiting.iter().any(|c| matches!(c, Call::Shown)),
+        (Call::Preview(_) | Call::PreviewOver, _) => waiting.iter().any(|c| matches!(c, Call::Preview(_) | Call::PreviewOver)),
         (_, Some(id)) => waiting.iter().map_while(slider).any(|newer| newer == id),
         _ => false,
     }
@@ -1328,6 +1339,10 @@ enum Call {
     Shown,
     /// The person did this on its strip.
     Strip(Act),
+    /// This file is to be seen beside the results, with a panel open or not ([`preview`]).
+    Preview(preview::File),
+    /// None is any more.
+    PreviewOver,
     /// How one of the person's services stands may have changed.
     Services,
     /// How the person's account stands for this plug-in now.
@@ -1492,7 +1507,7 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             Action::Paste { text } => Some(Step::Paste { text, typed: latest.typed }),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
-            Action::Gauges(_) | Action::Strip(_) | Action::Stay { .. } | Action::Opened | Action::Answer { .. } => None,
+            Action::Gauges(_) | Action::Strip(_) | Action::Preview { .. } | Action::Stay { .. } | Action::Opened | Action::Answer { .. } => None,
             // Taken out before, as those.
             Action::Settings { .. } => None,
             // Nobody asked it: that is [`farewell`]'s, whose plug-in has no panel.
@@ -1570,6 +1585,8 @@ enum Back {
     Stay { run: u64, on: bool, asked: u64 },
     /// The wait before process `run`'s plug-in is started again is over.
     Due { run: u64 },
+    /// Something about the preview is to be looked at.
+    Preview(preview::Moment),
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
     Scanned { scan: u64, runtime: Box<dyn Runtime>, icons: HashMap<String, Option<Picture>> },
 }
@@ -1602,6 +1619,8 @@ struct Status {
     asked: AtomicBool,
     /// The page of those from now on.
     own: own::Sent,
+    /// The preview beside the results.
+    preview: preview::Shared,
     /// How many calls it was sent.
     sent: AtomicU64,
     /// How many of them it was done with when it last had nothing to do, and one; 0 while it is at work.
@@ -1610,7 +1629,11 @@ struct Status {
 
 impl Status {
     fn stays(&self) -> bool {
-        self.stays.load(Ordering::Acquire) || self.is_edited() || self.is_asked()
+        self.stays.load(Ordering::Acquire) || self.is_edited() || self.is_previewing() || self.is_asked()
+    }
+
+    fn is_previewing(&self) -> bool {
+        self.preview.wanted.load(Ordering::Acquire)
     }
 
     fn is_asked(&self) -> bool {
@@ -1825,6 +1848,9 @@ impl PluginLoop {
                 }),
             };
             if block || got.is_ok() {
+                if idle {
+                    self.status.preview.begins();
+                }
                 self.status.done.store(0, Ordering::Release);
             }
             match got {
@@ -1867,12 +1893,15 @@ impl PluginLoop {
         // held goes. A plug-in that goes on still hears what is not the panel's, and one with windows of its own what was
         // typed as it was chosen.
         let hears = self.goes_on() && no_panels(&call) || self.status.alone && matches!(call, Call::Input(_));
-        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. } | Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose) && !hears;
+        let of_the_panel = !matches!(call, Call::Close | Call::Leave | Call::Open { .. } | Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose | Call::Preview(_) | Call::PreviewOver) && !hears;
         if of_the_panel && !self.is_live() {
             return Turn::Did;
         }
         let app = matches!(call, Call::Services | Call::Open { .. }).then(|| self.service()).flatten();
         let Some(running) = self.running.as_mut() else { return self.finish() };
+        // One that is still starting is handed nothing.
+        self.status.preview.ready.store(true, Ordering::Release);
+        self.status.preview.begins();
         // An answer's count is let go as soon as the plug-in's host took it, before what it asks for in return is
         // counted.
         let mut taken: Option<Held> = None;
@@ -1934,6 +1963,14 @@ impl PluginLoop {
             }
             Call::Shown => running.shown(),
             Call::Strip(act) => running.strip(act),
+            Call::Preview(file) => {
+                self.status.preview.hands(Some(file.number));
+                running.preview(Some(file))
+            }
+            Call::PreviewOver => {
+                self.status.preview.hands(None);
+                running.preview(None)
+            }
             Call::Services => app.map_or(Ok(Vec::new()), |app| running.app(app)),
             Call::Open { gen, books, answer } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
@@ -2095,6 +2132,12 @@ impl PluginLoop {
                 Shown { plugin: self.id.to_string(), picture, images, tint, strip: Arc::from(strip), came }
             });
             if self.status.strip.lock().unwrap_or_else(PoisonError::into_inner).replace(shown).is_none() {
+                (self.wake)();
+            }
+        }
+        for action in actions.extract_if(.., |a| matches!(a, Action::Preview { .. })) {
+            let Action::Preview { number, window, trouble } = action else { continue };
+            if self.status.run != 0 && !self.closing && self.status.preview.say(number, || preview::said(running, &self.id, window, trouble)) {
                 (self.wake)();
             }
         }
@@ -2708,6 +2751,8 @@ pub struct Outcome {
     pub paste: bool,
     /// The settings that 我的扩展 shows of a plug-in changed ([`own`]).
     pub own_changed: bool,
+    /// So did what [`Plugins::preview_shows`] gives.
+    pub preview_changed: bool,
     /// The person is to be shown where the open plug-in's service is connected ([`Plugins::open_app`]).
     pub connect: bool,
     /// This window of the plug-in's was pressed: the input window is to come to the front, if that is what is seen in it then.
@@ -2717,7 +2762,7 @@ pub struct Outcome {
 impl Outcome {
     /// What both did.
     fn and(self, o: Outcome) -> Outcome {
-        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, answers: self.answers || o.answers, paste: self.paste || o.paste, own_changed: self.own_changed || o.own_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
+        Outcome { closed: self.closed || o.closed, rows_changed: self.rows_changed || o.rows_changed, answers: self.answers || o.answers, paste: self.paste || o.paste, own_changed: self.own_changed || o.own_changed, preview_changed: self.preview_changed || o.preview_changed, connect: self.connect || o.connect, front: o.front.or(self.front) }
     }
 }
 
@@ -2755,6 +2800,8 @@ pub struct Plugins {
     own: Option<own::Own>,
     /// They are over, or started again: the pages do not know yet.
     own_news: bool,
+    /// The file to be seen beside the results, and the process that shows it.
+    preview: preview::Preview,
     /// How many times any were opened.
     sessions: u32,
     dark: bool,
@@ -2838,6 +2885,7 @@ impl Plugins {
             pasting: None,
             own: None,
             own_news: false,
+            preview: preview::Preview::default(),
             sessions: 0,
             dark: false,
             open: None,
@@ -3197,8 +3245,8 @@ impl Plugins {
             log(&format!("plugin {id}: being changed by the store; not opened until the plug-ins are read again"));
             return false;
         }
-        // One with settings of its own, or with answers, has a single process for them and its panel.
-        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || plugin.settings || plugin.answers.is_some() || !plugin.opens_panel());
+        // One with settings of its own, that shows files or has answers, has a single process for those and its panel.
+        let (panel, goes_on) = (plugin.opens_panel(), plugin.background || plugin.settings || plugin.previews || plugin.answers.is_some() || !plugin.opens_panel());
         self.gens += 1;
         let gen = self.gens;
         // Before this panel's plug-in reads its record: a save of an earlier one is on disk by then or not done.
@@ -3561,6 +3609,9 @@ impl Plugins {
                 return;
             }
             self.background.forget(open.run);
+            if open.run != 0 {
+                self.reset_preview(&id);
+            }
         }
         self.stop_after(&id, open.stop, grace);
     }
@@ -3717,6 +3768,9 @@ impl Plugins {
         if self.take_own() | std::mem::take(&mut self.own_news) {
             (any, outcome.own_changed) = (true, true);
         }
+        if self.take_preview() {
+            (any, outcome.preview_changed) = (true, true);
+        }
         if outcome.closed {
             self.end_idle();
             self.tend();
@@ -3740,7 +3794,15 @@ impl Plugins {
                 self.said(run, &text);
                 Outcome::default()
             }
-            Back::Over { run, fault } => self.over(run, fault),
+            Back::Over { run, fault } => {
+                let outcome = self.over(run, fault);
+                self.follow_preview();
+                outcome
+            }
+            Back::Preview(moment) => {
+                self.preview_moment(moment);
+                Outcome::default()
+            }
             Back::Answered { ticket, said } => Outcome { answers: self.answered(ticket, said), ..Outcome::default() },
             Back::Stay { run, on, asked } => {
                 self.background.asked(run, on, asked);
@@ -4202,6 +4264,7 @@ mod panel_tests {
             gauges: false,
             strip: false,
             settings: false,
+            previews: false,
             answers: None,
             hosted: false,
             icon: None,
@@ -4470,7 +4533,7 @@ mod panel_tests {
         for (text, rows) in [("24", 1), ("24 * 3", 0), ("5", 1), ("5 - 3", 0), ("(100+20)*3 usd", 1), ("24 *", 1)] {
             h.p.text_changed(text);
             s.handle(3, ft_launcher_core::session::Event::TextChanged(text.into()));
-            assert_eq!(super::super::scene::rows_over(&s, &h.p).shown, rows, "{text}");
+            assert_eq!(super::super::scene::rows_over(&s, &h.p, 8).shown, rows, "{text}");
             assert_eq!(s.view().leads_with_sum(), rows == 0, "{text}");
         }
     }
@@ -5632,7 +5695,8 @@ mod panel_tests {
 
     /// A program that reads its input and says nothing: a plug-in that never gets ready, at work until it is stopped.
     pub(super) fn silent_program() -> Vec<u8> {
-        std::fs::read(PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join(r"System32\sort.exe")).unwrap()
+        static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        std::fs::read(EXE.get_or_init(|| built("silent-plugin"))).unwrap()
     }
 
     include!("../../../../examples/plugins/echo/built.rs");
@@ -5640,7 +5704,7 @@ mod panel_tests {
     /// The example plug-in's program, built once per test run.
     pub(super) fn echo_program() -> &'static Path {
         static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-        EXE.get_or_init(built_echo)
+        EXE.get_or_init(|| built("echo-plugin"))
     }
 
     /// The example plug-in installed as `echo` in a data folder of the test's own.
@@ -7269,6 +7333,10 @@ mod panel_tests {
         install_package(&spinning_package("spin", "0.1.0", "Spin 1"), "Spin 1");
         let p = Rc::new(RefCell::new(Plugins::scanned_with(app_scan(&data), quiet(), loopback_system())));
         assert!(p.borrow_mut().open_row(0, "spin").is_some());
+        let began = Instant::now();
+        while p.borrow().alive.load(Ordering::Acquire) == 0 && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(p.borrow().alive.load(Ordering::Acquire), 1, "spinning");
         let manifest = data.join("plugins").join("spin").join("plugin.json");
@@ -9330,12 +9398,12 @@ pub(super) fn fetch(id: &str) {
 }
 
 /// The plug-ins chosen in the installer that are not here yet. Where no store is reached, in a development build or
-/// with 允许连接扩展商店 off, they are left, and the start does not count as a try.
-pub(super) fn take_setup(data_dir: &Path) {
+/// with 允许连接扩展商店 off, they are left, and the start does not count as a try. `previews`: 预览文件 is on.
+pub(super) fn take_setup(data_dir: &Path, previews: bool) {
     if !with_live(|l| l.releases.is_some() && l.key.is_some() && l.record.store_allowed).unwrap_or(false) {
         return;
     }
-    let ids = super::setup::begin(data_dir);
+    let ids = super::setup::begin(data_dir, previews);
     if ids.is_empty() {
         return;
     }
@@ -9437,6 +9505,11 @@ fn wanted_done(wanted: &Wanted) {
     let mut why: Vec<(&str, Vec<String>)> = Vec::new();
     for (id, reason) in wanted.setup.iter().filter_map(|id| wanted.failed.iter().find(|(of, _)| of == id)) {
         failed.push(id.clone());
+        // 文件预览 is tried again at the next start without a word (14's REQ-1443).
+        if id == super::setup::PREVIEW {
+            log(&format!("plugins: of the installer's, not installed: {id}: {reason}"));
+            continue;
+        }
         match why.iter_mut().find(|(r, _)| r == reason) {
             Some((_, ids)) => ids.push(id.clone()),
             None => why.push((reason, vec![id.clone()])),
@@ -9447,12 +9520,12 @@ fn wanted_done(wanted: &Wanted) {
     }
     let Some(dir) = with_live(|l| l.record_file.parent().map(Path::to_path_buf)).flatten() else { return };
     let left = super::setup::settled(&dir, &failed);
-    let names = |ids: &[String]| ids.iter().map(|id| trf!("「{}」", "“{}”", settings::guide::plugin_name(id))).collect::<Vec<_>>().join(tr!("", ", "));
+    let names = |ids: &[String]| ids.iter().map(|id| trf!("「{}」", "“{}”", super::setup::plugin_name(id))).collect::<Vec<_>>().join(tr!("", ", "));
     let mut said = Vec::new();
     if !done.is_empty() {
         said.push(trf!("已装好你选择的扩展{}。", "Installed extensions: {}.", names(&done)));
     }
-    if !failed.is_empty() {
+    if !why.is_empty() {
         use super::setup::Left;
         log(&format!("plugins: of the installer's, not installed: {why:?} {left:?}"));
         let each = |how: &str| sentences(why.iter().map(|(why, ids)| trf!("扩展{}{how}：{why}", "{how}: {}. {why}", names(ids))));
@@ -9526,6 +9599,10 @@ fn install_package(package: &Package, name: &str) {
             }
             with_live(|l| l.say_of(&package.plugin.id, true, if had { text::updated(name, &v) } else { text::installed(name, &v) }));
             save_record();
+            if package.plugin.id == super::setup::PREVIEW {
+                // Removed later, it is not fetched again because the installer's choice still waited.
+                with_live(|l| l.record_file.parent().map(Path::to_path_buf)).flatten().iter().for_each(|dir| super::setup::forget_preview(dir));
+            }
         }
         Err(e) => {
             log(&format!("plugins: {} not installed: {e}", package.plugin.id));
@@ -9788,6 +9865,9 @@ fn remove(id: &str) {
                 l.say_of(id, true, text::removed(&name));
             });
             save_record();
+            if id == super::preview::ID {
+                super::preview::removed();
+            }
         }
         Err(e) => {
             log(&format!("plugins: {id} not removed: {e}"));
@@ -10271,6 +10351,7 @@ mod tests {
             gauges: false,
             strip: false,
             settings: false,
+            previews: false,
             answers: None,
             hosted: false,
             icon: None,
@@ -10747,7 +10828,7 @@ mod tests {
         let has = || install::plugin_dir(&install::folder(&dir), "echo").join("plugin.json").exists();
 
         begin("plugin\techo\nplugin\tghost\n");
-        take_setup(&dir);
+        take_setup(&dir, true);
         assert_eq!(current().unwrap().wanted, ["echo", "ghost"]);
         leave();
         wait_and_drain();
@@ -10763,7 +10844,7 @@ mod tests {
         begin(kept);
         for _ in 0..5 {
             with_live(|l| l.record.store_allowed = false);
-            take_setup(&dir);
+            take_setup(&dir, true);
             assert!(with_live(|l| l.job.is_none() && !l.wanted.busy()).unwrap());
         }
         assert_eq!(std::fs::read_to_string(dir.join(super::super::setup::FILE)).unwrap(), kept);
@@ -10778,12 +10859,31 @@ mod tests {
             l.index = Some(StoreIndex::new(index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), Instant::now()));
             l.wanted.asked = true;
         });
-        take_setup(&dir);
+        take_setup(&dir, true);
         wait_and_drain();
         let said = SAID.with(|s| s.borrow().clone());
         let not_listed = format!("扩展「ghost」「wraith」还没有装上：{}", text::NOT_LISTED);
         assert!(said.len() == 1 && said[0].starts_with("扩展「echo」还没有装上：") && said[0].contains(&not_listed), "{said:?}");
         assert_eq!(said[0].matches(text::NOT_LISTED.s()).count(), 1);
+
+        // 文件预览 is tried at the next start without a word, beside another one that is said.
+        begin("plugin\tpreview\n");
+        take_setup(&dir, true);
+        wait_and_drain();
+        assert!(SAID.with(|s| s.borrow().is_empty()) && with_live(|l| !l.wanted.busy()).unwrap());
+        assert_eq!(super::super::setup::plugins(&dir), ["preview"]);
+        begin("plugin\tghost\nplugin\tpreview\n");
+        take_setup(&dir, true);
+        wait_and_drain();
+        let said = SAID.with(|s| s.borrow().clone());
+        assert!(said.len() == 1 && said[0].contains("「ghost」") && !said[0].contains("预览"), "{said:?}");
+        assert_eq!(super::super::setup::plugins(&dir), ["ghost", "preview"]);
+        // It came another way: the choice is done with.
+        let mut own = manifest();
+        own.id = "preview".into();
+        install_package(&package::read(&package(&own)).unwrap(), "文件预览");
+        assert!(install::plugin_dir(&install::folder(&dir), "preview").exists());
+        assert_eq!(super::super::setup::plugins(&dir), ["ghost"]);
 
         // From the page.
         begin("");

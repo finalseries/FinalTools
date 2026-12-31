@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// The Run value's name, as 04 writes it under the real Run key.
@@ -250,9 +252,9 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     install(&setup_next, &app, &tmp.join("setup-again.log"));
     assert_eq!(chosen().as_deref(), Some(&["plugin\timagegen".to_string()][..]), "a silent update touches no choice");
     // Hotkeys of an install after which FinalTools was not started yet stay as the plug-ins are replaced.
-    std::fs::write(&choices, "plugin\timagegen\r\nstarts\t2\r\nfiles\tusual\tdrive\r\nsummon\t196640\r\ncapture\t393281\r\ntake_back\r\n").unwrap();
-    // And what of the files is to be searched.
-    let hotkeys = ["summon\t196640", "capture\t393281", "take_back", "files\tusual\tdrive"];
+    std::fs::write(&choices, "plugin\timagegen\r\nstarts\t2\r\nfiles\tusual\tdrive\r\nplugin\tpreview\r\nsummon\t196640\r\ncapture\t393281\r\ntake_back\r\n").unwrap();
+    // And what of the files is to be searched, with the preview that was chosen there.
+    let hotkeys = ["summon\t196640", "capture\t393281", "take_back", "files\tusual\tdrive", "plugin\tpreview"];
     // So does a language, whatever that silent run speaks itself.
     let waiting = format!("{}language\ten\r\n", std::fs::read_to_string(&choices).unwrap());
     install_with(&setup_next, &app, &tmp.join("setup-language.log"), &["/PLUGINS=tinyimg", "/LANG=zh_cn"]);
@@ -267,7 +269,23 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     std::fs::write(&choices, waiting.replace("language\ten\r\n", "")).unwrap();
     let told = tmp.join("told 安装.txt");
     let told_arg = format!("/TOLD={}", told.display());
-    install_with(&setup_next, &app, &tmp.join("setup-told.log"), &["/PLUGINS=tinyimg,imagegen", &told_arg]);
+    // The window reads the file all the time, which nothing it is told may be lost by.
+    let log = tmp.join("setup-told.log");
+    let (over, listened) = (Arc::new(AtomicBool::new(false)), told.clone());
+    let listener = std::thread::spawn({
+        let over = over.clone();
+        move || {
+            let mut reads = 0;
+            while !over.load(Ordering::Relaxed) {
+                reads += usize::from(std::fs::read(&listened).is_ok());
+            }
+            reads
+        }
+    });
+    install_with(&setup_next, &app, &log, &["/PLUGINS=tinyimg,imagegen", &told_arg]);
+    over.store(true, Ordering::Relaxed);
+    assert!(listener.join().unwrap() > 0, "it was read meanwhile");
+    assert!(!String::from_utf8_lossy(&std::fs::read(&log).unwrap()).contains("could not be told"), "every line was written");
     assert_eq!(chosen().unwrap(), [&["plugin\ttinyimg", "plugin\timagegen"][..], &hotkeys].concat());
     let said = std::fs::read_to_string(&told).expect("the installation said how far it is");
     assert!(said.lines().any(|l| l == "percent\t100"), "{said}");
@@ -277,6 +295,9 @@ fn the_test_installer_installs_upgrades_and_uninstalls_in_a_temporary_folder() {
     std::fs::write(&choices, "pins\r\nplugin\timagegen\r\n").unwrap();
     install_with(&setup_next, &app, &tmp.join("setup-pins.log"), &["/PLUGINS=tinyimg"]);
     assert_eq!(chosen().unwrap(), ["pins", "plugin\ttinyimg"], "a first install's pins wait for the first start");
+    std::fs::write(&choices, "files\toff\tpacked\r\nno_preview\r\nplugin\timagegen\r\n").unwrap();
+    install_with(&setup_next, &app, &tmp.join("setup-no-preview.log"), &["/PLUGINS="]);
+    assert_eq!(chosen().unwrap(), ["files\toff\tpacked", "no_preview"], "nor is a preview that was left out");
     std::fs::write(&choices, "pins_disabled\r\nplugin\timagegen\r\n").unwrap();
     install_with(&setup_next, &app, &tmp.join("setup-unknown.log"), &["/PLUGINS=tinyimg"]);
     assert_eq!(chosen().unwrap(), ["plugin\ttinyimg"], "a line that only begins like one is none");

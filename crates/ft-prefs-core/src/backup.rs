@@ -916,6 +916,24 @@ mod tests {
         assert_eq!(decode(encode(&defaults).as_bytes()), Ok(defaults));
     }
 
+    /// K-468: 预览文件 is in the backup and comes back from it, 恢复默认 switches it on, and a file from before it has it on.
+    #[test]
+    fn the_preview_of_files_is_restored_and_reset() {
+        let mut b = sample();
+        b.launcher.preview_files = false;
+        let text = encode(&b);
+        assert!(!decode(text.as_bytes()).unwrap().launcher.preview_files);
+        let reset = restore_defaults(&b.actions, &b.prefs, b.launcher.hotkey, b.clipboard.hotkey);
+        assert!(reset.launcher.preview_files);
+        let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        fn drop_it(v: &mut serde_json::Value) -> usize {
+            let serde_json::Value::Object(m) = v else { return 0 };
+            usize::from(m.remove("preview_files").is_some()) + m.values_mut().map(drop_it).sum::<usize>()
+        }
+        assert_eq!(drop_it(&mut doc), 1);
+        assert!(decode(doc.to_string().as_bytes()).unwrap().launcher.preview_files);
+    }
+
     /// A property test over many generated values: whatever passes the export's check imports back equal.
     #[test]
     fn every_export_that_passes_its_check_imports() {

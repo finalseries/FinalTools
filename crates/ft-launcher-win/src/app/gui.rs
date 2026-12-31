@@ -299,11 +299,16 @@ pub(super) fn set_text_at_show(text: &str) {
 
 /// The session's picture changed: the next frame asks for it.
 pub(super) fn refresh() {
+    preview::settle();
+    draw();
+    strip::settle();
+    hosted::settle();
+}
+
+fn draw() {
     if let Some(i) = input() {
         i.refresh();
     }
-    strip::settle();
-    hosted::settle();
 }
 
 pub(super) fn set_palette(palette: ft_prefs_core::palette::Palette) {
@@ -335,6 +340,11 @@ pub(super) fn place_at(x: i32, y: i32, width: i32, height: i32) {
         let _ = SetWindowPos(input, Some(HWND_TOPMOST), x, y, width, height, SWP_NOACTIVATE | order);
     }
     PLACING.with(|p| p.set(None));
+}
+
+/// The person has hold of the window.
+pub(super) fn dragged() -> bool {
+    DRAGGING.with(Cell::get)
 }
 
 pub(super) fn moving() -> bool {
@@ -997,6 +1007,9 @@ pub(super) fn drain() {
     let _ = guarded("strip events", strip::drain);
     let _ = guarded("plug-in results", plugin_results);
     let _ = guarded("plug-ins' answers", answers_settle);
+    if guarded("the file beside the lines", preview::settle).unwrap_or(false) {
+        draw();
+    }
     let _ = guarded("strip", strip::settle);
     let _ = guarded("a plug-in's window", hosted::settle);
 }
@@ -1175,6 +1188,7 @@ fn on_event(event: InputEvent, at: u32) {
         }
         InputEvent::Presented(shown) => presented(shown, at),
         InputEvent::Frame => glide::step(),
+        InputEvent::Preview(act) => preview::done(act),
         // 08-plugins: what the person did in the panel goes to the plug-in.
         InputEvent::Panel(e) => {
             if panel_takes(&e, panel_open) {
@@ -1429,7 +1443,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             let ended = let_go.and_then(|(rc, moved)| {
                 with(|a| {
                     let monitor = a.monitors.of_window(hwnd);
-                    // The place that is remembered is the launcher's, also when a large panel or a strip had moved it.
+                    // The place that is remembered is the launcher's, also when a large panel, a file or a strip had moved it.
                     let top_left = dragged_corner(a, monitor, PointPx { x: rc.left, y: rc.top });
                     Event::DragEnded { top_left, monitor, moved }
                 })

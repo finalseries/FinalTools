@@ -5,16 +5,16 @@ use super::*;
 /// in a confirm step, while a panel is open, or where a typed text is a sum (03's REQ-338). What a sum that was attached comes to
 /// stands over them (REQ-349).
 pub(super) fn plugin_rows(a: &App) -> plugins::Rows {
-    rows_over(&a.session, &a.plugins)
+    rows_over(&a.session, &a.plugins, preview::line_room(a))
 }
 
-pub(super) fn rows_over(session: &Session, plugins: &plugins::Plugins) -> plugins::Rows {
+/// `room`: how many lines the window has room for.
+pub(super) fn rows_over(session: &Session, plugins: &plugins::Plugins, room: usize) -> plugins::Rows {
     let under_sum = session.view().leads_with_sum();
     if session.confirm().is_some() || plugins.is_open() || under_sum && session.attachment().is_none() {
         return plugins::Rows::default();
     }
-    let max = session.placement().map_or(1, |p| p.max_lines as usize);
-    plugins::Rows { under_sum, ..plugins.rows(session.text(), max) }
+    plugins::Rows { under_sum, ..plugins.rows(session.text(), room) }
 }
 
 /// How many of them the window shows.
@@ -22,8 +22,10 @@ pub(super) fn plugin_lines(a: &App) -> usize {
     plugin_rows(a).shown
 }
 
-/// The lines that are not the session's: the plug-in rows over them, and the room of a question under them.
+/// The lines that are not the session's: the plug-in rows over them, and the room of a question under them; and those there are
+/// only beside a file.
 pub(super) fn reserve_lines(a: &mut App) {
+    preview::look(a);
     let lines = plugin_lines(a) + files::question_lines(a);
     a.session.set_reserved_lines(lines);
 }
@@ -48,8 +50,7 @@ pub(super) fn shown_lines(a: &App) -> usize {
     }
     let v = a.session.view();
     let rows = plugin_lines(a);
-    let max = a.session.placement().map_or(1, |p| p.max_lines as usize);
-    let own = a.session.session_lines().min(max.saturating_sub(rows));
+    let own = a.session.session_lines().min(preview::line_room(a).saturating_sub(rows));
     rows + v.lines.len().saturating_sub(v.top).min(own)
 }
 
@@ -386,7 +387,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let room = a.session.text().is_empty() && chip.is_none();
     let gauges = if room { a.plugins.gauges() } else { Vec::new() };
     let stickers = if room { shot::launcher::stickers() } else { None };
-    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, footer: launcher_footer(a), ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, preview: preview::scene(a), footer: launcher_footer(a), ..Scene::default() }
 }
 
 /// Of the first `shown` result lines, how many lie wholly inside a client area `height_px` high at `dpi`, over the bar at its

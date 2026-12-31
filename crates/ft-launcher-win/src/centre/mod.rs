@@ -2015,6 +2015,14 @@ fn files_event(event: &Event) {
         files::FilesSaid::Nothing => dirty(),
         files::FilesSaid::Edit(edit) => files_edit(hooks, edit),
         files::FilesSaid::Rebuild => (hooks.rebuild)(),
+        files::FilesSaid::Preview(on) => {
+            (hooks.preview)(on);
+            files_changed();
+        }
+        files::FilesSaid::Previewer => {
+            (hooks.previewer)();
+            files_changed();
+        }
         files::FilesSaid::Pick(list) => {
             let Some(owner) = window() else { return };
             let Some(path) = crate::dialogs::pick_folder(owner, files::text::PICK.s()) else { return };
@@ -3477,9 +3485,12 @@ mod tests {
             use ft_files_core::tier::Tier;
             use ft_launcher_core::settings::{FileRange, FileSearch};
             thread_local! {
-                static NOW: RefCell<FilesNow> = RefCell::new(FilesNow { choice: FileSearch::default(), health: crate::files::Health::Off, computer: None });
+                static NOW: RefCell<FilesNow> = RefCell::new(FilesNow { choice: FileSearch::default(), health: crate::files::Health::Off, computer: None, preview: files::PreviewNow { on: true, offer: None, other: None } });
                 static REBUILT: Cell<u32> = const { Cell::new(0) };
+                static INSTALLS: Cell<u32> = const { Cell::new(0) };
             }
+            let preview = |on| NOW.with(|n| n.borrow_mut().preview = files::PreviewNow { on, offer: Some(ft_ui::input_window::preview::Offer::Install), other: None });
+            let previewer = || INSTALLS.with(|i| i.set(i.get() + 1));
             let apply = |edit| {
                 NOW.with(|n| {
                     let mut n = n.borrow_mut();
@@ -3492,7 +3503,7 @@ mod tests {
             shown_on(PageId::Launcher);
             go(PageId::Files);
             assert_eq!(shown_page(), Some(PageId::Launcher), "not without its hooks");
-            install_files(FilesHooks { current: || Some(NOW.with(|n| n.borrow().clone())), apply, rebuild: || REBUILT.with(|r| r.set(r.get() + 1)), look });
+            install_files(FilesHooks { current: || Some(NOW.with(|n| n.borrow().clone())), apply, rebuild: || REBUILT.with(|r| r.set(r.get() + 1)), look, preview, previewer });
             go(PageId::Files);
             assert_eq!(build_scene().title, "搜索文件");
             told(Event::Click(files::ID_START));
@@ -3501,6 +3512,11 @@ mod tests {
             told(Event::Click(files::ID_START));
             told(Event::Choose(files::ID_TIER, 2));
             assert_eq!(NOW.with(|n| (n.borrow().choice.range, n.borrow().choice.tier)), (FileRange::All, Tier::Drive));
+            told(Event::Click(files::ID_PREVIEWER));
+            told(Event::Click(files::ID_PREVIEW));
+            assert!(!NOW.with(|n| n.borrow().preview.on));
+            told(Event::Click(files::ID_PREVIEWER));
+            assert_eq!(INSTALLS.with(|i| i.get()), 1, "only once there is a button for it");
             told(Event::Click(files::ID_REBUILD));
             assert_eq!(REBUILT.with(|r| r.get()), 1);
             told(Event::Choose(files::ID_TIER, 2));
