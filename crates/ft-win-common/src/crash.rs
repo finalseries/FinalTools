@@ -136,8 +136,8 @@ static DONE: AtomicBool = AtomicBool::new(false);
 /// The filter that was there before ours.
 static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 
-/// Notes this program's failures from here on, under `data_dir`. For the main thread to call. The hook and the filter that were there before still
-/// run, after ours. Without the threads nothing is noted: the program works as well without.
+/// Notes this program's failures from here on, under `data_dir`. For the main thread to call. The hook that was there before still
+/// runs, after ours, and the filter before ours. Without the threads nothing is noted: the program works as well without.
 pub fn install(data_dir: &Path, version: &str, program: Program) {
     install_in(data_dir.join(FOLDER), version, program);
 }
@@ -268,29 +268,27 @@ pub fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
 }
 
 /// Removes every note, those that wait for how it went too; false when one stays, or may. Of a run that still lives its own
-/// file stays, which holds numbers alone.
+/// file stays, which holds numbers alone. While another note of a run stays, so do the one it may have ended with and what it
+/// says: what is left would be taken for something else.
 pub fn clear(data_dir: &Path) -> bool {
-    let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
     let folder = data_dir.join(FOLDER);
-    let mut all = true;
-    // What a run says goes last, and not while one of its notes stays, which would be taken for what the run ended with.
-    let mut stays = HashSet::new();
-    for kind in [NOTE, PART, RUN] {
-        let files = match found(&folder, kind) {
-            Ok(files) => files,
-            Err(e) => return gone(&e),
-        };
-        for path in files {
-            let run = numbers(&path).map(|n| n[..2].to_vec());
-            if kind == RUN && (stays.contains(&run) || lives(&path)) {
-                continue;
-            }
-            let done = patiently(|| if is_note(&path)? { std::fs::remove_file(&path) } else { Ok(()) });
-            if done.is_err_and(|e| !gone(&e)) {
-                all = false;
-                stays.insert(run);
-            }
-        }
+    let gone = |path: &Path| match patiently(|| if is_note(path)? { std::fs::remove_file(path) } else { Ok(()) }) {
+        Ok(()) => true,
+        Err(e) => e.kind() == ErrorKind::NotFound,
+    };
+    let (runs, parts) = match runs(&folder).and_then(|r| Ok((r, found(&folder, PART)?))) {
+        Ok(there) => there,
+        Err(e) => return e.kind() == ErrorKind::NotFound,
+    };
+    // Each, whatever became of the one before.
+    let mut all = parts.iter().filter(|p| !gone(p)).count() == 0;
+    for (run, (lives, notes)) in &runs {
+        let run = file_of(&folder, run);
+        all &= patiently(|| judged(&run, notes, false)).is_ok_and(|judged| {
+            let last: Vec<&PathBuf> = judged.iter().filter(|j| j.last).map(|j| j.path).collect();
+            let others = notes.iter().filter(|p| !last.contains(p) && !gone(p)).count() == 0;
+            others && last.iter().all(|note| gone(note)) && (*lives || gone(&run))
+        });
     }
     all
 }
@@ -345,21 +343,73 @@ pub fn collect(data_dir: &Path) -> Vec<Note> {
 }
 
 fn found_notes(folder: &Path) -> std::io::Result<Vec<Note>> {
+    Ok(runs(folder)?.iter().filter_map(|(run, (lives, notes))| of_run(&file_of(folder, run), *lives, notes)).flatten().collect())
+}
+
+/// The runs there are, by the first two numbers of their names: whether each lives, and its notes.
+type Runs = BTreeMap<Vec<u64>, (bool, Vec<PathBuf>)>;
+
+fn runs(folder: &Path) -> std::io::Result<Runs> {
     // Whether a run lives is asked before its notes are looked for: once it is over, those are all there will be.
-    let mut runs: BTreeMap<Vec<u64>, (bool, Vec<PathBuf>)> = BTreeMap::new();
+    let mut runs = Runs::new();
     for run in found(folder, RUN)? {
         if let Some(n) = numbers(&run) {
             runs.insert(n, (lives(&run), Vec::new()));
         }
     }
-    let file = |run: &[u64]| folder.join(format!("{}-{}.{RUN}", run[0], run[1]));
     for note in found(folder, NOTE)? {
         if let Some(n) = numbers(&note) {
             // One that has its file only now has just begun.
-            runs.entry(n[..2].to_vec()).or_insert_with_key(|run| (file(run).exists(), Vec::new())).1.push(note);
+            runs.entry(n[..2].to_vec()).or_insert_with_key(|run| (file_of(folder, run).exists(), Vec::new())).1.push(note);
         }
     }
-    Ok(runs.iter().filter_map(|(run, (lives, notes))| of_run(&file(run), *lives, notes)).flatten().collect())
+    Ok(runs)
+}
+
+fn file_of(folder: &Path, run: &[u64]) -> PathBuf {
+    folder.join(format!("{}-{}.{RUN}", run[0], run[1]))
+}
+
+struct Judged<'a> {
+    path: &'a PathBuf,
+    number: u64,
+    crash: Crash,
+    /// The run said that it went on after it.
+    caught: bool,
+    /// What the run ended with, if it is over.
+    last: bool,
+}
+
+/// The notes of one run that this version knows. An error while something of it cannot be read, but for single notes if
+/// `passes`.
+fn judged<'a>(run: &Path, notes: &'a [PathBuf], passes: bool) -> std::io::Result<Vec<Judged<'a>>> {
+    let says = match text(run)? {
+        Some(says) if says.lines().next() == Some(RUN_HEAD) => says,
+        None if !run.exists() => String::new(),
+        // A later version's.
+        _ => return Ok(Vec::new()),
+    };
+    let told: HashSet<u64> = says.lines().filter_map(|l| l.parse().ok()).collect();
+    let well: u64 = says.lines().filter_map(|l| l.strip_prefix(WELL)?.parse().ok()).max().unwrap_or(0);
+    let (mut all, mut open) = (Vec::new(), Vec::new());
+    for path in notes {
+        let crash = match read(path) {
+            Err(e) if !passes => return Err(e),
+            found => found.ok().flatten(),
+        };
+        if let (Some(crash), Some(n)) = (crash, numbers(path)) {
+            let (mains, number) = (n[2] == 1, n[3]);
+            let caught = crash.fault == Fault::Panic && (told.contains(&number) || number < well);
+            if !caught {
+                open.push((all.len(), mains, number, crash.fault));
+            }
+            all.push(Judged { path, number, crash, caught, last: false });
+        }
+    }
+    if let Some(at) = ended_with(open) {
+        all[at].last = true;
+    }
+    Ok(all)
 }
 
 /// None while something of it cannot be read, or removed.
@@ -370,55 +420,34 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
         }
         return None;
     }
-    let says = match text(run).ok()? {
-        Some(says) if says.lines().next() == Some(RUN_HEAD) => says,
-        None if !run.exists() => String::new(),
-        _ => return None,
-    };
-    let told: HashSet<u64> = says.lines().filter_map(|l| l.parse().ok()).collect();
-    let well: u64 = says.lines().filter_map(|l| l.strip_prefix(WELL)?.parse().ok()).max().unwrap_or(0);
-    let mut all = Vec::new();
-    for path in notes {
-        match read(path) {
-            Ok(Some(crash)) => {
-                let n = numbers(path)?;
-                let caught = crash.fault == Fault::Panic && (told.contains(&n[3]) || n[3] < well);
-                all.push((path, n[2] == 1, n[3], caught, crash));
-            }
-            Ok(None) => {}
-            Err(_) if lives => {}
-            Err(_) => return None,
-        }
-    }
-    let last = if lives { None } else { ended_with(all.iter().enumerate().filter(|(_, a)| !a.3).map(|(at, (_, mains, number, _, crash))| (at, *mains, *number, crash.fault))) };
     let mut found = Vec::new();
-    for (at, (path, _, number, caught, crash)) in all.into_iter().enumerate() {
-        let ended = Some(at) == last;
-        if lives && !caught {
+    for j in judged(run, notes, lives).ok()? {
+        let ended = j.last && !lives;
+        if lives && !j.caught {
             continue;
         }
-        if !ended && number >= MOST {
+        if !ended && j.number >= MOST {
             // While the run lives it is for that to remove.
-            if !lives && !removed(path) {
+            if !lives && !removed(j.path) {
                 return None;
             }
             continue;
         }
         let outcome = if ended { Outcome::Ended } else { Outcome::WentOn };
-        found.push(Note { name: path.file_name()?.to_str()?.to_string(), crash: Crash { outcome, ..crash }, turn: (numbers(path)?[0], number) });
+        found.push(Note { name: j.path.file_name()?.to_str()?.to_string(), crash: Crash { outcome, ..j.crash }, turn: (numbers(j.path)?[0], j.number) });
     }
     Some(found)
 }
 
 /// Which of the failures nobody caught ended the program: an exception, or the first of the main thread, since any after
 /// it came on its way out; else the last one of another thread. Each has its place, which is what comes back.
-fn ended_with(open: impl Iterator<Item = (usize, bool, u64, Fault)>) -> Option<usize> {
-    open.min_by_key(|(_, mains, number, fault)| match (fault, mains) {
+fn ended_with(open: Vec<(usize, bool, u64, Fault)>) -> Option<usize> {
+    let first = open.into_iter().min_by_key(|(_, mains, number, fault)| match (fault, mains) {
         (Fault::Exception(_), _) => (0, *number),
         (Fault::Panic, true) => (1, *number),
         (Fault::Panic, false) => (2, u64::MAX - number),
-    })
-    .map(|(at, ..)| at)
+    });
+    first.map(|(at, ..)| at)
 }
 
 /// Removes the note of this name, which is kept elsewhere by now; false when it is still there. No other note ever has
@@ -520,13 +549,18 @@ fn note_panic(at: Option<(&str, u32)>) {
 unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
     /// EXCEPTION_CONTINUE_SEARCH: the program ends as it would have.
     const ON: i32 = 0;
+    /// EXCEPTION_CONTINUE_EXECUTION: it was dealt with, and the program goes on.
+    const GOES_ON: i32 = -1;
     // SAFETY: Windows handed this filter out as the one before ours; it gets what ours got.
-    let on = || BEFORE.get().copied().flatten().map_or(ON, |before| unsafe { before(info) });
-    let Some(notes) = NOTES.get() else { return on() };
+    let on = BEFORE.get().copied().flatten().map_or(ON, |before| unsafe { before(info) });
+    if on == GOES_ON {
+        return on;
+    }
+    let Some(notes) = NOTES.get() else { return on };
     if FAILING.swap(true, Ordering::AcqRel) {
         // Another thread failed first: its note is waited for here too, or this one would end the program before.
         noted();
-        return on();
+        return on;
     }
     // SAFETY: Windows hands the filter its own record, valid while the filter runs.
     if let Some(record) = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) } {
@@ -542,7 +576,7 @@ unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
     READY.store(true, Ordering::Release);
     notes.faults.unpark();
     noted();
-    on()
+    on
 }
 
 fn noted() {

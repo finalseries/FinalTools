@@ -6,6 +6,7 @@
 //! else, and what is known then is known until this program ends.
 
 use std::cell::{Cell, RefCell};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -162,7 +163,7 @@ impl Kept {
         let file = self.folder.join(FILE);
         let done = if self.records.is_empty() && self.taken.is_empty() {
             match std::fs::remove_file(&file) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
             }
         } else {
@@ -181,6 +182,10 @@ impl Kept {
     }
 
     fn clear(&mut self) -> bool {
+        // Those of a later version are nothing this one knows, but they are to go as well.
+        if !self.known() && read(&self.folder.join(FILE)).is_err_and(|e| e.kind() == ErrorKind::Unsupported) {
+            (self.records, self.taken, self.unread) = (Vec::new(), Vec::new(), false);
+        }
         self.drop_if(|_| true) && self.folder.parent().is_none_or(notes::clear)
     }
 
@@ -201,17 +206,17 @@ impl Kept {
 }
 
 /// The records and the notes in them. No file, or one with something else in it, holds none; one that cannot be read now
-/// or is longer than this program writes it, is an error.
+/// or is longer than this program writes it, is an error, and one of a later version is `Unsupported`: it stays for that one.
 fn read(file: &Path) -> std::io::Result<(Vec<Record>, Vec<String>)> {
     let bytes = match std::fs::metadata(file) {
-        Ok(m) if m.is_file() && m.len() > READS => return Err(std::io::ErrorKind::FileTooLarge.into()),
+        Ok(m) if m.is_file() && m.len() > READS => return Err(ErrorKind::FileTooLarge.into()),
         Ok(m) if m.is_file() => std::fs::read(file)?,
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => Vec::new(),
     };
     let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Default::default()) };
-    if all["v"] != FORMAT {
-        return Ok(Default::default());
+    if all["v"].as_u64().is_some_and(|v| v > FORMAT.into()) {
+        return Err(ErrorKind::Unsupported.into());
     }
     let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
     let records = list("records").into_iter().filter_map(|r| serde_json::from_value::<Record>(r).ok()?.checked()).collect();
@@ -426,13 +431,26 @@ mod tests {
     fn a_file_that_is_no_list_of_records_is_none_and_one_bad_record_takes_no_other_along() {
         let dir = folder("bad");
         let file = dir.join(notes::FOLDER).join(FILE);
-        for text in ["", "{", "[]", r#"{"v":2,"records":[]}"#, r#"{"v":1}"#, r#"{"v":1,"records":[1,{}]}"#] {
+        for text in ["", "{", "[]", r#"{"records":1}"#, r#"{"v":1}"#, r#"{"v":1,"records":[1,{}]}"#] {
             std::fs::write(&file, text).unwrap();
             assert!(read(&file).unwrap().0.is_empty(), "{text}");
         }
         let good = serde_json::to_value(Record { crash: crash(Program::Main, Outcome::Ended, 1, NOW), times: 3, told: true, turn: (0, 0) }).unwrap();
         std::fs::write(&file, serde_json::json!({ "v": 1, "records": [7, good] }).to_string()).unwrap();
         assert_eq!(read(&file).unwrap().0.len(), 1);
+    }
+
+    #[test]
+    fn what_a_later_version_wrote_stays_until_all_is_cleared() {
+        let dir = folder("later");
+        let (file, later) = (dir.join(notes::FOLDER).join(FILE), r#"{"v":2,"kept":[]}"#);
+        std::fs::write(&file, later).unwrap();
+        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        let mut kept = Kept::open(&dir, NOW);
+        kept.take(notes::collect(&dir), NOW);
+        assert!(kept.records.is_empty() && !kept.save() && !kept.drop_if(|_| true) && notes::collect(&dir).len() == 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), later);
+        assert!(kept.clear() && !file.exists() && notes::collect(&dir).is_empty());
     }
 
     #[test]

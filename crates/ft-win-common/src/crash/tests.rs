@@ -76,6 +76,16 @@ fn access_violation() {
 fn the_one_that_fails() {
     let (Ok(how), Ok(dir)) = (std::env::var(HOW), std::env::var(WHERE)) else { return };
     let dir = Path::new(&dir);
+    if how == "dealt with, then fault" {
+        // Another's, from before. It deals with what is not an access violation.
+        unsafe extern "system" fn deals(info: *const EXCEPTION_POINTERS) -> i32 {
+            // SAFETY: Windows hands it its own record.
+            let code = unsafe { (*(*info).ExceptionRecord).ExceptionCode.0 as u32 };
+            if code == 0xC000_0005 { 0 } else { -1 }
+        }
+        // SAFETY: the filter is a plain function that lives as long as the program.
+        unsafe { SetUnhandledExceptionFilter(Some(deals)) };
+    }
     install(dir, "9.8.7", Program::Main);
     HOLDS.store(how != "caught", Ordering::Release);
     let secret = String::from("secret-原文");
@@ -205,6 +215,12 @@ fn the_one_that_fails() {
         "fault" => {
             access_violation();
         }
+        "dealt with, then fault" => {
+            // SAFETY: it takes numbers alone.
+            unsafe { windows::Win32::System::Diagnostics::Debug::RaiseException(0xE000_0001, 0, None) };
+            assert!(!dir.join(FOLDER).exists(), "the program went on");
+            access_violation();
+        }
         _ => {}
     }
 }
@@ -324,6 +340,25 @@ fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
 }
 
 #[test]
+fn what_could_not_be_cleared_is_still_what_it_was() {
+    let dir = folder("half");
+    std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+    // Another thread's that did not settle, and the main one's, which the program ended with.
+    ["1-2-0-0.txt", "1-2-1-1.txt"].iter().for_each(|name| std::fs::write(dir.join(FOLDER).join(name), a_crash().encode()).unwrap());
+    std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n").unwrap();
+    let before = collect(&dir);
+    let reads = |share: u32| OpenOptions::new().read(true).share_mode(share).open(dir.join(FOLDER).join("1-2-0-0.txt")).unwrap();
+    // It can be read or not, and not be removed either way.
+    for share in [0, FILE_SHARE_READ.0] {
+        let held = reads(share);
+        assert!(!clear(&dir));
+        drop(held);
+        assert_eq!(collect(&dir), before);
+    }
+    assert!(clear(&dir) && std::fs::read_dir(dir.join(FOLDER)).unwrap().count() == 0);
+}
+
+#[test]
 fn what_was_cleared_stays_away() {
     let dir = folder("cleared");
     assert!(clear(&dir), "nothing there yet");
@@ -414,10 +449,12 @@ fn a_panic_that_cannot_unwind_is_one_note() {
 
 #[test]
 fn an_exception_of_windows_is_noted_with_its_code() {
-    let dir = folder("fault");
-    assert!(!fails("fault", &dir));
-    let c = one(&dir);
-    assert_eq!((c.outcome, c.fault), (Outcome::Ended, Fault::Exception(0xC000_0005)));
+    for how in ["fault", "dealt with, then fault"] {
+        let dir = folder(how);
+        assert!(!fails(how, &dir));
+        let c = one(&dir);
+        assert_eq!((c.outcome, c.fault), (Outcome::Ended, Fault::Exception(0xC000_0005)));
+    }
 }
 
 #[test]

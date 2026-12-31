@@ -77,19 +77,23 @@ pub struct Place {
 impl Place {
     /// `module` may come with its folder, which is dropped.
     pub fn offset(module: &str, offset: u64) -> Place {
-        Place { module: file_name(module), at: format!("0x{offset:x}") }
+        Place { module: module_name(module), at: format!("0x{offset:x}") }
     }
 
-    /// A line of the source, whose folder is dropped.
+    /// A line of the source, whose folder is dropped, and its name too when it is none that could be read back.
     pub fn line(module: &str, source: &str, line: u32) -> Place {
-        Place { module: file_name(module), at: format!("{}:{line}", file_name(source)) }
+        let place = Place { module: module_name(module), at: format!("{}:{line}", file_name(source)) };
+        if place.is_line() {
+            place
+        } else {
+            Place { at: format!("_.rs:{line}"), ..place }
+        }
     }
 
     fn read(text: &str) -> Option<Place> {
         let (module, at) = text.split_once('\t')?;
-        let fine = |s: &str| !s.is_empty() && s.chars().count() <= WORD && !s.chars().any(char::is_control);
         let place = Place { module: file_name(module), at: at.to_string() };
-        (fine(module) && !place.module.is_empty() && fine(at) && (place.is_offset() || place.is_line())).then_some(place)
+        (is_word(module) && is_word(&place.module) && (place.is_offset() || place.is_line())).then_some(place)
     }
 
     fn is_offset(&self) -> bool {
@@ -99,7 +103,7 @@ impl Place {
     /// `at` goes into a report whatever the module is, so nothing but a source file of ours may stand there.
     fn is_line(&self) -> bool {
         let Some((file, line)) = self.at.split_once(".rs:") else { return false };
-        !file.is_empty() && file.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) && line.len() <= 10 && line.parse::<u32>().is_ok()
+        is_word(&self.at) && !file.is_empty() && file.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) && line.len() <= 10 && line.parse::<u32>().is_ok()
     }
 
     /// As the report says it: a module that is not [`KNOWN`] has no name there.
@@ -111,6 +115,15 @@ impl Place {
 /// The last part of a path, whichever way its slashes lean.
 fn file_name(path: &str) -> String {
     path.rsplit(['\\', '/']).next().unwrap_or_default().to_string()
+}
+
+fn is_word(text: &str) -> bool {
+    !text.is_empty() && text.chars().count() <= WORD && !text.chars().any(char::is_control)
+}
+
+/// As a note may hold it: a name that could not be read back would take the whole note along.
+fn module_name(path: &str) -> String {
+    Some(file_name(path)).filter(|name| is_word(name)).unwrap_or_else(|| "?".to_string())
 }
 
 /// One failure, as the failing program notes it.
@@ -446,6 +459,17 @@ mod tests {
     }
 
     #[test]
+    fn a_place_of_any_name_reads_back() {
+        for (module, source) in [("a.dll", "src/输入.rs"), ("", ""), ("a\nb.dll", "a.txt"), (&*"长".repeat(WORD + 1), &*format!("{}.rs", "a".repeat(WORD)))] {
+            for place in [Place::line(module, source, 7), Place::offset(module, u64::MAX)] {
+                let c = Crash { place, ..crash(1, 5) };
+                assert_eq!(Crash::decode(&c.encode()), Some(c));
+            }
+        }
+        assert_eq!(Place::line("a.dll", "src/输入.rs", 7).at, "_.rs:7");
+    }
+
+    #[test]
     fn a_note_that_was_cut_off_keeps_its_whole_lines_and_a_stranger_is_none() {
         let text = crash(1, 5).encode();
         let cut = &text[..text.len() - 3];
@@ -607,7 +631,7 @@ mod tests {
     #[test]
     fn the_address_holds_the_report_and_a_long_one_loses_its_last_calls() {
         let mut c = crash(1, 1);
-        c.calls = (0..FRAMES as u32).map(|i| Place::line("a.dll", &format!("{}.rs", "长".repeat(40)), i)).collect();
+        c.calls = (0..FRAMES as u32).map(|i| Place::line("a.dll", &format!("{}.rs", "a".repeat(200)), i)).collect();
         let r = record(c);
         with(Lang::Zh, || {
             let text = r.report();
