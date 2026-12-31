@@ -14,7 +14,7 @@ fn put(x: i32, y: i32, i: usize, m: &[MonitorInfo]) -> Placement {
 
 /// The list is the launcher's: its input row, its lines and its bar are as high, and the corner where one types stays.
 #[test]
-fn it_grows_to_the_right_and_down() {
+fn it_grows_down() {
     assert_eq!(PREVIEW_SURFACE.height_dip(PREVIEW_SURFACE.max_lines), 568);
     for (width, height, dpi) in [(1920, 1080, 96), (2560, 1440, 120), (2560, 1440, 144), (3840, 2160, 192)] {
         let m = [monitor(0, 0, width, height, dpi)];
@@ -22,7 +22,7 @@ fn it_grows_to_the_right_and_down() {
         let p = Placement { x: 200, ..p };
         let large = beside(&p, PREVIEW_SURFACE, &m[0]).unwrap();
         assert_eq!((large.x, large.y), (p.x, p.y), "{width}");
-        assert_eq!((large.width, large.max_height, large.max_lines), (Dpi(dpi).px(1120), Dpi(dpi).px(568), 12), "{width}");
+        assert_eq!((large.width, large.max_height, large.max_lines), (Dpi(dpi).px(860), Dpi(dpi).px(568), 12), "{width}");
         assert_eq!(slot_rect(&large, 3), slot_rect(&p, 3));
         assert_eq!((slot_at(&p, slot_rect(&large, 11).0), slot_at(&large, slot_rect(&large, 11).0)), (None, Some(11)));
     }
@@ -46,7 +46,7 @@ fn it_moves_only_as_far_as_the_work_area_asks() {
 /// K-1432: at least all of its width, or none of it; a low screen has fewer lines.
 #[test]
 fn a_narrow_screen_has_none_and_a_low_one_fewer_lines() {
-    for (width, dpi, there) in [(1120, 96, true), (1119, 96, false), (1680, 144, true), (1679, 144, false), (1366, 120, false)] {
+    for (width, dpi, there) in [(860, 96, true), (859, 96, false), (1290, 144, true), (1289, 144, false), (1074, 120, false)] {
         let m = [monitor(0, 0, width, 1200, dpi)];
         assert_eq!(beside(&put(0, 0, 0, &m), PREVIEW_SURFACE, &m[0]).is_some(), there, "{width} at {dpi}");
     }
@@ -74,7 +74,7 @@ fn dragged_it_leaves_the_launcher_where_it_was_let_go() {
         // Not moved, or moved one way only: the launcher keeps the place that is its own the other way.
         let p = put(work.right, work.bottom, i, &m);
         let at = back(PointPx { x: p.x, y: p.y }, i);
-        assert!(at.x < p.x);
+        assert!(at.y < p.y || large.max_height == p.max_height);
         assert_eq!(corner(PointPx { x: at.x, y: at.y }, PointPx { x: p.x, y: p.y }, i), PointPx { x: p.x, y: p.y }, "{i}");
         assert_eq!(corner(PointPx { x: at.x - 7, y: at.y }, PointPx { x: p.x, y: p.y }, i), PointPx { x: at.x - 7, y: p.y }, "{i}");
     }

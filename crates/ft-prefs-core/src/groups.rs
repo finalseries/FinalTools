@@ -428,6 +428,7 @@ mod tests {
                 show_notes: false,
                 files: FileSearch { range: FileRange::Off, added: vec![r"D:\工作".into()], ..FileSearch::default() },
                 preview_files: false,
+                preview_info: true,
                 shots: ShotSearch { on: false, read: ReadPictures::On, language: Some("zh-Hans-CN".into()), added: vec![r"D:\素材".into(), r"\\server\share".into()] },
                 pinned_limit: 1,
                 recents_limit: 50,

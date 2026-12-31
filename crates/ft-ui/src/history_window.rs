@@ -844,7 +844,7 @@ impl Render for HistoryWindow {
             .font_family(UI_FONT)
             .text_color(t.text)
             .capture_key_down(cx.listener(Self::on_key))
-            .child(scenery::ground(&t, |d| d.history.as_ref(), Around { row: INPUT_ROW_DIP as f32, foot: STATUS_DIP as f32, tallest: scenery::TALLEST, by: scenery::CHARACTER_BY, wide: None }, cx))
+            .child(scenery::ground(&t, |d| d.history.as_ref(), Around { row: INPUT_ROW_DIP as f32, foot: STATUS_DIP as f32, tallest: scenery::TALLEST, by: scenery::CHARACTER_BY }, cx))
             .child(mouse)
             .child(input_row)
             .child(div().flex_1().min_h_0().w_full().flex().flex_row().overflow_hidden().child(rows).children(preview))

@@ -520,7 +520,7 @@ whose target is missing, is reported before the shell is called; the shell runs 
 its failure becomes the launcher's notice (REQ-74); a declined elevation prompt is a cancel (REQ-75).
 
 **Drawing.** GPUI, through `ft-ui::input_window`: the input row with the logo and the attached-content chip, then
-the rows, in the layout 01's session computes (single column, 640 DIP or the work-area width when smaller, WIN-06;
+the rows, in the layout 01's session computes (single column, 860 DIP or the work-area width when smaller, WIN-06;
 the height follows the content up to the rows that fit). Each row records its frame when the scene is laid out, so
 a press names the row under it and what is drawn and what is clickable agree. Font "Microsoft YaHei UI";
 highlighted characters in bold and the mark colour; colours from 04's palette through `ft-ui::theme` (light, dark,
@@ -656,10 +656,10 @@ Declared before any measurement. A change needs a measurement that forces it.
 | PERF-06 window | 600 seconds with the window hidden and no input, starting 60 seconds after the last hide |
 | PERF-06 metric | process kernel plus user time from `GetProcessTimes`, divided by wall time |
 | PERF-07 metric | `PrivateUsage` from `GetProcessMemoryInfo` is the pass or fail figure; working set is reported beside it |
-| Window width W | 640 DIP |
+| Window width W | 860 DIP |
 | Input retention default | 30 seconds |
 | Pinned and recent display limits | 10 and 10 |
-| Layout | pinned area: a grid of icons 40 DIP apart, 15 across at the default width; everything else one column. K-07, K-08 and K-10 apply; K-09 with the recent area one item wide |
+| Layout | pinned area: a grid of icons 40 DIP apart, 20 across at the default width; everything else one column. K-07, K-08 and K-10 apply; K-09 with the recent area one item wide |
 | Result lines | 40 DIP high, at most 9, headers and lines of pinned icons included |
 | Pin and unpin | the item menu, or Ctrl+P on the highlighted row |
 | Pinned order | drag an icon, or Ctrl+Shift+Left and Right |

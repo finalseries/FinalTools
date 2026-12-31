@@ -198,19 +198,19 @@ mod tests {
     /// window was let go, and one way only where it was dragged one way only; also under a strip.
     #[test]
     fn a_window_let_go_with_a_file_beside_its_lines() {
-        let m = [monitor(0, 1920), monitor(1920, 1024)];
-        let p = dragged(PointPx { x: 1200, y: 40 }, 0, &m);
+        let m = [monitor(0, 1920), monitor(1920, 800)];
+        let p = dragged(PointPx { x: 1000, y: 580 }, 0, &m);
         for strip in [None, Some(60)] {
             let was = below_strip(p, &m[0], strip, strip);
             let large = beside(&was, PREVIEW_SURFACE, &m[0]).unwrap();
-            assert_eq!((large.x, large.y), (800, was.y));
+            assert_eq!(large.x, 1000);
             let let_go = |x, y| {
                 let at = released_beside(&was, &m[0], PointPx { x, y });
                 PointPx { y: released_top(p, &m[0], strip, strip, at.y), ..at }
             };
-            assert_eq!(let_go(large.x, large.y), PointPx { x: 1200, y: 40 }, "not moved");
-            assert_eq!(let_go(large.x, 300), PointPx { x: 1200, y: 300 });
-            assert_eq!(let_go(300, large.y), PointPx { x: 300, y: 40 });
+            assert_eq!(let_go(large.x, large.y), PointPx { x: 1000, y: 580 }, "not moved");
+            assert_eq!(let_go(large.x, 300), PointPx { x: 1000, y: 300 });
+            assert_eq!(let_go(300, large.y), PointPx { x: 300, y: p.y });
         }
         assert_eq!(released_beside(&p, &m[1], PointPx { x: 2000, y: 300 }), PointPx { x: 2000, y: 300 }, "no room for it there");
     }

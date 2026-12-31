@@ -148,11 +148,11 @@ fn the_focus_look_has_room_for_a_name_under_the_icons() {
 fn a_low_window_scrolls_to_the_name_under_the_icons() {
     let low = |lines: usize| {
         let height = (100..=1000).find(|h| {
-            let area = MonitorInfo { bounds: RectPx { bottom: *h, ..work(1000).bounds }, work: RectPx { bottom: *h, ..work(1000).work }, ..work(1000) };
+            let area = MonitorInfo { bounds: RectPx { bottom: *h, ..work(640).bounds }, work: RectPx { bottom: *h, ..work(640).work }, ..work(640) };
             eighteen(vec![area]).s.placement().is_some_and(|p| p.max_lines as usize == lines)
         });
         let bottom = height.expect("a height for the lines");
-        let area = MonitorInfo { bounds: RectPx { bottom, ..work(1000).bounds }, work: RectPx { bottom, ..work(1000).work }, ..work(1000) };
+        let area = MonitorInfo { bounds: RectPx { bottom, ..work(640).bounds }, work: RectPx { bottom, ..work(640).work }, ..work(640) };
         eighteen(vec![area])
     };
     for recent in [false, true] {
@@ -216,7 +216,7 @@ fn the_arrows_move_as_in_a_grid() {
 /// More than a line holds goes on the next one; up and down keep the place, or take the line's last.
 #[test]
 fn more_pins_than_a_line_holds_take_another_line() {
-    let mut h = eighteen(vec![work(1920)]);
+    let mut h = eighteen(vec![work(640)]);
     assert_eq!(
         h.s.view().lines,
         [
@@ -258,7 +258,7 @@ fn a_narrower_window_lays_the_pins_out_again() {
         },
         dpi: Dpi(96),
     };
-    let mut h = eighteen(vec![work(1920), narrow]);
+    let mut h = eighteen(vec![work(640), narrow]);
     h.key(Key::Left);
     h.ev(Event::DragEnded {
         top_left: PointPx { x: 1920, y: 100 },

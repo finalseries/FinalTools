@@ -341,10 +341,10 @@ fn the_menu_of_a_file() {
         fx.into_iter().find_map(|e| if let Effect::ShowFileMenu { items, .. } = e { Some(items) } else { None }).unwrap()
     };
     h.type_with("setup", &["setup.exe", "setup.txt"]);
-    let plain = [FileItem::OpenLocation, FileItem::CopyPath, FileItem::AddUserItem, FileItem::Preview(false)];
+    let plain = [FileItem::OpenLocation, FileItem::Info(true), FileItem::CopyPath, FileItem::AddUserItem, FileItem::Preview(false)];
     assert_eq!(menu(&mut h, 1), plain);
     assert_eq!(h.selected(), "setup.txt");
-    assert_eq!(menu(&mut h, 0), [FileItem::OpenLocation, FileItem::RunAsAdmin, FileItem::CopyPath, FileItem::AddUserItem, FileItem::Preview(false)]);
+    assert_eq!(menu(&mut h, 0), [FileItem::OpenLocation, FileItem::Info(true), FileItem::RunAsAdmin, FileItem::CopyPath, FileItem::AddUserItem, FileItem::Preview(false)]);
     let odd = FileRow { path: FilePath([path("a").0, vec![0xD800]].concat()), ..row("a") };
     assert_eq!(odd.menu(), [FileItem::OpenLocation], "its path is no text");
     let choose = |h: &mut H, name: &str, item| h.ev(Event::FileMenuChosen { path: path(name), item });
@@ -384,6 +384,23 @@ fn the_menu_switches_the_preview() {
         assert_eq!(h.ev(Event::SettingsChanged(next)), [Effect::SaveSettings]);
         assert_eq!((h.selected(), h.s.settings().preview_files), ("报告 2.docx".into(), on));
     }
+}
+
+/// The menu switches 信息 the other way than it is, for as long as there is a preview it can be beside.
+#[test]
+fn the_menu_switches_the_info() {
+    let mut h = H::new(&[]);
+    h.type_with("报告", &["报告 1.docx", "报告 2.docx"]);
+    let items = |h: &mut H| h.ev(Event::RowMenu(1)).into_iter().find_map(|e| if let Effect::ShowFileMenu { items, .. } = e { Some(items) } else { None }).unwrap();
+    for on in [true, false] {
+        assert_eq!(items(&mut h)[1], FileItem::Info(on));
+        assert_eq!(h.ev(Event::FileMenuChosen { path: path("报告 2.docx"), item: FileItem::Info(on) }), [Effect::PreviewInfo(on)]);
+        let next = Settings { preview_info: on, ..h.s.settings().clone() };
+        assert_eq!(h.ev(Event::SettingsChanged(next)), [Effect::SaveSettings]);
+        assert_eq!(h.selected(), "报告 2.docx");
+    }
+    h.ev(Event::SettingsChanged(Settings { preview_files: false, ..h.s.settings().clone() }));
+    assert!(!items(&mut h).iter().any(|i| matches!(i, FileItem::Info(_))));
 }
 
 /// REQ-1435: the window has room for more lines while it shows a file beside them, and what is selected stays in them.

@@ -144,6 +144,8 @@ pub struct Settings {
     pub files: FileSearch,
     /// 预览文件 (14's REQ-1441): the selected file is shown beside the results.
     pub preview_files: bool,
+    /// 显示信息: what is known of that file is beside it as well.
+    pub preview_info: bool,
     pub shots: ShotSearch,
 }
 
@@ -160,6 +162,7 @@ impl Default for Settings {
             show_notes: true,
             files: FileSearch::default(),
             preview_files: true,
+            preview_info: false,
             shots: ShotSearch::default(),
         }
     }
