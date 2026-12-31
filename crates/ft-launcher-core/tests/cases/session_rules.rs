@@ -901,9 +901,9 @@ fn the_wheel_passes_headings() {
     }
 }
 
-/// 输入窗宽度: a shown window takes it at once, in the middle or where the person put it, and a remembered place stays usable.
+/// 输入窗宽度: a shown window takes it at once, in the middle of its screen across, and what is remembered is there too.
 #[test]
-fn a_new_width_is_there_at_once_and_keeps_the_place() {
+fn a_new_width_is_there_at_once_and_in_the_middle() {
     let monitors = one_monitor();
     let work = monitors[0].work;
     let mut h = Harness::cat_a();
@@ -919,19 +919,19 @@ fn a_new_width_is_there_at_once_and_keeps_the_place() {
     assert_eq!((narrow.width, narrow.y, narrow.centred), (px(LauncherWidth::Narrow), wide.y, true));
     assert!((2 * narrow.x + narrow.width - (2 * wide.x + wide.width)).abs() <= 1, "the middle stays");
 
-    // Put at the right edge: wider, it goes left as far as it takes, and so does what is remembered.
+    // Put at the right edge: it goes to the middle across, as high as it was put, and so does what is remembered.
     h.ev(Event::DragEnded { top_left: PointPx { x: work.right - narrow.width, y: work.top + 40 }, monitor: 0, moved: true });
     let fx = h.ev(Event::WidthChanged(LauncherWidth::Medium));
-    let put = PointPx { x: work.right - px(LauncherWidth::Medium), y: work.top + 40 };
+    let middle = |w: LauncherWidth| PointPx { x: work.left + (work.width() - px(w)) / 2, y: work.top + 40 };
+    let put = middle(LauncherWidth::Medium);
     assert_eq!(h.s.placement().map(|p| (p.x, p.y, p.width)), Some((put.x, put.y, px(LauncherWidth::Medium))));
     assert_eq!(h.s.user().remembered_position, Some(put));
     assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
-    // Hidden too, and narrower again nothing moves.
+    // Hidden too, as from the settings, and each time.
     h.key(Key::Escape);
-    let fx = h.ev(Event::WidthChanged(LauncherWidth::Wide));
-    let left = PointPx { x: work.right - px(LauncherWidth::Wide), ..put };
-    assert_eq!((fx, h.s.user().remembered_position), (vec![Effect::SaveUserData], Some(left)));
-    assert_eq!((h.ev(Event::WidthChanged(LauncherWidth::Narrow)), h.s.user().remembered_position), (vec![], Some(left)));
+    for w in [LauncherWidth::Wide, LauncherWidth::Narrow] {
+        assert_eq!((h.ev(Event::WidthChanged(w)), h.s.user().remembered_position), (vec![Effect::SaveUserData], Some(middle(w))));
+    }
 }
 
 /// The stored width is no change of it: a place that the screen of this start has no room for is WIN-07's, not moved over.

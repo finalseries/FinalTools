@@ -349,6 +349,30 @@ fn a_stage_is_looked_at_only(cx: &mut TestAppContext) {
     }
 }
 
+/// The window drawn for its width is to scale and in the middle, and what is shown of a file in it grows with it.
+#[gpui::test]
+fn the_window_is_drawn_as_wide_as_was_chosen(cx: &mut TestAppContext) {
+    let with = |wide: u32| {
+        let stage = Some(Stage { place: Place::Plain, view: View::Sketch(Sketch::Wide(wide)) });
+        vec![Item::Group(Group { stage, rows: vec![row(LINK, Set::Link(String::new(), Level::Info))], ..Group::default() })]
+    };
+    let (host, view, mut cx) = shown(cx, with(640));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let mut seen = Vec::new();
+    for wide in [640, 760, 860] {
+        *host.items.borrow_mut() = with(wide);
+        again(&view, &mut cx);
+        let (stage, window, picture) = (at(&mut cx, "ft-stage"), at(&mut cx, "ft-sketch-window"), at(&mut cx, "ft-sketch-picture"));
+        assert!((window.center().x - stage.center().x).abs() <= px(1.0), "{wide}: {window:?} in {stage:?}");
+        assert!(window.contains(&picture.origin) && picture.bottom() < window.bottom() && picture.right() < window.right(), "{wide}: {picture:?} in {window:?}");
+        seen.push((window.size.width, picture.size.width, picture.size.height));
+    }
+    for (narrow, wide) in [(0, 1), (1, 2)] {
+        assert!(seen[narrow].0 < seen[wide].0 && seen[narrow].1 < seen[wide].1 && seen[narrow].2 < seen[wide].2, "{seen:?}");
+    }
+    assert!((seen[0].0 / seen[2].0 - 640.0 / 860.0).abs() < 0.01, "{seen:?}");
+}
+
 /// What moves is drawn again in time while it is in sight, and not once it is scrolled away or where nothing moves.
 #[gpui::test]
 fn what_moves_is_drawn_again_while_it_is_in_sight(cx: &mut TestAppContext) {

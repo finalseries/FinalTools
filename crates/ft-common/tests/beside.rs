@@ -91,16 +91,18 @@ fn it_is_as_wide_as_the_launcher() {
     }
 }
 
-/// A wider window is moved only as far as it takes to be wholly visible; a place that was no longer visible is left for WIN-07.
+/// A window of another width is in the middle of its screen across and as high as it was put; a place that was no longer visible
+/// is left for WIN-07.
 #[test]
-fn the_remembered_place_is_kept_when_the_width_changes() {
+fn the_remembered_place_is_in_the_middle_when_the_width_changes() {
     let m = [monitor(0, 0, 1920, 1080, 96), monitor(1920, 0, 2560, 1440, 144)];
     let (narrow, wide) = (LAUNCHER_SURFACE.wide(640), LAUNCHER_SURFACE.wide(860));
     let to = |from, to, x| remembered_for(from, to, PointPx { x, y: 200 }, &m).x;
-    assert_eq!((to(narrow, wide, 300), to(narrow, wide, 1280), to(narrow, wide, 4480 - 960)), (300, 1920 - 860, 4480 - 1290));
-    assert_eq!((to(wide, narrow, 1060), to(wide, narrow, 300)), (1060, 300));
+    assert_eq!((to(narrow, wide, 300), to(narrow, wide, 1280), to(narrow, wide, 4480 - 960)), (530, 530, 1920 + (2560 - 1290) / 2));
+    assert_eq!((to(wide, narrow, 1060), to(wide, narrow, 300)), (640, 640));
     assert_eq!(to(narrow, wide, 1300), 1300, "over two screens before as well");
-    let put = PointPx { x: to(narrow, wide, 1280), y: 200 };
+    let put = remembered_for(narrow, wide, PointPx { x: 1280, y: 200 }, &m);
+    assert_eq!(put.y, 200);
     let at = PlaceInput { pointer_monitor: 0, foreground_monitor: 0 };
     assert_eq!(place(wide, SummonPosition::Remembered, at, Some(put), &m).new_remembered, None);
 }

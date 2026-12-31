@@ -4,7 +4,7 @@
 use ft_prefs_core::palette::Shade;
 
 use super::*;
-use crate::input_window::PinLook;
+use crate::input_window::{preview, PinLook};
 
 const WIDE: f32 = 118.0;
 const HIGH: f32 = 84.0;
@@ -16,7 +16,22 @@ pub enum Sketch {
     Shade(Option<Shade>),
     /// With the pinned area in this look.
     Pins(PinLook),
+    /// So many units wide, beside the widest there is.
+    Wide(u32),
 }
+
+/// How much smaller than it is the window is drawn for its width: the widest takes a stage's whole width.
+const SMALLER: f32 = setting::STAGE_WIDE / preview::WIDEST_WINDOW;
+/// Its height there, the input row's, the bar's under it, a line's, and the space around what is shown of a file.
+const WIDE_HIGH: f32 = 226.0;
+const WIDE_INPUT: f32 = 34.0;
+const WIDE_FOOT: f32 = 20.0;
+const WIDE_LINE: f32 = 26.0;
+const WIDE_PAD: f32 = 8.0;
+/// How long the names in it are. The narrowest has not the room for all of them.
+const NAMES: [f32; 5] = [104.0, 84.0, 150.0, 68.0, 126.0];
+/// How wide the picture in it is for its height: it is as wide as there is room for, so that it grows with the window.
+const PICTURE: f32 = 2.15;
 
 /// The colours of one theme: the window's ground, what stands for a text, and what lies on the ground.
 #[derive(Clone, Copy)]
@@ -65,8 +80,76 @@ impl Sketch {
                 .child(div().absolute().top_0().right_0().w(relative(0.5)).h_full().overflow_hidden().child(div().absolute().top_0().right_0().w(px(WIDE - 2.0)).h_full().child(window(paint(Shade::Dark), PinLook::Tray).rounded_r(round))))
                 .into_any_element(),
             Sketch::Pins(pins) => frame().child(window(paint(now), pins).rounded(round)).into_any_element(),
+            Sketch::Wide(wide) => as_wide(wide as f32, look).into_any_element(),
         }
     }
+}
+
+/// The window `wide` units wide with a file shown in it, each part as wide as it is for that, over the outline of the widest.
+pub(super) fn as_wide(wide: f32, look: &Look) -> Div {
+    let t = look.t;
+    let p = if t.high_contrast { Paint::system(look) } else { Paint::of(if t.dark { Shade::Dark } else { Shade::Light }, look) };
+    let bar = |wide: f32, colour: Hsla| div().w(px(wide)).h(px(5.0)).rounded_full().bg(colour);
+    let lines = preview::lines(wide, false);
+    let line = |(i, name): (usize, f32)| {
+        let marked = i == 1;
+        let ink = if marked { p.ground } else { p.text };
+        div()
+            .w_full()
+            .h(px(WIDE_LINE))
+            .px(px(7.0))
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(7.0))
+            .rounded(px(6.0))
+            .when(marked, |d| d.bg(p.accent))
+            .child(div().flex_none().size(px(10.0)).rounded(px(3.0)).bg(ink))
+            // As a name does, it ends where the line does.
+            .child(bar(name, ink).min_w_0().flex_shrink(1.0))
+    };
+    let high = ((wide - lines) * SMALLER - 2.0 * WIDE_PAD) / PICTURE;
+    let picture = div()
+        .debug_selector(|| "ft-sketch-picture".into())
+        .relative()
+        .w_full()
+        .h(px(high))
+        .overflow_hidden()
+        .rounded(px(6.0))
+        .bg(p.accent.opacity(0.28))
+        .when(t.high_contrast, |d| d.border_1().border_color(p.text))
+        .child(div().absolute().top(relative(0.18)).right(relative(0.16)).size(px(22.0)).rounded_full().bg(p.ground))
+        .child(div().absolute().bottom_0().left_0().w(relative(0.62)).h(relative(0.42)).rounded_tr(px(60.0)).bg(p.accent.opacity(0.55)))
+        .child(div().absolute().bottom_0().right_0().w(relative(0.56)).h(relative(0.28)).rounded_tl(px(60.0)).bg(p.accent.opacity(0.85)));
+    let key = |wide: f32| bar(wide, p.text).flex_none();
+    let window = div()
+        .debug_selector(|| "ft-sketch-window".into())
+        .relative()
+        .w(relative(wide / preview::WIDEST_WINDOW))
+        .h_full()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .rounded(px(10.0))
+        .bg(p.ground)
+        .border_1()
+        .border_color(t.edge)
+        .when(!t.high_contrast, |d| d.shadow(vec![BoxShadow::new(px(0.0), px(6.0), gpui::black().opacity(0.12)).blur_radius(px(18.0))]))
+        .child(div().flex_none().h(px(WIDE_INPUT)).px(px(12.0)).flex().flex_row().items_center().gap(px(9.0)).child(div().flex_none().size(px(14.0)).rounded_full().bg(p.accent)).child(key(72.0)))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .border_t_1()
+                .border_color(p.raised)
+                .flex()
+                .flex_row()
+                .child(div().flex_none().w(relative(lines / wide)).p(px(5.0)).flex().flex_col().children(NAMES.into_iter().enumerate().map(line)))
+                .child(div().flex_1().min_w_0().p(px(WIDE_PAD)).border_l_1().border_color(p.raised).flex().items_center().child(picture)),
+        )
+        .child(div().flex_none().h(px(WIDE_FOOT)).px(px(12.0)).flex().flex_row().items_center().justify_between().bg(p.raised).child(key(16.0)).child(key(48.0)));
+    let widest = div().absolute().inset_0().rounded(px(10.0)).border_1().border_dashed().border_color(t.secondary);
+    div().relative().w_full().h(px(WIDE_HIGH)).flex().justify_center().child(widest).child(window)
 }
 
 /// The input row, the pinned icons and what was used last.

@@ -35,6 +35,8 @@ const VALUE_WIDE: f32 = 260.0;
 /// How long a knob or a mark takes, and a page.
 const MOVES: Duration = Duration::from_millis(220);
 const COMES: Duration = Duration::from_millis(260);
+/// The turns of the window drawn for its width: no row has this number.
+const SKETCHED: Id = SEARCH - 1;
 /// How long the row looked for stays lit.
 const SOUGHT: Duration = Duration::from_millis(1800);
 /// How far a page comes from.
@@ -45,7 +47,7 @@ const BAR: f32 = 44.0;
 const TITLE_BAR: (f32, f32) = (56.0, 16.0);
 const HEAD_GONE: (f32, f32) = (28.0, 52.0);
 /// The widest of what stands on a stage, the row of the input window there, and the highest a picture is.
-const STAGE_WIDE: f32 = 560.0;
+pub(super) const STAGE_WIDE: f32 = 560.0;
 const STAGE_ROW: f32 = 50.0;
 const STAGE_PICTURE: f32 = 220.0;
 /// Wide enough for a number of five or six digits.
@@ -780,6 +782,16 @@ impl Centre {
             (high * w as f32 / h.max(1) as f32, high)
         };
         match view {
+            // It grows and shrinks to what was chosen.
+            View::Sketch(Sketch::Wide(wide)) => {
+                let (was, n) = self.rows.turned(SKETCHED, *wide as usize);
+                if n == 0 {
+                    return Sketch::Wide(*wide).drawn(look);
+                }
+                let (from, to, look) = (was as f32, *wide as f32, *look);
+                let name = SharedString::from(format!("ft-wide-{n}"));
+                div().w_full().moves(name, Move::once(MOVES).eased(), move |d, k| d.child(sketch::as_wide(from + (to - from) * k, &look))).into_any_element()
+            }
             View::Sketch(sketch) => sketch.drawn(look),
             View::Gauge(g) => {
                 let plays = gauge::pace(g, &t, still).map(|after| self.plays(after, cx));
