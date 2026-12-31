@@ -978,7 +978,7 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     match key {
         ui::Key::Up | ui::Key::Down => {
             let arrow = if key == ui::Key::Up { plugins::Arrow::Up } else { plugins::Arrow::Down };
-            let move_selection = if rows.under_sum { plugins::move_selection_under } else { plugins::move_selection };
+            let move_selection = if rows.under > 0 { plugins::move_selection_under } else { plugins::move_selection };
             match move_selection(arrow, selected, rows.reach, picks, session_selected) {
                 plugins::Move::Session => return false,
                 plugins::Move::Select(s) => {
