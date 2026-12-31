@@ -266,6 +266,29 @@ fn an_opened_plugin_is_the_most_recent_one() {
     assert_eq!(recent(&s), ["磁盘空间", "FinalTools 截图"]);
 }
 
+#[test]
+fn recent_plugins_follow_saved_order_and_the_first_matching_name_after_replacement() {
+    let (a, z, other) = (plugin("a", "A"), plugin("z", "Z"), plugin("z", "Other"));
+    let recents = vec![plugin("missing", "").key, z.key.clone(), a.key.clone()];
+    let mut s = session_of(UserData { recents: recents.clone(), ..UserData::default() });
+    let shown = |s: &Session| s.view().extensions.iter().map(|r| r.extension.display.clone()).collect::<Vec<_>>();
+
+    s.replace_plugins(vec![z.clone(), a.clone(), other.clone()]);
+    assert_eq!(shown(&s), ["Z", "A"]);
+    s.replace_plugins(vec![other, a.clone(), z.clone()]);
+    assert_eq!(shown(&s), ["Other", "A"]);
+    s.replace_extensions([plugin("z", "Named")], None);
+    s.replace_plugins(vec![a.clone(), z]);
+    assert_eq!(shown(&s), ["Named", "A"]);
+    s.replace_extensions([], None);
+    assert_eq!(shown(&s), ["Z", "A"]);
+    s.replace_plugins(vec![a.clone()]);
+    assert_eq!(shown(&s), ["A"]);
+    s.replace_plugins(vec![a, plugin("z", "Back")]);
+    assert_eq!(shown(&s), ["Back", "A"]);
+    assert_eq!(s.user().recents, recents);
+}
+
 /// The place a first install keeps for a plug-in becomes its pin when it comes. From then on it is as every pin is: gone
 /// with the plug-in, and not a place again.
 #[test]
