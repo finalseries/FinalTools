@@ -9,7 +9,7 @@ use ft_launcher_core::catalog::{
 };
 use ft_launcher_core::persist::{decode_settings, decode_user_data, encode_settings, encode_user_data};
 use ft_launcher_core::placement::{place, Dpi, MonitorInfo, PlaceInput, Placement, PointPx, RectPx, WIDTH_DIP};
-use ft_launcher_core::session::{Command, Effect, Event, Key, LaunchOutcome, LaunchRequest, Line, MenuItem, Section, Status};
+use ft_launcher_core::session::{plugin_key, Command, Effect, Event, Extension, Key, LaunchOutcome, LaunchRequest, Line, MenuItem, Pick, Section, Status};
 use ft_launcher_core::settings::{InputRetention, Settings, SummonPosition};
 use ft_launcher_core::user::{UserData, LEARN_AFTER};
 
@@ -1537,6 +1537,53 @@ fn cat_e_holds_the_characters_section_4_14_names() {
     assert!(letters.iter().all(|&c| (ch(0xFF21)..=ch(0xFF5A)).contains(&c)), "{e04:?}");
 }
 
+/// The plug-ins among the pinned and the recent ones. The window tells of one that opened, and of 丙, which cannot start,
+/// nothing: which of the two it is the window's own tests check.
+#[test]
+fn n_07_opened_plugins_are_recent() {
+    let of = |name: &'static str| Extension { key: plugin_key(name), display: name.into(), aliases: &[], glyph: 'p', leads: &[] };
+    let all = || vec![of("甲"), of("乙"), of("丙")];
+    // The names in an area after a summon with nothing typed.
+    let area = |h: &mut Harness, wanted: Section| -> Vec<String> {
+        h.empty_view();
+        let named = |(_, p): (usize, Pick)| match p {
+            Pick::Entry(r) => (r.section == wanted).then(|| h.label(r)),
+            Pick::Extension(r) => (r.section == wanted).then(|| r.extension.display.to_string()),
+            _ => None,
+        };
+        h.s.view().picks().filter_map(named).collect()
+    };
+    let recent = |h: &mut Harness| area(h, Section::Recent);
+    let open = |h: &mut Harness, name: &str| {
+        h.ensure_visible();
+        h.ev(Event::PluginOpened(plugin_key(name)));
+    };
+    let mut h = Harness::cat_a();
+    h.s.replace_plugins(all());
+    h.open("wx", "A01");
+    open(&mut h, "甲");
+    assert_eq!(recent(&mut h), ["甲", "A01"], "N-07 step 1");
+    open(&mut h, "乙");
+    open(&mut h, "甲");
+    assert_eq!(recent(&mut h), ["甲", "乙", "A01"], "N-07 step 2");
+
+    h.ev(Event::Command(Command::Pin(plugin_key("丙"))));
+    h.empty_view();
+    assert_eq!(h.ev(Event::RowClicked(0)), [Effect::OpenPlugin(plugin_key("丙"))], "N-07 step 3");
+    h.ev(Event::Command(Command::Unpin(plugin_key("丙"))));
+    assert_eq!(recent(&mut h), ["甲", "乙", "A01"], "N-07 step 3: to ask for it is not enough");
+
+    h.ev(Event::Command(Command::Pin(plugin_key("甲"))));
+    assert_eq!(recent(&mut h), ["乙", "A01"], "N-07 step 4");
+    assert_eq!(area(&mut h, Section::Pinned), ["甲"], "N-07 step 4");
+    h.s.replace_plugins(vec![of("甲"), of("丙")]);
+    assert_eq!(recent(&mut h), ["A01"], "N-07 step 5");
+    h.s.replace_plugins(all());
+    assert_eq!(recent(&mut h), ["乙", "A01"], "N-07 step 5");
+    h.ev(Event::Command(Command::RemoveRecent(plugin_key("乙"))));
+    assert_eq!(recent(&mut h), ["A01"], "N-07 step 6");
+}
+
 /// Every vector id of 4.13 has a test above.
 #[test]
 fn every_section_4_13_vector_has_a_test() {
@@ -1544,6 +1591,6 @@ fn every_section_4_13_vector_has_a_test() {
     let mut ids: Vec<&str> = text.match_indices("N-0").map(|(i, _)| &text[i..]).map(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')).next().unwrap()).collect();
     ids.sort();
     ids.dedup();
-    let tested = ["N-01", "N-02", "N-02a", "N-02b", "N-02c", "N-02d", "N-03", "N-03a", "N-03b", "N-03c", "N-03d", "N-03e", "N-03f", "N-03g", "N-04", "N-05", "N-06"];
+    let tested = ["N-01", "N-02", "N-02a", "N-02b", "N-02c", "N-02d", "N-03", "N-03a", "N-03b", "N-03c", "N-03d", "N-03e", "N-03f", "N-03g", "N-04", "N-05", "N-06", "N-07"];
     assert_eq!(ids, tested);
 }

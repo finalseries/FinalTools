@@ -597,7 +597,7 @@ as it is.
   steps (the bounds of section 3) and `tests/no_rebuild.rs`, alone in its binary with a counting allocator,
   checks that a miss allocates nothing.
   Spec final v2: `tests/vectors.rs` also reads CAT-C and the three tables of 4.12 from the spec text and has
-  one test per X vector, and runs N-01 to N-06 step by step (N-04 carries the stored state across a restart
+  one test per X vector, and runs N-01 to N-07 step by step (N-04 carries the stored state across a restart
   with the primary monitor changed in between; N-06 holds all K launches outstanding at once, with its control
   run). Every id of 4.12 and 4.13 has a test, which two tests check against the spec text.
 - **Headless Windows** (`crates/ft-launcher-win/tests/headless.rs`). Real folder scans over temporary trees with

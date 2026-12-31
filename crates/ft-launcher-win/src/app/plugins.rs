@@ -1800,6 +1800,8 @@ struct PluginLoop {
     question: Option<(u32, u64)>,
     /// Its last window went before the answer, which decides whether it goes on: until then it counts as up.
     undecided: bool,
+    /// The person had it opened, and it is not done with that yet.
+    opening: bool,
     /// The panel is over; the plug-in is told to close and ends.
     closing: bool,
     /// What it ended for, for the window.
@@ -1832,9 +1834,7 @@ impl PluginLoop {
                 self.running = Some(running);
                 actions
             });
-            if self.gen != 0 {
-                self.came_open(started.is_ok());
-            }
+            self.opening = self.gen != 0;
             return self.came(1, started);
         }
         if !self.may_look() && !self.may_hand_on() {
@@ -1883,7 +1883,6 @@ impl PluginLoop {
             n += 1;
         }
         let closing = matches!(call, Call::Close);
-        let opens = matches!(call, Call::Open { .. });
         let own_closes = matches!(call, Call::OwnClose);
         // Of no panel's calls, which the window counts.
         let n = if matches!(call, Call::Ask { .. }) { 0 } else { n };
@@ -1979,6 +1978,7 @@ impl PluginLoop {
             Call::Open { gen, books, answer } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
                 (self.owed, self.untaken, self.undecided) = (0, false, false);
+                self.opening = true;
                 self.status.windows.store(self.status.alone, Ordering::Release);
                 app.map_or(Ok(Vec::new()), |app| running.app(app)).and_then(|mut actions| {
                     actions.extend(running.open(answer, self.keeper.as_mut().map(|k| k.load()))?);
@@ -2006,9 +2006,6 @@ impl PluginLoop {
             Call::Look | Call::Taken | Call::Heard => Ok(Vec::new()),
         };
         drop(taken);
-        if opens {
-            self.came_open(result.is_ok());
-        }
         let turn = self.came(n, result);
         // Its last window may have gone just as these did: then nothing keeps it. One with a panel is the window's to end.
         let idle = self.status.alone && !self.status.stays() && !self.status.windows.load(Ordering::Acquire);
@@ -2084,10 +2081,14 @@ impl PluginLoop {
         self.may_take() && (self.look || due())
     }
 
-    /// The person had it opened, and it answered, or not. One with windows of its own may be done and over by then: that is
-    /// no failure when it says that all is well. The window hears of it before what the plug-in shows.
-    fn came_open(&self, answered: bool) {
-        let opened = answered || self.status.alone && self.stop.exit_code() == Some(0);
+    /// The window hears that the plug-in is open once that is done, before what it shows then. With `over` its process ended
+    /// first: one with windows of its own that says that all is well was opened all the same.
+    fn came_open(&mut self, over: bool) {
+        if !self.opening || !over && self.at_work() {
+            return;
+        }
+        self.opening = false;
+        let opened = !over || self.status.alone && self.stop.exit_code() == Some(0);
         if opened && self.back.send(Back::Opened { id: self.id.to_string() }).is_ok() {
             (self.wake)();
         }
@@ -2097,6 +2098,7 @@ impl PluginLoop {
     /// once the plug-in is done with them.
     fn came(&mut self, calls: usize, result: Result<Vec<Action>, Fault>) -> Turn {
         self.owed += calls;
+        self.came_open(result.is_err());
         let mut actions = match result {
             Ok(actions) => actions,
             Err(fault) => {
@@ -3367,6 +3369,7 @@ impl Plugins {
             answered: 0,
             question: None,
             undecided: false,
+            opening: false,
             closing: false,
             fault: None,
             ended: false,
@@ -5982,6 +5985,7 @@ mod panel_tests {
             assert!(p.open_row(0, typed).is_some(), "{typed}");
             assert!(!p.settle().closed && p.is_open(), "{typed}");
             assert_eq!(notice(&p).as_deref(), Some(said.s()), "{typed}");
+            assert_eq!(p.take_opened().len(), usize::from(said != NOT_STARTED), "{typed}: recent only once it opened");
             threads_end(&p, Duration::from_secs(5));
             p.close();
             assert!(!p.is_open());
@@ -6282,6 +6286,11 @@ mod panel_tests {
         p.set_dark(true);
         turns();
         assert_eq!(*seen.lock().unwrap(), [Got::Open], "its first tree is not taken yet");
+        let back = p.results.try_recv().unwrap();
+        assert!(matches!(back, Back::Opened { .. }));
+        p.take(back);
+        turns();
+        assert_eq!(*seen.lock().unwrap(), [Got::Open], "nor is it with that it opened");
         let back = p.results.try_recv().unwrap();
         p.take(back);
         turns();
