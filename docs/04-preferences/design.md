@@ -1474,7 +1474,7 @@ made two days before, was the look to follow. Every settings page is now cards o
 
 - **A failing program only writes a note**, a small text file in `crashes/`. The main program takes the notes into the
   records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder, the
-  version and the era in their command line (`--crash-notes`); started by anyone else, they note nothing.
+  version, the era and the time in their command line (`--crash-notes`); started by anyone else, they note nothing.
 - **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so a note does not decide it.
   Beside the notes of one run stands one more file, `<when the run began>-<process>.run`, made before the first note. That
   run alone writes it, and holds it open as long as it lives. It gets the numbers of the notes the run went on after:

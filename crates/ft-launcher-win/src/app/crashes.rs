@@ -50,7 +50,7 @@ struct Kept {
     /// The notes that are in the records and still there as files. They go once the records are written, and the list is
     /// written with these: a note counts once, whatever could not be written or removed.
     taken: Vec<String>,
-    /// The file says something else: the next look tries again.
+    /// The file, or the one that says when the last was, says something else: the next look tries again.
     unsaved: bool,
     /// The file is there and could not be read, so what it holds is not known: it is not written, and no note is taken,
     /// until it could be.
@@ -158,32 +158,37 @@ impl Kept {
             self.taken.retain(|name| !notes::forget(data_dir, name));
         }
         if self.taken.len() != before {
-            self.unsaved = !self.write();
+            self.write();
         }
     }
 
     fn save(&mut self) -> bool {
-        let done = !self.unread && self.write();
-        self.unsaved = !done;
-        if done {
+        if self.unread {
+            self.unsaved = true;
+            return false;
+        }
+        let done = self.write();
+        if !self.unsaved {
             self.forget();
         }
         done
     }
 
-    fn write(&self) -> bool {
+    /// Whether the records are in the file.
+    fn write(&mut self) -> bool {
         let file = self.folder.join(FILE);
-        // The records are worth more than it; but with them it goes as well.
-        let last = self.folder.parent().map_or(Ok(()), |dir| notes::keep_last(dir, self.last()));
         let done = if self.records.is_empty() && self.taken.is_empty() {
             match std::fs::remove_file(&file) {
                 Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-                _ => last,
+                _ => Ok(()),
             }
         } else {
             let text = serde_json::json!({ "v": FORMAT, "records": self.records, "taken": self.taken }).to_string();
             std::fs::create_dir_all(&self.folder).and_then(|()| ft_win_common::files::write_replace(&file, &text))
         };
+        // Only then, as it is about what is in the file; and as long as it is not done, the notes stay.
+        let last = done.is_ok() && self.folder.parent().is_none_or(|dir| notes::keep_last(dir, self.last()).is_ok());
+        self.unsaved = !last;
         if let Err(e) = &done {
             log(&format!("crashes: the records could not be written ({:?})", e.kind()));
         }
@@ -204,7 +209,7 @@ impl Kept {
             }
             (self.records, self.taken, self.unread) = (Vec::new(), Vec::new(), false);
         }
-        self.drop_if(|_| true) && self.folder.parent().is_none_or(notes::clear)
+        self.drop_if(|_| true) && !self.unsaved && self.folder.parent().is_none_or(notes::clear)
     }
 
     /// `gone` of the records go, unless the file cannot be written, or a note that may be of one is still there: then
@@ -512,7 +517,17 @@ mod tests {
         assert!(kept.last() == Some((3, nanos)) && name.exists());
         assert!(kept.drop_if(|r| r.era == 3) && !name.exists());
         assert_eq!(kept.last(), Some((2, (NOW + 5) * 1_000_000_000)));
-        assert!(kept.clear() && std::fs::read_dir(dir.join(notes::FOLDER)).unwrap().count() == 0);
+        // One of the two files stays, held by somebody: what is known is what is in the records' file, and it is tried again.
+        let hold = |name: &Path| std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(name).unwrap();
+        let (file, last) = (dir.join(notes::FOLDER).join(FILE), dir.join(notes::FOLDER).join(format!("2-{}.last", (NOW + 5) * 1_000_000_000)));
+        let held = hold(&file);
+        assert!(!kept.drop_if(|_| true) && last.exists() && Kept::open(&dir, NOW).records == kept.records && kept.records.len() == 1);
+        drop(held);
+        let held = hold(&last);
+        assert!(!kept.clear() && kept.records.is_empty() && kept.unsaved && !file.exists() && last.exists());
+        drop(held);
+        kept.take(Vec::new(), NOW);
+        assert!(!kept.unsaved && std::fs::read_dir(dir.join(notes::FOLDER)).unwrap().count() == 0 && kept.clear());
     }
 
     #[test]

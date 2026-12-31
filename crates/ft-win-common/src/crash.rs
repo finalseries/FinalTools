@@ -57,7 +57,7 @@ const WELL: &str = "well ";
 const ENDED: &str = "ended ";
 /// Before the number of a note beyond [`MOST`] that could not be removed.
 const BEYOND: &str = "beyond ";
-/// Before the folder, the version and the era in the command line of a program that notes for another.
+/// Before the folder, the version, and the era and time in the command line of a program that notes for another.
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
 const READS: u64 = 64 * 1024;
@@ -230,9 +230,9 @@ static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 pub fn install(data_dir: &Path, version: &str, program: Program) {
     let folder = data_dir.join(FOLDER);
     // As they are named, for one may not be readable now. What is known to be something else is none.
-    let there = [NOTE, LAST].into_iter().flat_map(|kind| found(&folder, kind).unwrap_or_default()).filter(|p| is_note(p).unwrap_or(true));
+    let there = [NOTE, LAST].into_iter().flat_map(|kind| found(&folder, kind).unwrap_or_default()).filter(|p| p.is_file() && is_note(p).unwrap_or(true));
     let there: Vec<_> = there.filter_map(|p| era_of(&numbers(&p)?)).collect();
-    install_in(folder, version, program, 0);
+    install_in(folder, version, program);
     knows(there.into_iter());
 }
 
@@ -254,9 +254,13 @@ fn era_of(n: &[u64]) -> Option<(u32, u64)> {
 pub fn keep_last(data_dir: &Path, last: Option<(u32, u64)>) -> std::io::Result<()> {
     let folder = data_dir.join(FOLDER);
     let name = last.map(|(era, at)| folder.join(format!("{era}-{at}.{LAST}")));
-    if let Some(name) = name.as_ref().filter(|n| !n.exists()) {
+    if let Some(name) = name.as_ref().filter(|n| !is_note(n).unwrap_or(false)) {
+        // One that is empty was not finished. Any other is somebody else's.
+        if std::fs::metadata(name).is_ok_and(|m| !m.is_file() || m.len() > 0) {
+            return Err(ErrorKind::AlreadyExists.into());
+        }
         std::fs::create_dir_all(&folder)?;
-        std::fs::write(name, LAST_HEAD)?;
+        std::fs::write(name, LAST_HEAD).inspect_err(|_| drop(std::fs::remove_file(name)))?;
     }
     let there = match found(&folder, LAST) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -271,7 +275,9 @@ pub fn keep_last(data_dir: &Path, last: Option<(u32, u64)>) -> std::io::Result<(
 /// What the command line of a program that comes with this one ends with, for [`install_as_told`] there; nothing while
 /// this one notes nothing.
 pub fn tells() -> Vec<OsString> {
-    NOTES.get().map_or_else(Vec::new, |n| vec![TOLD.into(), n.folder.clone().into(), n.version.clone().into(), lock(&n.clock).now().0.to_string().into()])
+    let Some(n) = NOTES.get() else { return Vec::new() };
+    let (era, wall) = lock(&n.clock).now();
+    vec![TOLD.into(), n.folder.clone().into(), n.version.clone().into(), format!("{era}-{}", wall.as_nanos()).into()]
 }
 
 /// The same as a command line has it after what is there: a folder's name holds no quote, and this one does not end with
@@ -289,12 +295,14 @@ pub fn tells_line() -> OsString {
 /// As the program that started this one said ([`tells`]); nothing is noted where it said nothing.
 pub fn install_as_told(program: Program) {
     let mut words = std::env::args_os().skip_while(|w| w != TOLD).skip(1);
-    if let (Some(folder), Some(version), Some(era)) = (words.next(), words.next(), words.next()) {
-        install_in(folder.into(), &version.to_string_lossy(), program, era.to_string_lossy().parse().unwrap_or(0));
+    if let (Some(folder), Some(version), Some(when)) = (words.next(), words.next(), words.next()) {
+        install_in(folder.into(), &version.to_string_lossy(), program);
+        // The clock may have been set back since.
+        knows(numbers(Path::new(&when)).and_then(|n| era_of(&n)).into_iter());
     }
 }
 
-fn install_in(folder: PathBuf, version: &str, program: Program, era: u32) {
+fn install_in(folder: PathBuf, version: &str, program: Program) {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -331,7 +339,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program, era: u32) {
         next: AtomicU64::new(0),
         kept: AtomicU64::new(0),
         says: Mutex::default(),
-        clock: Mutex::new(Clock { era, wall: since_1970(), then: Instant::now() }),
+        clock: Mutex::new(Clock { era: 0, wall: since_1970(), then: Instant::now() }),
         settle: Mutex::new(settle),
         main: std::thread::current().id(),
         faults: faults.thread().clone(),
@@ -437,10 +445,12 @@ pub fn clear(data_dir: &Path) -> bool {
     let mut all = parts == 0;
     for (run, (lives, notes)) in &runs {
         let run = file_of(&folder, run);
+        // While they are held, nobody can open one so that it cannot be removed.
+        let mut held = Vec::new();
         let last: Vec<&PathBuf> = match patiently(|| judged(&run, notes, false)) {
             Ok(judged) => judged.iter().filter(|j| j.last).map(|j| j.path).collect(),
             // Which is to go last is not known, but a later version may still tell: either all go or none.
-            Err(e) if [ErrorKind::InvalidData, ErrorKind::Unsupported].contains(&e.kind()) && notes.iter().all(|p| patiently(|| may_go(p)).is_ok()) => {
+            Err(e) if [ErrorKind::InvalidData, ErrorKind::Unsupported].contains(&e.kind()) && notes.iter().all(|p| patiently(|| may_go(p)).map(|h| held.push(h)).is_ok()) => {
                 // One that cannot be understood keeps the others from being judged, as long as it is there.
                 notes.iter().filter(|p| read(p).is_err()).collect()
             }
@@ -455,11 +465,12 @@ pub fn clear(data_dir: &Path) -> bool {
     all
 }
 
-/// An error while somebody has it open in a way that [`remove_note`] cannot do its work.
-fn may_go(path: &Path) -> std::io::Result<()> {
+/// An error while somebody has it open in a way that [`remove_note`] cannot do its work. Else it can, as long as what comes
+/// back is held.
+fn may_go(path: &Path) -> std::io::Result<Option<File>> {
     match OpenOptions::new().access_mode((DELETE | FILE_GENERIC_READ).0).open(path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-        _ => Ok(()),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        file => file.map(Some),
     }
 }
 

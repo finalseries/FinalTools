@@ -518,7 +518,7 @@ fn a_helper_notes_where_it_was_told() {
         install_as_told(Program::Files);
         let quoted: Vec<String> = tells().iter().map(|w| format!(" \"{}\"", w.display())).collect();
         // Not by a panic: that is what the case is about.
-        if quoted.len() != 4 || tells_line().display().to_string() != quoted.concat() || how != "panic" {
+        if quoted.len() != 4 || !tells_line().display().to_string().starts_with(&(quoted[..3].concat() + " \"7-")) || how != "panic" {
             std::process::exit(8);
         }
         panic!("secret-原文");
@@ -529,12 +529,13 @@ fn a_helper_notes_where_it_was_told() {
     let run = Command::new(me)
         .args(["crash::tests::a_helper_notes_where_it_was_told", "--exact", "--nocapture", "--", "--crash-notes"])
         .arg(dir.join("crashes"))
-        .args(["9.8.7", "6"])
+        // The clock said much more when the line was made.
+        .args(["9.8.7".to_string(), format!("6-{}", u64::MAX)])
         .env("FT_CRASH_HELPER", "panic")
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(7), "{run:?}");
-    assert_eq!(collect(&dir)[0].era, 6);
+    assert_eq!(collect(&dir)[0].era, 7);
     let all = taken(&dir);
     assert_eq!(all.len(), 1);
     assert_eq!((all[0].program, all[0].outcome, all[0].version.as_str()), (Program::Files, Outcome::Ended, "9.8.7"));
@@ -719,10 +720,26 @@ fn the_last_one_in_the_records_has_a_file_whose_name_says_it() {
         assert_eq!(names(), [there]);
         assert_eq!(found(&dir.join(FOLDER), LAST).unwrap().iter().filter_map(|p| era_of(&numbers(p)?)).collect::<Vec<_>>(), [last.unwrap()]);
     }
-    // Somebody else's stays.
+    // One that was not finished is none yet.
+    std::fs::write(dir.join(FOLDER).join("2-2.last"), "").unwrap();
+    keep_last(&dir, Some((2, 2))).unwrap();
+    assert!(names() == ["2-2.last"] && is_note(&dir.join(FOLDER).join("2-2.last")).unwrap());
+    // Somebody else's stays, and the old one does where it has the name of the new one.
     std::fs::write(dir.join(FOLDER).join("3-3.last"), "mine").unwrap();
+    assert!(keep_last(&dir, Some((3, 3))).is_err() && names() == ["2-2.last", "3-3.last"]);
     keep_last(&dir, None).unwrap();
     assert_eq!(names(), ["3-3.last"]);
+}
+
+#[test]
+fn what_is_held_to_be_removed_cannot_be_kept_by_another() {
+    let path = folder("held").join("1-2-0-0-0-0.txt");
+    std::fs::write(&path, a_crash().encode()).unwrap();
+    let held = may_go(&path).unwrap();
+    assert!(OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0).open(&path).is_err());
+    assert!(remove_note(&path).is_ok());
+    drop(held);
+    assert!(!path.exists() && may_go(&path).unwrap().is_none());
 }
 
 /// The build that Windows shows, which its files need not have.
