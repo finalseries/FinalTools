@@ -251,7 +251,7 @@ pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
 pub fn checked(read: impl IntoIterator<Item = Record>, now: u64) -> Vec<Record> {
     let mut all: Vec<Record> = Vec::new();
     // Where each is in `all`: a file may hold far more of them than this program ever writes.
-    let mut places = HashMap::new();
+    let mut places = HashMap::<_, usize>::new();
     // What is too old says nothing of the others any more.
     for r in read.into_iter().filter_map(Record::checked).filter(|r| !too_old(&r.crash, now)) {
         match places.entry(r.crash.what()) {

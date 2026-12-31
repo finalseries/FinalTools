@@ -594,7 +594,7 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     assert!(collect(&dir).is_empty());
     let notes = dir.join("crashes");
     std::fs::create_dir_all(&notes).unwrap();
-    std::fs::write(notes.join("1-2-0-0-0-0.part"), "ft-crash 1\nver").unwrap();
+    std::fs::write(notes.join("1-2-0-0-0.part"), "ft-crash 1\nver").unwrap();
     // Even one that is named as a note is.
     let strangers = ["2026-12-31-1.txt", "2026-12-31-2.txt", "2026-12-31-2.part", "2026-12-01-2.txt", "2026-12-31-1.part", "2026-12-31.txt", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt", "3-4.run", "1.run"];
     for name in strangers {
@@ -604,7 +604,7 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     std::fs::write(notes.join("1-2-0-1-0.txt"), "ft-crash 2\nnew").unwrap();
     assert!(collect(&dir).is_empty());
     tidy(&dir);
-    assert!(notes.join("1-2-0-1-0.txt").exists() && !notes.join("1-2-0-0-0-0.part").exists());
+    assert!(notes.join("1-2-0-1-0.txt").exists() && !notes.join("1-2-0-0-0.part").exists());
     assert!(clear(&dir));
     // Nothing outside the folder, and nothing that is no note, by whatever name.
     std::fs::write(dir.join("1-2-0-1-0.txt"), "ft-crash 1\n").unwrap();
@@ -635,7 +635,7 @@ fn a_crash() -> Crash {
 #[test]
 fn a_note_takes_no_other_files_place() {
     let dir = folder("put");
-    let (path, part) = (dir.join("1-2-0-0-0.txt"), dir.join("1-2-0-0-0-0.part"));
+    let (path, part) = (dir.join("1-2-0-0-0.txt"), dir.join("1-2-0-0-0.part"));
     let crash = a_crash();
     for there in [&part, &path] {
         std::fs::write(there, "mine").unwrap();
@@ -690,7 +690,7 @@ fn the_version_of_windows_is_the_one_it_shows() {
 fn a_note_that_is_being_written_is_not_cleared() {
     let dir = folder("writing");
     std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
-    let writes = OpenOptions::new().write(true).create_new(true).share_mode(0).open(dir.join(FOLDER).join("1-2-0-0-0-0.part")).unwrap();
+    let writes = OpenOptions::new().write(true).create_new(true).share_mode(0).open(dir.join(FOLDER).join("1-2-0-0-0.part")).unwrap();
     assert!(!clear(&dir));
     drop(writes);
 }

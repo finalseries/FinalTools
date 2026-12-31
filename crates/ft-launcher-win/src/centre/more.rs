@@ -1640,7 +1640,7 @@ mod tests {
     fn the_about_page_shows_a_crash_record_as_it_is_reported() {
         use ft_common::crash::{Fault, Place, Program};
         fn take(all: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
-            ft_common::crash::take(all, new, turn, 0, now);
+            ft_common::crash::take(all, new, turn, now);
         }
         install(MoreHooks {
             about: || AboutNow { version: "1.2.3", licence: "MIT", notices: "a 1\n\ntext" },
