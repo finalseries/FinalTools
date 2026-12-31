@@ -224,6 +224,12 @@ pub struct Record {
     pub turn: (u64, u64),
 }
 
+/// The version of a file of records, whatever else is in it.
+#[derive(Deserialize)]
+pub struct Version {
+    pub v: u64,
+}
+
 /// Takes `new` into the records, the newest first (REQ-455 ④). One that is too old already changes nothing, and one that
 /// comes late only counts: the record keeps what the last one said. Which is the later the clock tells, to the second, and
 /// within one the greater `turn`. After the clock was set back that may be the wrong one, which is left so.

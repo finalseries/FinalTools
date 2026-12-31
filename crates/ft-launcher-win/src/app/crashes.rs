@@ -221,10 +221,11 @@ fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, boo
         _ if bytes.len() as u64 > READS => return Err(ErrorKind::FileTooLarge.into()),
         _ => {}
     }
-    let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Default::default()) };
-    if all["v"].as_u64().is_some_and(|v| v > FORMAT.into()) {
+    // Before the rest, which may be more than this version can read.
+    if serde_json::from_slice::<crash::Version>(&bytes).is_ok_and(|all| all.v > FORMAT.into()) {
         return Err(ErrorKind::Unsupported.into());
     }
+    let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Default::default()) };
     let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
     let records = list("records");
     let taken = list("taken");
@@ -487,6 +488,12 @@ mod tests {
         kept.take(notes::collect(&dir), NOW);
         assert!(kept.unread && std::fs::read_to_string(&file).unwrap() == later);
         assert!(kept.clear() && !file.exists() && notes::collect(&dir).is_empty());
+        // One that this version cannot even read stays too.
+        let deep = format!(r#"{{"new":{}{},"v":2}}"#, "[".repeat(500), "]".repeat(500));
+        std::fs::write(&file, &deep).unwrap();
+        note(&dir, "3-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        let mut kept = Kept::open(&dir, NOW);
+        assert!(kept.unread && std::fs::read_to_string(&file).unwrap() == deep && kept.clear());
         // So does what is too long to be read, and then there is room for the next one.
         std::fs::write(&file, vec![b' '; READS as usize + 1]).unwrap();
         let mut kept = Kept::open(&dir, NOW);
@@ -534,8 +541,12 @@ mod tests {
         note(&dir, "2-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW));
         assert!(kept.clear() && kept.records.is_empty());
         assert_eq!(std::fs::read_dir(dir.join(notes::FOLDER)).unwrap().count(), 0);
-        std::fs::create_dir(dir.join(notes::FOLDER).join("3-1-0-0-0.txt")).unwrap();
-        assert!(!kept.clear());
+        note(&dir, "3-1-0-0-0.txt", &crash(Program::Main, Outcome::Ended, 3, NOW));
+        let path = dir.join(notes::FOLDER).join("3-1-0-0-0.txt");
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(&path).unwrap();
+        assert!(!kept.clear() && path.exists());
+        drop(held);
+        assert!(kept.clear() && !path.exists());
     }
 
     #[test]

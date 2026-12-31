@@ -495,11 +495,12 @@ fn what_was_cleared_stays_away() {
     assert!(fails("cleared", &dir));
     assert!(collect(&dir).is_empty());
     assert_eq!(std::fs::read_dir(dir.join("crashes")).unwrap().count(), 0);
-    // A folder in a note's place cannot be removed as a file. It says nothing of the others of its run.
+    // A folder in a note's place is somebody else's. It says nothing of the others of its run.
     std::fs::create_dir(dir.join("crashes").join("1-2-0-3-0.txt")).unwrap();
     std::fs::write(dir.join("crashes").join("1-2-0-4-0.txt"), a_crash().encode()).unwrap();
     assert_eq!(collect(&dir).len(), 1);
-    assert!(!clear(&dir));
+    assert!(clear(&dir));
+    assert_eq!(std::fs::read_dir(dir.join("crashes")).unwrap().count(), 1);
 }
 
 #[test]
@@ -707,6 +708,30 @@ fn an_open_file_gets_its_name_and_goes() {
     delete(&file).unwrap();
     drop(file);
     assert!(!dir.join("b 名").exists() && ["a", "there"].iter().all(|n| std::fs::read_to_string(dir.join(n)).unwrap() == "mine"));
+}
+
+#[test]
+fn a_file_elsewhere_that_one_here_stands_for_stays() {
+    let dir = folder("stands for");
+    std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+    let (elsewhere, link) = (dir.join("elsewhere"), dir.join(FOLDER).join("1-2-0-0-0.txt"));
+    std::fs::write(&elsewhere, a_crash().encode()).unwrap();
+    // Windows lets not everybody make one.
+    if std::os::windows::fs::symlink_file(&elsewhere, &link).is_err() {
+        return;
+    }
+    assert!(collect(&dir).is_empty() && clear(&dir) && removed(&link));
+    assert!(elsewhere.exists() && link.is_symlink());
+}
+
+#[test]
+fn one_that_somebody_may_write_does_not_go() {
+    let path = folder("written").join("1-2-0-0-0.txt");
+    std::fs::write(&path, a_crash().encode()).unwrap();
+    let writes = OpenOptions::new().append(true).open(&path).unwrap();
+    assert!(!removed(&path) && path.exists());
+    drop(writes);
+    assert!(removed(&path) && !path.exists());
 }
 
 #[test]

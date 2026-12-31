@@ -30,7 +30,7 @@ use windows::Win32::Foundation::{HANDLE, HMODULE};
 use windows::Win32::Storage::FileSystem::{
     FileDispositionInfo, FileDispositionInfoEx, FileRenameInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_DISPOSITION_INFO_EX_FLAGS,
-    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_INFO_BY_HANDLE_CLASS, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
 };
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
@@ -315,8 +315,16 @@ fn found(folder: &Path, kind: &str) -> std::io::Result<Vec<PathBuf>> {
     Ok(all)
 }
 
+/// The files, without folders and what stands for a file elsewhere: neither is made by this program.
 fn everything(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    std::fs::read_dir(folder)?.map(|entry| Ok(entry?.path())).collect()
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() {
+            all.push(entry.path());
+        }
+    }
+    Ok(all)
 }
 
 /// `<when the run began>-<process>-<1 for the main thread>-<number>-<when it was>`; the run's own file has the first two.
@@ -381,10 +389,13 @@ fn rename(file: &File, to: &Path) -> std::io::Result<()> {
 
 /// It is gone then, or was none.
 fn remove_note(path: &Path, until: Instant) -> std::io::Result<()> {
-    // What is looked at and what goes is one file, whatever gets its name meanwhile.
+    // What is looked at and what goes is one file, whatever gets its name meanwhile, and nobody writes something else into it.
+    // One that stands for another is not followed to that.
     let remove = || {
-        let file = OpenOptions::new().access_mode((DELETE | FILE_GENERIC_READ).0).open(path)?;
-        if begins(&file)? { delete(&file) } else { Ok(()) }
+        let mut how = OpenOptions::new();
+        how.access_mode((DELETE | FILE_GENERIC_READ).0).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
+        let file = how.open(path)?;
+        if file.metadata()?.is_file() && begins(&file)? { delete(&file) } else { Ok(()) }
     };
     match patiently_until(until, remove) {
         Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
@@ -459,10 +470,6 @@ fn may_go(path: &Path) -> std::io::Result<Option<File>> {
 
 /// None when it is gone or no note; an error when that cannot be told now.
 fn read(path: &Path) -> std::io::Result<Option<Crash>> {
-    // A folder is none, whatever its name, and would not open below.
-    if path.is_dir() {
-        return Ok(None);
-    }
     match text(path)?.as_deref().and_then(Crash::decode) {
         // A later version's, or a broken one: what it was is not known.
         None if is_note(path).or_else(|e| if e.kind() == ErrorKind::NotFound { Ok(false) } else { Err(e) })? => Err(ErrorKind::InvalidData.into()),
