@@ -1485,7 +1485,7 @@ mod tests {
         fn settle(&mut self, ms: u64) {
             self.at += ms;
             self.p.answers_settle(&Look::of(&self.s), self.start + Duration::from_millis(self.at));
-            let rows = crate::app::scene::rows_over(&self.s, &self.p).shown;
+            let rows = crate::app::scene::rows_over(&self.s, &self.p, 8).shown;
             self.s.set_reserved_lines(rows);
         }
 
@@ -1546,7 +1546,7 @@ mod tests {
     fn an_answer_to_a_sum_stands_under_what_it_comes_to() {
         let mut d = Desktop::summoned(Some("20/3"));
         d.answered();
-        let rows = crate::app::scene::rows_over(&d.s, &d.p);
+        let rows = crate::app::scene::rows_over(&d.s, &d.p, 8);
         assert_eq!((rows.shown, rows.under_sum, d.selected(), d.s.view().selected), (1, true, None, Some(0)));
         assert_eq!((rows.own_at(0, 0), rows.row_at(0, 0), rows.row_at(1, 0), rows.own_at(1, 0), rows.own_at(2, 0)), (Some(0), None, Some(0), None, Some(1)));
         assert_eq!((rows.line_of_own(0, 0), rows.line_of(0, 0), rows.line_of_own(1, 0)), (0, 1, 2));

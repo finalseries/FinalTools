@@ -41,6 +41,13 @@
 //! and `!leaves <ms> <code>` that it is gone, with the process's end that much later. Before its removal it does as
 //! `on-removing.txt` says: `stay` answers that it is not to go, `later` that it is, a moment after and from a thread, `exit` ends
 //! without an answer and `silent` gives none; otherwise it may go.
+//!
+//! A file selected among the results it shows in the window of `!window`, empty as that is, and never opens it. What it is called,
+//! up to the first dot, may ask for something else: `child` for the window of a program it starts, `brief` for one that goes soon after,
+//! `late-<ms>` for the window that much later, `none` for a reason instead, `stranger-<handle>` for that window, `active` for one
+//! of its own that takes the keys, `silent` for no
+//! answer, `hang` for a plug-in that does nothing any more, `crash` for its end. `previews.txt` in its folder says what it was given:
+//! a line with the number and the name, or `over`.
 
 mod blocks;
 mod comet;
@@ -55,7 +62,7 @@ use ft_plugin_guest::core::protocol::{object, AccountState, Answer, AppState, Fi
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::strip::{self, Act, Amount, Choice, Icon, Item, ItemButton, Progress, Strip, STEPS};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
-use ft_plugin_guest::{Host, Plugin};
+use ft_plugin_guest::{Host, Plugin, Shown};
 
 /// Writes `dropped.txt` in the plug-in's folder when it goes, as a buffered file would write its last bytes.
 #[derive(Default)]
@@ -105,6 +112,17 @@ pub struct Echo {
     rings: Option<rings::Rings>,
     /// `!window`: its handle.
     window: Option<u64>,
+    /// The one a file is shown in.
+    shown: Option<u64>,
+    /// Whoever answers late waits for this one's end.
+    #[cfg(windows)]
+    late: Option<std::sync::mpsc::Sender<()>>,
+    /// The one that takes the keys.
+    #[cfg(windows)]
+    active: Option<u64>,
+    /// The program with a window of its own that was started last.
+    #[cfg(windows)]
+    other: Option<window::OfChild>,
 }
 
 struct Entry {
@@ -132,6 +150,10 @@ impl Plugin for Echo {
     fn ask(&mut self, ask: u32, text: &str, _from: AskFrom, host: &mut Host) {
         let answer = match text.split_once(' ') {
             Some(("answer", text)) => Some(Answer { title: text.into(), note: "/ˈekoʊ/".into(), text: "示例答案".into(), enter: "细看".into(), offer: false }),
+            Some(("slow", ms)) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap_or(0)));
+                Some(Answer { title: text.into(), ..Answer::default() })
+            }
             Some(("offer", text)) => Some(Answer { title: "示例提议".into(), text: text.into(), offer: true, ..Answer::default() }),
             _ => None,
         };
@@ -159,6 +181,17 @@ impl Plugin for Echo {
             }
         };
         self.show_strip(host);
+    }
+
+    fn preview(&mut self, file: Option<Shown>, host: &mut Host) {
+        let name = |f: &Shown| f.path.rsplit(|c| *c == u16::from(b'\\')).next().map(String::from_utf16_lossy).unwrap_or_default();
+        let given = file.as_ref().map_or("over".into(), |f| format!("{} {}", f.number, name(f)));
+        let list = std::fs::OpenOptions::new().create(true).append(true).open(host.data_dir().join("previews.txt"));
+        let _ = list.and_then(|mut l| std::io::Write::write_all(&mut l, format!("{given}\n").as_bytes()));
+        #[cfg(windows)]
+        if let Some(file) = file {
+            self.show(file.number, name(&file).split('.').next().unwrap_or_default(), host);
+        }
     }
 
     fn stays(&mut self, on: bool, host: &mut Host) {
@@ -546,6 +579,44 @@ impl Echo {
             _ => self.typed = format!("unknown command {verb:?}"),
         }
         true
+    }
+
+    /// Shows file `number`, called `name`.
+    #[cfg(windows)]
+    fn show(&mut self, number: u32, name: &str, host: &mut Host) {
+        let (what, how) = name.split_once('-').unwrap_or((name, ""));
+        let window = match what {
+            "silent" => return,
+            "crash" => std::process::exit(3),
+            "hang" => loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            },
+            "none" => return host.no_preview(number, "这个文件读不了"),
+            "stranger" => how.parse().ok(),
+            "active" => window::active(&mut self.active),
+            "child" => window::of_a_child(&mut self.other, 0),
+            "brief" => window::of_a_child(&mut self.other, 1_000),
+            _ => {
+                self.shown = self.shown.or_else(|| window::make(host.remote()));
+                self.shown
+            }
+        };
+        let Some(window) = window else { return host.no_preview(number, "没有窗口") };
+        let remote = host.remote();
+        match how.parse().ok().filter(|_| what == "late") {
+            // One thread waits at a time: the sender of the one before goes here, which ends it at once. Another file does not end it,
+            // since the tests of FinalTools need an answer that comes when the file is not wanted any more.
+            Some(ms) => {
+                let (waits, over) = std::sync::mpsc::channel();
+                self.late = Some(waits);
+                std::thread::spawn(move || {
+                    if over.recv_timeout(std::time::Duration::from_millis(ms)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        remote.preview(number, window);
+                    }
+                });
+            }
+            None => remote.preview(number, window),
+        }
     }
 
     /// The commands only a process can carry out.

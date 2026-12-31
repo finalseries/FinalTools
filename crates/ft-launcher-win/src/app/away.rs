@@ -3,6 +3,9 @@
 //! elsewhere, and are looked at from when the activation left until it is settled: the plug-in's own windows (its panel can
 //! be one, and it can ask for a file), and files taken from another window with the button held down, on their way to a panel
 //! that takes them.
+//!
+//! The window in which a plug-in shows the selected file is looked at in the same way (14's REQ-1438): a press in it is not going
+//! elsewhere. The keys stay the input box's, so the activation comes back.
 
 use std::path::PathBuf;
 
@@ -16,6 +19,8 @@ use super::*;
 /// The first look is as soon as the activation has arrived somewhere, the others while it is not settled.
 const FIRST_MS: u32 = 10;
 const NEXT_MS: u32 = 30;
+/// Windows may refuse the activation for a moment after a press; not for longer than this many looks.
+const ASKS: u32 = 20;
 
 /// Whose window is in front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,8 +82,12 @@ fn next(drag: &mut Drag, takes_files: bool, seen: Seen) -> Next {
 
 struct Watch {
     drag: Drag,
-    /// The folder of the open plug-in's program.
+    /// The folder of the open plug-in's program, or of the one that shows the selected file.
     folder: Option<PathBuf>,
+    /// The process whose window shows that file. It may be of a program the plug-in started, which is anywhere.
+    previewer: Option<u32>,
+    /// How often the activation may still be asked back from it.
+    asks: u32,
 }
 
 thread_local! {
@@ -95,10 +104,15 @@ fn timer(every: Option<u32>) {
     }
 }
 
-/// The input window, with a panel open, lost the activation.
+/// The input window, with a panel open or a plug-in's window beside its lines, lost the activation.
 pub(super) fn begin() {
-    let folder = with(|a| Some(install::plugin_dir(&install::folder(a.store.dir()), &a.plugins.open_plugin()?.id))).flatten();
-    WATCH.with(|w| *w.borrow_mut() = Some(Watch { drag: Drag::default(), folder: folder.and_then(|f| f.canonicalize().ok()) }));
+    let previewer = hosted::previewer();
+    let folder = with(|a| {
+        let id = if previewer.is_some() { a.plugins.preview_plugin()? } else { &a.plugins.open_plugin()?.id };
+        Some(install::plugin_dir(&install::folder(a.store.dir()), id))
+    });
+    let folder = folder.flatten().and_then(|f| f.canonicalize().ok());
+    WATCH.with(|w| *w.borrow_mut() = Some(Watch { drag: Drag::default(), folder, previewer, asks: ASKS }));
     timer(Some(FIRST_MS));
 }
 
@@ -109,10 +123,10 @@ fn end() {
 
 /// One look.
 pub(super) fn look() {
-    let Some((mut drag, folder)) = WATCH.with(|w| w.borrow().as_ref().map(|w| (w.drag, w.folder.clone()))) else { return timer(None) };
+    let Some((mut drag, folder, previewer)) = WATCH.with(|w| w.borrow().as_ref().map(|w| (w.drag, w.folder.clone(), w.previewer))) else { return timer(None) };
     // The window went, its panel closed ([`leave_panel`] looks for itself then), or a menu or dialog of ours is up
     // ([`after_modal`] does).
-    let here = with(|a| (a.surface.shown() == Some(Mode::Launcher) && panel_shows(a)).then(|| a.plugins.window().is_some() || a.plugins.open_tree().is_some_and(|t| takes_files(&t.root)))).flatten();
+    let here = with(|a| (a.surface.shown() == Some(Mode::Launcher) && (panel_shows(a) || previewer.is_some())).then(|| panel_shows(a) && (a.plugins.window().is_some() || a.plugins.open_tree().is_some_and(|t| takes_files(&t.root))))).flatten();
     let Some(takes_files) = here.filter(|_| !modal_open()) else { return end() };
     // SAFETY: plain queries.
     let (fg, active) = unsafe { (GetForegroundWindow(), GetActiveWindow()) };
@@ -120,11 +134,15 @@ pub(super) fn look() {
         Front::Ours
     } else if fg.is_invalid() {
         Front::Nobody
-    } else if folder.is_some_and(|f| crate::front::runs_from(hosted::process_of(fg), &f)) {
+    } else if previewer == Some(hosted::process_of(fg)) || folder.is_some_and(|f| crate::front::runs_from(hosted::process_of(fg), &f)) {
         Front::Plugin
     } else {
         Front::Other(fg.0 as isize)
     };
+    // Another window of the plug-in's is the person's to type in.
+    if front == Front::Plugin && hosted::is_preview(fg) && !button_held() {
+        ask_back();
+    }
     let next = next(&mut drag, takes_files, Seen { front, held: button_held(), over: over_input() });
     match next {
         Next::Look => {
@@ -141,6 +159,20 @@ pub(super) fn look() {
             trace(|| format!("deactivated with a plug-in's panel open: the window goes, the panel stays open; foreground {}", describe(fg)));
             dispatch(Event::Deactivated);
         }
+    }
+}
+
+/// The input window asks for the activation, or the next key goes where the press was.
+fn ask_back() {
+    let asks = WATCH.with(|w| w.borrow_mut().as_mut().is_some_and(|w| {
+        let left = w.asks;
+        w.asks = left.saturating_sub(1);
+        left > 0
+    }));
+    if asks {
+        // SAFETY: activating our own window, which is shown; no borrow is held.
+        let back = unsafe { SetForegroundWindow(handles().input) }.as_bool();
+        trace(|| format!("the window with the selected file was activated; the input window came back: {back}"));
     }
 }
 

@@ -299,6 +299,8 @@ struct AskFiles {
     range: FileRange,
     /// The one the person chose; the recommended one while they leave it.
     tier: Option<Tier>,
+    /// 文件预览 (14's REQ-1443), as the person has it while something is searched.
+    preview: bool,
     /// Nothing until it was looked at, which takes a moment.
     computer: Option<Computer>,
     /// The person went on from there. Whoever closes the window instead has chosen nothing, and FinalTools asks.
@@ -308,6 +310,10 @@ struct AskFiles {
 impl AskFiles {
     fn tier(&self) -> Tier {
         self.tier.unwrap_or_else(|| self.computer.as_ref().map_or_else(|| files::unknown().recommended(), Computer::recommended))
+    }
+
+    fn preview(&self) -> bool {
+        self.preview && self.range != FileRange::Off
     }
 
     fn cards(&self) -> Vec<Card> {
@@ -320,8 +326,14 @@ impl AskFiles {
             chosen: RANGES.iter().position(|r| *r == self.range).unwrap_or(0),
             ..Card::default()
         };
+        let preview = Card {
+            title: said::PREVIEW.s().into(),
+            text: said::PREVIEW_TEXT.s().into(),
+            control: Control::Switch { on: self.preview(), can: self.range != FileRange::Off },
+            ..Card::default()
+        };
         if self.range == FileRange::Off {
-            return vec![range];
+            return vec![range, preview];
         }
         let best = self.computer.as_ref().map(Computer::recommended);
         let tier = Card {
@@ -331,7 +343,7 @@ impl AskFiles {
             chosen: Tier::ALL.iter().position(|t| *t == self.tier()).unwrap_or(0),
             ..Card::default()
         };
-        vec![range, tier]
+        vec![range, tier, preview]
     }
 
     fn note(&self) -> String {
@@ -404,7 +416,7 @@ impl State {
         let asks = !updating && setup::asks_files(&request.data);
         State {
             updating,
-            files: asks.then_some(AskFiles { range: FileRange::All, tier: None, computer: None, taken: false }),
+            files: asks.then_some(AskFiles { range: FileRange::All, tier: None, preview: true, computer: None, taken: false }),
             request,
             language,
             language_was: language,
@@ -453,8 +465,11 @@ impl State {
         let changed = |row: &Row| row.changed().filter(|_| !self.clash());
         // Whoever left the language alone, or came back to it, changes no setting.
         let language = if self.language == self.language_was { self.keys.waits.language } else { Some(UiLanguage::always(self.language)) };
-        let files = self.files.as_ref().filter(|f| f.taken).map(|f| (f.range, f.tier())).or(self.keys.waits.files);
-        Choices { language, summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, files, pins: self.keys.waits.pins || self.first(), plugins: self.wanted(), starts: 0 }
+        let asked = self.files.as_ref().filter(|f| f.taken);
+        let files = asked.map(|f| (f.range, f.tier())).or(self.keys.waits.files);
+        let (preview, no_preview) = asked.map_or((self.keys.waits.has_preview(), self.keys.waits.no_preview), |f| (f.preview(), !f.preview()));
+        let plugins = self.wanted().into_iter().chain(preview.then(|| setup::PREVIEW.to_string())).collect();
+        Choices { language, summon: changed(&self.summon), capture: changed(&self.capture), take_back: self.take_back, files, pins: self.keys.waits.pins || self.first(), plugins, no_preview, starts: 0 }
     }
 
     /// The two rows as they stand: `wanted` chosen, and nothing offered that something else of FinalTools has.
@@ -535,6 +550,10 @@ impl State {
                         _ => f.tier = Tier::ALL.get(option).copied().or(f.tier),
                     }
                 }
+                Do::Nothing
+            }
+            (Step::Files, Event::Control(_)) => {
+                self.files.iter_mut().filter(|f| f.range != FileRange::Off).for_each(|f| f.preview = !f.preview);
                 Do::Nothing
             }
             (Step::Files, Event::Button(_)) => {
@@ -664,7 +683,7 @@ impl State {
                 // The one FinalTools will have: of two that are the same nothing was written.
                 let summon = if self.clash() { self.keys.summon } else { self.summon.now() };
                 let keys = summon.map(|hk| caps(&crate::hotkeys::text(hk))).unwrap_or_default();
-                let plugins = if self.wanted().is_empty() { "" } else { text::DONE_PLUGINS.s() };
+                let plugins = if self.choices().plugins.is_empty() { "" } else { text::DONE_PLUGINS.s() };
                 let (note, open) = match &self.not_opened {
                     None => (ft_common::lang::sentences([plugins, text::KEYS_NOTE.s()]), text::OPEN),
                     Some(why) => (text::not_opened(why), text::RETRY),
@@ -1046,9 +1065,53 @@ mod tests {
 
         let (_, mut s) = asking("asked");
         s.event(Event::Choose(0, 3));
-        assert_eq!((s.scene().cards.len(), s.scene().note), (1, said::LATER.to_string()));
+        assert_eq!((s.scene().cards.len(), s.scene().note), (2, said::LATER.to_string()));
         s.event(Event::Button(0));
         assert_eq!(s.choices().files.map(|f| f.0), Some(FileRange::Off));
+        let _ = std::fs::remove_dir_all(app);
+    }
+
+    #[test]
+    fn the_preview_is_chosen_under_the_file_search() {
+        let (app, mut s) = asking("preview");
+        let switch = |s: &State| s.scene().cards.last().map(|c| (c.title.clone(), c.control.clone())).unwrap();
+        let shown = |on: bool, can: bool| (said::PREVIEW.to_string(), Control::Switch { on, can });
+        let written = |s: &State| (s.choices().has_preview(), s.choices().no_preview);
+        assert_eq!((switch(&s), written(&s)), (shown(true, true), (false, false)), "on, and nothing chosen before the person goes on");
+        // Without a file search it cannot be had; the way back has what was chosen.
+        for on in [true, false] {
+            s.event(Event::Choose(0, 3));
+            assert_eq!(switch(&s), shown(false, false));
+            assert_eq!(s.event(Event::Control(1)), Do::Nothing);
+            s.event(Event::Choose(0, 0));
+            assert_eq!(switch(&s), shown(on, true));
+            s.event(Event::Control(2));
+        }
+        assert_eq!(switch(&s), shown(true, true));
+        s.event(Event::Button(0));
+        assert_eq!(written(&s), (true, false));
+        assert_eq!(s.wanted(), FIRST, "Setup itself is not told");
+        // It alone is still to be downloaded.
+        s.plugins.iter_mut().for_each(|p| p.on = false);
+        s.saved(Ok(()));
+        assert!(s.scene().note.contains(text::DONE_PLUGINS.s()));
+
+        for (range, off) in [(0, true), (3, false)] {
+            let (_, mut s) = asking("preview");
+            s.event(Event::Choose(0, range));
+            if off {
+                s.event(Event::Control(2));
+            }
+            s.event(Event::Button(0));
+            assert_eq!(written(&s), (false, true));
+        }
+        // Closed here, or not asked: what an earlier install left is still to come, and nothing else.
+        let (_, mut s) = asking("preview");
+        s.event(Event::Close);
+        assert_eq!(written(&s), (false, false));
+        for waits in [Choices { plugins: vec![setup::PREVIEW.into()], ..Choices::default() }, Choices { no_preview: true, ..Choices::default() }] {
+            assert_eq!(written(&installed_with(state(true), Vec::new(), waits.clone())), (waits.has_preview(), waits.no_preview));
+        }
         let _ = std::fs::remove_dir_all(app);
     }
 
@@ -1366,7 +1429,7 @@ mod tests {
             assert!(iss.contains(&format!("'{word}'")), "{word}");
         }
         // And what --setup-files says.
-        for word in ["range", "tier", "best", "note", "files"] {
+        for word in ["range", "tier", "best", "note", "files", setup::PREVIEW, "no_preview"] {
             assert!(iss.contains(&format!("'{word}'")), "{word}");
         }
         assert!(iss.contains("--setup-ui") && iss.contains("{param:TOLD|}") && iss.contains("--setup-files"));

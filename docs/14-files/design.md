@@ -258,6 +258,13 @@ what is recommended and the memory come from the same functions as the settings 
 shorter (`app/setup_texts.rs`). What was chosen is taken over at the next start, before the file search is started, so
 the question of section 11 does not show. A silent install chooses nothing, and FinalTools asks.
 
+文件预览 stands under it, on beforehand (REQ-1443); with 不搜索文件 it is off and cannot be turned on, and another range brings back
+what the person had. On, it is written as `plugin\tpreview` and comes from the store as the other plug-ins chosen there do, but it is tried
+at every start and a failure is only logged. That line goes once the plug-in was here, however it came, or 预览文件 is off, so nothing
+brings back what the person removed or declined. Off, it is `no_preview`, which turns 预览文件 off together with the range that
+is taken over. An update, a silent install and a window closed at that step write neither: FinalTools asks beside the
+first file (REQ-1442).
+
 ## 13. Measuring
 
 `cargo run --release -p ft-files-core --example files-measure -- C:\ 30 12` reads names for 30 seconds at most, takes them in
@@ -301,3 +308,34 @@ folders. Read for the first time in 81 to 125 seconds. The times are from the qu
 - 省内存 started as such has 99 to 100 MB. 65 MB of them are the folders, 32 bytes each, and 8 MB a list of them by
   number.
 - The index takes 189 MB on the drive. The times of 省内存 are with the drive's blocks in the Windows cache.
+
+## 14. The preview
+
+Section 2.6 of the spec. The input window has the place, a plug-in (`preview`, 文件预览) has the content. FinalTools never opens the
+file itself: it knows only the path, the size and the date.
+
+| Where | What |
+| --- | --- |
+| `ft-common::placement` | `PREVIEW_SURFACE`, `beside`: the window placed as before, larger to the right and down |
+| `ft-ui::input_window::preview` | What stands beside the lines without the plug-in's window, and `place`, where that window goes |
+| `ft-launcher-win::app::preview` | When there is a preview and of which file, the wait before it is asked for, installing the plug-in |
+| `ft-launcher-win::app::plugins::preview` | The plug-in: whether there is one, its process, what it says of the file |
+| `ft-launcher-win::app::hosted` | Its window put over the place, moved and hidden with the input window, as a panel's own window is |
+| `ft-plugin-core` | `previews` in the manifest, `ToProcess::Preview` and `PreviewOver`, `FromPlugin::Preview` (`docs/08-plugins/native.md`) |
+
+- **It comes and stays.** A file is selected and 预览文件 is on: the place comes. It goes with an empty box, a panel, a confirm step, an
+  attachment, another mode or the window. Between those it stays, with nothing in it while no file is selected, so the window does not
+  change its size with every arrow key.
+- **Lines stay where they are.** The window grows to the right and down. The lines keep the width of a window without a preview, 640
+  units, and what stands at the right end of the input row stays at the end of that width. The plug-in's window has the rest.
+- **A wait first.** The plug-in is given a file once it was selected for 150 ms. What was seen before stays until the plug-in names the
+  new file, for 500 ms at most from the change; then the place says 正在读取 with the new name.
+- **One number a file.** Of what the plug-in says only the file that is wanted now counts.
+- **The window is not trusted.** It is shown only when it belongs to a process in the plug-in's job.
+- **It never has the keyboard.** The window is never active. What it does with the pointer is its own.
+- **When it is over** (`PreviewOver`) the plug-in stops what plays and lets go of the file. A plug-in that is not kept in the background is
+  started for the first file and told to end half a minute after the last one, so that the next look at a file is soon there.
+- **When it fails** the place says why, and the next file tries again. The same file is tried again only when it is asked for, after 1, 10
+  and 60 seconds. Nothing seen in 10 seconds counts as no answer, though a late one still shows. A plug-in that has not come back from one
+  message for that long, or for 1.8 seconds once the preview is over, is stopped, unless its panel, its settings or a window of its own is
+  open. For one kept in the background a crash counts as any other, but the next file starts it even after the last of them.

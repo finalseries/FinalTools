@@ -58,9 +58,12 @@ pub enum FileItem {
     RunAsAdmin,
     CopyPath,
     AddUserItem,
+    /// 预览文件 (REQ-1441), for all of them: shown beside the results from now on, or no more.
+    Preview(bool),
 }
 
 impl FileRow {
+    /// What the file itself has.
     pub fn menu(&self) -> Vec<FileItem> {
         let exe = !self.is_folder && class_of(&self.name) == TargetClass::Exe;
         // A path that is no text would be another one when copied or stored.
@@ -69,6 +72,7 @@ impl FileRow {
             FileItem::OpenLocation => true,
             FileItem::RunAsAdmin => exe,
             FileItem::CopyPath | FileItem::AddUserItem => text,
+            FileItem::Preview(_) => false,
         };
         [FileItem::OpenLocation, FileItem::RunAsAdmin, FileItem::CopyPath, FileItem::AddUserItem].into_iter().filter(offered).collect()
     }

@@ -341,10 +341,10 @@ fn the_menu_of_a_file() {
         fx.into_iter().find_map(|e| if let Effect::ShowFileMenu { items, .. } = e { Some(items) } else { None }).unwrap()
     };
     h.type_with("setup", &["setup.exe", "setup.txt"]);
-    let plain = [FileItem::OpenLocation, FileItem::CopyPath, FileItem::AddUserItem];
+    let plain = [FileItem::OpenLocation, FileItem::CopyPath, FileItem::AddUserItem, FileItem::Preview(false)];
     assert_eq!(menu(&mut h, 1), plain);
     assert_eq!(h.selected(), "setup.txt");
-    assert_eq!(menu(&mut h, 0), [FileItem::OpenLocation, FileItem::RunAsAdmin, FileItem::CopyPath, FileItem::AddUserItem]);
+    assert_eq!(menu(&mut h, 0), [FileItem::OpenLocation, FileItem::RunAsAdmin, FileItem::CopyPath, FileItem::AddUserItem, FileItem::Preview(false)]);
     let odd = FileRow { path: FilePath([path("a").0, vec![0xD800]].concat()), ..row("a") };
     assert_eq!(odd.menu(), [FileItem::OpenLocation], "its path is no text");
     let choose = |h: &mut H, name: &str, item| h.ev(Event::FileMenuChosen { path: path(name), item });
@@ -366,6 +366,64 @@ fn the_menu_of_a_file() {
         h.type_with("setup", &["setup.exe"]);
         assert_eq!(launched(&choose(&mut h, "setup.exe", item)), Some(&LaunchRequest::File { path: path("setup.exe"), how }));
     }
+}
+
+/// REQ-1441: the menu switches 预览文件 the other way than it is, and the change leaves the selection where it is.
+#[test]
+fn the_menu_switches_the_preview() {
+    let mut h = H::new(&[]);
+    h.type_with("报告", &["报告 1.docx", "报告 2.docx"]);
+    let settings = |h: &H, on| Settings { preview_files: on, ..h.s.settings().clone() };
+    for on in [false, true] {
+        let fx = h.ev(Event::RowMenu(1));
+        let items = fx.iter().find_map(|e| if let Effect::ShowFileMenu { items, .. } = e { Some(items.clone()) } else { None }).unwrap();
+        assert_eq!(items.last(), Some(&FileItem::Preview(on)));
+        assert_eq!(h.ev(Event::FileMenuChosen { path: path("报告 2.docx"), item: FileItem::Preview(on) }), [Effect::PreviewFiles(on)]);
+        assert!(h.ev(Event::FileMenuChosen { path: path("gone"), item: FileItem::Preview(on) }).is_empty());
+        let next = settings(&h, on);
+        assert_eq!(h.ev(Event::SettingsChanged(next)), [Effect::SaveSettings]);
+        assert_eq!((h.selected(), h.s.settings().preview_files), ("报告 2.docx".into(), on));
+    }
+}
+
+/// REQ-1435: the window has room for more lines while it shows a file beside them, and what is selected stays in them.
+#[test]
+fn more_lines_beside_a_file() {
+    let mut h = H::new(&[]);
+    let all = names(8);
+    h.type_with("报告", &refs(&all));
+    let own = h.s.session_lines();
+    h.s.set_more_lines(3);
+    assert_eq!(h.s.session_lines(), own + 3);
+    h.s.set_reserved_lines(2);
+    assert_eq!(h.s.session_lines(), own + 1);
+    for n in 1..h.s.view().pick_count() {
+        h.key(Key::Down, n as u32);
+    }
+    h.s.set_more_lines(0);
+    let v = h.s.view();
+    let line = v.line_of_pick(v.selected.unwrap()).unwrap();
+    assert!((v.top..v.top + own - 2).contains(&line), "{line} from {}", v.top);
+}
+
+/// Nothing is known of the files from the change of the text until the first answer; one that is asked for anew is no such time.
+#[test]
+fn files_are_awaited_until_the_first_answer() {
+    let mut h = H::new(&[]);
+    assert!(!h.s.files_awaited());
+    h.type_text("报告");
+    assert!(h.s.files_awaited());
+    h.found("报告", false, 1, &["报告 1.docx"]);
+    assert!(!h.s.files_awaited());
+    h.ev(Event::FilesChanged);
+    assert!(!h.s.files_awaited(), "what was found is still there");
+    h.type_text("报告 1");
+    assert!(h.s.files_awaited());
+    h.ev(Event::Deactivated);
+    assert!(!h.s.files_awaited());
+    let mut h = H::new(&[]);
+    h.type_text("a");
+    assert!(!h.s.files_awaited(), "too short to be looked for");
 }
 
 /// REQ-1424: the window may show again before it is known that the file is gone.

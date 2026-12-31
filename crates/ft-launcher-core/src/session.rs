@@ -1114,6 +1114,8 @@ pub enum Effect {
     /// remembered one from now on (REQ-11). Asked for by every drag: a change of it made just before may still wait
     /// outside this session.
     RememberFromNow,
+    /// 预览文件 was switched in a file's menu (14's REQ-1441). A change of the settings may wait outside this session, as above.
+    PreviewFiles(bool),
     /// Ask the program to end (04-preferences' REQ-407). The last effect of its step.
     Quit,
 }
@@ -1233,6 +1235,8 @@ pub struct Session {
     /// typed keyword brings up): the session's own lines have the placement's lines less these, and its selection is
     /// kept inside them.
     reserved: usize,
+    /// Lines the window has beyond the placement's: it is higher while something stands beside them.
+    more: usize,
 }
 
 /// The session as it was before a confirm-only showing (D8).
@@ -1430,6 +1434,7 @@ impl Session {
             last_press: None,
             confirm_only: None,
             reserved: 0,
+            more: 0,
         }
     }
 
@@ -1582,6 +1587,17 @@ impl Session {
             self.reserved = lines;
             self.view.reveal(self.visible_lines());
         }
+    }
+    /// The window has room for `lines` more than the launcher's placement while it shows a file beside them (14's REQ-1435).
+    pub fn set_more_lines(&mut self, lines: usize) {
+        if self.more != lines {
+            self.more = lines;
+            self.view.reveal(self.visible_lines());
+        }
+    }
+    /// The files of the text in the box were asked for, and nothing is known of them yet.
+    pub fn files_awaited(&self) -> bool {
+        self.visible && self.files.asked.is_some() && self.files.found.is_none()
     }
     pub fn catalog(&self) -> &Arc<CatalogSnapshot> {
         &self.catalog
@@ -1922,7 +1938,8 @@ impl Session {
             return;
         }
         if let (true, Some(Pick::File(row))) = (self.visible, self.view.pick(n)) {
-            let (path, items) = (row.path.clone(), row.menu());
+            let (path, mut items) = (row.path.clone(), row.menu());
+            items.push(FileItem::Preview(!self.settings.preview_files));
             self.view.selected = Some(n);
             self.late.moved = true;
             out.push(Effect::Redraw);
@@ -2111,7 +2128,9 @@ impl Session {
     }
 
     fn file_menu_chosen(&mut self, now: u64, path: FilePath, item: FileItem, out: &mut Vec<Effect>) {
-        let Some(row) = self.view.files.iter().find(|f| f.path == path).filter(|f| f.menu().contains(&item)) else { return };
+        // That of the preview is none of the row's own ([`Session::row_menu`]).
+        let has = |f: &&FileRow| f.path == path && (matches!(item, FileItem::Preview(_)) || f.menu().contains(&item));
+        let Some(row) = self.view.files.iter().find(has) else { return };
         let is_dir = row.is_folder;
         match item {
             FileItem::OpenLocation => self.use_file(now, path, FileUse::OpenLocation, out),
@@ -2121,6 +2140,7 @@ impl Session {
                 let ran = Ran::Attached { kind: ContentKind::CopyPath, engine: None };
                 self.run_as(now, ran, Action::Content(ContentAction::CopyPath(CopyPath::of(path.text()))), None, out);
             }
+            FileItem::Preview(on) => out.push(Effect::PreviewFiles(on)),
         }
     }
 
@@ -2585,8 +2605,10 @@ impl Session {
                 if settings.hotkey != self.settings.hotkey {
                     out.push(Effect::RegisterHotkey(settings.hotkey));
                 }
-                // Where the next summon goes is nothing that shows: a drag, which changes it, leaves the selection.
-                let shows = Settings { summon_position: self.settings.summon_position, ..settings.clone() } != self.settings;
+                // Where the next summon goes is nothing that shows: a drag, which changes it, leaves the selection. What stands
+                // beside the lines is nothing in them.
+                let (summon_position, preview_files) = (self.settings.summon_position, self.settings.preview_files);
+                let shows = Settings { summon_position, preview_files, ..settings.clone() } != self.settings;
                 let read = (self.settings.shots.read, settings.shots.read);
                 if read.0 != read.1 {
                     self.shots.asked = None;
@@ -3433,7 +3455,7 @@ impl Session {
     }
 
     fn visible_lines(&self) -> usize {
-        let all = self.placement.map_or(MAX_LINES, |p| p.max_lines) as usize;
+        let all = self.placement.map_or(MAX_LINES, |p| p.max_lines) as usize + self.more;
         all.saturating_sub(self.reserved.min(all.saturating_sub(1))).max(1)
     }
 

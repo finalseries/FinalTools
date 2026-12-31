@@ -2192,7 +2192,7 @@ impl Render for Centre {
                 }
             }))
             .child(div().absolute().size_0().track_focus(&self.nowhere))
-            .child(scenery::ground(&t, |d| d.centre.as_ref(), Around { row: bar::HEIGHT, foot: 0.0, tallest: 0.0, by: scenery::CHARACTER_BY_CENTRE }, cx))
+            .child(scenery::ground(&t, |d| d.centre.as_ref(), Around { row: bar::HEIGHT, foot: 0.0, tallest: 0.0, by: scenery::CHARACTER_BY_CENTRE, wide: None }, cx))
             .child(top)
             .child(div().flex_1().min_h_0().w_full().overflow_hidden().child(
                 div()

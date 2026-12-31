@@ -181,6 +181,8 @@ en.FilesCaption=File Search
 en.FilesText=Type in the launcher to find the files and folders on this PC. Only names are searched, not what is in the files. The names are kept in an index on this PC and are not uploaded.
 en.FilesRange=Where to Search
 en.FilesTier=Memory Use
+en.FilesPreview=File Preview
+en.FilesPreviewText=An extension that shows the selected file beside the results. It reads only that file and uploads nothing. Downloaded after FinalTools opens, and can be removed.
 en.KeysCaption=Shortcuts and Default Screenshot App
 en.KeysText=Check whether these are ready to use. You can skip any of them and change them later in Settings › Quick Setup.
 en.Summon=Launcher shortcut
@@ -231,6 +233,8 @@ zh_cn.FilesCaption=搜索文件
 zh_cn.FilesText=在输入窗直接打字，就能找到这台电脑上的文件和文件夹。只搜索名称，不读取内容；名称保存在这台电脑的索引里，不会上传。
 zh_cn.FilesRange=搜索范围
 zh_cn.FilesTier=内存档位
+zh_cn.FilesPreview=文件预览
+zh_cn.FilesPreviewText=在结果旁边显示选中文件的内容，只读取这一个文件，不会上传。这是一个扩展，FinalTools 启动后下载，以后可以移除。
 zh_cn.KeysCaption=快捷键与默认截图程序
 zh_cn.KeysText=看看这几项是否可用。都可以跳过，以后在「设置 › 快速设置」里再改。
 zh_cn.Summon=呼出快捷键
@@ -312,6 +316,10 @@ const
   FILE_TYPE_DISK = 1;
   FILE_SHARE_ALL = 7;
   OPEN_EXISTING = 3;
+  OPEN_ALWAYS = 4;
+  FILE_APPEND_DATA = 4;
+  ERROR_SHARING_VIOLATION = 32;
+  ERROR_LOCK_VIOLATION = 33;
   FILE_FLAG_BACKUP_SEMANTICS = $02000000;
   MAX_PATH_CHARS = 2048;
 
@@ -342,6 +350,8 @@ function GetFileType(Handle: THandle): DWORD;
   external 'GetFileType@kernel32.dll stdcall';
 function CreateFile(Name: String; Access, Share: DWORD; Security: NativeUInt; How, Flags: DWORD; Template: NativeUInt): THandle;
   external 'CreateFileW@kernel32.dll stdcall';
+function WriteFile(Handle: THandle; Bytes: AnsiString; Count: DWORD; var Done: DWORD; Overlapped: NativeUInt): BOOL;
+  external 'WriteFile@kernel32.dll stdcall';
 function GetFinalPathNameByHandle(Handle: THandle; Path: String; Size, Flags: DWORD): DWORD;
   external 'GetFinalPathNameByHandleW@kernel32.dll stdcall';
 function MsgWaitForMultipleObjects(Count: DWORD; var Handle: NativeUInt; All: BOOL; Milliseconds, Mask: DWORD): DWORD;
@@ -640,17 +650,38 @@ begin
   Result := MessageBox(0, Said(Name), Said('UninstallTitle'), Flags or MB_SETFOREGROUND);
 end;
 
-{ One line for the window that runs this Setup silently (/TOLD=<file>): a word, a tab, what it is about. }
+{ One line for the window that runs this Setup silently (/TOLD=<file>): a word, a tab, what it is about. While that window
+  reads the file it cannot be written, for a moment: without another try the line would be lost, and without the one that
+  says where the program is, the window says that the installation did not complete. A file that cannot be written for
+  another reason, such as a full drive, is not waited for. }
 procedure Tell(const Name, Value: String);
 var
-  Line: TArrayOfString;
+  Handle: THandle;
+  Line: AnsiString;
+  Done: DWORD;
+  Tries, Code: Integer;
 begin
   if ExpandConstant('{param:TOLD|}') = '' then
     Exit;
-  SetArrayLength(Line, 1);
-  Line[0] := Name + #9 + Value;
-  if not SaveStringsToUTF8FileWithoutBOM(ExpandConstant('{param:TOLD|}'), Line, True) then
-    Log('the window of this installation could not be told: ' + Name);
+  Line := Utf8Encode(Name + #9 + Value + #13#10);
+  for Tries := 1 to 100 do
+  begin
+    Handle := CreateFile(ExpandConstant('{param:TOLD|}'), FILE_APPEND_DATA, FILE_SHARE_ALL, 0, OPEN_ALWAYS, 0, 0);
+    Code := DLLGetLastError;
+    if Handle <> THandle(-1) then
+    begin
+      Code := 0;
+      if not WriteFile(Handle, Line, Length(Line), Done, 0) then
+        Code := DLLGetLastError;
+      CloseHandle(Handle);
+      if Code = 0 then
+        Exit;
+    end;
+    if (Code <> ERROR_SHARING_VIOLATION) and (Code <> ERROR_LOCK_VIOLATION) then
+      Break;
+    Sleep(5);
+  end;
+  Log(Format('the window of this installation could not be told: %s (error %d)', [Name, Code]));
 end;
 
 { /NOSTART=1 on Setup's command line: FinalTools is not started at the end (an update installed as it exits). }
@@ -801,6 +832,9 @@ const
   PLUGINS = 5;
   { How many of them, from the first on, a first install has checked. }
   PLUGINS_CHOSEN = 4;
+  { 文件预览 is chosen with the file search: its id, and the line for whoever does not want it. }
+  PREVIEW = 'preview';
+  NO_PREVIEW = 'no_preview';
   { The host API of the plug-ins, and the most bytes of a plugin.json that are read: API and MAX_MANIFEST of
     crates/ft-plugin-core, which a test there holds against these. }
   PLUGIN_API = '2';
@@ -850,7 +884,10 @@ var
   { 搜索文件, asked at a first install. }
   FilesPage: TWizardPage;
   RangeBox, TierBox: TNewComboBox;
-  RangeText, TierHeading, TierText, FilesNote: TNewStaticText;
+  RangeText, TierHeading, TierText, PreviewText, FilesNote: TNewStaticText;
+  { 文件预览, which goes with the file search (14's REQ-1443), and whether it was checked before nothing was searched. }
+  PreviewBox: TNewCheckBox;
+  PreviewWas: Boolean;
   { What finaltools.exe --setup-files said, a line for each choice; none where nothing is asked. }
   FilesLines: TArrayOfString;
   { What the boxes hold, by the names of setup-choices.txt, and the tier recommended. }
@@ -1498,11 +1535,11 @@ begin
   if TierBox.ItemIndex < 0 then Result := BestTier else Result := TierNames[TierBox.ItemIndex];
 end;
 
-{ What the two choices mean, each under its box, and the tiers only while something is searched. That it can be changed
-  later is said either way. }
+{ What the two choices mean, each under its box, and the tiers only while something is searched, as 文件预览 can be
+  checked only then. That it can be changed later is said either way. }
 procedure SayFiles;
 var
-  I: Integer;
+  I, Y: Integer;
   Line: String;
   Searches: Boolean;
 begin
@@ -1522,8 +1559,19 @@ begin
   TierBox.Top := Below(TierHeading, 4);
   TierText.Top := Below(TierBox, 6);
   TierText.AdjustHeight;
-  if Searches then FilesNote.Top := Below(TierText, 16) else FilesNote.Top := Below(RangeText, 16);
+  if Searches then Y := Below(TierText, 12) else Y := Below(RangeText, 12);
+  PreviewBox.Top := Y;
+  PreviewText.Top := Below(PreviewBox, 0);
+  FilesNote.Top := Below(PreviewText, 12);
   FilesNote.AdjustHeight;
+  if Searches and not PreviewBox.Enabled then
+    PreviewBox.Checked := PreviewWas
+  else if not Searches and PreviewBox.Enabled then
+  begin
+    PreviewWas := PreviewBox.Checked;
+    PreviewBox.Checked := False;
+  end;
+  PreviewBox.Enabled := Searches;
   TierHeading.Visible := Searches;
   TierBox.Visible := Searches;
   TierText.Visible := Searches;
@@ -1587,6 +1635,13 @@ begin
   TierBox := NewFilesBox(0);
   TierBox.OnChange := @TierBoxChosen;
   TierText := NewText(FilesPage.Surface, '', 0, 0, FilesPage.SurfaceWidth);
+  PreviewBox := TNewCheckBox.Create(WizardForm);
+  PreviewBox.Parent := FilesPage.Surface;
+  PreviewBox.SetBounds(0, 0, FilesPage.SurfaceWidth, ScaleY(20));
+  PreviewBox.Caption := CustomMessage('FilesPreview');
+  PreviewBox.Checked := True;
+  PreviewText := NewText(FilesPage.Surface, CustomMessage('FilesPreviewText'), ScaleX(18), 0, FilesPage.SurfaceWidth - ScaleX(18));
+  Tint(PreviewText, 2);
   FilesNote := NewText(FilesPage.Surface, '', 0, 0, FilesPage.SurfaceWidth);
   Tint(FilesNote, 2);
 end;
@@ -1740,7 +1795,8 @@ begin
   end;
 end;
 
-{ The file search chosen at an earlier install that FinalTools has not taken over yet. False as with KeepHotkeys. }
+{ The file search and 文件预览 chosen at an earlier install that FinalTools has not taken over yet: /PLUGINS= is not about
+  that one. False as with KeepHotkeys. }
 function KeepFiles(var Lines: TArrayOfString): Boolean;
 var
   Was: TArrayOfString;
@@ -1748,8 +1804,11 @@ var
 begin
   Result := not FileExists(ChoicesFile) or ChoiceLines(ChoicesFile, Was);
   for I := 0 to GetArrayLength(Was) - 1 do
-    if Pos('files' + #9, Trim(Was[I])) = 1 then
-      AddLine(Lines, Trim(Was[I]));
+  begin
+    Was[I] := Trim(Was[I]);
+    if (Pos('files' + #9, Was[I]) = 1) or (Was[I] = 'plugin' + #9 + PREVIEW) or (Was[I] = NO_PREVIEW) then
+      AddLine(Lines, Was[I]);
+  end;
 end;
 
 { One choice a line, a tab between its parts; FinalTools takes the file over and removes it. Of the combinations only
@@ -1786,7 +1845,10 @@ begin
       AddLine(Lines, 'capture' + #9 + IntToStr(KeyOf(Capture)));
   end;
   if FilesTaken then
-    AddLine(Lines, 'files' + #9 + RangeChosen + #9 + TierChosen)
+  begin
+    AddLine(Lines, 'files' + #9 + RangeChosen + #9 + TierChosen);
+    if PreviewBox.Checked then AddLine(Lines, 'plugin' + #9 + PREVIEW) else AddLine(Lines, NO_PREVIEW);
+  end
   else if not KeepFiles(Lines) then
     Result := False;
   if not Result then
@@ -1957,16 +2019,16 @@ procedure SayFinished;
 var
   Text, Key: String;
   I, Was: Integer;
+  Fetches: Boolean;
 begin
   { The one FinalTools will have. }
   if Clash or NotSaved then Key := Summon.Combo.Items[0] else Key := Summon.Combo.Text;
   Text := FmtMessage(CustomMessage('FinishedKey'), [Key]);
+  Fetches := FilesTaken and PreviewBox.Checked;
   for I := 0 to PLUGINS - 1 do
-    if PluginWanted(I) then
-    begin
-      Text := Text + CustomMessage('FinishedPlugins');
-      Break;
-    end;
+    Fetches := Fetches or PluginWanted(I);
+  if Fetches then
+    Text := Text + CustomMessage('FinishedPlugins');
   Was := WizardForm.FinishedLabel.Height;
   WizardForm.FinishedLabel.Caption := Text + #13#10#13#10 + CustomMessage('FinishedLater');
   WizardForm.FinishedLabel.AdjustHeight;
