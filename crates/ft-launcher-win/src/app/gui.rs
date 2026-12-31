@@ -300,11 +300,15 @@ pub(super) fn set_text_at_show(text: &str) {
 /// The session's picture changed: the next frame asks for it.
 pub(super) fn refresh() {
     preview::settle();
+    draw();
+    strip::settle();
+    hosted::settle();
+}
+
+fn draw() {
     if let Some(i) = input() {
         i.refresh();
     }
-    strip::settle();
-    hosted::settle();
 }
 
 pub(super) fn set_palette(palette: ft_prefs_core::palette::Palette) {
@@ -1004,7 +1008,7 @@ pub(super) fn drain() {
     let _ = guarded("plug-in results", plugin_results);
     let _ = guarded("plug-ins' answers", answers_settle);
     if guarded("the file beside the lines", preview::settle).unwrap_or(false) {
-        refresh();
+        draw();
     }
     let _ = guarded("strip", strip::settle);
     let _ = guarded("a plug-in's window", hosted::settle);

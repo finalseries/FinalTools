@@ -249,6 +249,11 @@ impl Background {
         self.previewing(run).map_or((false, 0), |p| (p.ready.load(Ordering::Acquire), p.handed.load(Ordering::Acquire)))
     }
 
+    /// Whether process `run` was handed a file and has not let go of it yet.
+    pub(super) fn preview_has(&self, run: u64) -> bool {
+        self.previewing(run).is_some_and(|p| p.has.load(Ordering::Acquire))
+    }
+
     /// None is started again by itself within a test.
     #[cfg(test)]
     pub(super) fn slow_restarts(&mut self) {

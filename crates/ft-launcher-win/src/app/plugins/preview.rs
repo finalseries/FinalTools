@@ -80,6 +80,10 @@ pub(super) struct Shared {
     pub(super) ready: AtomicBool,
     /// The number of the file it was handed last.
     pub(super) handed: AtomicU32,
+    /// It was handed a file, and is not done yet with letting go of it.
+    pub(super) has: AtomicBool,
+    /// The last it was handed of this is that nothing is to be seen any more.
+    lets_go: AtomicBool,
     /// When it was handed the last thing of any kind, or woke for something of its own.
     since: Mutex<Option<Instant>>,
     /// What it said last, of which file, until the window took it.
@@ -90,8 +94,23 @@ pub(super) struct Shared {
 pub(super) type Said = Result<Hosted, String>;
 
 impl Shared {
+    /// It is at the next thing, and so done with the one before.
     pub(super) fn begins(&self) {
+        if self.lets_go.swap(false, Ordering::AcqRel) {
+            self.has.store(false, Ordering::Release);
+        }
         *self.since.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+    }
+
+    /// It is handed file `number` now; none: nothing is to be seen any more.
+    pub(super) fn hands(&self, number: Option<u32>) {
+        match number {
+            Some(number) => {
+                self.handed.store(number, Ordering::Release);
+                self.has.store(true, Ordering::Release);
+            }
+            None => self.lets_go.store(true, Ordering::Release),
+        }
     }
 
     /// How long it has been at that, if it is not done.
@@ -363,8 +382,8 @@ impl Plugins {
         }
         let why = match fault {
             Some(Fault::Time) => NO_ANSWER,
-            Some(_) if crashed => CRASHED,
-            Some(Fault::Launch(_) | Fault::Exited | Fault::Host(_)) => NO_START,
+            Some(Fault::Launch(_)) if !ready => NO_START,
+            Some(Fault::Launch(_) | Fault::Exited | Fault::Host(_)) => CRASHED,
             Some(Fault::Cancelled) | None => STOPPED,
         };
         self.preview_fails(why.to_string());
@@ -453,7 +472,12 @@ impl Plugins {
             self.preview_fails(NO_ANSWER.to_string());
             self.preview.check = Some(now);
         }
-        if self.preview.check.take_if(|at| *at <= now).is_some() {
+        // What it is at may be of no preview at all, such as a question of the input window: that has its own time.
+        let owes = match &self.preview.wanted {
+            Some(w) => matches!(&w.now, Now::Waits(_)) || matches!(&w.now, Now::Trouble(why, _) if why == NO_ANSWER.s()),
+            None => self.background.preview_has(run),
+        };
+        if self.preview.check.take_if(|at| *at <= now).is_some() && owes {
             // It has a moment to let go of the file, however long it was at it.
             let lets_go = self.preview.over.map(|since| since + self.preview.times.lets_go);
             let limit = if lets_go.is_some_and(|at| at <= now) { self.preview.times.lets_go } else { self.preview.times.answers };
@@ -751,6 +775,25 @@ mod tests {
         }
         p.preview.times.answers = ANSWERS;
         shows(&mut p, "b.txt");
+        drop(p);
+        gone(&data);
+    }
+
+    /// One that let go of the file has its time for whatever else it is at, however long that takes.
+    #[test]
+    fn what_is_done_after_the_preview_is_not_cut_short() {
+        let data = echo("preview-then-asked", r#","previews":true,"answers":{"attached":2000}"#);
+        let mut p = begun(&data);
+        shows(&mut p, "a.txt");
+        let run = p.preview.run;
+        p.preview.times.lets_go = Duration::from_millis(300);
+        p.preview(None);
+        let look = answers::Look { visible: true, free: true, text: "", attached: Some("slow 1200"), bare: false, recognized: false, sum: false };
+        // Ahead of the clock its answers are timed by.
+        p.answers_settle(&look, Instant::now() + Duration::from_secs(60));
+        seen(&mut p, "its answer", |p| p.rows("", 8).shown == 1);
+        assert_eq!((p.preview.run, p.running().len()), (run, 1), "the same process");
+        assert_eq!(told(&data), ["a.txt", "over"]);
         drop(p);
         gone(&data);
     }

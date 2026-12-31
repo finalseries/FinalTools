@@ -650,8 +650,10 @@ end;
 { One line for the window that runs this Setup silently (/TOLD=<file>): a word, a tab, what it is about. While that window
   reads the file it cannot be written, for a moment: without another try the line would be lost, and without the one that
   says where the program is, the window says that the installation did not complete. A file that cannot be written for
-  another reason is not waited for. }
-function IsRead(const FileName: String): Boolean;
+  another reason is not waited for. Inno Setup does not say why a line could not be written, so the file is looked at
+  after it: `Free` counts how often it could be opened by then. That happens now and then when the window has just read
+  it, and each time when the drive is full. }
+function IsRead(const FileName: String; var Free: Integer): Boolean;
 var
   Handle: THandle;
   Code: Integer;
@@ -660,9 +662,9 @@ begin
   Code := DLLGetLastError;
   if Handle <> THandle(-1) then
   begin
-    { Free again by now: it was. }
     CloseHandle(Handle);
-    Result := True;
+    Free := Free + 1;
+    Result := Free < 10;
   end
   else
     Result := (Code = ERROR_SHARING_VIOLATION) or (Code = ERROR_LOCK_VIOLATION);
@@ -671,8 +673,9 @@ end;
 procedure Tell(const Name, Value: String);
 var
   Line: TArrayOfString;
-  Tries: Integer;
+  Tries, Free: Integer;
 begin
+  Free := 0;
   if ExpandConstant('{param:TOLD|}') = '' then
     Exit;
   SetArrayLength(Line, 1);
@@ -681,7 +684,7 @@ begin
   begin
     if SaveStringsToUTF8FileWithoutBOM(ExpandConstant('{param:TOLD|}'), Line, True) then
       Exit;
-    if not IsRead(ExpandConstant('{param:TOLD|}')) then
+    if not IsRead(ExpandConstant('{param:TOLD|}'), Free) then
       Break;
     Sleep(5);
   end;

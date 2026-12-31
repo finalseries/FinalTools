@@ -352,9 +352,9 @@ pub enum FromPlugin {
     Front,
     /// `window`, one of the plug-in's own, shows something of the file of the [`crate::process::ToProcess::Preview`] with this
     /// `number`: its content, or why there is none. The host puts the window beside the results, gives it its size and shows it; the
-    /// plug-in does none of that. 0 where there is no window to show, for `trouble`, a sentence that says so. With a panel open or
-    /// not. Passed over when another file is wanted by then. Only to a host whose `Hello` said `previews`, from a plug-in whose
-    /// manifest says so.
+    /// plug-in does none of that. 0 where there is no window to show, for `trouble`, a sentence that says so; where that is empty the
+    /// host has one of its own. With a panel open or not. Passed over when another file is wanted by then. Only to a host whose
+    /// `Hello` said `previews`, from a plug-in whose manifest says so.
     Preview {
         number: u32,
         window: u64,

@@ -897,7 +897,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_guide(guide_watch);
     settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
-    plugins::take_setup(&opts.data_dir);
+    plugins::take_setup(&opts.data_dir, settings.preview_files);
     shot::start(h.hwnd);
     shot::update_language(lang::current());
     shot_settings::install();

@@ -150,6 +150,10 @@ impl Plugin for Echo {
     fn ask(&mut self, ask: u32, text: &str, _from: AskFrom, host: &mut Host) {
         let answer = match text.split_once(' ') {
             Some(("answer", text)) => Some(Answer { title: text.into(), note: "/ˈekoʊ/".into(), text: "示例答案".into(), enter: "细看".into(), offer: false }),
+            Some(("slow", ms)) => {
+                std::thread::sleep(std::time::Duration::from_millis(ms.parse().unwrap_or(0)));
+                Some(Answer { title: text.into(), ..Answer::default() })
+            }
             Some(("offer", text)) => Some(Answer { title: "示例提议".into(), text: text.into(), offer: true, ..Answer::default() }),
             _ => None,
         };
@@ -597,7 +601,8 @@ impl Echo {
                 self.shown
             }
         };
-        let (remote, window) = (host.remote(), window.unwrap_or(0));
+        let Some(window) = window else { return host.no_preview(number, "没有窗口") };
+        let remote = host.remote();
         match how.parse().ok().filter(|_| what == "late") {
             // One thread waits at a time: the sender of the one before goes here, which ends it at once. Another file does not end it,
             // since the tests of FinalTools need an answer that comes when the file is not wanted any more.

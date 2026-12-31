@@ -1964,10 +1964,13 @@ impl PluginLoop {
             Call::Shown => running.shown(),
             Call::Strip(act) => running.strip(act),
             Call::Preview(file) => {
-                self.status.preview.handed.store(file.number, Ordering::Release);
+                self.status.preview.hands(Some(file.number));
                 running.preview(Some(file))
             }
-            Call::PreviewOver => running.preview(None),
+            Call::PreviewOver => {
+                self.status.preview.hands(None);
+                running.preview(None)
+            }
             Call::Services => app.map_or(Ok(Vec::new()), |app| running.app(app)),
             Call::Open { gen, books, answer } => {
                 (self.gen, self.books, self.latest) = (gen, books, Latest::default());
@@ -9395,12 +9398,12 @@ pub(super) fn fetch(id: &str) {
 }
 
 /// The plug-ins chosen in the installer that are not here yet. Where no store is reached, in a development build or
-/// with 允许连接扩展商店 off, they are left, and the start does not count as a try.
-pub(super) fn take_setup(data_dir: &Path) {
+/// with 允许连接扩展商店 off, they are left, and the start does not count as a try. `previews`: 预览文件 is on.
+pub(super) fn take_setup(data_dir: &Path, previews: bool) {
     if !with_live(|l| l.releases.is_some() && l.key.is_some() && l.record.store_allowed).unwrap_or(false) {
         return;
     }
-    let ids = super::setup::begin(data_dir);
+    let ids = super::setup::begin(data_dir, previews);
     if ids.is_empty() {
         return;
     }
@@ -10825,7 +10828,7 @@ mod tests {
         let has = || install::plugin_dir(&install::folder(&dir), "echo").join("plugin.json").exists();
 
         begin("plugin\techo\nplugin\tghost\n");
-        take_setup(&dir);
+        take_setup(&dir, true);
         assert_eq!(current().unwrap().wanted, ["echo", "ghost"]);
         leave();
         wait_and_drain();
@@ -10841,7 +10844,7 @@ mod tests {
         begin(kept);
         for _ in 0..5 {
             with_live(|l| l.record.store_allowed = false);
-            take_setup(&dir);
+            take_setup(&dir, true);
             assert!(with_live(|l| l.job.is_none() && !l.wanted.busy()).unwrap());
         }
         assert_eq!(std::fs::read_to_string(dir.join(super::super::setup::FILE)).unwrap(), kept);
@@ -10856,7 +10859,7 @@ mod tests {
             l.index = Some(StoreIndex::new(index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), Instant::now()));
             l.wanted.asked = true;
         });
-        take_setup(&dir);
+        take_setup(&dir, true);
         wait_and_drain();
         let said = SAID.with(|s| s.borrow().clone());
         let not_listed = format!("扩展「ghost」「wraith」还没有装上：{}", text::NOT_LISTED);
@@ -10865,12 +10868,12 @@ mod tests {
 
         // 文件预览 is tried at the next start without a word, beside another one that is said.
         begin("plugin\tpreview\n");
-        take_setup(&dir);
+        take_setup(&dir, true);
         wait_and_drain();
         assert!(SAID.with(|s| s.borrow().is_empty()) && with_live(|l| !l.wanted.busy()).unwrap());
         assert_eq!(super::super::setup::plugins(&dir), ["preview"]);
         begin("plugin\tghost\nplugin\tpreview\n");
-        take_setup(&dir);
+        take_setup(&dir, true);
         wait_and_drain();
         let said = SAID.with(|s| s.borrow().clone());
         assert!(said.len() == 1 && said[0].contains("「ghost」") && !said[0].contains("预览"), "{said:?}");

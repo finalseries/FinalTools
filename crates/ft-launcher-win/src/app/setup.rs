@@ -414,9 +414,11 @@ pub(super) fn plugins(dir: &Path) -> Vec<String> {
 }
 
 /// The same, for this start to fetch, which is counted first. Where it cannot be, none: without a count that is kept
-/// they would be tried for ever. [`settled`] says what came of them.
-pub(super) fn begin(dir: &Path) -> Vec<String> {
-    let Some(was) = read(dir) else { return Vec::new() };
+/// they would be tried for ever. [`settled`] says what came of them. 文件预览 is none of them unless 预览文件 is on
+/// (`previews`), also where [`take_settings`] could not take it out of the file.
+pub(super) fn begin(dir: &Path, previews: bool) -> Vec<String> {
+    let Some(mut was) = read(dir) else { return Vec::new() };
+    was.plugins.retain(|id| previews || id != PREVIEW);
     let ids = was.to_fetch();
     if !ids.is_empty() && write(dir, &Choices { starts: was.starts.saturating_add(1).min(STARTS), ..was }) { ids } else { Vec::new() }
 }
@@ -708,7 +710,7 @@ mod tests {
             let _ = std::fs::remove_file(dir.join(Group::Launcher.file()));
             std::fs::write(&file, text).unwrap();
             assert!(settings_after_a_start(&dir).preview_files, "{text:?}");
-            assert!(!begin(&dir).iter().any(|id| id == PREVIEW), "{text:?}");
+            assert!(!begin(&dir, true).iter().any(|id| id == PREVIEW), "{text:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -721,26 +723,26 @@ mod tests {
         assert!(settings_after_a_start(&dir).preview_files);
         let both = ["tinyimg", PREVIEW].map(String::from);
         for start in 1..=STARTS {
-            assert_eq!(begin(&dir), both);
+            assert_eq!(begin(&dir, true), both);
             assert_eq!(settled(&dir, &both), if start < STARTS { Left::Waits { told: start > 1 } } else { Left::GivenUp });
         }
         // The other one was given up; this one goes on, and nothing is ever said to wait.
         for _ in 0..2 * STARTS {
             assert!(settings_after_a_start(&dir).preview_files);
-            assert_eq!(begin(&dir), [PREVIEW]);
+            assert_eq!(begin(&dir, true), [PREVIEW]);
             assert_eq!(settled(&dir, &both[1..]), Left::GivenUp);
         }
         // Not wanted any more while it was on its way.
-        assert_eq!(begin(&dir), [PREVIEW]);
+        assert_eq!(begin(&dir, true), [PREVIEW]);
         forget_preview(&dir);
         assert_eq!(settled(&dir, &both[1..]), Left::GivenUp);
         assert!(!file.exists());
 
         // Here once: removed later, there is nothing to bring it back.
         std::fs::write(&file, "plugin\tpreview\n").unwrap();
-        assert_eq!(begin(&dir), [PREVIEW]);
+        assert_eq!(begin(&dir, true), [PREVIEW]);
         assert_eq!(settled(&dir, &[]), Left::GivenUp);
-        assert!(!file.exists() && begin(&dir).is_empty());
+        assert!(!file.exists() && begin(&dir, true).is_empty());
 
         // 预览文件 turned off before it could be had: turned on again it is not fetched either.
         std::fs::write(&file, "plugin\ttinyimg\nplugin\tpreview\n").unwrap();
@@ -748,6 +750,14 @@ mod tests {
         std::fs::write(dir.join(Group::Launcher.file()), Value::Launcher(off).encode()).unwrap();
         assert!(!settings_after_a_start(&dir).preview_files);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "plugin\ttinyimg\n");
+
+        // Nor where the file could not be written then, and can be a moment later.
+        std::fs::write(&file, "plugin\ttinyimg\nplugin\tpreview\n").unwrap();
+        block(&file);
+        assert!(!settings_after_a_start(&dir).preview_files && read(&dir).unwrap().has_preview());
+        unblock(&file);
+        assert_eq!(begin(&dir, false), ["tinyimg"]);
+        assert!(!read(&dir).unwrap().has_preview());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1055,7 +1065,7 @@ mod tests {
         take_settings(&store, &mut settings, &mut prefs);
         assert_eq!(settings.hotkey, K);
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
-        assert_eq!(begin(&dir), ["tinyimg"]);
+        assert_eq!(begin(&dir, true), ["tinyimg"]);
         assert_eq!(settled(&dir, &["tinyimg".into()]), Left::Waits { told: false });
         assert_eq!(settled(&dir, &[]), Left::GivenUp);
         assert_eq!(read(&dir), Some(Choices { summon: Some(K), capture: Some(SHOT), take_back: true, ..Choices::default() }));
@@ -1079,16 +1089,16 @@ mod tests {
         std::fs::write(dir.join(FILE), "plugin\ttinyimg\nplugin\timagegen\n").unwrap();
         assert_eq!(plugins(&dir), ["tinyimg", "imagegen"]);
         let failed = ["imagegen".to_string()];
-        assert_eq!(begin(&dir), ["tinyimg", "imagegen"]);
+        assert_eq!(begin(&dir, true), ["tinyimg", "imagegen"]);
         assert_eq!(settled(&dir, &failed), Left::Waits { told: false });
         assert_eq!(plugins(&dir), ["imagegen"]);
         for _ in 2..STARTS {
-            assert_eq!(begin(&dir), ["imagegen"]);
+            assert_eq!(begin(&dir, true), ["imagegen"]);
             assert_eq!(settled(&dir, &failed), Left::Waits { told: true });
         }
-        assert_eq!(begin(&dir), ["imagegen"]);
+        assert_eq!(begin(&dir, true), ["imagegen"]);
         // The last try, and what is left of it after an end that came before it was settled.
-        assert!(plugins(&dir).is_empty() && begin(&dir).is_empty());
+        assert!(plugins(&dir).is_empty() && begin(&dir, true).is_empty());
         assert_eq!(settled(&dir, &failed), Left::GivenUp);
         assert!(!dir.join(FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1101,10 +1111,10 @@ mod tests {
         std::fs::write(dir.join(FILE), text).unwrap();
         let blocked = dir.join(FILE);
         block(&blocked);
-        assert!(begin(&dir).is_empty());
+        assert!(begin(&dir, true).is_empty());
         assert_eq!(std::fs::read_to_string(dir.join(FILE)).unwrap(), text);
         unblock(&blocked);
-        assert_eq!(begin(&dir), ["tinyimg"]);
+        assert_eq!(begin(&dir, true), ["tinyimg"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1112,7 +1122,7 @@ mod tests {
     fn a_file_that_cannot_be_read_is_left_as_it_is() {
         let dir = folder("unread");
         std::fs::write(dir.join(FILE), "plugin\ttinyimg\n").unwrap();
-        assert_eq!(begin(&dir), ["tinyimg"]);
+        assert_eq!(begin(&dir, true), ["tinyimg"]);
         let long = format!("summon\t{}\n{}", pack(K), "#".repeat(MAX_BYTES as usize));
         std::fs::write(dir.join(FILE), &long).unwrap();
         assert_eq!(settled(&dir, &[]), Left::Waits { told: false });
