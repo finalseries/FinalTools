@@ -1135,6 +1135,8 @@ fn list_row<'a>(tree: &'a Tree, list: &str, row: &str) -> Option<&'a pui::ListRo
 struct Stamp {
     gen: u64,
     tree: u64,
+    /// [`Open::typed`] then.
+    typed: u64,
 }
 
 /// Told from the plug-ins' threads after each result, so the window's thread takes it ([`Plugins::poll`]); and from a
@@ -1305,15 +1307,15 @@ impl std::fmt::Debug for Held {
 }
 
 /// What the window hands the plug-in's thread, in order. A component's event and a drop carry the number of the tree
-/// on screen when they were made; a read's and a request's answer carry their count, let go once the session took
+/// on screen when they were made, and [`Open::typed`] then; a read's and a request's answer carry their count, let go once the session took
 /// them.
 #[derive(Debug)]
 enum Call {
     Input(String),
     /// Question `ticket` of the window's ([`answers`]), which is not one of the panel's calls: its answer is [`Back::Answered`].
     Ask { ticket: u64, text: String, from: AskFrom },
-    Event { event: pui::Event, tree: u64 },
-    Drop { zone: String, files: Vec<Dropped>, tree: u64 },
+    Event { event: pui::Event, tree: u64, typed: u64 },
+    Drop { zone: String, files: Vec<Dropped>, tree: u64, typed: u64 },
     FileRead { request: RequestId, outcome: FileOutcome, bytes: Vec<u8>, held: Option<Held> },
     Written { request: RequestId, outcome: Result<PathBuf, WriteOutcome> },
     Http { request: RequestId, outcome: HttpOutcome, body: Vec<u8>, held: Option<Held> },
@@ -1380,8 +1382,8 @@ enum Step {
     /// A picture sent, counted by its bytes and what its header says decoding takes (width × height × 4).
     Picture { picture: PictureId, bytes: Vec<u8>, held: Held },
     Reveal { path: PathBuf },
-    /// This is for the window the person came from.
-    Paste { text: String },
+    /// This is for the window the person came from; [`Open::typed`] when they asked for it.
+    Paste { text: String, typed: u64 },
     Notify { text: String, level: Level },
     Close,
 }
@@ -1391,6 +1393,8 @@ enum Step {
 struct Latest {
     number: u64,
     tree: Option<Tree>,
+    /// [`Open::typed`] at the last thing the person did that the plug-in was handed.
+    typed: u64,
 }
 
 /// The session's actions with what the window needs put in, each piece of data counted in `books` before it leaves
@@ -1485,7 +1489,7 @@ fn steps(running: &dyn Running, actions: Vec<Action>, latest: &mut Latest, books
             Action::Pass { request, ask } => Some(Step::Pass { request, ask }),
             Action::SignIn => Some(Step::SignIn),
             Action::Front => Some(Step::Front),
-            Action::Paste { text } => Some(Step::Paste { text }),
+            Action::Paste { text } => Some(Step::Paste { text, typed: latest.typed }),
             Action::Notify { text, level } => Some(Step::Notify { text, level }),
             // Taken out before.
             Action::Gauges(_) | Action::Strip(_) | Action::Stay { .. } | Action::Opened | Action::Answer { .. } => None,
@@ -1882,16 +1886,18 @@ impl PluginLoop {
                 }
                 asked.map(|(_, actions)| actions)
             }
-            Call::Event { event, tree } => {
+            Call::Event { event, tree, typed } => {
                 if fits_latest(&self.latest, &event) {
+                    self.latest.typed = typed;
                     running.event(event)
                 } else {
                     log(&format!("plugin: an event made on tree {tree} no longer fits tree {}; not handed on", self.latest.number));
                     Ok(Vec::new())
                 }
             }
-            Call::Drop { zone, files, tree } => {
+            Call::Drop { zone, files, tree, typed } => {
                 if fits_latest(&self.latest, &pui::Event::Dropped { id: zone.clone(), files: Vec::new() }) {
+                    self.latest.typed = typed;
                     running.drop_files(&zone, files)
                 } else {
                     log(&format!("plugin: a drop made on tree {tree} no longer fits tree {}; not handed on", self.latest.number));
@@ -2545,6 +2551,9 @@ struct Open {
     tree_number: u64,
     /// The text of the box as the plug-in was last told.
     input: String,
+    /// How often the person changed a text since, in the box or in the panel: what the plug-in gives for the window before is for
+    /// what they did last ([`Step::Paste`]).
+    typed: u64,
     /// The dropped files the trees named as pictures, by the numbers the session gave them, with their sizes then.
     files: HashMap<FileId, (PathBuf, u64)>,
     /// The pictures the plug-in sent, decoded, each holding its count; `fresh` while no tree came since it arrived (a
@@ -3226,6 +3235,7 @@ impl Plugins {
             own: None,
             tree_number: 0,
             input: rest.to_string(),
+            typed: 0,
             files: HashMap::new(),
             sent: HashMap::new(),
             newest: HashMap::new(),
@@ -3427,6 +3437,8 @@ impl Plugins {
     /// The text of the box while the panel is open: the plug-in's input.
     pub fn input(&mut self, text: &str) -> Outcome {
         if let Some(open) = self.open.as_mut() {
+            // The text the panel was opened with comes once more as the box takes it.
+            open.typed += u64::from(open.input != text);
             open.input = text.to_string();
         }
         self.call(Call::Input(text.to_string()));
@@ -3442,8 +3454,8 @@ impl Plugins {
             self.answer(false);
             return true;
         }
-        let (text, tree) = (open.input.clone(), open.tree_number);
-        self.call(Call::Event { event: pui::Event::Entered { text }, tree });
+        let (text, tree, typed) = (open.input.clone(), open.tree_number, open.typed);
+        self.call(Call::Event { event: pui::Event::Entered { text }, tree, typed });
         false
     }
 
@@ -3466,7 +3478,7 @@ impl Plugins {
         }
         let Some(open) = self.open.as_ref() else { return Outcome::default() };
         let Some(tree) = open.tree.clone() else { return Outcome::default() };
-        let stamp = Stamp { gen: open.gen, tree: open.tree_number };
+        let stamp = Stamp { gen: open.gen, tree: open.tree_number, typed: open.typed };
         let running = open.calls.is_some();
         match event {
             PanelEvent::Component(e) => {
@@ -3474,7 +3486,11 @@ impl Plugins {
                     log(&format!("plugin {}: an event no longer fits the panel; not handed on", self.open_id_or_empty()));
                     return Outcome::default();
                 }
-                self.call(Call::Event { event: e, tree: stamp.tree });
+                let typed = stamp.typed + u64::from(matches!(e, pui::Event::Changed { .. }));
+                if let Some(open) = self.open.as_mut() {
+                    open.typed = typed;
+                }
+                self.call(Call::Event { event: e, tree: stamp.tree, typed });
             }
             PanelEvent::Dropped { id, paths } => {
                 let Some(Kind::DropZone { accept, multiple, .. }) = tree.find(&id).map(|n| &n.kind) else { return Outcome::default() };
@@ -3851,7 +3867,7 @@ impl Plugins {
             Out::Dropped { zone, files } => {
                 if !files.is_empty() {
                     log(&format!("plugin {id}: {} file(s) dropped on {zone}", files.len()));
-                    self.call(Call::Drop { zone, files, tree: stamp.tree });
+                    self.call(Call::Drop { zone, files, tree: stamp.tree, typed: stamp.typed });
                 }
             }
         }
@@ -3908,7 +3924,7 @@ impl Plugins {
             return;
         }
         let Some(tree) = o.tree.clone() else { return };
-        let stamp = Stamp { gen: o.gen, tree: o.tree_number };
+        let stamp = Stamp { gen: o.gen, tree: o.tree_number, typed: o.typed };
         let mut wanted = Vec::new();
         collect_pictures(&tree.root, &mut |k| {
             if let pui::Picture::File { file } = k {
@@ -3951,7 +3967,7 @@ impl Plugins {
     fn act(&mut self, step: Step) -> Outcome {
         let id = self.open_id_or_empty();
         let Some(open) = self.open.as_mut() else { return Outcome { closed: true, ..Outcome::default() } };
-        let stamp = Stamp { gen: open.gen, tree: open.tree_number };
+        let stamp = Stamp { gen: open.gen, tree: open.tree_number, typed: open.typed };
         match step {
             Step::Ui { tree, number, files, own } => {
                 // The session checked it; checked again, as everything drawn is.
@@ -4026,7 +4042,11 @@ impl Plugins {
                 self.submit(IoJob { stamp, work: Work::Reveal { path } });
             }
             // As a `Reveal`: once for what the person did. The window sees to it, and closes the panel then.
-            Step::Paste { text } => {
+            Step::Paste { text, typed } => {
+                if typed != open.typed {
+                    log(&format!("plugin {id}: gives a text for the window before, and the person typed since; left out"));
+                    return Outcome::default();
+                }
                 log(&format!("plugin {id}: gives {} characters to the window the person came from", text.chars().count()));
                 self.pasting = Some(text);
                 return Outcome { paste: true, ..Outcome::default() };
@@ -4730,11 +4750,18 @@ mod panel_tests {
     #[test]
     fn a_text_for_the_window_before_is_handed_over_once_and_the_panel_stays_until_then() {
         let mut h = scripted(Box::new(|got, _| match got {
-            Got::Input(text) => Ok(vec![Action::Paste { text: text.clone() }]),
+            Got::Event(pui::Event::Entered { text }) => Ok(vec![Action::Paste { text: text.clone() }]),
             _ => Ok(Vec::new()),
         }));
         assert!(h.p.open_row(0, "p").is_some());
         h.p.settle();
+        // What was typed while the plug-in was at it is not thrown away for the text before it.
+        h.p.input("ubiquit");
+        h.p.entered();
+        h.p.input("ubiquitous");
+        assert!(!h.p.settle().paste && h.p.take_paste().is_none());
+        h.p.entered();
+        // The same text again is nothing new.
         h.p.input("ubiquitous");
         let out = h.p.settle();
         assert!(out.paste && !out.closed && h.p.is_open());
@@ -5085,8 +5112,8 @@ mod panel_tests {
     /// something else the person did.
     #[test]
     fn a_waiting_number_gives_way_to_a_newer_one_of_its_slider() {
-        let slid = |id: &str, value| Call::Event { event: pui::Event::Slid { id: id.into(), value, done: true }, tree: 1 };
-        let click = || Call::Event { event: pui::Event::Clicked { id: "go".into() }, tree: 1 };
+        let slid = |id: &str, value| Call::Event { event: pui::Event::Slid { id: id.into(), value, done: true }, tree: 1, typed: 0 };
+        let click = || Call::Event { event: pui::Event::Clicked { id: "go".into() }, tree: 1, typed: 0 };
         let mut waiting = VecDeque::from([slid("a", 10), slid("b", 20), slid("a", 30), slid("a", 31), click(), slid("a", 40), slid("b", 50), Call::Input("x".into()), Call::Input("y".into()), slid("b", 60)]);
         let mut handed = Vec::new();
         while let Some(call) = waiting.pop_front() {

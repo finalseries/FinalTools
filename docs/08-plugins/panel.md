@@ -276,6 +276,7 @@ after keystrokes.
   (`ft_clip_win::paste::deliver`). Where that window has gone or does not come to the front nothing is sent anywhere, and a notice says 已复制，请手动粘贴（Ctrl+V）。Where another program put something
   else on the clipboard since (its number is not that of the write) nothing is sent either, and the notice says that it changed. A person who hid the
   window, called it again, closed the panel or typed something else meanwhile gets nothing pasted (`Gives::call_off`); a panel its plug-in closes changes nothing. The write is the program's own: the history has it once, and no later summon brings it in. One at a time.
+  A text that the plug-in gives only after the person changed the text of the box or of a field again is left out: closing the panel would lose what they typed.
 - **A word for plug-ins lists them all** (the owner's wish of 2026-12-28). The names of the named action 我的扩展
   (`Named::MyPlugins`: `插件`, `扩展`, `外掛`, `plugin`, `extension`, `add-on` and the like), typed whole or in full pinyin, bring up
   a row for every plug-in that can be opened, one with that very keyword first, then in the plug-ins' own order. The first is

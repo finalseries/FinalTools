@@ -305,7 +305,8 @@ pub enum FromPlugin {
     /// Put the frame's payload, 1 to [`MAX_PASTE`] bytes of UTF-8 text, where the person was before the input window came up: the
     /// panel and the window go, the text is on the clipboard and pasted there once. Where that place is gone it stays on the
     /// clipboard, and the person is told. Only while handling an `Event`, at most one per host message, as `Reveal`; one at any
-    /// other time is passed over. No answer. Only to a host whose `Hello` said `pastes`.
+    /// other time is passed over, and so is one for which the person changed the text of the box or of a field since that `Event`.
+    /// No answer. Only to a host whose `Hello` said `pastes`.
     Paste,
     /// Call a tool of the service the plug-in is an app of, one its manifest names; the frame's payload is the arguments, a
     /// JSON object. Answered by `Tool`. The host sends it with the person's sign-in, which the plug-in never sees. Only when

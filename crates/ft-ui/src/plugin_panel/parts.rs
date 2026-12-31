@@ -57,9 +57,37 @@ pub(super) fn wide(line: &str, font: f32) -> f32 {
 }
 
 /// About how many lines `text` takes in `width`. Where they break is not known before it is laid out: a character counts as
-/// wide as its script's usually are.
+/// wide as its script's usually are, a word of Latin's goes to the next line whole when it fits there, and the room that is left
+/// at a line's end counts for nothing.
 pub(super) fn lines(text: &str, font: f32, width: f32) -> f32 {
-    text.split('\n').map(|line| (wide(line, font) / width).ceil().max(1.0)).sum()
+    text.split('\n').map(|line| rows(line, font, width)).sum()
+}
+
+fn rows(line: &str, font: f32, width: f32) -> f32 {
+    let (mut rows, mut at) = (1.0, 0.0);
+    let mut rest = line;
+    while let Some(first) = rest.chars().next() {
+        let end = if first.is_ascii_graphic() { rest.find(|c: char| !c.is_ascii_graphic()).unwrap_or(rest.len()) } else { first.len_utf8() };
+        let (word, after) = rest.split_at(end);
+        rest = after;
+        // Spaces hang over the end.
+        if first == ' ' {
+            at += wide(word, font);
+            continue;
+        }
+        if at > 0.0 && at + wide(word, font) > width {
+            (rows, at) = (rows + 1.0, 0.0);
+        }
+        // A word that is longer than a line goes on in the next.
+        for c in word.chars() {
+            let c = wide(c.encode_utf8(&mut [0; 4]), font);
+            if at > 0.0 && at + c > width {
+                (rows, at) = (rows + 1.0, 0.0);
+            }
+            at += c;
+        }
+    }
+    rows
 }
 
 /// About how high a toggle is: its label goes on in the next line where it is long, for a person has to read what they agree

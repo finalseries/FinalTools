@@ -1178,6 +1178,9 @@ fn on_event(event: InputEvent, at: u32) {
         // 08-plugins: what the person did in the panel goes to the plug-in.
         InputEvent::Panel(e) => {
             if panel_takes(&e, panel_open) {
+                if matches!(e, PanelEvent::Component(ft_plugin_core::ui::Event::Changed { .. })) {
+                    call_off_gives();
+                }
                 plugin_step(|a| a.plugins.panel_event(e));
             }
         }
