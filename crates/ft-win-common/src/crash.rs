@@ -315,16 +315,8 @@ fn found(folder: &Path, kind: &str) -> std::io::Result<Vec<PathBuf>> {
     Ok(all)
 }
 
-/// The folder of the notes is one that this program made, and stands for none elsewhere: what is there is not ours.
-fn is_ours(folder: &Path) -> bool {
-    !folder.is_symlink()
-}
-
 /// The files, without folders and what stands for a file elsewhere: neither is made by this program.
 fn everything(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
-    if !is_ours(folder) {
-        return Err(ErrorKind::NotFound.into());
-    }
     let mut all = Vec::new();
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
@@ -719,14 +711,14 @@ fn ended_with(open: Vec<(usize, [bool; 3], u64)>) -> Option<usize> {
 pub fn forget(data_dir: &Path, name: &str) -> bool {
     let path = data_dir.join(FOLDER).join(name);
     let plain = Path::new(name).file_name().is_some_and(|n| n == name);
-    if !plain || !named(&path, NOTE) || !is_ours(&data_dir.join(FOLDER)) {
+    if !plain || !named(&path, NOTE) {
         return true;
     }
     removed(&path)
 }
 
 fn write(notes: &Notes, (crash, nanos): &(Crash, u128), mains: bool, number: u64) -> Option<Noted> {
-    std::fs::create_dir_all(&notes.folder).ok().filter(|()| is_ours(&notes.folder))?;
+    std::fs::create_dir_all(&notes.folder).ok()?;
     let path = notes.folder.join(format!("{}-{}-{number}-{nanos}.{NOTE}", notes.run, u8::from(mains)));
     (notes.begins() && put(&path, &crash.encode()).is_ok()).then_some(Noted { number, path })
 }

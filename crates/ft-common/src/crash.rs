@@ -224,10 +224,10 @@ pub struct Record {
     pub turn: (u64, u64),
 }
 
-/// The version of a file of records, whatever else is in it.
+/// A file of records that says its version, whatever that is and whatever else is in it.
 #[derive(Deserialize)]
-pub struct Version {
-    pub v: u64,
+pub struct Versioned {
+    pub v: serde::de::IgnoredAny,
 }
 
 /// Takes `new` into the records, the newest first (REQ-455 ④). One that is too old already changes nothing, and one that
@@ -297,7 +297,13 @@ pub fn tidy(records: &mut Vec<Record>, now: u64) {
 
 impl Record {
     /// A record read from a file, held to what a note may hold; none when it is no such record.
-    fn checked(self) -> Option<Record> {
+    fn checked(mut self) -> Option<Record> {
+        // A note is lines and fields, and these would make others of them.
+        let plain = |p: &Place| !(p.module.contains(char::is_control) || p.at.contains(char::is_control));
+        if self.crash.version.contains(char::is_control) || !plain(&self.crash.place) {
+            return None;
+        }
+        self.crash.calls.retain(plain);
         Some(Record { crash: Crash::decode(&self.crash.encode())?, times: self.times.max(1), ..self })
     }
 
@@ -596,6 +602,9 @@ mod tests {
             Crash { place: Place { module: "a.dll".into(), at: long.clone() }, ..crash(1, 1) },
             Crash { place: Place { module: String::new(), at: "0x1".into() }, ..crash(1, 1) },
             Crash { place: Place { module: "a.dll".into(), at: "my words".into() }, ..crash(1, 1) },
+            Crash { place: Place { module: "a.dll".into(), at: "0x1\nbad".into() }, ..crash(1, 1) },
+            Crash { place: Place { module: "a.dll\t0x1\nb".into(), at: "0x1".into() }, ..crash(1, 1) },
+            Crash { version: "1\nprogram main".into(), ..crash(1, 1) },
             Crash { place: Place { module: "a.dll".into(), at: "my words.rs:1".into() }, ..crash(1, 1) },
             Crash { place: Place { module: "a.dll".into(), at: "a.rs:1 and more".into() }, ..crash(1, 1) },
             Crash { place: Place { module: "a.dll".into(), at: "0xwords".into() }, ..crash(1, 1) },
@@ -606,6 +615,7 @@ mod tests {
         calls[0].at = long;
         calls[1].at = "words".into();
         calls[2].at = "a.rs:1".into();
+        calls[3].at = "0x1\ncall b.dll\t0x2".into();
         let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true, turn: (0, 0) }.checked().unwrap();
         assert_eq!((read.crash.calls.len(), read.times), (FRAMES - 3, 1));
         assert!(read.crash.calls.iter().all(|c| c.module == "a.dll"));

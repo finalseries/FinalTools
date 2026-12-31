@@ -1492,8 +1492,11 @@ made two days before, was the look to follow. Every settings page is now cards o
   cannot be read, nothing is written and no note is taken; the next look tries again. A record is not said to be deleted
   while such a note is still there.
 - **Only a file named as a note or a run's file is** (a note: `<when the run began>-<process>-<1 for the main thread>-<number>-<when it was>`) that also begins as one is taken or removed;
-  anything else in `crashes/` stays. Where `crashes` itself stands for a folder elsewhere (a junction), nothing is noted there. `records.json` is held to the same limits as a note when it is read,
+  anything else in `crashes/` stays. `records.json` is held to the same limits as a note when it is read,
   and one of a later version stays as it is until 清空日志.
+- **What it does not guard against** (the product owner, 2026-12-31): somebody who puts things into `crashes/` on purpose, such as
+  a link or a junction to another place, or swaps a file at the moment it goes. Whoever can do that has the person's rights
+  and needs no help from this program.
 - **Which is the later** is told by the clock, to its last digit, which stands in the name of a note. After the clock was set
   back the record may keep what an earlier failure said, and the line may not come again for a later one; it still counts.
   Nothing is done about that (the product owner, 2026-12-31): keeping count of such changes in three programs and beside

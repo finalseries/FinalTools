@@ -728,20 +728,6 @@ fn a_file_elsewhere_that_one_here_stands_for_stays() {
 }
 
 #[test]
-fn a_folder_elsewhere_that_the_notes_folder_stands_for_stays_as_it_is() {
-    let dir = folder("junction");
-    let elsewhere = dir.join("elsewhere");
-    std::fs::create_dir(&elsewhere).unwrap();
-    let note = elsewhere.join("1-2-0-0-0.txt");
-    std::fs::write(&note, a_crash().encode()).unwrap();
-    let made = Command::new("cmd").args(["/d", "/c", "mklink", "/J"]).args([dir.join(FOLDER), elsewhere]).output().unwrap();
-    assert!(made.status.success() && dir.join(FOLDER).join("1-2-0-0-0.txt").exists(), "{made:?}");
-    tidy(&dir);
-    assert!(collect(&dir).is_empty() && clear(&dir) && forget(&dir, "1-2-0-0-0.txt") && note.exists());
-    std::fs::remove_dir(dir.join(FOLDER)).unwrap();
-}
-
-#[test]
 fn one_that_somebody_may_write_does_not_go() {
     let path = folder("written").join("1-2-0-0-0.txt");
     std::fs::write(&path, a_crash().encode()).unwrap();
