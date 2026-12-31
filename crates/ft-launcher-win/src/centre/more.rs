@@ -1078,6 +1078,10 @@ fn command(id: Id, did: Did) -> bool {
                         ids::REPORT => went(base + ids::HAND_OVER, (h.crash_act)(CrashAct::Report, record)),
                         ids::DELETE => {
                             let how = (h.crash_act)(CrashAct::Delete, record);
+                            if how.is_ok() {
+                                // One that comes again is another, which the person did not open.
+                                let _ = with_live(|l| if l.shows_crash(record) { l.crash = None });
+                            }
                             refresh();
                             went(base, how);
                         }

@@ -474,10 +474,11 @@ fn said(run: &Path, wanted: &HashSet<u64>) -> std::io::Result<Option<(HashSet<u6
     loop {
         line.clear();
         file.by_ref().take(LINE).read_until(b'\n', &mut line)?;
-        let Some(text) = line.strip_suffix(b"\n").and_then(|l| std::str::from_utf8(l).ok()) else {
+        let Some(text) = line.strip_suffix(b"\n") else {
             // At the end, or cut off there.
             return Ok((begun && (line.len() as u64) < LINE).then_some((told, well)));
         };
+        let Ok(text) = std::str::from_utf8(text) else { return Ok(None) };
         if !begun {
             if text != RUN_HEAD {
                 return Ok(None);
@@ -533,8 +534,8 @@ fn of_run(run: &Path, lives: bool, notes: &[PathBuf]) -> Option<Vec<Note>> {
             continue;
         }
         if !ended && j.number >= MOST {
-            // While the run lives it is for that to remove.
-            if !lives && !removed(j.path) {
+            // The run may not have been able to. While it lives, the others do not depend on it.
+            if !removed(j.path) && !lives {
                 return None;
             }
             continue;
@@ -583,7 +584,9 @@ fn put(path: &Path, crash: &Crash) -> std::io::Result<()> {
     let done = file.write_all(crash.encode().as_bytes());
     drop(file);
     let done = done.and_then(|()| {
-        let (from, to) = (HSTRING::from(part.as_os_str()), HSTRING::from(path.as_os_str()));
+        // Unlike the calls of the standard library, this one takes a long path only in the form that comes back here.
+        let whole = |p: &Path| p.parent().and_then(|f| f.canonicalize().ok()).zip(p.file_name()).map_or_else(|| p.into(), |(f, name)| f.join(name));
+        let (from, to) = (HSTRING::from(whole(&part).as_os_str()), HSTRING::from(whole(path).as_os_str()));
         // SAFETY: both names live until the call is over. Without a flag it replaces nothing.
         unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }.map_err(|_| std::io::Error::last_os_error())
     });

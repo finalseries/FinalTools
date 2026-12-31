@@ -353,6 +353,12 @@ fn one_beyond_the_most_is_not_taken_for_what_the_program_ended_with() {
     drop(held);
     let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
     assert_eq!(how, [("1-2-0-3.txt".into(), Outcome::WentOn), ("1-2-1-5.txt".into(), Outcome::Ended)]);
+    // A run that lives and could not remove one of these itself.
+    put("1-2-0-101.txt");
+    std::fs::write(dir.join(FOLDER).join("1-2.run"), "ft-crash run 1\n3\n101\n").unwrap();
+    let writes = OpenOptions::new().append(true).open(dir.join(FOLDER).join("1-2.run")).unwrap();
+    assert!(collect(&dir).iter().map(|n| n.name.as_str()).eq(["1-2-0-3.txt"]) && !dir.join(FOLDER).join("1-2-0-101.txt").exists());
+    drop(writes);
     // That nobody may write what the run said does not mean that it lives.
     let run = dir.join(FOLDER).join("1-2.run");
     let may = |not: bool| {
@@ -418,6 +424,8 @@ fn what_a_run_said_is_read_however_long_it_is() {
     let numbers: String = (0..100_000).map(|n| format!("{n}\n")).collect();
     assert_eq!(is(&format!("ft-crash run 1\n{numbers}well 7\n")), Some((HashSet::from([5, 99_999]), 7)));
     assert_eq!(is("ft-crash run 1\n5\nwell 1"), Some((HashSet::from([5]), 0)), "the end was cut off");
+    std::fs::write(&run, b"ft-crash run 1\n\xff\nwell 1\n").unwrap();
+    assert_eq!(said(&run, &wanted).unwrap(), None);
     for other in ["", "ft-crash run 1", "ft-crash run 2\n5\n", &format!("ft-crash run 1\n{}\n", "5".repeat(40))] {
         assert_eq!(is(other), None, "{other}");
     }
@@ -590,7 +598,12 @@ fn a_note_takes_no_other_files_place() {
         std::fs::remove_file(there).unwrap();
     }
     put(&path, &crash).unwrap();
-    assert!(read(&path).unwrap() == Some(crash) && !part.exists());
+    assert!(read(&path).unwrap().as_ref() == Some(&crash) && !part.exists());
+    // Beyond what Windows takes without more ado.
+    let deep = dir.join("a".repeat(120)).join("b".repeat(120));
+    std::fs::create_dir_all(&deep).unwrap();
+    put(&deep.join("1-2-0-0.txt"), &crash).unwrap();
+    assert_eq!(read(&deep.join("1-2-0-0.txt")).unwrap(), Some(crash));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
