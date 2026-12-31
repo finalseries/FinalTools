@@ -124,6 +124,8 @@ impl InputHost for Host {
             let mut scene = input_scene(a, height_px, dpi);
             renew::draw(a, &mut scene);
             files::draw(a, &mut scene);
+            // Last, as it gives way to what an update has in the bar.
+            crashes::draw(a, &mut scene);
             scene
         };
         match with(drawn) {
@@ -389,6 +391,7 @@ pub(super) fn show() {
     SUMMON.with(|s| s.set(Some((n, message_time(), taken))));
     if !is_quiet() {
         renew::called();
+        crashes::called();
     }
     if let Some(i) = input() {
         i.comes_up();
@@ -1077,6 +1080,7 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         InputEvent::FooterMenu => footer_menu(),
+        InputEvent::RenewClicked(crashes::ASKS) => crashes::pressed(),
         InputEvent::RenewClicked(asks) => renew::pressed(asks),
         InputEvent::Answered(which) => files::answered(which),
         // As Enter would, on what is selected now.
@@ -1288,7 +1292,7 @@ fn footer_menu() {
         (Some(FooterItem::Plugins), _) => settings(Some(settings::PageId::PluginsInstalled)),
         (Some(FooterItem::Window(item)), _) => dispatch(Event::WindowMenuChosen(item)),
         (Some(FooterItem::Changelog), _) => open_project_page(ft_update_core::manifest::RELEASES),
-        (Some(FooterItem::Feedback), _) => open_project_page(FEEDBACK),
+        (Some(FooterItem::Feedback), _) => open_project_page(ft_common::crash::NEW_ISSUE),
         (Some(FooterItem::About), _) => settings(Some(settings::PageId::About)),
         (Some(FooterItem::Quit), _) => request_quit(),
         (Some(FooterItem::PluginSettings), Some((id, ..))) => {
@@ -1304,9 +1308,6 @@ fn footer_menu() {
         (Some(_), _) => {}
     }
 }
-
-/// Where a new report about FinalTools is written, by anyone with a GitHub account.
-const FEEDBACK: &str = "https://github.com/finalseries/FinalTools/issues/new";
 
 /// 更新日志 and 发送反馈: a page of the project opens in the person's browser. The program sends nothing itself, and
 /// nothing of the person's is in the address. The input window goes once the page is open, so that the browser may come

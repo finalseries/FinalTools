@@ -57,7 +57,7 @@ const CHECKS: (f32, f32) = (0.14, 0.38);
 pub(crate) const GOES_OUT: f32 = 0.65;
 const OUT: f32 = 6.0;
 
-/// What the bar says of an update of the program or of its plug-ins.
+/// What the bar says of an update of the program or of its plug-ins, or of something else that happened to the program.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Renewal {
     /// There is one, and a press brings it in: `verb` is what the press does, `what` is what there is.
@@ -69,6 +69,8 @@ pub enum Renewal {
     /// The one the person asked for did not come in; a press tries it again, while there is a `verb` for that. `why` comes up under a
     /// resting pointer.
     Failed { says: String, verb: Option<String>, why: String },
+    /// Something the person has not seen: a press shows it. `verb` is what the press does.
+    Tells { says: String, verb: String },
 }
 
 /// How soon the bar looks again: how much is here, for a ring that fills without steps, and whether a failure was said for
@@ -77,7 +79,7 @@ pub(crate) fn pace(r: &Renewal) -> Option<Duration> {
     match r {
         Renewal::Under { part: Some(_), .. } => Some(Duration::from_millis(40)),
         Renewal::Under { part: None, .. } | Renewal::Failed { .. } => Some(Duration::from_millis(400)),
-        Renewal::Offer { .. } | Renewal::Done { .. } => None,
+        Renewal::Offer { .. } | Renewal::Done { .. } | Renewal::Tells { .. } => None,
     }
 }
 
@@ -301,7 +303,12 @@ fn check(part: f32) -> Lines {
     }
 }
 
-/// What there is of an update. Only an offer, and one that failed, takes a press.
+/// An exclamation mark in a ring.
+fn exclaims() -> Vec<Vec<(f32, f32)>> {
+    vec![sign::arc(RING, 0.0, 360.0), vec![(8.0, 4.7), (8.0, 8.7)], vec![(8.0, 11.2), (8.0, 11.3)]]
+}
+
+/// What there is of an update, or to tell. Under way or done it takes no press.
 fn renewal(r: &Renewal, t: &Theme, still: bool, clicked: impl Fn() + 'static) -> Stateful<Div> {
     // Nothing moves under high contrast either.
     let still = still || t.high_contrast;
@@ -381,8 +388,12 @@ fn renewal(r: &Renewal, t: &Theme, still: bool, clicked: impl Fn() + 'static) ->
                 .child(words(says).font_weight(FontWeight::MEDIUM))
                 .children(around)
         }
+        Renewal::Tells { says, verb } => pressed(shape)
+            .child(lines(vec![(exclaims(), sign::WEIGHT, t.secondary.into())]))
+            .child(words(says))
+            .child(strong(verb)),
         Renewal::Failed { says, verb, why } => {
-            let sign = vec![sign::arc(RING, 0.0, 360.0), vec![(8.0, 4.7), (8.0, 8.7)], vec![(8.0, 11.2), (8.0, 11.3)]];
+            let sign = exclaims();
             (if verb.is_some() { pressed(shape) } else { shape })
                 .border_color(t.warning)
                 .child(Told(SharedString::from(why.clone())))

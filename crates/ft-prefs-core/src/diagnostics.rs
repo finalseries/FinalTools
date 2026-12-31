@@ -257,9 +257,12 @@ pub mod readout {
     }
 
     /// 日志: the files there are and their size together (REQ-431); in normal operation at most two of about 1 MB
-    /// each (REQ-437).
-    pub fn log(files: usize, bytes: u64) -> String {
-        trf!(zh: ("{files} 个文件，共 {}（正常情况下最多保留两个，各约 1 MB）", readout_size(bytes)), en: ("{}, {} in total (normally at most two are kept, about 1 MB each)", count(files, "file", "files"), readout_size(bytes)))
+    /// each (REQ-437). `bytes` has the crash records too.
+    pub fn log(files: usize, bytes: u64, crashes: usize) -> String {
+        trf!(
+            zh: ("{files} 个文件（正常情况下最多保留两个，各约 1 MB），崩溃记录 {crashes} 份；共 {}", readout_size(bytes)),
+            en: ("{} (normally at most two are kept, about 1 MB each), {}; {} in total", count(files, "file", "files"), count(crashes, "crash record", "crash records"), readout_size(bytes))
+        )
     }
 }
 
@@ -269,8 +272,8 @@ mod tests {
 
     #[test]
     fn the_log_readout_names_the_files_there_are() {
-        assert_eq!(readout::log(0, 0), "0 个文件，共 0 B（正常情况下最多保留两个，各约 1 MB）");
-        assert_eq!(readout::log(2, 1536), "2 个文件，共 1.5 KB（正常情况下最多保留两个，各约 1 MB）");
+        assert_eq!(readout::log(0, 0, 0), "0 个文件（正常情况下最多保留两个，各约 1 MB），崩溃记录 0 份；共 0 B");
+        assert_eq!(readout::log(2, 1536, 3), "2 个文件（正常情况下最多保留两个，各约 1 MB），崩溃记录 3 份；共 1.5 KB");
     }
 
     #[test]
