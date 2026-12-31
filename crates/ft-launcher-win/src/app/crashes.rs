@@ -266,7 +266,7 @@ fn with_kept<R>(f: impl FnOnce(&mut Kept) -> R) -> Option<R> {
 fn look() {
     let _ = with_kept(|k| {
         let Some(data_dir) = k.folder.parent() else { return };
-        let new = notes::collect(data_dir);
+        let new = notes::collect_for_retry(data_dir, &k.taken);
         k.take(new, now());
     });
     keep_line();
@@ -602,6 +602,30 @@ mod tests {
         assert!(Kept::open(&dir, NOW).records.is_empty());
         drop(held);
         assert!(kept.clear() && !path.exists());
+    }
+
+    #[test]
+    fn a_look_retries_the_write_even_when_every_note_was_counted() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = folder("retry");
+        let folder = dir.join(notes::FOLDER);
+        let file = folder.join(FILE);
+        let name = "1-1-0-0-0.txt";
+        let at = now();
+        note(&dir, name, &crash(Program::Main, Outcome::WentOn, 1, at));
+        std::fs::write(folder.join("1-1.run"), "ft-crash run 1\n0\n").unwrap();
+        std::fs::write(&file, r#"{"v":1,"records":[],"taken":[]}"#).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&file).unwrap();
+        KEPT.set(Some(Kept::open(&dir, at)));
+        look();
+        assert!(with_kept(|k| k.unsaved && k.taken == [name] && k.records[0].times == 1).unwrap());
+        assert!(folder.join(name).exists());
+        drop(held);
+        look();
+        let kept = KEPT.take().unwrap();
+        assert!(!kept.unsaved && kept.taken.is_empty() && !folder.join(name).exists());
+        assert_eq!(Kept::open(&dir, at).records[0].times, 1);
     }
 
     #[test]
