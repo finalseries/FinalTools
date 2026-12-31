@@ -72,6 +72,13 @@ pub(super) fn owner(window: u64) -> u32 {
     process_of(HWND(window as usize as *mut _))
 }
 
+/// Whether it is never active, also when it is pressed: the keys are the input box's.
+pub(super) fn takes_no_keys(window: u64) -> bool {
+    // SAFETY: a plain query; 0 for a handle that is no window.
+    let extra = unsafe { GetWindowLongPtrW(HWND(window as usize as *mut _), GWL_EXSTYLE) };
+    extra as u32 & WS_EX_NOACTIVATE.0 != 0
+}
+
 fn wanted(a: &App) -> Option<Wanted> {
     if a.surface.shown() == Some(Mode::History) {
         return None;

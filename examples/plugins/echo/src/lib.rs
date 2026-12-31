@@ -41,7 +41,8 @@
 //!
 //! A file selected among the results it shows in the window of `!window`, empty as that is, and never opens it. What it is called,
 //! up to the first dot, may ask for something else: `child` for the window of a program it starts, `brief` for one that goes soon after,
-//! `late-<ms>` for the window that much later, `none` for a reason instead, `stranger-<handle>` for that window, `silent` for no
+//! `late-<ms>` for the window that much later, `none` for a reason instead, `stranger-<handle>` for that window, `active` for one
+//! of its own that takes the keys, `silent` for no
 //! answer, `hang` for a plug-in that does nothing any more, `crash` for its end. `previews.txt` in its folder says what it was given:
 //! a line with the number and the name, or `over`.
 
@@ -565,6 +566,7 @@ impl Echo {
             },
             "none" => return host.no_preview(number, "这个文件读不了"),
             "stranger" => how.parse().ok(),
+            "active" => window::active(),
             "child" => window::of_a_child(&mut self.other, 0),
             "brief" => window::of_a_child(&mut self.other, 1_000),
             _ => {

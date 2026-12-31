@@ -136,8 +136,8 @@ pub(super) struct Preview {
     run: u64,
     /// The preview is over since then.
     over: Option<Instant>,
-    /// When the process is looked at next, whether it hangs, and how long is too long.
-    check: Option<(Instant, Duration)>,
+    /// When the process is looked at next, whether it hangs.
+    check: Option<Instant>,
     /// When the next [`Back::Preview`] comes, if one is to.
     armed: Option<Instant>,
     /// The turn of the thread that looks after the window that shows.
@@ -229,12 +229,20 @@ impl Plugins {
         }
         self.preview.over = None;
         // Another file is no more time for a process that hangs over the one before: the first of the moments stays.
-        let limit = self.preview.times.answers;
-        let at = Instant::now() + limit;
-        self.preview.check = Some((self.preview.check.map_or(at, |(before, _)| before.min(at)), limit));
+        self.check_preview(Instant::now() + self.preview.times.answers);
         self.preview.wanted = Some(Wanted { folder, path, id: String::new(), now: Now::Unasked(Instant::now()), tries, moved: false });
         self.watch(None);
         self.ask_preview();
+    }
+
+    /// Looks at the process then, or when it was to be looked at before.
+    fn check_preview(&mut self, at: Instant) {
+        self.preview.check = Some(self.preview.check.map_or(at, |before| before.min(at)));
+    }
+
+    /// The plug-in the file was given to.
+    pub fn preview_plugin(&self) -> Option<&str> {
+        self.preview.wanted.as_ref().map(|w| w.id.as_str()).filter(|id| !id.is_empty())
     }
 
     pub fn preview_shows(&self) -> Shows {
@@ -303,7 +311,8 @@ impl Plugins {
             self.background.preview_over(self.preview.run);
             let now = Instant::now();
             self.preview.over = Some(now);
-            self.preview.check = Some((now + self.preview.times.lets_go, self.preview.times.lets_go));
+            // Nor is this: a file now and then would put it off for good.
+            self.check_preview(now + self.preview.times.lets_go);
             self.arm_preview();
         }
     }
@@ -337,9 +346,11 @@ impl Plugins {
         self.watch(None);
         let (ready, handed) = self.background.preview_handed(run);
         let Some(w) = self.preview.wanted.as_mut() else { return true };
-        // It never came to this file: the one before did it. Nor did one stopped for hanging, or the file would say so by now.
+        // It never came to this file, late as it may be by now: the one before did it. Nor did one stopped for hanging, or the file
+        // would say so by now.
         let crashed = matches!(fault, Some(Fault::Time | Fault::Exited | Fault::Host(_))) || ready && matches!(fault, Some(Fault::Launch(_)));
-        if crashed && (handed != self.preview.number || fault == Some(&Fault::Time)) && !w.moved && matches!(w.now, Now::Waits(_)) {
+        let never = handed != self.preview.number && matches!(w.now, Now::Waits(_) | Now::Trouble(..));
+        if crashed && (never || fault == Some(&Fault::Time) && matches!(w.now, Now::Waits(_))) && !w.moved {
             (w.moved, w.now) = (true, Now::Unasked(Instant::now()));
             return true;
         }
@@ -400,8 +411,7 @@ impl Plugins {
         let p = &self.preview;
         let late = p.wanted.as_ref().and_then(|w| if let Now::Waits(since) = &w.now { Some(*since + p.times.answers) } else { None });
         let over = p.over.map(|since| since + p.times.lingers);
-        let check = p.check.map(|(at, _)| at);
-        let Some(at) = late.into_iter().chain(over).chain(check).min().filter(|at| p.armed.is_none_or(|armed| *at < armed)) else { return };
+        let Some(at) = late.into_iter().chain(over).chain(p.check).min().filter(|at| p.armed.is_none_or(|armed| *at < armed)) else { return };
         let (back, wake) = (self.results_to.clone(), self.wake.clone());
         let started = self.runner.run("plugin preview".into(), move |block| {
             if block {
@@ -434,10 +444,13 @@ impl Plugins {
         if self.preview.wanted.as_ref().is_some_and(|w| matches!(&w.now, Now::Waits(since) if now >= *since + self.preview.times.answers)) {
             log(&format!("plugin {}: nothing of a preview after {:?}", self.background.plugin(run).map_or("", |p| &p.id), self.preview.times.answers));
             self.preview_fails(NO_ANSWER.to_string());
-            self.preview.check = Some((now, self.preview.times.answers));
+            self.preview.check = Some(now);
         }
-        if let Some((_, limit)) = self.preview.check.take_if(|(at, _)| *at <= now) {
-            self.preview.check = self.stop_hung(run, limit).map(|left| (now + left, limit));
+        if self.preview.check.take_if(|at| *at <= now).is_some() {
+            // It has a moment to let go of the file, however long it was at it.
+            let lets_go = self.preview.over.map(|since| since + self.preview.times.lets_go);
+            let limit = if lets_go.is_some_and(|at| at <= now) { self.preview.times.lets_go } else { self.preview.times.answers };
+            self.preview.check = self.stop_hung(run, limit).map(|left| lets_go.filter(|at| *at > now).map_or(now + left, |at| at.min(now + left)));
         }
         if self.preview.over.is_some_and(|since| now >= since + self.preview.times.lingers) {
             (self.preview.run, self.preview.over) = (0, None);
@@ -593,8 +606,10 @@ mod tests {
         let data = echo("preview-windows", PREVIEWS);
         let mut p = begun(&data);
         let own = shows(&mut p, "a.txt");
+        assert_eq!(p.preview_plugin(), Some("echo"));
         fails(&mut p, &format!("stranger-{}", strange.0 as usize), NOT_ITS_OWN.s());
         fails(&mut p, "stranger-1", NOT_ITS_OWN.s());
+        fails(&mut p, "active", NOT_ITS_OWN.s());
         assert_ne!(shows(&mut p, "child"), own);
         shows(&mut p, "brief");
         seen(&mut p, "its program ended", |p| p.preview.news || matches!(p.preview_shows(), Shows::Trouble(_)));
@@ -674,11 +689,65 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         }
+        seen(&mut p, "it is stopped", |p| p.preview.run != first);
         p.preview.times.answers = ANSWERS;
         seen(&mut p, "another shows it", |p| matches!(p.preview_shows(), Shows::Window(_)));
         assert!(since.elapsed() < Duration::from_secs(8), "{:?}", since.elapsed());
         assert_ne!(p.preview.run, first);
         assert_eq!(told(&data).last().map(String::as_str), Some("c11.txt"));
+        drop(p);
+        gone(&data);
+    }
+
+    /// Nor does it help one that hangs that no file is selected now and then: it has the time for one file, all in all.
+    #[test]
+    fn one_that_hangs_is_found_out_though_the_preview_is_over_again_and_again() {
+        let data = echo("preview-hangs-on", KEPT);
+        let mut p = begun(&data);
+        p.background.slow_restarts();
+        shows(&mut p, "a.txt");
+        let first = p.preview.run;
+        p.preview.times.answers = Duration::from_secs(2);
+        p.preview.times.lets_go = Duration::from_millis(700);
+        p.preview(file("hang"));
+        soon("it was handed that", || told(&data).last().is_some_and(|t| t == "hang"));
+        let since = Instant::now();
+        for n in 0.. {
+            p.preview(if n % 2 == 0 { None } else { file(&format!("c{n}.txt")) });
+            let until = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < until {
+                p.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            if p.preview.run != first && p.preview.run != 0 {
+                break;
+            }
+            assert!(since.elapsed() < Duration::from_secs(8), "it hangs on");
+        }
+        p.preview.times.answers = ANSWERS;
+        shows(&mut p, "b.txt");
+        drop(p);
+        gone(&data);
+    }
+
+    /// One late look finds both: the process hangs, and the file after that is late too. It was never handed that, and another
+    /// process shows it.
+    #[test]
+    fn a_file_that_was_never_handed_on_is_shown_though_it_is_late() {
+        let data = echo("preview-late-look", KEPT);
+        let mut p = begun(&data);
+        p.background.slow_restarts();
+        shows(&mut p, "a.txt");
+        let first = p.preview.run;
+        p.preview.times.answers = Duration::from_millis(500);
+        p.preview(file("hang"));
+        soon("it was handed that", || told(&data).last().is_some_and(|t| t == "hang"));
+        p.preview(file("b.txt"));
+        std::thread::sleep(Duration::from_millis(1_200));
+        p.poll();
+        p.preview.times.answers = ANSWERS;
+        seen(&mut p, "another shows it", |p| matches!(p.preview_shows(), Shows::Window(_)));
+        assert_ne!(p.preview.run, first);
         drop(p);
         gone(&data);
     }

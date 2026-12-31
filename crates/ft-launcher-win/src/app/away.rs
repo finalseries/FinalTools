@@ -19,6 +19,8 @@ use super::*;
 /// The first look is as soon as the activation has arrived somewhere, the others while it is not settled.
 const FIRST_MS: u32 = 10;
 const NEXT_MS: u32 = 30;
+/// Windows may refuse the activation for a moment after a press; not for longer than this many looks.
+const ASKS: u32 = 20;
 
 /// Whose window is in front.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,8 +86,8 @@ struct Watch {
     folder: Option<PathBuf>,
     /// The process whose window shows that file. It may be of a program the plug-in started, which is anywhere.
     previewer: Option<u32>,
-    /// The activation was asked back from it.
-    asked_back: bool,
+    /// How often the activation may still be asked back from it.
+    asks: u32,
 }
 
 thread_local! {
@@ -106,11 +108,11 @@ fn timer(every: Option<u32>) {
 pub(super) fn begin() {
     let previewer = hosted::previewer();
     let folder = with(|a| {
-        let id = if previewer.is_some() { preview::ID } else { &a.plugins.open_plugin()?.id };
+        let id = if previewer.is_some() { a.plugins.preview_plugin()? } else { &a.plugins.open_plugin()?.id };
         Some(install::plugin_dir(&install::folder(a.store.dir()), id))
     });
     let folder = folder.flatten().and_then(|f| f.canonicalize().ok());
-    WATCH.with(|w| *w.borrow_mut() = Some(Watch { drag: Drag::default(), folder, previewer, asked_back: false }));
+    WATCH.with(|w| *w.borrow_mut() = Some(Watch { drag: Drag::default(), folder, previewer, asks: ASKS }));
     timer(Some(FIRST_MS));
 }
 
@@ -159,10 +161,14 @@ pub(super) fn look() {
     }
 }
 
-/// The input window asks for the activation, once: Windows may keep it where the press was, and the next key goes there then.
+/// The input window asks for the activation, or the next key goes where the press was.
 fn ask_back() {
-    let asked = WATCH.with(|w| w.borrow_mut().as_mut().is_none_or(|w| std::mem::replace(&mut w.asked_back, true)));
-    if !asked {
+    let asks = WATCH.with(|w| w.borrow_mut().as_mut().is_some_and(|w| {
+        let left = w.asks;
+        w.asks = left.saturating_sub(1);
+        left > 0
+    }));
+    if asks {
         // SAFETY: activating our own window, which is shown; no borrow is held.
         let back = unsafe { SetForegroundWindow(handles().input) }.as_bool();
         trace(|| format!("the window with the selected file was activated; the input window came back: {back}"));

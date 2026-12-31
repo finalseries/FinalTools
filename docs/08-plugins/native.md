@@ -97,7 +97,7 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 | --- | --- |
 | `ready { api }` | Answer to `hello`. Another number ends it |
 | `done` | The last host message is handled. Sent by the SDK |
-| `preview { number, window, trouble }` | The window shows something of the file with this number, or there is none and `trouble` says why. The host puts it in its place, sizes and shows it. The window may be of a program the plug-in started, as long as that is in its job. Only to a host whose `hello` said `previews` |
+| `preview { number, window, trouble }` | The window shows something of the file with this number, or there is none and `trouble` says why. The host puts it in its place, sizes and shows it. It is one that is never active (`WS_EX_NOACTIVATE`), since the keys stay the input box's; another is not shown. The window may be of a program the plug-in started, as long as that is in its job. Only to a host whose `hello` said `previews` |
 | `stay { on }` | The person turned running in the background on or off in the plug-in's own window. The `stays` after it answers it and all before it: of several in a row only the last counts, and one `stays` may answer them all. A plug-in whose last window closes before that is not told to end until it has it |
 | `opened` | A window of the plug-in's is up that no `open` asked for, as after a click on its icon in the taskbar. It is not at rest until its next `close` |
 | `removal { go }` | The answer to `removing`, whenever the person gave theirs: whether the plug-in is to be removed. It is the last thing: what was to be deleted is, and the person was told what could not be. The host then sends `quit`. Passed over where nothing was asked |

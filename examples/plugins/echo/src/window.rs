@@ -67,10 +67,14 @@ pub const ALONE: &str = "--window";
 
 /// Such a window in a program of its own, which the plug-in starts: its handle is the line it prints.
 pub fn alone(goes_after: u64) -> ! {
-    let Some(window) = open() else { std::process::exit(1) };
+    let Some(window) = open(NEVER_ACTIVE) else { std::process::exit(1) };
     println!("{window}");
-    let forever = std::time::Duration::from_secs(3_600);
-    std::thread::sleep(if goes_after == 0 { forever } else { std::time::Duration::from_millis(goes_after) });
+    if goes_after == 0 {
+        loop {
+            std::thread::park();
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(goes_after));
     std::process::exit(0)
 }
 
@@ -113,14 +117,21 @@ pub fn of_a_child(last: &mut Option<OfChild>, goes_after: u64) -> Option<u64> {
 /// Makes the window, hidden, on a thread of its own that sees to it as long as the process lives. Its handle.
 pub fn make(host: Remote) -> Option<u64> {
     let _ = HOST.set(host);
-    open()
+    open(NEVER_ACTIVE)
 }
 
-fn open() -> Option<u64> {
+/// One that would take the keys once it is pressed, as FinalTools has none.
+pub fn active() -> Option<u64> {
+    open(0)
+}
+
+const NEVER_ACTIVE: u32 = 0x0800_0000;
+
+fn open(how: u32) -> Option<u64> {
     let (to, from) = mpsc::channel();
     std::thread::spawn(move || {
         const PER_MONITOR_V2: isize = -4;
-        const TOPMOST_TOOL_NOACTIVATE: u32 = 0x8 | 0x80 | 0x0800_0000;
+        const TOPMOST_TOOL: u32 = 0x8 | 0x80;
         const WS_POPUP: u32 = 0x8000_0000;
         let name: Vec<u16> = "EchoPanel\0".encode_utf16().collect();
         let null = std::ptr::null_mut();
@@ -130,7 +141,7 @@ fn open() -> Option<u64> {
             // A teal, as 0x00BBGGRR.
             let class = Class { style: 0, procedure, extra: [0; 2], instance: null, icon: null, cursor: null, background: CreateSolidBrush(0x0080_8020), menu: std::ptr::null(), name: name.as_ptr() };
             RegisterClassW(&class);
-            let window = CreateWindowExW(TOPMOST_TOOL_NOACTIVATE, name.as_ptr(), name.as_ptr(), WS_POPUP, 0, 0, 100, 100, null, null, null, std::ptr::null());
+            let window = CreateWindowExW(TOPMOST_TOOL | how, name.as_ptr(), name.as_ptr(), WS_POPUP, 0, 0, 100, 100, null, null, null, std::ptr::null());
             let _ = to.send(window as usize as u64);
             if window.is_null() {
                 return;

@@ -52,7 +52,7 @@ use crate::util::log;
 pub(super) const FILE: &str = "setup-choices.txt";
 const STARTS: u32 = 5;
 /// The plug-in 文件预览, by its id in the store.
-pub(super) const PREVIEW: &str = "preview";
+pub(super) const PREVIEW: &str = super::preview::ID;
 /// How long a start waits for the hotkeys to be on disk; only one that brings any does.
 const WRITTEN_WITHIN: Duration = Duration::from_secs(2);
 /// Far above what the installer writes.

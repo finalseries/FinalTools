@@ -166,9 +166,12 @@ impl<W: Clone + PartialEq> Pane<W> {
             self.given = Some(file.clone());
             told = Some(Some(file.clone()));
         } else if self.given.is_some() && passed(self.behind, WAIT) {
-            // Gone over one after another: what plays stops meanwhile.
+            // Gone over one after another: what plays stops meanwhile, and its window is the plug-in's again.
             self.given = None;
             told = Some(None);
+            if matches!(self.view, View::Window(_)) {
+                self.view = View::Blank;
+            }
         }
         if passed(self.behind, LATEST) || matches!(self.view, View::Reading(_)) {
             self.view = View::Reading(file);
@@ -185,9 +188,10 @@ impl<W: Clone + PartialEq> Pane<W> {
         [selected, left, late, unsure].into_iter().flatten().filter(|t| *t > now).min()
     }
 
-    /// The file whose name is seen there, once it was selected long enough to be looked at.
+    /// The file whose name is seen there, once it was selected long enough to be looked at. Not while it may be among the results
+    /// no more.
     fn card(&self, now: Instant) -> Option<&File> {
-        let (file, since) = self.file.as_ref()?;
+        let (file, since) = self.file.as_ref().filter(|_| self.unsure.is_none())?;
         let named = matches!(&self.view, View::Reading(f) | View::Trouble(f, _) | View::Offer(f) if f == file);
         (named && now >= *since + WAIT).then_some(file)
     }
@@ -846,6 +850,7 @@ mod tests {
         for (n, name) in ["4", "3", "2"].into_iter().enumerate() {
             d.until(2_000 + n as u64 * 100);
             d.file(name);
+            assert_eq!(d.sees(), if n < 2 { "5" } else { "blank" }, "a window it is done with is not shown");
         }
         d.until(3_000);
         assert_eq!(d.told()[1..], [(2_150, None), (2_350, Some("2"))]);

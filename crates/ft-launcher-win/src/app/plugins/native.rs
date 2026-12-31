@@ -345,6 +345,6 @@ impl Running for Native {
     }
     fn preview_window(&self, window: u64) -> Option<Hosted> {
         let process = hosted::owner(window);
-        Hosted::of(window, process).filter(|_| self.host.has_process(process))
+        Hosted::of(window, process).filter(|_| self.host.has_process(process) && hosted::takes_no_keys(window))
     }
 }
