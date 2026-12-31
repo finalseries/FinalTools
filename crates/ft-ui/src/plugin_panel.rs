@@ -2386,6 +2386,14 @@ mod tests {
         assert_eq!(rings::high(&large), 552.0 - 2.0 * PAD);
         large.notice = Some(Notice { text: "x".into(), level: Level::Info });
         assert_eq!((rings::high(&large), wanted_height(&large)), (552.0 - 2.0 * PAD - NOTICE_HEIGHT, 552.0));
+        // A text over them has the width that the list leaves: one line of the panel's is two of the column's.
+        let over = "字".repeat((parts::room(980.0) / BODY_FONT) as usize);
+        let column = || node("c", Kind::Column { children: vec![node("d", Kind::Document { text: over.clone() }), rings("r")] });
+        let list = node("l", Kind::List { rows: vec![] });
+        for (root, lines) in [(column(), 1.0), (node("root", Kind::Row { children: vec![list, column()] }), 2.0)] {
+            let large = PanelScene { tree: Rc::new(Tree { root }), wide: 980.0, ..scene(vec![], Some(552.0)) };
+            assert_eq!(rings::high(&large), 552.0 - 2.0 * PAD - lines * BODY_LINE - GAP);
+        }
     }
 
     #[test]
