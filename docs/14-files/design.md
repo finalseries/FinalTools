@@ -316,8 +316,8 @@ file itself: it knows only the path, the size and the date.
 
 | Where | What |
 | --- | --- |
-| `ft-common::placement` | `PREVIEW_SURFACE`, `beside`: the window placed as before, larger to the right and down |
-| `ft-ui::input_window::preview` | What stands beside the lines without the plug-in's window, and `place`, where that window goes |
+| `ft-common::placement` | `PREVIEW_SURFACE`, `beside`: the window placed as before and as wide, larger down |
+| `ft-ui::input_window::preview` | What stands beside the lines without the plug-in's window, `place`, where that window goes, and 信息 at its right |
 | `ft-launcher-win::app::preview` | When there is a preview and of which file, the wait before it is asked for, installing the plug-in |
 | `ft-launcher-win::app::plugins::preview` | The plug-in: whether there is one, its process, what it says of the file |
 | `ft-launcher-win::app::hosted` | Its window put over the place, moved and hidden with the input window, as a panel's own window is |
@@ -326,8 +326,13 @@ file itself: it knows only the path, the size and the date.
 - **It comes and stays.** A file is selected and 预览文件 is on: the place comes. It goes with an empty box, a panel, a confirm step, an
   attachment, another mode or the window. Between those it stays, with nothing in it while no file is selected, so the window does not
   change its size with every arrow key.
-- **Lines stay where they are.** The window grows to the right and down. The lines keep the width of a window without a preview, 640
-  units, and what stands at the right end of the input row stays at the end of that width. The plug-in's window has the rest.
+- **Inside the window.** The window is as wide with it as without, 860 units, and grows down only. The input row, a question and the bar
+  keep the whole width. Between them the lines have 300 units and the place the rest. The lines are their names alone, and the bar says
+  where the selected file is (REQ-1448).
+- **What is known of the file** (信息, REQ-1447) unfolds at the right with Alt+I or from the menu: the lines have 240 then, it has 200 and
+  the place what is between. `preview_info` in the launcher's settings remembers it. Its rows are `Info::rows`, a list of what each is and
+  what it is for this file, so another row is no other layout. The kind is what Windows calls files of that name; nothing of it opens the
+  file. While no file is selected the place has its room as well.
 - **A wait first.** The plug-in is given a file once it was selected for 150 ms. What was seen before stays until the plug-in names the
   new file, for 500 ms at most from the change; then the place says 正在读取 with the new name.
 - **One number a file.** Of what the plug-in says only the file that is wanted now counts.

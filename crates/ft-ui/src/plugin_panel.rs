@@ -2402,21 +2402,21 @@ mod tests {
     fn the_largest_text_has_room_for_a_word_that_goes_on() {
         let high = |text: &str| node_height(&node("w", Kind::Text { text: text.into(), style: TextStyle::Display }), LIST_ROWS, parts::ROOM);
         assert_eq!([high("love"), high("internationalization"), high("一\n二")], [DISPLAY_LINE, DISPLAY_LINE, 2.0 * DISPLAY_LINE]);
-        assert_eq!(high("pneumonoultramicroscopicsilicovolcanoconiosis"), 2.0 * DISPLAY_LINE);
+        assert_eq!(high(&"pneumonoultramicroscopicsilicovolcanoconiosis".repeat(2)[..60]), 2.0 * DISPLAY_LINE);
         // Two of these characters fit in 80 px, and what is left of each line holds no part of the next one; a word goes on whole.
         let narrow = |text: &str| parts::lines(text, DISPLAY_FONT, 80.0);
         assert_eq!(["", "字", "字字", "字字字字字", "ab ab", "abcd abcd", "abcdefgh", "ab   "].map(narrow), [1.0, 1.0, 1.0, 3.0, 2.0, 2.0, 2.0, 1.0]);
         // Beside others it has less.
-        let word = || node("w", Kind::Text { text: "字".repeat(10), style: TextStyle::Display });
+        let word = || node("w", Kind::Text { text: "字".repeat(14), style: TextStyle::Display });
         let row = |children| node_height(&node("r", Kind::Row { children }), LIST_ROWS, parts::ROOM);
         assert_eq!(row(vec![word()]), DISPLAY_LINE);
         assert_eq!(row(vec![word(), word(), word()]), 2.0 * DISPLAY_LINE);
         let button = |label: String| node("b", Kind::Button { label, enabled: true, strong: false });
-        assert_eq!([row(vec![word(), button("好".into())]), row(vec![word(), button("好".repeat(20))])], [DISPLAY_LINE, 2.0 * DISPLAY_LINE]);
+        assert_eq!([row(vec![word(), button("好".into())]), row(vec![word(), button("好".repeat(28))])], [DISPLAY_LINE, 2.0 * DISPLAY_LINE]);
         // As much in a column or a row of its own, and a word in one has the room it takes.
         let column = |children| node("c", Kind::Column { children });
         let inner = |children| node("i", Kind::Row { children });
-        for held in [column(vec![button("好".repeat(20))]), inner(vec![button("好".repeat(9)), button("好".repeat(9))]), column(vec![inner(vec![button("好".repeat(20))])])] {
+        for held in [column(vec![button("好".repeat(28))]), inner(vec![button("好".repeat(12)), button("好".repeat(12))]), column(vec![inner(vec![button("好".repeat(28))])])] {
             assert_eq!(row(vec![word(), held]), 2.0 * DISPLAY_LINE);
         }
         assert_eq!(row(vec![word(), column(vec![button("好".into())])]), DISPLAY_LINE.max(BUTTON_HEIGHT));

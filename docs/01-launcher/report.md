@@ -578,7 +578,7 @@ another program, set another hotkey in `settings.json` in the data folder first 
 
 Setup for the monitor checks: arrange the monitors as LAYOUT-1 (M1 primary 1920 x 1080 at 100 % with the
 taskbar at the bottom; M2 to its right, 2560 x 1440 at 150 %; M3 to its left, portrait 1080 x 1920 at 125 %),
-or as close as the hardware allows. "Summon" means pressing the hotkey; "W" is 640.
+or as close as the hardware allows. "Summon" means pressing the hotkey; "W" is 860.
 
 | Check | Steps | Pass when |
 | --- | --- | --- |

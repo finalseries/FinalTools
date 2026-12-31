@@ -916,22 +916,26 @@ mod tests {
         assert_eq!(decode(encode(&defaults).as_bytes()), Ok(defaults));
     }
 
-    /// K-468: 预览文件 is in the backup and comes back from it, 恢复默认 switches it on, and a file from before it has it on.
+    /// K-468: 预览文件 is in the backup and comes back from it, 恢复默认 switches it on, and a file from before it has it on. 信息
+    /// beside it (14's REQ-1447) is remembered the same way and is folded by default.
     #[test]
     fn the_preview_of_files_is_restored_and_reset() {
         let mut b = sample();
         b.launcher.preview_files = false;
+        b.launcher.preview_info = true;
         let text = encode(&b);
-        assert!(!decode(text.as_bytes()).unwrap().launcher.preview_files);
+        let back = decode(text.as_bytes()).unwrap().launcher;
+        assert!(!back.preview_files && back.preview_info);
         let reset = restore_defaults(&b.actions, &b.prefs, b.launcher.hotkey, b.clipboard.hotkey);
-        assert!(reset.launcher.preview_files);
+        assert!(reset.launcher.preview_files && !reset.launcher.preview_info);
         let mut doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         fn drop_it(v: &mut serde_json::Value) -> usize {
             let serde_json::Value::Object(m) = v else { return 0 };
-            usize::from(m.remove("preview_files").is_some()) + m.values_mut().map(drop_it).sum::<usize>()
+            usize::from(m.remove("preview_files").is_some()) + usize::from(m.remove("preview_info").is_some()) + m.values_mut().map(drop_it).sum::<usize>()
         }
-        assert_eq!(drop_it(&mut doc), 1);
-        assert!(decode(doc.to_string().as_bytes()).unwrap().launcher.preview_files);
+        assert_eq!(drop_it(&mut doc), 2);
+        let before = decode(doc.to_string().as_bytes()).unwrap().launcher;
+        assert!(before.preview_files && !before.preview_info);
     }
 
     /// A property test over many generated values: whatever passes the export's check imports back equal.

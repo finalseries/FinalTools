@@ -2180,6 +2180,7 @@ fn apply(effect: Effect) {
         }
         Effect::RememberFromNow => remember_from_now(),
         Effect::PreviewFiles(on) => preview::set(on),
+        Effect::PreviewInfo(on) => preview::inform(on),
         // 04's REQ-407: the program ends through the one close path.
         Effect::Quit => request_quit(),
     }

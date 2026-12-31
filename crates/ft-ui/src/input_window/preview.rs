@@ -1,18 +1,28 @@
 //! The place beside the lines where the selected file is shown (14, section 2.6). What a file looks like is drawn by a plug-in, in a
 //! window of its own that the host puts over [`place`]; here is what is under that window, and what stands there without one.
 
+use std::time::Duration;
+
 use ft_common::placement::LAUNCHER_SURFACE;
 use ft_common::tr;
-use gpui::{div, point, prelude::*, px, size, Bounds, Div, FontWeight, Hsla, Pixels, SharedString};
+use gpui::{div, point, prelude::*, px, size, AnyElement, Bounds, Div, FontWeight, Hsla, Pixels, SharedString};
 
 use super::{entry_icon, question};
 use crate::footer;
 use crate::glass;
+use crate::pace::{Move, Moves};
 use crate::picture::Picture;
 use crate::theme::Theme;
 
 /// How far the place stands off the window's edges, the bar and the lines.
-const MARGIN: f32 = 8.0;
+const MARGIN: f32 = 12.0;
+/// How wide the lines are beside it, and beside it and what is known of the file.
+const LINES: (f32, f32) = (300.0, 240.0);
+/// What is known of the file, at the window's right side: how wide it is, a row of it, and the space inside one.
+const INFO: f32 = 200.0;
+const ROW: f32 = 30.0;
+const ROW_PAD: f32 = 10.0;
+const COMES: Duration = Duration::from_millis(200);
 /// The space inside it left and right, and the widest that what is said under the file gets.
 const PAD: f32 = 20.0;
 const WIDEST: f32 = 380.0;
@@ -53,6 +63,15 @@ pub struct FileCard {
     pub icon: Option<Picture>,
 }
 
+/// 显示信息: what is known of the selected file, at the right of the place. Empty while none is selected.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info {
+    pub name: String,
+    /// What each is and what it is for this file, from the top. Another one is another row, no other layout.
+    pub rows: Vec<(String, String)>,
+    pub folder: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Offer {
     /// 安装 and 不用了.
@@ -72,18 +91,26 @@ pub enum Offer {
 pub enum PreviewAct {
     /// Alt+P.
     Toggle,
+    /// Alt+I.
+    Info,
     /// The first button of an [`Offer`]: 安装, 重试, 启用 or 更新.
     Take,
     /// 不用了.
     Decline,
 }
 
+/// How wide the lines are beside the place; `info`: with what is known of the file as well.
+pub fn lines(info: bool) -> f32 {
+    if info { LINES.1 } else { LINES.0 }
+}
+
 /// Where the plug-in's window stands in an input window `width` by `height` whose bar and question take `foot` at the bottom
-/// ([`super::foot`]), in logical units. Inside the window's own edges, with a margin.
-pub fn place(width: f32, height: f32, foot: f32) -> Bounds<Pixels> {
-    let left = LAUNCHER_SURFACE.width_dip as f32 + MARGIN;
-    let (wide, high) = ((width - left - MARGIN).max(0.0), (height - foot - 2.0 * MARGIN).max(0.0));
-    Bounds::new(point(px(left), px(MARGIN)), size(px(wide), px(high)))
+/// ([`super::foot`]), in logical units: under the input row, right of the lines. `info` as for [`lines`].
+pub fn place(width: f32, height: f32, foot: f32, info: bool) -> Bounds<Pixels> {
+    let (left, top) = (lines(info) + MARGIN, LAUNCHER_SURFACE.input_height_dip as f32 + MARGIN);
+    let right = if info { INFO + 2.0 * MARGIN } else { MARGIN };
+    let (wide, high) = ((width - left - right).max(0.0), (height - foot - top - MARGIN).max(0.0));
+    Bounds::new(point(px(left), px(top)), size(px(wide), px(high)))
 }
 
 /// A text of up to `lines` lines in the middle.
@@ -157,8 +184,44 @@ fn offer(offer: &Offer, still: bool, t: &Theme) -> (Vec<Div>, Option<&'static st
     }
 }
 
-/// The place `at`, which is [`place`], and the line between it and the lines. Nothing in it takes the focus.
-pub(super) fn draw(p: &Preview, at: Bounds<Pixels>, still: bool, t: &Theme, scale: f32, told: impl Fn(PreviewAct) + Clone + 'static) -> Div {
+/// What is known of the file, right of the place `at`.
+fn known(info: &Info, at: Bounds<Pixels>, still: bool, t: &Theme) -> AnyElement {
+    let row = |(k, (what, is)): (usize, &(String, String))| {
+        div()
+            .debug_selector(move || format!("ft-info/{k}"))
+            .min_h(px(ROW))
+            .px(px(ROW_PAD))
+            .py(px(6.0))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .when(k > 0, |d| d.border_t_1().border_color(t.line))
+            .child(div().flex_none().text_color(t.secondary).child(SharedString::from(what.clone())))
+            .child(div().flex_1().min_w_0().line_clamp(2).text_ellipsis().text_right().text_color(t.text).child(SharedString::from(is.clone())))
+    };
+    let all = div()
+        .debug_selector(|| "ft-info".into())
+        .absolute()
+        .left(at.right() + px(MARGIN))
+        .top(at.top())
+        .w(px(INFO))
+        .h(at.size.height)
+        .overflow_hidden()
+        .text_size(px(SMALL.0))
+        .line_height(px(SMALL.1))
+        .when(!info.name.is_empty(), |d| {
+            d.child(words(&info.name, NAME, 2, t.text.into()).font_weight(FontWeight::SEMIBOLD).px(px(2.0)))
+                .child(div().mt(px(10.0)).rounded(px(glass::ROW_RADIUS)).bg(t.raised).children(info.rows.iter().enumerate().map(row)))
+                .child(words(&info.folder, SMALL, 4, t.secondary.into()).mt(px(10.0)).px(px(2.0)).debug_selector(|| "ft-info-folder".into()))
+        });
+    if still {
+        return all.into_any_element();
+    }
+    all.moves("ft-info-comes", Move::once(COMES).eased(), |d, k| d.opacity(k)).into_any_element()
+}
+
+/// The place `at`, which is [`place`], the line between it and the lines, and `info` at its right. Nothing in it takes the focus.
+pub(super) fn draw(p: &Preview, info: Option<&Info>, at: Bounds<Pixels>, still: bool, t: &Theme, scale: f32, told: impl Fn(PreviewAct) + Clone + 'static) -> Div {
     let (offered, first) = match p {
         Preview::Offer(_, of) => offer(of, still, t),
         _ => (vec![], None),
@@ -168,8 +231,8 @@ pub(super) fn draw(p: &Preview, at: Bounds<Pixels>, still: bool, t: &Theme, scal
         Preview::Window => (vec![], vec![]),
         Preview::Nothing => (vec![], vec![words(tr!("选中文件时在这里预览", "Select a file to preview it here"), SAYS, 2, t.secondary.into()).debug_selector(|| "ft-preview-nothing".into())]),
         Preview::Reading(file) => (card(file, false, shown, t, scale), vec![words(tr!("正在读取", "Loading"), SAYS, 1, t.secondary.into()).debug_selector(|| "ft-preview-reading".into())]),
-        Preview::Trouble(file, why) => (card(file, true, shown, t, scale), vec![words(why, SAYS, 6, t.text.into()).debug_selector(|| "ft-preview-why".into())]),
-        Preview::Offer(file, _) => (card(file, true, shown, t, scale), offered),
+        Preview::Trouble(file, why) => (card(file, info.is_none(), shown, t, scale), vec![words(why, SAYS, 6, t.text.into()).debug_selector(|| "ft-preview-why".into())]),
+        Preview::Offer(file, _) => (card(file, info.is_none(), shown, t, scale), offered),
     };
     let apart = !file.is_empty() && !says.is_empty();
     let buttons = first.map(|first| {
@@ -186,12 +249,14 @@ pub(super) fn draw(p: &Preview, at: Bounds<Pixels>, still: bool, t: &Theme, scal
             .child(question::button("ft-preview-take", first, true, t).debug_selector(|| "ft-preview-take".into()).on_click(press(PreviewAct::Take)))
     });
     let column = || div().w_full().flex().flex_col().items_center();
+    // Without a file there is nothing at its right either.
+    let beyond = if info.is_some() && matches!(p, Preview::Nothing) { INFO + MARGIN } else { 0.0 };
     let pane = div()
         .debug_selector(|| "ft-preview".into())
         .absolute()
         .left(at.left())
         .top(at.top())
-        .w(at.size.width)
+        .w(at.size.width + px(beyond))
         .h(at.size.height)
         .overflow_hidden()
         .rounded(px(glass::ROW_RADIUS))
@@ -206,8 +271,8 @@ pub(super) fn draw(p: &Preview, at: Bounds<Pixels>, still: bool, t: &Theme, scal
         // In a low window the words are cut, and the buttons are there.
         .child(column().min_h_0().overflow_hidden().children(file).child(column().max_w(px(WIDEST)).flex_none().when(apart, |d| d.mt(px(APART))).children(says)))
         .children(buttons);
-    let line = div().absolute().left(at.left() - px(MARGIN)).top_0().w(px(1.0)).h(at.bottom() + px(MARGIN)).bg(t.line);
-    div().absolute().top_0().left_0().size_full().overflow_hidden().child(line).child(pane)
+    let line = div().absolute().left(at.left() - px(MARGIN)).top(at.top() - px(MARGIN)).w(px(1.0)).h(at.size.height + px(2.0 * MARGIN)).bg(t.line);
+    div().absolute().top_0().left_0().size_full().overflow_hidden().child(line).child(pane).children(info.map(|i| known(i, at, still, t)))
 }
 
 #[cfg(test)]
@@ -215,11 +280,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_place_has_what_the_lines_and_the_bar_leave() {
-        assert_eq!(place(1120.0, 568.0, 40.0), Bounds::new(point(px(648.0), px(8.0)), size(px(464.0), px(512.0))));
-        assert_eq!(place(1120.0, 568.0, 120.0).size, size(px(464.0), px(432.0)));
-        for (w, h) in [(0.0, 0.0), (640.0, 48.0), (655.0, 55.0), (1120.0, 40.0), (300.0, 568.0)] {
-            let at = place(w, h, 40.0).size;
+    fn the_place_has_what_the_lines_the_row_and_the_bar_leave() {
+        assert_eq!(place(860.0, 568.0, 40.0, false), Bounds::new(point(px(312.0), px(60.0)), size(px(536.0), px(456.0))));
+        assert_eq!(place(860.0, 568.0, 120.0, false).size, size(px(536.0), px(376.0)));
+        assert_eq!(place(860.0, 568.0, 40.0, true), Bounds::new(point(px(252.0), px(60.0)), size(px(384.0), px(456.0))));
+        for (w, h, info) in [(0.0, 0.0, false), (324.0, 568.0, false), (476.0, 568.0, true), (860.0, 48.0, false), (860.0, 112.0, true)] {
+            let at = place(w, h, 40.0, info).size;
             assert!(at.width >= px(0.0) && at.height >= px(0.0) && (at.width == px(0.0) || at.height == px(0.0)), "{w} by {h}: {at:?}");
         }
     }
