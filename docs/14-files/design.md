@@ -326,11 +326,11 @@ file itself: it knows only the path, the size and the date.
 - **It comes and stays.** A file is selected and 预览文件 is on: the place comes. It goes with an empty box, a panel, a confirm step, an
   attachment, another mode or the window. Between those it stays, with nothing in it while no file is selected, so the window does not
   change its size with every arrow key.
-- **Inside the window.** The window is as wide with it as without, 860 units, and grows down only. The input row, a question and the bar
-  keep the whole width. Between them the lines have 300 units and the place the rest. The lines are their names alone, and the bar says
+- **Inside the window.** The window is as wide with it as without, whatever 输入窗宽度 is, and grows down only. The input row, a question and the
+  bar keep the whole width. Between them the lines have 300 units of a window of 860, 268 of 760 and 230 of 640, and the place the rest. The lines are their names alone, and the bar says
   where the selected file is (REQ-1448).
-- **What is known of the file** (信息, REQ-1447) unfolds at the right with Alt+I or from the menu: the lines have 240 then, it has 200 and
-  the place what is between. `preview_info` in the launcher's settings remembers it. Its rows are `Info::rows`, a list of what each is and
+- **What is known of the file** (信息, REQ-1447) unfolds at the right with Alt+I or from the menu: the lines have 240, 213 or 180 then, it has 200,
+  182 or 160, and the place what is between. `preview_info` in the launcher's settings remembers it. Its rows are `Info::rows`, a list of what each is and
   what it is for this file, so another row is no other layout. The kind is what Windows calls files of that name; nothing of it opens the
   file. While no file is selected the place has its room as well.
 - **A wait first.** The plug-in is given a file once it was selected for 150 ms. What was seen before stays until the plug-in names the

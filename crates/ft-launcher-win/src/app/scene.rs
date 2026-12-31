@@ -191,7 +191,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         let room = a.session.placement().and_then(|p| large_room(a, &shown_at(a, *p, strip_height(a))));
         let footer = plugin_footer(a);
         return match a.plugins.panel_scene() {
-            Some(panel) => Scene { chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), panel: Some(ft_ui::plugin_panel::PanelScene { room, ..panel }), ..Scene::default() },
+            Some(panel) => Scene { chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), panel: Some(ft_ui::plugin_panel::PanelScene { room, wide: panel_wide(a), ..panel }), ..Scene::default() },
             None => Scene { lines: vec![SceneLine::Status(tr!("扩展正在打开……", "Opening extension…").into())], chip, chip_close: true, shown, footer, takes_lines: a.plugins.takes_lines(), ..Scene::default() },
         };
     }

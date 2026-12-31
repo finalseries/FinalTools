@@ -8,7 +8,7 @@ use ft_launcher_core::catalog::{EntryKey, LaunchTarget, RawItem, RawTarget, Sour
 use ft_launcher_core::persist::{decode_user_data, encode_user_data};
 use ft_launcher_core::placement::{place, MonitorInfo, PlaceInput, PointPx};
 use ft_launcher_core::session::{Command, Effect, Event, Key, LaunchOutcome, LaunchRequest, MenuItem, Section, WindowItem};
-use ft_launcher_core::settings::{Settings, SummonPosition};
+use ft_launcher_core::settings::{LauncherWidth, Settings, SummonPosition};
 use ft_launcher_core::user::{QueryUse, UserData, UserItem};
 
 const A: &str = "D:\\资料\\报表甲.txt";
@@ -483,10 +483,10 @@ fn aliases_through_the_item_menu() {
 fn stored_extremes_do_not_overflow() {
     let monitors = one_monitor();
     let far = PointPx { x: i32::MAX, y: 0 };
-    let p = place(SummonPosition::Remembered, AT_0, Some(far), &monitors);
+    let p = place(LauncherWidth::default(), SummonPosition::Remembered, AT_0, Some(far), &monitors);
     assert!(monitors[0].work.contains(&p.max_rect()));
     assert!(p.new_remembered.is_some());
-    let p = place(SummonPosition::Remembered, AT_0, Some(PointPx { x: i32::MIN, y: i32::MIN }), &monitors);
+    let p = place(LauncherWidth::default(), SummonPosition::Remembered, AT_0, Some(PointPx { x: i32::MIN, y: i32::MIN }), &monitors);
     assert!(monitors[0].work.contains(&p.max_rect()));
     // Counters at their limits stay at their limits; the clock is never behind a recorded open.
     let mut u = UserData::default();
@@ -546,8 +546,8 @@ fn remembered_mode_before_any_drag_centres_on_the_primary_monitor() {
     let primary = monitors.iter().position(|m| m.primary).unwrap();
     let other = (primary + 1) % monitors.len();
     let at = PlaceInput { pointer_monitor: other, foreground_monitor: other };
-    let p = place(SummonPosition::Remembered, at, None, &monitors);
-    let centred = place(SummonPosition::PrimaryMonitor, at, None, &monitors);
+    let p = place(LauncherWidth::default(), SummonPosition::Remembered, at, None, &monitors);
+    let centred = place(LauncherWidth::default(), SummonPosition::PrimaryMonitor, at, None, &monitors);
     assert_eq!((p.monitor, p.x, p.y, p.width), (primary, centred.x, centred.y, centred.width));
     assert_eq!(p.new_remembered, None, "nothing to remember before a drag");
 
@@ -566,7 +566,7 @@ fn remembered_mode_before_any_drag_centres_on_the_primary_monitor() {
     assert_ne!(grown[primary].work, grown[primary].bounds, "the layout has a taskbar");
     grown[primary].work = grown[primary].bounds;
     h.ev(Event::MonitorsChanged(grown.clone()));
-    let now = place(SummonPosition::PrimaryMonitor, at, None, &grown);
+    let now = place(LauncherWidth::default(), SummonPosition::PrimaryMonitor, at, None, &grown);
     assert_ne!((now.x, now.y), (centred.x, centred.y), "the test moves the centre");
     let fx = h.summon();
     assert!(!fx.contains(&Effect::SaveUserData), "{fx:?}");
@@ -899,4 +899,56 @@ fn the_wheel_passes_headings() {
         }
         assert!(h.s.view().top <= 1, "back at the start: {}", h.s.view().top);
     }
+}
+
+/// 输入窗宽度: a shown window takes it at once, in the middle or where the person put it, and a remembered place stays usable.
+#[test]
+fn a_new_width_is_there_at_once_and_keeps_the_place() {
+    let monitors = one_monitor();
+    let work = monitors[0].work;
+    let mut h = Harness::cat_a();
+    assert!(h.ev(Event::WidthChanged(LauncherWidth::Wide)).is_empty(), "hidden: the next summon has it");
+    h.summon();
+    let wide = *h.s.placement().unwrap();
+    let px = |w: LauncherWidth| wide.dpi.px(w.dip());
+    assert_eq!(wide.width, px(LauncherWidth::Wide));
+    assert!(h.ev(Event::WidthChanged(LauncherWidth::Wide)).is_empty(), "the same again");
+    let fx = h.ev(Event::WidthChanged(LauncherWidth::Narrow));
+    let narrow = *h.s.placement().unwrap();
+    assert!(fx.contains(&Effect::Move(narrow)) && !fx.contains(&Effect::SaveUserData), "{fx:?}");
+    assert_eq!((narrow.width, narrow.y, narrow.centred), (px(LauncherWidth::Narrow), wide.y, true));
+    assert!((2 * narrow.x + narrow.width - (2 * wide.x + wide.width)).abs() <= 1, "the middle stays");
+
+    // Put at the right edge: wider, it goes left as far as it takes, and so does what is remembered.
+    h.ev(Event::DragEnded { top_left: PointPx { x: work.right - narrow.width, y: work.top + 40 }, monitor: 0, moved: true });
+    let fx = h.ev(Event::WidthChanged(LauncherWidth::Medium));
+    let put = PointPx { x: work.right - px(LauncherWidth::Medium), y: work.top + 40 };
+    assert_eq!(h.s.placement().map(|p| (p.x, p.y, p.width)), Some((put.x, put.y, px(LauncherWidth::Medium))));
+    assert_eq!(h.s.user().remembered_position, Some(put));
+    assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
+    // Hidden too, and narrower again nothing moves.
+    h.key(Key::Escape);
+    let fx = h.ev(Event::WidthChanged(LauncherWidth::Wide));
+    let left = PointPx { x: work.right - px(LauncherWidth::Wide), ..put };
+    assert_eq!((fx, h.s.user().remembered_position), (vec![Effect::SaveUserData], Some(left)));
+    assert_eq!((h.ev(Event::WidthChanged(LauncherWidth::Narrow)), h.s.user().remembered_position), (vec![], Some(left)));
+}
+
+/// The stored width is no change of it: a place that the screen of this start has no room for is WIN-07's, not moved over.
+#[test]
+fn the_width_of_the_last_time_leaves_the_remembered_place() {
+    let monitors = one_monitor();
+    let work = monitors[0].work;
+    let wide = |w: LauncherWidth| monitors[0].dpi.px(w.dip());
+    // Room for the default there, and not for the width that is stored.
+    let at = PointPx { x: work.right - wide(LauncherWidth::Medium), y: work.top + 40 };
+    let settings = Settings { summon_position: SummonPosition::Remembered, ..Settings::default() };
+    let user = UserData { remembered_position: Some(at), ..UserData::default() };
+    let mut h = Harness::new(cat_a(), snapshot(raw_items(&cat_a())), settings, user, monitors.clone());
+    h.s.start_with_width(LauncherWidth::Wide);
+    assert_eq!(h.s.user().remembered_position, Some(at));
+    let fx = h.summon();
+    let p = *h.s.placement().unwrap();
+    assert_eq!((p.width, 2 * p.x + p.width), (wide(LauncherWidth::Wide), work.left + work.right), "in the middle of the main screen");
+    assert!(fx.contains(&Effect::SaveUserData), "{fx:?}");
 }

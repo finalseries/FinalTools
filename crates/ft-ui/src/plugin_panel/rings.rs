@@ -84,15 +84,17 @@ pub(super) fn has_stops(rings: &ui::Rings) -> bool {
     rings.back || !rings.slices.is_empty()
 }
 
-/// How high what is above and below the rings in here is, with the gaps between. What is beside them takes nothing of their height.
-fn around(node: &Node) -> Option<f32> {
+/// How high what is above and below the rings in here is, with the gaps between, in a place `room` wide. What is beside them takes
+/// nothing of their height, nor of the width: a column in a row is as wide as what is in it, up to the whole row, and goes under the
+/// others where that is more than they leave (`a_text_over_rings_in_a_row_has_the_width_of_the_row` draws it).
+fn around(node: &Node, room: f32) -> Option<f32> {
     match &node.kind {
         Kind::Rings(_) => Some(0.0),
-        Kind::Row { children } => children.iter().find_map(around),
+        Kind::Row { children } => children.iter().find_map(|c| around(c, room)),
         Kind::Column { children } => {
-            let within = children.iter().find_map(around)?;
+            let within = children.iter().find_map(|c| around(c, room))?;
             let sizes = super::Sizes { rows: LIST_ROWS, rings: 0.0 };
-            let others = super::in_place(children).filter(|c| around(c).is_none()).map(|c| height_with(c, sizes, super::parts::ROOM) + super::GAP);
+            let others = super::in_place(children).filter(|c| around(c, room).is_none()).map(|c| height_with(c, sizes, room) + super::GAP);
             Some(within + others.sum::<f32>())
         }
         _ => None,
@@ -103,13 +105,19 @@ fn around(node: &Node) -> Option<f32> {
 pub(super) fn high(scene: &PanelScene) -> f32 {
     let Some(room) = scene.room.filter(|_| all_of(&scene.tree).len() == 1) else { return SMALL };
     let notice = if scene.notice.is_some() { NOTICE_HEIGHT } else { 0.0 };
-    (room - 2.0 * PAD - notice - around(&scene.tree.root).unwrap_or(0.0)).floor().max(LEAST)
+    // Beside a list at the side is only what that leaves.
+    let root = side(scene).map_or(&scene.tree.root, |(_, column)| column);
+    (room - 2.0 * PAD - notice - around(root, super::parts::room(scene.wide) - aside(scene)).unwrap_or(0.0)).floor().max(LEAST)
 }
 
 /// How wide the circle is where the panel is so wide.
 fn across(scene: &PanelScene, wide: f32) -> f32 {
-    let beside = if side(scene).is_some() { MARGIN + SIDE_WIDTH } else { 0.0 };
-    high(scene).min(MOST).min(wide - 2.0 * MARGIN - beside).max(0.0)
+    high(scene).min(MOST).min(wide - 2.0 * MARGIN - aside(scene)).max(0.0)
+}
+
+/// How much of the width a list at the side has.
+fn aside(scene: &PanelScene) -> f32 {
+    if side(scene).is_some() { MARGIN + SIDE_WIDTH } else { 0.0 }
 }
 
 /// Between two pictures of what moves while it is still counted.
@@ -667,7 +675,7 @@ mod tests {
         let button = |id: &str| node(id, Kind::Button { label: "x".into(), enabled: true, strong: false });
         let rows = (0..30).map(|i| ui::ListRow { id: i.to_string(), icon: None, title: "x".into(), subtitle: String::new(), right: String::new(), buttons: vec![] }).collect();
         let row = node("w", Kind::Row { children: vec![node("l", Kind::List { rows }), rings()] });
-        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, room: Some(552.0), least: 0.0 };
+        let scene = |root: Node| PanelScene { tree: Rc::new(Tree { root }), pictures: vec![], notice: None, wide: 860.0, room: Some(552.0), least: 0.0 };
         let whole = 552.0 - 2.0 * PAD;
         assert_eq!((high(&scene(rings())), high(&scene(row.clone()))), (whole, whole));
         let under = scene(node("c", Kind::Column { children: vec![row, button("b")] }));

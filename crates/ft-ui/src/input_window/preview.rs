@@ -16,10 +16,13 @@ use crate::theme::Theme;
 
 /// How far the place stands off the window's edges, the bar and the lines.
 const MARGIN: f32 = 12.0;
-/// How wide the lines are beside it, and beside it and what is known of the file.
-const LINES: (f32, f32) = (300.0, 240.0);
-/// What is known of the file, at the window's right side: how wide it is, a row of it, and the space inside one.
-const INFO: f32 = 200.0;
+/// The narrowest and the widest window these are for, and how wide in each of them the lines are beside it, beside it and what is
+/// known of the file, and that, which is at the window's right side. Between the two they grow with the window.
+const WINDOW: (f32, f32) = (640.0, 860.0);
+const LINES: (f32, f32) = (230.0, 300.0);
+const LINES_WITH_INFO: (f32, f32) = (180.0, 240.0);
+const INFO: (f32, f32) = (160.0, 200.0);
+/// A row of what is known of the file, and the space inside one.
 const ROW: f32 = 30.0;
 const ROW_PAD: f32 = 10.0;
 const COMES: Duration = Duration::from_millis(200);
@@ -99,16 +102,21 @@ pub enum PreviewAct {
     Decline,
 }
 
-/// How wide the lines are beside the place; `info`: with what is known of the file as well.
-pub fn lines(info: bool) -> f32 {
-    if info { LINES.1 } else { LINES.0 }
+fn in_window(width: f32, (least, most): (f32, f32)) -> f32 {
+    let k = ((width - WINDOW.0) / (WINDOW.1 - WINDOW.0)).clamp(0.0, 1.0);
+    (least + k * (most - least)).round()
+}
+
+/// How wide the lines are beside the place in a window `width` wide; `info`: with what is known of the file as well.
+pub fn lines(width: f32, info: bool) -> f32 {
+    in_window(width, if info { LINES_WITH_INFO } else { LINES })
 }
 
 /// Where the plug-in's window stands in an input window `width` by `height` whose bar and question take `foot` at the bottom
 /// ([`super::foot`]), in logical units: under the input row, right of the lines. `info` as for [`lines`].
 pub fn place(width: f32, height: f32, foot: f32, info: bool) -> Bounds<Pixels> {
-    let (left, top) = (lines(info) + MARGIN, LAUNCHER_SURFACE.input_height_dip as f32 + MARGIN);
-    let right = if info { INFO + 2.0 * MARGIN } else { MARGIN };
+    let (left, top) = (lines(width, info) + MARGIN, LAUNCHER_SURFACE.input_height_dip as f32 + MARGIN);
+    let right = if info { in_window(width, INFO) + 2.0 * MARGIN } else { MARGIN };
     let (wide, high) = ((width - left - right).max(0.0), (height - foot - top - MARGIN).max(0.0));
     Bounds::new(point(px(left), px(top)), size(px(wide), px(high)))
 }
@@ -184,8 +192,8 @@ fn offer(offer: &Offer, still: bool, t: &Theme) -> (Vec<Div>, Option<&'static st
     }
 }
 
-/// What is known of the file, right of the place `at`. In a low window the wheel shows the rest of it, from the top for each file.
-fn known(info: &Info, at: Bounds<Pixels>, still: bool, t: &Theme) -> AnyElement {
+/// What is known of the file, right of the place `at` and so `wide`. In a low window the wheel shows the rest of it, from the top for each file.
+fn known(info: &Info, at: Bounds<Pixels>, wide: f32, still: bool, t: &Theme) -> AnyElement {
     let row = |(k, (what, is)): (usize, &(String, String))| {
         div()
             .debug_selector(move || format!("ft-info/{k}"))
@@ -205,7 +213,7 @@ fn known(info: &Info, at: Bounds<Pixels>, still: bool, t: &Theme) -> AnyElement 
         .absolute()
         .left(at.right() + px(MARGIN))
         .top(at.top())
-        .w(px(INFO))
+        .w(px(wide))
         .h(at.size.height)
         .overflow_y_scroll()
         .text_size(px(SMALL.0))
@@ -221,8 +229,10 @@ fn known(info: &Info, at: Bounds<Pixels>, still: bool, t: &Theme) -> AnyElement 
     all.moves("ft-info-comes", Move::once(COMES).eased(), |d, k| d.opacity(k)).into_any_element()
 }
 
-/// The place `at`, which is [`place`], the line between it and the lines, and `info` at its right. Nothing in it takes the focus.
-pub(super) fn draw(p: &Preview, info: Option<&Info>, at: Bounds<Pixels>, still: bool, t: &Theme, scale: f32, told: impl Fn(PreviewAct) + Clone + 'static) -> Div {
+/// The place `at`, which is [`place`] in a window `width` wide, the line between it and the lines, and `info` at its right. Nothing in it takes the focus.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw(p: &Preview, info: Option<&Info>, at: Bounds<Pixels>, width: f32, still: bool, t: &Theme, scale: f32, told: impl Fn(PreviewAct) + Clone + 'static) -> Div {
+    let wide = in_window(width, INFO);
     let (offered, first) = match p {
         Preview::Offer(_, of) => offer(of, still, t),
         _ => (vec![], None),
@@ -251,7 +261,7 @@ pub(super) fn draw(p: &Preview, info: Option<&Info>, at: Bounds<Pixels>, still: 
     });
     let column = || div().w_full().flex().flex_col().items_center();
     // Without a file there is nothing at its right either.
-    let beyond = if info.is_some() && matches!(p, Preview::Nothing) { INFO + MARGIN } else { 0.0 };
+    let beyond = if info.is_some() && matches!(p, Preview::Nothing) { wide + MARGIN } else { 0.0 };
     let pane = div()
         .debug_selector(|| "ft-preview".into())
         .absolute()
@@ -273,7 +283,7 @@ pub(super) fn draw(p: &Preview, info: Option<&Info>, at: Bounds<Pixels>, still: 
         .child(column().min_h_0().overflow_hidden().children(file).child(column().max_w(px(WIDEST)).flex_none().when(apart, |d| d.mt(px(APART))).children(says)))
         .children(buttons);
     let line = div().absolute().left(at.left() - px(MARGIN)).top(at.top() - px(MARGIN)).w(px(1.0)).h(at.size.height + px(2.0 * MARGIN)).bg(t.line);
-    div().absolute().top_0().left_0().size_full().overflow_hidden().child(line).child(pane).children(info.map(|i| known(i, at, still, t)))
+    div().absolute().top_0().left_0().size_full().overflow_hidden().child(line).child(pane).children(info.map(|i| known(i, at, wide, still, t)))
 }
 
 #[cfg(test)]
@@ -285,7 +295,12 @@ mod tests {
         assert_eq!(place(860.0, 568.0, 40.0, false), Bounds::new(point(px(312.0), px(60.0)), size(px(536.0), px(456.0))));
         assert_eq!(place(860.0, 568.0, 120.0, false).size, size(px(536.0), px(376.0)));
         assert_eq!(place(860.0, 568.0, 40.0, true), Bounds::new(point(px(252.0), px(60.0)), size(px(384.0), px(456.0))));
-        for (w, h, info) in [(0.0, 0.0, false), (324.0, 568.0, false), (476.0, 568.0, true), (860.0, 48.0, false), (860.0, 112.0, true)] {
+        assert_eq!(place(760.0, 568.0, 40.0, false), Bounds::new(point(px(280.0), px(60.0)), size(px(468.0), px(456.0))));
+        assert_eq!(place(760.0, 568.0, 40.0, true), Bounds::new(point(px(225.0), px(60.0)), size(px(329.0), px(456.0))));
+        assert_eq!(place(640.0, 568.0, 40.0, false), Bounds::new(point(px(242.0), px(60.0)), size(px(386.0), px(456.0))));
+        assert_eq!(place(640.0, 568.0, 40.0, true), Bounds::new(point(px(192.0), px(60.0)), size(px(264.0), px(456.0))));
+        assert_eq!((lines(1000.0, false), lines(300.0, true)), (300.0, 180.0));
+        for (w, h, info) in [(0.0, 0.0, false), (254.0, 568.0, false), (376.0, 568.0, true), (860.0, 48.0, false), (860.0, 112.0, true)] {
             let at = place(w, h, 40.0, info).size;
             assert!(at.width >= px(0.0) && at.height >= px(0.0) && (at.width == px(0.0) || at.height == px(0.0)), "{w} by {h}: {at:?}");
         }

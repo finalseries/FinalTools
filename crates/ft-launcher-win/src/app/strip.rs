@@ -700,7 +700,7 @@ mod tests {
         let m = MonitorInfo { primary: true, bounds, work: bounds, dpi: Dpi(96) };
         let monitors = [m];
         let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-        let mut p = dragged(PointPx { x: 200, y: 60 }, 0, &monitors);
+        let mut p = dragged(Default::default(), PointPx { x: 200, y: 60 }, 0, &monitors);
         let mut placed = Some(72);
         for (next, expected) in [(96, 104), (72, 80)] {
             assert!(needs_room(&p, placed, Some(next)));
@@ -713,7 +713,7 @@ mod tests {
             assert_eq!(places(input, work, p.dpi, next, None).unwrap().0.top, 0);
             placed = Some(next);
             let y = released_top(p, &monitors[0], Some(72), placed, at.y);
-            p = dragged(PointPx { x: at.x + 10, y }, 0, &monitors);
+            p = dragged(Default::default(), PointPx { x: at.x + 10, y }, 0, &monitors);
             assert_eq!(p.y, 60);
             assert_eq!(released_top(p, &monitors[0], Some(72), placed, 215), 215);
             assert!(!needs_room(&p, placed, placed));
