@@ -2128,12 +2128,9 @@ impl Session {
     }
 
     fn file_menu_chosen(&mut self, now: u64, path: FilePath, item: FileItem, out: &mut Vec<Effect>) {
-        let row = self.view.files.iter().find(|f| f.path == path);
-        if let (Some(_), FileItem::Preview(on)) = (row, item) {
-            out.push(Effect::PreviewFiles(on));
-            return;
-        }
-        let Some(row) = row.filter(|f| f.menu().contains(&item)) else { return };
+        // That of the preview is none of the row's own ([`Session::row_menu`]).
+        let has = |f: &&FileRow| f.path == path && (matches!(item, FileItem::Preview(_)) || f.menu().contains(&item));
+        let Some(row) = self.view.files.iter().find(has) else { return };
         let is_dir = row.is_folder;
         match item {
             FileItem::OpenLocation => self.use_file(now, path, FileUse::OpenLocation, out),
@@ -2143,7 +2140,7 @@ impl Session {
                 let ran = Ran::Attached { kind: ContentKind::CopyPath, engine: None };
                 self.run_as(now, ran, Action::Content(ContentAction::CopyPath(CopyPath::of(path.text()))), None, out);
             }
-            FileItem::Preview(_) => {}
+            FileItem::Preview(on) => out.push(Effect::PreviewFiles(on)),
         }
     }
 

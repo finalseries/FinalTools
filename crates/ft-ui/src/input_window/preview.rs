@@ -159,17 +159,17 @@ fn offer(offer: &Offer, still: bool, t: &Theme) -> (Vec<Div>, Option<&'static st
 
 /// The place `at`, which is [`place`], and the line between it and the lines. Nothing in it takes the focus.
 pub(super) fn draw(p: &Preview, at: Bounds<Pixels>, still: bool, t: &Theme, scale: f32, told: impl Fn(PreviewAct) + Clone + 'static) -> Div {
-    let buttons = matches!(p, Preview::Offer(_, of) if !matches!(of, Offer::Getting(_)));
-    let shown = Shown::in_room(f32::from(at.size.height) - 2.0 * MARGIN - if buttons { APART + question::BUTTON } else { 0.0 });
-    let (file, says, first): (Vec<Div>, Vec<Div>, _) = match p {
-        Preview::Window => (vec![], vec![], None),
-        Preview::Nothing => (vec![], vec![words(tr!("选中文件时在这里预览", "Select a file to preview it here"), SAYS, 2, t.secondary.into()).debug_selector(|| "ft-preview-nothing".into())], None),
-        Preview::Reading(file) => (card(file, false, shown, t, scale), vec![words(tr!("正在读取", "Loading"), SAYS, 1, t.secondary.into()).debug_selector(|| "ft-preview-reading".into())], None),
-        Preview::Trouble(file, why) => (card(file, true, shown, t, scale), vec![words(why, SAYS, 6, t.text.into()).debug_selector(|| "ft-preview-why".into())], None),
-        Preview::Offer(file, of) => {
-            let (says, first) = offer(of, still, t);
-            (card(file, true, shown, t, scale), says, first)
-        }
+    let (offered, first) = match p {
+        Preview::Offer(_, of) => offer(of, still, t),
+        _ => (vec![], None),
+    };
+    let shown = Shown::in_room(f32::from(at.size.height) - 2.0 * MARGIN - if first.is_some() { APART + question::BUTTON } else { 0.0 });
+    let (file, says): (Vec<Div>, Vec<Div>) = match p {
+        Preview::Window => (vec![], vec![]),
+        Preview::Nothing => (vec![], vec![words(tr!("选中文件时在这里预览", "Select a file to preview it here"), SAYS, 2, t.secondary.into()).debug_selector(|| "ft-preview-nothing".into())]),
+        Preview::Reading(file) => (card(file, false, shown, t, scale), vec![words(tr!("正在读取", "Loading"), SAYS, 1, t.secondary.into()).debug_selector(|| "ft-preview-reading".into())]),
+        Preview::Trouble(file, why) => (card(file, true, shown, t, scale), vec![words(why, SAYS, 6, t.text.into()).debug_selector(|| "ft-preview-why".into())]),
+        Preview::Offer(file, _) => (card(file, true, shown, t, scale), offered),
     };
     let apart = !file.is_empty() && !says.is_empty();
     let buttons = first.map(|first| {

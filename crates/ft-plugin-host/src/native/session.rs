@@ -738,7 +738,9 @@ impl Session {
             return Ok(Some(Action::Strip(strip.map(|s| (s, payload.to_vec())))));
         }
         if let FromPlugin::Preview { number, window, trouble } = message {
-            return Ok((self.preview == Some(number)).then_some(Action::Preview { number, window, trouble }));
+            // Nor before the plug-in has the file: a number may be guessed.
+            let has = !self.queue.iter().any(|o| matches!(o, Outgoing::Preview(_)));
+            return Ok((has && self.preview == Some(number)).then_some(Action::Preview { number, window, trouble }));
         }
         if let FromPlugin::Settings { session, page } = message {
             let Some(s) = self.settings.as_mut().filter(|s| s.told && s.session == session) else { return Ok(None) };
@@ -1449,7 +1451,7 @@ mod tests {
         assert_eq!(told, [press(), Act::Sought { at: 2 }, press()].map(Outgoing::Strip));
     }
 
-    /// Only the file wanted last is told, and only of that one is heard that it shows. A panel is not needed.
+    /// Only the file wanted last is told, and only of that one is heard that it shows, once it was told. A panel is not needed.
     #[test]
     fn a_preview_is_of_the_file_that_is_wanted_last() {
         let mut s = Session::new(Limits::default());
@@ -1458,6 +1460,7 @@ mod tests {
         for number in [1, 2] {
             s.preview(Some((number, false, vec![0x61])));
         }
+        assert_eq!(s.receive(shows(2), &[]), Ok(None), "the plug-in does not have it yet");
         assert_eq!((s.hand_over(), s.hand_over()), (Some(Outgoing::Preview(Some((2, false, vec![0x61])))), None));
         assert_eq!(s.receive(shows(1), &[]), Ok(None), "of the one before");
         assert_eq!(s.receive(shows(2), &[]), Ok(Some(Action::Preview { number: 2, window: 9, trouble: String::new() })));

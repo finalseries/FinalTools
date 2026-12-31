@@ -99,7 +99,8 @@ impl Shared {
         self.since.lock().unwrap_or_else(PoisonError::into_inner).map_or(Duration::ZERO, |since| since.elapsed())
     }
 
-    /// Whether the window is to be woken for it: it took what was said before.
+    /// Of the file that was handed last, for no other takes its place here: the loop, which hands them, passes those over. Whether the
+    /// window is to be woken for it: it took what was said before.
     pub(super) fn say(&self, number: u32, said: Said) -> bool {
         self.said.lock().unwrap_or_else(PoisonError::into_inner).replace((number, said)).is_none()
     }
