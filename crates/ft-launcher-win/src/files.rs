@@ -505,7 +505,7 @@ pub fn is_there() -> bool {
 fn begin(path: &Path, more: &str) -> io::Result<(child::Started, child::Job)> {
     use std::os::windows::ffi::OsStrExt;
     let quote = [u16::from(b'"')];
-    let line = quote.into_iter().chain(path.as_os_str().encode_wide()).chain(quote).chain(more.encode_utf16()).chain([0]).collect();
+    let line = quote.into_iter().chain(path.as_os_str().encode_wide()).chain(quote).chain(more.encode_utf16()).chain(ft_win_common::crash::tells_line().encode_wide()).chain([0]).collect();
     let job = child::Job::new()?;
     Ok((child::start(path, line, None, Some(&job), "files-writer")?, job))
 }

@@ -919,7 +919,7 @@ places.
 | The hold | `ft-prefs-core/src/cliphold.rs`, `app/pr9.rs` | The two records and the decisions of section 11.3 over a `Host` trait, so tests can force any order of events; the app is the real host. |
 | 03's fields | `ft-prefs-core/src/actionfields.rs` | 带入时限, one switch per built-in action but 设置, the engine list and the terminal. Every rule is 03's: `Engine::new` and `TerminalSetting::new` decide, and the page shows their reasons. |
 | The hub | `app/pr9.rs` | Each edit reads the store's generation, then drains the mailboxes, compares with the values the page showed, and saves under that generation. A clipboard edit that is stale is declined. 详细日志 and 03's edits are rebuilt once on the newer values, as `general_apply` does. |
-| Diagnostics | `ft-prefs-core/src/diagnostics.rs` | Built from numbers only: version, Windows version (the product version of `kernel32.dll`), each monitor's size and DPI, and counts. The type holds no string from user data. |
+| Diagnostics | `ft-prefs-core/src/diagnostics.rs` | Built from numbers only: version, Windows version (the one `ver` shows, section 19), each monitor's size and DPI, and counts. The type holds no string from user data. |
 | Notices | `ft-launcher-win/build.rs` | Generated into `OUT_DIR` from `Cargo.lock` and Cargo's unpacked registry sources (D13), so no licence text of another project is committed and `--offline` builds work. |
 
 ### 11.1 Choices and their reasons
@@ -1462,3 +1462,67 @@ made two days before, was the look to follow. Every settings page is now cards o
   once what turns it on.
 - **What cannot be taken back stands last and in red**, with what it would remove on the same row, and still asks.
 - **A setting found by the search is brought into sight** and lit for a moment (`Scene::seek`), as its page can be longer than the window.
+
+## 19. Crash records (REQ-455, REQ-456, SAFE-414; 2026-12-31)
+
+| Part | Where | What |
+| --- | --- | --- |
+| What a record is, the report, the module list | `crates/ft-common/src/crash.rs` | Pure, with its tests. A note has no field for the text of an error, so none can be kept |
+| Noting a failure | `crates/ft-win-common/src/crash.rs` | A panic hook and a filter for unhandled exceptions, in all three programs |
+| The records and the line | `crates/ft-launcher-win/src/app/crashes.rs` | `crashes/records.json` in the data folder; the line in the input window's bar |
+| The page | `crates/ft-launcher-win/src/centre/more.rs` | 崩溃记录 and 反馈问题 on 关于 |
+
+- **A failing program only writes a note**, a small text file in `crashes/`. The main program takes the notes into the
+  records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder, the
+  version and that of Windows in their command line (`--crash-notes`); started by anyone else, they note nothing.
+- **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so a note does not decide it.
+  Beside the notes of one run stands one more file, `<when the run began>-<process>.run`, made before the first note. That
+  run alone writes it, and holds it open as long as it lives. It gets the numbers of the notes the run went on after:
+  `guarded` says so at once (`crash::caught`; whoever else catches one in a thread that does not end soon after has to as well); a panic of any other thread ends no program by itself, so there the end of the thread says
+  it, two seconds later. A clean end adds `well`
+  with how many notes there were, and all panics before that were caught. One that
+  cannot unwind is reported a second time by the core library: then `ended` and its number say so, whatever was said before.
+- **How the notes are read** (`collect`). While a run lives, only what it says it went on after is taken; the rest waits.
+  Once it is over, at most one of its notes is what it ended with: the exception, else the main thread's first panic nobody
+  caught, else the last of another thread. All others went on. If a note of an ended run cannot be read or understood, all of that
+  run waits. The run's file goes after its last note. 清空日志 removes the notes of a run that lives too, and only leaves its file.
+  Where another note of the run cannot be removed, the one it ended with stays as well, so what is left keeps its meaning.
+- **A note goes once the records are written.** `records.json` also names the notes in it whose files could not be removed
+  yet (`taken`), so a note is neither lost nor counted twice, whatever fails in between. While the file is there and
+  cannot be read, nothing is written and no note is taken; the next look tries again. A record is not said to be deleted
+  while such a note is still there.
+- **Only a file named as a note or a run's file is** (a note: `<when the run began>-<process>-<1 for the main thread>-<number>-<when it was>`) that also begins as one is taken or removed;
+  anything else in `crashes/` stays. `records.json` is held to the same limits as a note when it is read,
+  and one of a later version stays as it is until 清空日志.
+- **What it does not guard against** (the product owner, 2026-12-31): somebody who puts things into `crashes/` on purpose, such as
+  a link or a junction to another place, or swaps a file at the moment it goes. Whoever can do that has the person's rights
+  and needs no help from this program.
+- **Which is the later** is told by the clock, to its last digit, which stands in the name of a note. After the clock was set
+  back the record may keep what an earlier failure said, and the line may not come again for a later one; it still counts.
+  Nothing is done about that (the product owner, 2026-12-31): keeping count of such changes in three programs and beside
+  the records cost more than it was worth.
+- **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
+  one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
+  A filter that was there before is asked first: where it lets the program go on, nothing failed.
+- **The version of Windows** is the one it shows (`ver`), also in 复制诊断信息. Until 2026-12-31 that took it from `kernel32.dll`,
+  which stays at an earlier build where an update only switches on what was there. The launcher reads it from the registry and
+  tells the other two programs.
+- **Limits:** 48 calls in a note, 100 notes a run of what it went on after (one beyond these goes as soon as it is known that the run went on after it), 64 KB read of a note, 1 MB of what a run said (with more, its notes wait for 清空日志), 20 records, 30 days. The address of a report is at
+  most 7000 characters: the last calls go until it fits, and the page shows the text after that. Windows handed an address of
+  8000 characters to the program for it whole (tried 2026-12-31 on Windows 11).
+- **The line** shows in the first input window a person calls up after the main program ended by its own failure, as long as
+  that window is up, and in no other. That it was told is kept as soon as a frame had it. It has no place over an open
+  extension, a question, or an update that is under way, just in or failed, and then waits for the next window. With 意外退出后提示 off, what happened until then is
+  not told later either.
+- **What no record is made of:** what ends a program without either hook running (Task Manager, a power cut, the end of
+  the session), a failure before the data folder is known, and Windows' fast fail, which skips the filter on purpose.
+- **The names a report may hold** (`KNOWN`), compared without regard to case and always written as here. Any other module is
+  「其他模块」, its real name shown on this computer only.
+  - FinalTools: `finaltools.exe`, `ft-screenshot.exe`, `ft-files.exe`
+  - Windows: `advapi32.dll`, `bcrypt.dll`, `bcryptprimitives.dll`, `clbcatq.dll`, `combase.dll`, `comctl32.dll`, `comdlg32.dll`, `coremessaging.dll`, `coreuicomponents.dll`, `crypt32.dll`, `d2d1.dll`, `d3d10warp.dll`, `d3d11.dll`, `d3d12.dll`, `d3d12core.dll`, `d3dcompiler_47.dll`, `dcomp.dll`, `dwmapi.dll`, `dwrite.dll`, `dxcore.dll`, `dxgi.dll`, `gdi32.dll`, `gdi32full.dll`, `imm32.dll`, `kernel32.dll`, `kernelbase.dll`, `mf.dll`, `mfplat.dll`, `mfreadwrite.dll`, `mmdevapi.dll`, `msctf.dll`, `msvcp_win.dll`, `msvcrt.dll`, `ntdll.dll`, `ole32.dll`, `oleaut32.dll`, `propsys.dll`, `rpcrt4.dll`, `sechost.dll`, `shcore.dll`, `shell32.dll`, `shlwapi.dll`, `textinputframework.dll`, `twinapi.appcore.dll`, `ucrtbase.dll`, `uiautomationcore.dll`, `user32.dll`, `uxtheme.dll`, `win32u.dll`, `windows.storage.dll`, `windowscodecs.dll`, `winhttp.dll`, `ws2_32.dll`
+  - Display drivers: `amdxc64.dll`, `amdxx64.dll`, `atidxx64.dll`, `igc64.dll`, `igd10iumd64.dll`, `igd10um64xe.dll`, `igd12umd64.dll`, `nvldumdx.dll`, `nvoglv64.dll`, `nvwgf2umx.dll`
+  - Input methods, security programs, recorders and overlays: `aswhook.dll`, `discordhook64.dll`, `gameoverlayrenderer64.dll`, `graphics-hook64.dll`, `rtsshooks64.dll`, `sogoupy.ime`, `sogoutsf.ime`, `sysfer.dll`
+- **To make it fail**, for K-470 to K-476. In a build with `desktop-tests`, send the launcher's window `WM_TEST_CRASH`
+  (`WM_APP + 0x52`): wParam 1 is a failure it goes on after, whose error text is `secret-words`; 2 ends the program with an
+  access violation. The screenshot program ends at its next start after `WM_TEST_SHOT` 7 with lParam 1. In a normal build,
+  a thread started from outside at an address that holds no code does the same as 2. `tests/desktop/crashes.rs` goes through them.

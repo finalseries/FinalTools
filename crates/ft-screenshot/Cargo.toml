@@ -16,6 +16,7 @@ ft-clip-core = { path = "../ft-clip-core", version = "0.0.0" }
 ft-common = { path = "../ft-common", version = "0.0.0" }
 ft-shot-core = { path = "../ft-shot-core", version = "0.0.0" }
 ft-shots-core = { path = "../ft-shots-core", version = "0.0.0" }
+ft-win-common = { path = "../ft-win-common", version = "0.0.0" }
 image = { version = "0.25.9", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 windows-core = "0.101"
 zune-jpeg = "0.5"

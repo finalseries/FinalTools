@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use ft_actions_core::settings::ActionSettings;
 use ft_actions_core::terminal::Terminal;
 use ft_clip_core::settings::ClipSettings;
+use ft_common::crash::{Crash, Outcome, Record};
 use ft_prefs_core::actionfields::draft::{self, Draft};
 use ft_prefs_core::actionfields::{self, ActionsEdit, RowOp, BRING_IN, TERMINALS};
 use ft_prefs_core::clipfields::{self, ClipEdit, ClipField, TAKE_MODES};
@@ -71,6 +72,21 @@ pub mod ids {
     pub const CHECK_UPDATE: Id = 1509;
     pub const INSTALL_UPDATE: Id = 1510;
     pub const OPEN_RELEASE: Id = 1511;
+    // 崩溃记录 (REQ-456).
+    pub const FEEDBACK: Id = 1512;
+    pub const CRASH_NOTICE: Id = 1513;
+    pub const NO_CRASHES: Id = 1514;
+    /// The record that was seen as the `i`th since the page came has the ids from `CRASHES + CRASH_IDS * i`, wherever it
+    /// stands by now: its row, then these.
+    pub const CRASHES: Id = 1800;
+    pub const CRASH_IDS: Id = 8;
+    pub const VIEW: Id = 1;
+    pub const DELETE: Id = 2;
+    pub const REPORT_TEXT: Id = 3;
+    pub const HERE_ONLY: Id = 4;
+    pub const HAND_OVER: Id = 5;
+    pub const COPY_REPORT: Id = 6;
+    pub const REPORT: Id = 7;
 }
 
 /// The texts of PR 9's pages.
@@ -143,7 +159,7 @@ pub mod text {
     pub const IMPORT_NOTE: Text = Text::new("用备份替换现在的全部设置和自定义内容，不是合并。", "Replaces all current settings and customizations. It doesn’t merge them.");
     pub const RESTORE: Text = Text::new("恢复默认设置", "Restore default settings");
     pub const RESTORE_NOTE: Text = Text::new("设置回到默认，自定义内容保留。", "Settings go back to their defaults. Customizations are kept.");
-    pub const BACKUP_NOTE: Text = Text::new("自定义内容是自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎和不呼出名单。备份不包含剪贴板历史、使用历史、笔记、文件搜索的索引、截图与录屏的记录、图里认出的文字、日志，以及外观主题的图片。", "Customizations are items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, and the Do-Not-Summon List. A backup doesn’t include clipboard history, usage history, notes, the file search index, what is noted of screenshots and recordings, the text recognized in images, logs, or the images of a theme.");
+    pub const BACKUP_NOTE: Text = Text::new("自定义内容是自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎和不呼出名单。备份不包含剪贴板历史、使用历史、笔记、文件搜索的索引、截图与录屏的记录、图里认出的文字、日志、崩溃记录，以及外观主题的图片。", "Customizations are items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, and the Do-Not-Summon List. A backup doesn’t include clipboard history, usage history, notes, the file search index, what is noted of screenshots and recordings, the text recognized in images, logs, crash records, or the images of a theme.");
     pub const VERSION: Text = Text::new("版本", "Version");
     pub const LICENCE: Text = Text::new("许可证", "License");
     pub const CHECK_DO: Text = Text::new("检查", "Check");
@@ -155,6 +171,19 @@ pub mod text {
     pub const NOTICES: Text = Text::new("第三方组件许可声明", "Third-Party License Notices");
     pub const COPY_DIAGNOSTICS: Text = Text::new("复制诊断信息", "Copy Diagnostics");
     pub const OPEN_LOG: Text = Text::new("打开日志文件夹", "Open Log Folder");
+    pub const FEEDBACK: Text = Text::new("反馈问题", "Report a Problem");
+    pub const FEEDBACK_NOTE: Text = Text::new("在浏览器里打开 GitHub 上的新问题页面，不预先填入任何内容。", "Opens a new issue on GitHub in your browser, with nothing filled in.");
+    pub const CRASHES: Text = Text::new("崩溃记录", "Crash records");
+    pub const CRASHES_NOTE: Text = Text::new("记录只留在这台电脑上，最多 20 份，30 天后自动删除。里面没有你输入、复制或写下的任何内容。", "Records stay on this computer. At most 20 are kept, for 30 days. They hold nothing you typed, copied, or wrote.");
+    pub const CRASH_NOTICE: Text = Text::new("意外退出后提示", "Tell me after it quits unexpectedly");
+    pub const CRASH_NOTICE_NOTE: Text = Text::new("FinalTools 意外退出后，下次打开输入窗时用一行字说明。关闭后仍会记录。", "The next time you open the launcher, one line says so. Records are kept either way.");
+    pub const NO_CRASHES: Text = Text::new("没有崩溃记录", "No crash records");
+    pub const CRASH_GONE: Text = Text::new("那份记录已经不在了。", "That record is no longer there.");
+    pub const VIEW: Text = Text::new("查看", "View");
+    pub const HIDE: Text = Text::new("收起", "Hide");
+    pub const REPORT: Text = Text::new("报告…", "Report…");
+    pub const REPORT_NOTE: Text = Text::new("按「报告」后，上面的全文会随网址交给浏览器和 GitHub，再由你补充并提交。提交需要 GitHub 账号，提交后任何人都能看到。", "Report hands the whole text above to your browser and GitHub as part of the address. You then add to it and submit it. Submitting needs a GitHub account, and anyone can see what you submit.");
+    pub const HERE_ONLY: Text = Text::new("只在这台电脑上显示，不在报告里", "Shown on this computer only, not in the report");
     pub const FILE_CHANGED: Text = Text::new("设置已被文件更改，请重试。", "The settings file was changed elsewhere. Try again.");
     pub const NOT_SAVED: Text = Text::new("设置未保存。", "Your change wasn’t saved.");
 }
@@ -248,6 +277,29 @@ pub struct UpdateNow {
     pub can_open: bool,
 }
 
+/// 崩溃记录 as the 关于 page shows them, the newest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CrashesNow {
+    /// 意外退出后提示.
+    pub notice: bool,
+    pub crashes: Vec<CrashNow>,
+}
+
+/// One of them, and when it last came, by the clock here.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrashNow {
+    pub record: Record,
+    pub when: String,
+}
+
+/// What the page asks for with one of them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrashAct {
+    Copy,
+    Report,
+    Delete,
+}
+
 /// PR B: one of the 关于 page's update buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UpdateAct {
@@ -301,6 +353,12 @@ pub struct MoreHooks {
     /// PR B: the update's status and buttons, and one button pressed; each answers with what the page shows then.
     pub update_current: fn() -> UpdateNow,
     pub update_act: fn(UpdateAct) -> UpdateNow,
+    pub crashes: fn() -> CrashesNow,
+    /// On the record as the page showed it.
+    pub crash_act: fn(CrashAct, &Record) -> Went,
+    /// 意外退出后提示; the line to show when it was not saved.
+    pub crash_notice: fn(bool) -> Option<String>,
+    pub feedback: fn() -> Went,
 }
 
 /// The page shown, with what it last took from the app.
@@ -309,7 +367,7 @@ enum Shown {
     Clip(ClipNow),
     Actions(ActionSettings),
     Data(DataNow),
-    About(AboutNow, UpdateNow),
+    About(AboutNow, UpdateNow, CrashesNow),
 }
 
 struct Live {
@@ -331,6 +389,11 @@ struct Live {
     draft: Option<Draft>,
     /// The row selected in the engine list.
     engine_row: Option<usize>,
+    /// The crash record whose report shows.
+    crash: Option<Crash>,
+    /// The records in the list with their numbers, and how many numbers there were since the page came: a press is about
+    /// the record it was made on, though another took its place meanwhile. One that says something else by now is another.
+    crashes_seen: (Vec<(Id, Record)>, Id),
 }
 
 /// What the person did to a control that is not a text field.
@@ -403,10 +466,11 @@ pub fn create(id: PageId) -> bool {
             Shown::Actions(now)
         }
         PageId::Data => Shown::Data((h.data_current)()),
-        PageId::About => Shown::About((h.about)(), (h.update_current)()),
+        PageId::About => Shown::About((h.about)(), (h.update_current)(), (h.crashes)()),
         _ => return false,
     };
-    LIVE.with(|l| *l.borrow_mut() = Some(Live { id, shown, fields, lines: BTreeMap::new(), went: None, custom_pending: false, draft: None, engine_row: None }));
+    LIVE.with(|l| *l.borrow_mut() = Some(Live { id, shown, fields, lines: BTreeMap::new(), went: None, custom_pending: false, draft: None, engine_row: None, crash: None, crashes_seen: Default::default() }));
+    let _ = with_live(Live::see_crashes);
     show_all();
     true
 }
@@ -549,11 +613,14 @@ pub fn refresh() {
         PageId::Engines | PageId::ActionSettings => (h.actions_current)().map(Shown::Actions),
         PageId::Data => Some(Shown::Data((h.data_current)())),
         // PR B: the update's state changed (a check came back, a download ended): the line and buttons follow.
-        PageId::About => Some(Shown::About((h.about)(), (h.update_current)())),
+        PageId::About => Some(Shown::About((h.about)(), (h.update_current)(), (h.crashes)())),
         _ => None,
     };
     if let Some(s) = shown {
-        let _ = with_live(|l| l.shown = s);
+        let _ = with_live(|l| {
+            l.shown = s;
+            l.see_crashes();
+        });
         show_all();
     }
 }
@@ -585,6 +652,31 @@ pub fn notes_exported(how: Went) -> bool {
         went(ids::EXPORT_NOTES, how);
     }
     shows
+}
+
+/// The report of this crash shows, and its row comes back; when it is not there any more, that is said in the row above
+/// them all.
+pub fn open_crash(crash: &Crash) -> Id {
+    let there = with_live(|l| {
+        let Shown::About(_, _, now) = &l.shown else { return None };
+        let there = now.crashes.iter().find(|c| c.record.crash.same(crash))?;
+        let id = l.crash_id(&there.record)?;
+        l.crash = Some(there.record.crash.clone());
+        Some(id)
+    })
+    .flatten();
+    there.unwrap_or_else(|| {
+        went(ids::CRASH_NOTICE, Ok(text::CRASH_GONE.s().into()));
+        ids::CRASH_NOTICE
+    })
+}
+
+fn crash_title(c: &CrashNow) -> String {
+    let program = c.record.crash.program.name();
+    match c.record.crash.outcome {
+        Outcome::Ended => trf!("{program}意外退出，{}", "{program} quit unexpectedly, {}", c.when),
+        Outcome::WentOn => trf!("{program}出错后继续运行，{}", "{program} failed and went on, {}", c.when),
+    }
 }
 
 /// The page goes: nothing of it is kept.
@@ -949,7 +1041,7 @@ fn command(id: Id, did: Did) -> bool {
             });
             went(id, how);
         }
-        Shown::About(about, _) => {
+        Shown::About(_, _, crashes) => {
             if !clicked {
                 return false;
             }
@@ -964,10 +1056,48 @@ fn command(id: Id, did: Did) -> bool {
                     };
                     let update = (h.update_act)(act);
                     let _ = with_live(|l| {
-                        if matches!(l.shown, Shown::About(..)) {
-                            l.shown = Shown::About(about, update);
+                        if let Shown::About(_, shown, _) = &mut l.shown {
+                            *shown = update;
                         }
                     });
+                }
+                ids::FEEDBACK => went(id, (h.feedback)()),
+                ids::CRASH_NOTICE => {
+                    let not = (h.crash_notice)(!crashes.notice);
+                    refresh();
+                    went(id, Err(not.unwrap_or_default()));
+                }
+                _ if id >= ids::CRASHES => {
+                    let (at, what) = ((id - ids::CRASHES) / ids::CRASH_IDS, (id - ids::CRASHES) % ids::CRASH_IDS);
+                    let Some(seen) = with_live(|l| l.crashes_seen.0.iter().find(|(n, _)| *n == at).map(|(_, seen)| seen.clone())).flatten() else { return false };
+                    let Some(CrashNow { record, .. }) = crashes.crashes.iter().find(|c| c.record.says_the_same(&seen)) else { return false };
+                    let base = id - what;
+                    // Only what the person has before them is handed over.
+                    if [ids::COPY_REPORT, ids::REPORT].contains(&what) && !with_live(|l| l.shows_crash(record)).unwrap_or(false) {
+                        return false;
+                    }
+                    match what {
+                        ids::VIEW => {
+                            let _ = with_live(|l| l.crash = if l.shows_crash(record) { None } else { Some(record.crash.clone()) });
+                        }
+                        ids::COPY_REPORT => went(base + ids::HAND_OVER, (h.crash_act)(CrashAct::Copy, record)),
+                        ids::REPORT => went(base + ids::HAND_OVER, (h.crash_act)(CrashAct::Report, record)),
+                        ids::DELETE => {
+                            let how = (h.crash_act)(CrashAct::Delete, record);
+                            if how.is_ok() {
+                                // One that comes again is another, which the person did not open and no press was made on.
+                                let _ = with_live(|l| {
+                                    l.crashes_seen.0.retain(|(n, _)| *n != at);
+                                    if l.shows_crash(record) {
+                                        l.crash = None;
+                                    }
+                                });
+                            }
+                            refresh();
+                            went(base, how);
+                        }
+                        _ => return false,
+                    }
                 }
                 _ => return false,
             }
@@ -1023,7 +1153,7 @@ impl Live {
             Shown::Actions(a) if self.id == PageId::ActionSettings => vec![self.actions(a)],
             Shown::Actions(a) => self.engines(a),
             Shown::Data(d) => self.data(d),
-            Shown::About(about, update) => self.about(about, update),
+            Shown::About(about, update, crashes) => self.about(about, update, crashes),
         }
     }
 
@@ -1115,7 +1245,62 @@ impl Live {
         ]
     }
 
-    fn about(&self, about: &AboutNow, update: &UpdateNow) -> Vec<Group> {
+    fn shows_crash(&self, r: &Record) -> bool {
+        self.crash.as_ref().is_some_and(|c| c.same(&r.crash))
+    }
+
+    fn see_crashes(&mut self) {
+        let Shown::About(_, _, now) = &self.shown else { return };
+        // One that comes again after it was deleted is not one the person opened.
+        if self.crash.as_ref().is_some_and(|open| !now.crashes.iter().any(|c| c.record.crash.same(open))) {
+            self.crash = None;
+        }
+        let (seen, next) = &mut self.crashes_seen;
+        seen.retain(|(_, s)| now.crashes.iter().any(|c| c.record.says_the_same(s)));
+        for c in &now.crashes {
+            if !seen.iter().any(|(_, s)| c.record.says_the_same(s)) {
+                seen.push((*next, c.record.clone()));
+                *next += 1;
+            }
+        }
+    }
+
+    fn crash_id(&self, record: &Record) -> Option<Id> {
+        self.crashes_seen.0.iter().find(|(_, seen)| seen.says_the_same(record)).map(|(n, _)| ids::CRASHES + ids::CRASH_IDS * n)
+    }
+
+    fn crashes(&self, now: &CrashesNow) -> Group {
+        let mut rows = vec![self.row(ids::CRASH_NOTICE, text::CRASH_NOTICE.s(), text::CRASH_NOTICE_NOTE.s(), Set::Switch(now.notice))];
+        if now.crashes.is_empty() {
+            rows.push(kit::row(ids::NO_CRASHES, text::NO_CRASHES.s(), kit::info("")));
+        }
+        for c in &now.crashes {
+            let Some(id) = self.crash_id(&c.record) else { continue };
+            let opened = self.shows_crash(&c.record);
+            let (version, times) = (&c.record.crash.version, c.record.times);
+            let about = trf!(zh: ("版本 {version}，共 {times} 次"), en: ("Version {version}, {}", ft_common::lang::count(times, "time", "times")));
+            let buttons = vec![kit::button(id + ids::VIEW, if opened { text::HIDE } else { text::VIEW }.s()), kit::button(id + ids::DELETE, text::REMOVE.s())];
+            rows.push(self.row(id, &crash_title(c), &about, Set::Buttons(buttons)));
+            if !opened {
+                continue;
+            }
+            let report = c.record.report();
+            let lines = report.lines().count().clamp(4, 14) as u8;
+            rows.push(kit::row(id + ids::REPORT_TEXT, "", Set::Box(report, lines)));
+            let hand_over = vec![kit::button(id + ids::COPY_REPORT, text::COPY.s()), kit::button(id + ids::REPORT, text::REPORT.s())];
+            rows.push(self.row(id + ids::HAND_OVER, "", text::REPORT_NOTE.s(), Set::Buttons(hand_over)));
+            let mut here = trf!("最近一次：{}", "Last time: {}", c.when);
+            let others = c.record.others();
+            if !others.is_empty() {
+                here.push('\n');
+                here.push_str(&trf!("报告里的「其他模块」：{}", "“Another module” in the report: {}", others.join(ft_common::tr!("、", ", "))));
+            }
+            rows.push(kit::row(id + ids::HERE_ONLY, text::HERE_ONLY.s(), kit::info("")).detail(&here));
+        }
+        kit::noted(kit::group(text::CRASHES.s(), rows), text::CRASHES_NOTE.s())
+    }
+
+    fn about(&self, about: &AboutNow, update: &UpdateNow, crashes: &CrashesNow) -> Vec<Group> {
         use ft_update_core::text as words;
         let program = [
             Some(kit::row(ids::VERSION, text::VERSION.s(), kit::info(about.version))),
@@ -1125,6 +1310,7 @@ impl Live {
             update.can_open.then(|| kit::row(ids::OPEN_RELEASE, words::OPEN_PAGE.s(), kit::act(text::OPEN.s()))),
         ];
         let support = [
+            self.row(ids::FEEDBACK, text::FEEDBACK.s(), text::FEEDBACK_NOTE.s(), kit::act(text::OPEN.s())),
             self.row(ids::COPY_DIAGNOSTICS, text::COPY_DIAGNOSTICS.s(), text::DIAGNOSTICS_NOTE.s(), kit::act(text::COPY.s())),
             self.row(ids::OPEN_LOG, text::OPEN_LOG.s(), text::OPEN_LOG_NOTE.s(), kit::act(text::OPEN.s())),
         ];
@@ -1132,6 +1318,7 @@ impl Live {
         vec![
             kit::noted(kit::group(text::PRODUCT, program.into_iter().flatten()), words::ABOUT_NOTE.s()),
             kit::group(text::SUPPORT.s(), support),
+            self.crashes(crashes),
             kit::group(text::NOTICES.s(), [notices]),
         ]
     }
@@ -1194,6 +1381,10 @@ mod tests {
             about: || unreachable!(),
             update_current: UpdateNow::default,
             update_act: |_| unreachable!(),
+            crashes: CrashesNow::default,
+            crash_act: |_, _| unreachable!(),
+            crash_notice: |_| unreachable!(),
+            feedback: || unreachable!(),
         }
     }
 
@@ -1432,6 +1623,113 @@ mod tests {
         assert!(row_of(ids::CHECK_UPDATE).off && row_of(ids::CHECK_UPDATE).detail == "已下载");
         assert!(event(&Event::Click(ids::COPY_DIAGNOSTICS)));
         assert!(row_of(ids::COPY_DIAGNOSTICS).detail.ends_with("\n已复制"));
+        forget();
+    }
+
+    /// What the page asked of the records, with the report as it was handed over.
+    type Asked = Vec<(CrashAct, String)>;
+
+    thread_local! {
+        /// Beside what was asked, the records the hook has.
+        static CRASHES: RefCell<(Asked, Vec<Record>, Option<Crash>)> = const { RefCell::new((Vec::new(), Vec::new(), None)) };
+    }
+
+    /// REQ-456 ② and ③: the page says when there is no record; one opened shows the very text that is copied and handed
+    /// over, and apart from it what is only for this computer.
+    #[test]
+    fn the_about_page_shows_a_crash_record_as_it_is_reported() {
+        use ft_common::crash::{Fault, Place, Program};
+        fn take(all: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
+            ft_common::crash::take(all, new, turn, now);
+        }
+        install(MoreHooks {
+            about: || AboutNow { version: "1.2.3", licence: "MIT", notices: "a 1\n\ntext" },
+            crashes: || CrashesNow { notice: true, crashes: CRASHES.with(|c| c.borrow().1.iter().map(|r| CrashNow { record: r.clone(), when: format!("at {}", r.crash.at) }).collect()) },
+            crash_act: |act, r| {
+                CRASHES.with(|c| {
+                    let mut c = c.borrow_mut();
+                    c.0.push((act, r.report()));
+                    if act == CrashAct::Delete {
+                        c.1.retain(|k| k != r);
+                        if let Some(again) = c.2.take() {
+                            take(&mut c.1, again, (0, 0), 400);
+                        }
+                    }
+                });
+                Ok(if act == CrashAct::Delete { String::new() } else { "好了".into() })
+            },
+            feedback: || Ok("开了".into()),
+            ..hooks()
+        });
+        assert!(create(PageId::About));
+        assert_eq!(row_of(ids::NO_CRASHES).title, text::NO_CRASHES.s());
+        let crash = |program, outcome, at| Crash {
+            version: "0.19.0".into(),
+            program,
+            windows: [10, 0, 26100, 1],
+            at,
+            outcome,
+            fault: Fault::Panic,
+            place: Place::line("finaltools.exe", "app.rs", 7),
+            calls: vec![Place::offset("secret-名.dll", 16)],
+        };
+        let quit = crash(Program::Main, Outcome::Ended, 100);
+        assert!(open_crash(&quit) == ids::CRASH_NOTICE && row_of(ids::CRASH_NOTICE).detail.ends_with(text::CRASH_GONE.s()));
+        CRASHES.with(|c| {
+            let all = &mut c.borrow_mut().1;
+            take(all, quit.clone(), (0, 0), 100);
+            take(all, crash(Program::Main, Outcome::WentOn, 200), (0, 0), 200);
+        });
+        refresh();
+        let id = |at: Id, what: Id| ids::CRASHES + ids::CRASH_IDS * at + what;
+        assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != ids::NO_CRASHES && r.id != id(1, ids::REPORT_TEXT)));
+        // The line in the input window leads to the one it is about, though another is newer.
+        assert_eq!(open_crash(&quit), id(1, 0));
+        let Set::Box(shown, _) = row_of(id(1, ids::REPORT_TEXT)).set else { panic!("the report") };
+        assert!(!shown.contains("secret-名") && !shown.contains("at 100"), "{shown}");
+        let here = row_of(id(1, ids::HERE_ONLY)).detail;
+        assert!(here.contains("secret-名.dll") && here.contains("at 100"), "{here}");
+        assert!(row_of(id(1, ids::HAND_OVER)).detail.contains("GitHub"));
+        for (button, act) in [(ids::COPY_REPORT, CrashAct::Copy), (ids::REPORT, CrashAct::Report)] {
+            assert!(event(&Event::Click(id(1, button))));
+            assert_eq!(CRASHES.with(|c| c.borrow_mut().0.pop()), Some((act, shown.clone())));
+            assert!(row_of(id(1, ids::HAND_OVER)).detail.ends_with("\n好了"));
+        }
+        // A report that does not show is not handed over.
+        assert!(!event(&Event::Click(id(0, ids::REPORT))) && CRASHES.with(|c| c.borrow().0.is_empty()));
+        // A newer one comes before both: a press is still about the one it was made on.
+        CRASHES.with(|c| take(&mut c.borrow_mut().1, crash(Program::Files, Outcome::Ended, 300), (0, 0), 300));
+        refresh();
+        assert!(event(&Event::Click(id(1, ids::REPORT))));
+        assert_eq!(CRASHES.with(|c| c.borrow_mut().0.pop()), Some((CrashAct::Report, shown.clone())));
+        assert!(event(&Event::Click(id(0, ids::DELETE))));
+        assert!(CRASHES.with(|c| c.borrow().1.iter().map(|r| r.crash.at).eq([300, 100])));
+        // What is gone is asked nothing more, and the opened one stays open.
+        assert!(!event(&Event::Click(id(0, ids::DELETE))));
+        assert!(matches!(row_of(id(1, ids::REPORT_TEXT)).set, Set::Box(text, _) if text == shown));
+        assert!(event(&Event::Click(id(1, ids::VIEW))));
+        assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(1, ids::REPORT_TEXT)));
+        // It came again: what a press was made on says something else by now, and the new text shows first.
+        assert!(event(&Event::Click(id(1, ids::VIEW))));
+        CRASHES.with(|c| take(&mut c.borrow_mut().1, crash(Program::Main, Outcome::Ended, 400), (0, 0), 400));
+        refresh();
+        for button in [ids::COPY_REPORT, ids::REPORT, ids::DELETE] {
+            assert!(!event(&Event::Click(id(1, button))));
+        }
+        assert!(CRASHES.with(|c| c.borrow().0.len() == 1 && c.borrow().1.len() == 2));
+        assert!(matches!(row_of(id(3, ids::REPORT_TEXT)).set, Set::Box(text, _) if text != shown));
+        assert!(event(&Event::Click(id(3, ids::COPY_REPORT))) && CRASHES.with(|c| c.borrow_mut().0.pop()).is_some());
+        assert!(event(&Event::Click(id(3, ids::DELETE))));
+        CRASHES.with(|c| take(&mut c.borrow_mut().1, quit.clone(), (0, 0), 400));
+        refresh();
+        assert!(row_of(id(4, 0)).title.contains("at 100") && groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(4, ids::REPORT_TEXT)));
+        // The very same comes again as it is deleted: a second press on the first is not about it.
+        CRASHES.with(|c| c.borrow_mut().2 = Some(quit.clone()));
+        assert!(event(&Event::Click(id(4, ids::VIEW))) && event(&Event::Click(id(4, ids::DELETE))) && !event(&Event::Click(id(4, ids::DELETE))));
+        assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != id(5, ids::REPORT_TEXT)));
+        assert!(event(&Event::Click(id(5, ids::DELETE))) && event(&Event::Click(id(2, ids::DELETE))));
+        row_of(ids::NO_CRASHES);
+        assert!(event(&Event::Click(ids::FEEDBACK)) && row_of(ids::FEEDBACK).detail.ends_with("\n开了"));
         forget();
     }
 }

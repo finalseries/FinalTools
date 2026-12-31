@@ -204,7 +204,7 @@ impl Rows {
     }
 
     /// The row `asked` for, once for each new number.
-    pub(super) fn seek(&mut self, asked: Option<&(String, u32)>) {
+    pub(super) fn seek(&mut self, asked: Option<&(Sought, u32)>) {
         let number = asked.map(|(_, number)| *number);
         self.brings = number.is_some() && self.sought != number;
         if number.is_none() {
@@ -222,6 +222,24 @@ impl Rows {
         self.local.finish_frame(|p| {
             let _ = window.drop_image(p.0);
         });
+    }
+}
+
+/// Which row is looked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sought {
+    /// The one with this title, or the first of the group with it.
+    Titled(String),
+    /// Of rows that may have the same title.
+    Row(Id),
+}
+
+impl Sought {
+    fn is(&self, row: &Setting, group: &Group) -> bool {
+        match self {
+            Sought::Titled(title) => *title == row.title || !group.title.is_empty() && *title == group.title && row.id == group.rows[0].id,
+            Sought::Row(id) => *id == row.id,
+        }
     }
 }
 
@@ -284,26 +302,37 @@ impl Centre {
         let t = look.t;
         let small = |text: &str| div().px(px(PAD)).text_size(px(NOTE)).line_height(px(NOTE_LINE)).child(shared(text));
         let mut lines: Vec<AnyElement> = Vec::new();
+        // The lines of the row that is brought into sight, with those of the rows after it that have no title and so are its.
+        let mut brought: Option<std::ops::Range<usize>> = None;
         for row in &group.rows {
             let first = lines.len();
             self.setting(row, scene, look, window, cx, &mut lines);
-            if let Some((_, number)) = scene.seek.as_ref().filter(|(title, _)| *title == row.title || !group.title.is_empty() && *title == group.title && row.id == group.rows[0].id) {
+            if let Some(b) = brought.as_mut().filter(|b| b.end == first && row.title.is_empty()) {
+                b.end = lines.len();
+            }
+            if let Some((_, number)) = scene.seek.as_ref().filter(|(what, _)| what.is(row, group)) {
                 // What the person looked for is brought into sight, and lit until they have seen which it is.
-                let brings = (std::mem::take(&mut self.rows.brings) && lines.len() > first).then(|| {
+                if std::mem::take(&mut self.rows.brings) && lines.len() > first {
                     self.rows.sought = Some(*number);
-                    into_sight(&self.scroll)
-                });
+                    brought = Some(first..lines.len());
+                }
                 let glow = div().absolute().inset_0().rounded(px(glass::ROW_RADIUS)).bg(look.accent).moves(("ft-sought", *number as usize), Move::once(SOUGHT), |d, k| d.opacity(0.22 * (1.0 - k * k)));
                 if let Some(line) = lines.get_mut(first) {
                     let made = std::mem::replace(line, div().into_any_element());
-                    *line = div().debug_selector(|| "ft-sought".into()).relative().w_full().child(glow).child(made).children(brings).into_any_element();
+                    *line = div().debug_selector(|| "ft-sought".into()).relative().w_full().child(glow).child(made).into_any_element();
                 }
             }
         }
-        let made = lines.into_iter().enumerate().map(|(i, line)| {
+        let mut made: Vec<AnyElement> = Vec::new();
+        for (i, line) in lines.into_iter().enumerate() {
             let between = (i > 0).then(|| glass::hairline(&t, PAD).right_0().top_0());
-            div().relative().w_full().px(px(INSET)).py(px(INSET)).children(between).child(line)
-        });
+            made.push(div().relative().w_full().px(px(INSET)).py(px(INSET)).children(between).child(line).into_any_element());
+        }
+        if let Some(b) = brought {
+            let at = b.start;
+            let whole = div().relative().w_full().flex().flex_col().children(made.drain(b).collect::<Vec<_>>()).child(into_sight(&self.scroll));
+            made.insert(at, whole.into_any_element());
+        }
         let stage = group.stage.as_ref().map(|s| self.stage(s, look, window, cx));
         let card = (stage.is_some() || !group.rows.is_empty()).then(|| {
             div().w_full().flex().flex_col().rounded(px(glass::CARD_RADIUS)).raised(&t).children(stage).children(made)

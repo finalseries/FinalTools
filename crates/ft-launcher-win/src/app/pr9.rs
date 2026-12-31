@@ -16,7 +16,6 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[cfg(not(feature = "desktop-tests"))]
 use ft_actions_core::action::Outcome as ActionOutcome;
 use ft_actions_core::settings::ActionSettings;
 #[cfg(not(feature = "desktop-tests"))]
@@ -30,6 +29,7 @@ use ft_prefs_core::cliphold::{self, Arrival, Host, Limits, NotDone, Outcome, Rec
 use ft_prefs_core::diagnostics::{self, readout, ClipCounts, Counts, Facts, Monitor, Os, ShotCounts};
 use ft_prefs_core::groups::{Group, Holder, Value};
 use ft_prefs_core::notice::Report;
+use ft_prefs_core::prefs::Prefs;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::HFONT;
 
@@ -85,7 +85,7 @@ pub(super) mod text {
     pub const USAGE_TITLE: Text = Text::new("清空使用历史", "Clear Usage History");
     pub const USAGE: Text = Text::new("将清空最近区和学习记录。自添条目、别名、固定的条目和各项设置都会保留。", "This clears Recent and everything FinalTools has learned from how you use it. Items you added, aliases, pinned items, and settings are kept.");
     pub const LOG_TITLE: Text = Text::new("清空日志", "Clear Logs");
-    pub const LOG: Text = Text::new("将清空日志文件 launcher.log，并删除较早的 launcher.log.1。设置和数据都不受影响。", "This clears the log file launcher.log and deletes the older launcher.log.1. Your settings and data aren’t affected.");
+    pub const LOG: Text = Text::new("将清空日志文件 launcher.log，并删除较早的 launcher.log.1 和全部崩溃记录。设置和数据都不受影响。", "This clears the log file launcher.log and deletes the older launcher.log.1 and all crash records. Your settings and data aren’t affected.");
     pub const CLEAR_OK: Text = Text::new("清空", "Clear");
     pub const USAGE_DONE: Text = Text::new("已清空使用历史。", "Usage history cleared.");
     pub fn clipboard_done(n: usize) -> String {
@@ -98,6 +98,8 @@ pub(super) mod text {
     pub const OPEN_FAILED: Text = Text::new("无法打开文件夹。", "The folder couldn’t be opened.");
     pub const COPIED: Text = Text::new("已复制诊断信息。", "Diagnostics copied.");
     pub const COPY_FAILED: Text = Text::new("诊断信息没能复制，请重试。", "The diagnostics couldn’t be copied. Try again.");
+    pub const PAGE_OPENED: Text = Text::new("已在浏览器里打开。", "Opened in your browser.");
+    pub const PAGE_FAILED: Text = Text::new("无法打开浏览器。", "The browser couldn’t be opened.");
     pub const LICENCE: &str = env!("CARGO_PKG_LICENSE");
 }
 
@@ -436,6 +438,10 @@ pub(super) fn install() {
         export_notes: || super::notes::export_all(dialog_parts().0).map(str::to_string),
         update_current: super::update::current,
         update_act: super::update::act,
+        crashes: super::crashes::current,
+        crash_act: super::crashes::act,
+        crash_notice: |on| set_switch(on, |p| &mut p.crash_notice),
+        feedback,
     });
 }
 
@@ -639,7 +645,8 @@ fn data_current() -> DataNow {
     let files: u64 = Group::ALL.iter().map(|g| size_of(&dir.join(g.file()))).sum::<u64>()
         + size_of(&dir.join(ft_launcher_core::persist::USER_DATA_FILE)).saturating_sub(usage);
     let logs: Vec<PathBuf> = [LOG, LOG_KEPT].iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect();
-    let log_bytes: u64 = logs.iter().map(|p| size_of(p)).sum();
+    let (crashes, crash_bytes) = super::crashes::count();
+    let log_bytes: u64 = logs.iter().map(|p| size_of(p)).sum::<u64>() + crash_bytes;
     let notes = super::notes::facts();
     super::notes::count_size();
     DataNow {
@@ -651,7 +658,7 @@ fn data_current() -> DataNow {
         notes: readout::notes(c.notes, notes.and_then(|n| n.size)),
         exporting_notes: notes.map(|n| n.exporting),
         shots: crate::centre::shots_now().map(|_| readout::shots(c.shots, folder_bytes(&dir.join(SHOTS)))),
-        log: readout::log(logs.len(), log_bytes),
+        log: readout::log(logs.len(), log_bytes, crashes),
         verbose: super::with(|a| a.prefs.verbose_log).unwrap_or(false),
     }
 }
@@ -719,7 +726,9 @@ fn clear(what: Clearing) -> Went {
             let Some(dir) = data_dir() else { return Err(text::LOG_FAILED.to_string()) };
             // What was waiting reaches the file first, so the clear takes it too.
             crate::util::flush_log(std::time::Duration::from_secs(1));
+            let crashes = super::crashes::clear();
             match clear_log(&dir) {
+                Ok(()) if !crashes => Err(text::LOG_FAILED.to_string()),
                 Ok(()) => {
                     log("settings: the log was cleared");
                     Ok(text::LOG_DONE.to_string())
@@ -733,30 +742,36 @@ fn clear(what: Clearing) -> Went {
     }
 }
 
-/// 详细日志: saved in `preferences.json`; `None` when saved. Built on the preferences as accepted under the
-/// generation it is saved with; a stale save is built again on the newer ones once, as the 常规 page's (H4).
+/// 详细日志 (REQ-437).
 fn set_verbose(on: bool) -> Option<String> {
+    let failed = set_switch(on, |p| &mut p.verbose_log);
+    if failed.is_none() {
+        VERBOSE.store(on, Ordering::Relaxed);
+        log(&format!("log: 详细日志 {}", if on { "on" } else { "off" }));
+    }
+    failed
+}
+
+/// A switch saved in `preferences.json`; `None` when saved. Built on the preferences as accepted under the
+/// generation it is saved with; a stale save is built again on the newer ones once, as the 常规 page's (H4).
+fn set_switch(on: bool, switch: fn(&mut Prefs) -> &mut bool) -> Option<String> {
     let mut seen = super::with(|a| a.store.accepted(Group::Preferences))?;
     super::drain_mailboxes();
     for attempt in 0..2 {
-        let tried = super::with(|a| {
-            if a.prefs.verbose_log == on {
-                return None;
-            }
+        let saved = super::with(|a| {
             let mut p = a.prefs.clone();
-            p.verbose_log = on;
-            Some(a.store.save_unless_accepted_since(Value::Preferences(p.clone()), seen).map(|()| p))
+            if std::mem::replace(switch(&mut p), on) == on {
+                return Ok(p);
+            }
+            a.store.save_unless_accepted_since(Value::Preferences(p.clone()), seen).map(|()| p)
         })?;
-        let saved = tried?;
         match saved {
             Ok(p) => {
                 super::with(|a| a.prefs = p);
-                VERBOSE.store(on, Ordering::Relaxed);
-                log(&format!("log: 详细日志 {}", if on { "on" } else { "off" }));
                 return None;
             }
             Err(SaveRefusal::Stale { now }) if attempt == 0 => {
-                log("settings: preferences.json changed under 详细日志; merged again");
+                log("settings: preferences.json changed under a switch; merged again");
                 seen = now;
                 super::drain_mailboxes();
             }
@@ -797,35 +812,29 @@ fn open(_folder: Folder) -> String {
     }
 }
 
-/// The running Windows version: the product version of `kernel32.dll`, which ships with Windows. VerQueryValueW's
-/// root block `\` gives the file's VS_FIXEDFILEINFO, whose dwProductVersionMS and dwProductVersionLS are "the binary
-/// version number of the product with which this file was distributed" (Microsoft Learn, VS_FIXEDFILEINFO). Unlike
-/// GetVersionEx, it does not depend on the program's manifest.
+/// The version of Windows as it says it of itself; zeros for what cannot be read. Its files may all be of an earlier build,
+/// where an update only switched on what was there.
+pub(super) fn windows_version() -> [u32; 4] {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let number = |name: PCWSTR| {
+        let (mut value, mut size) = (0u32, std::mem::size_of::<u32>() as u32);
+        // SAFETY: the value is as large as the call is told.
+        let done = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut size)) };
+        if done.is_ok() { value } else { 0 }
+    };
+    let mut text = [0u16; 16];
+    let mut size = size_of_val(&text) as u32;
+    // SAFETY: the buffer is as large as the call is told.
+    let done = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
+    let build = String::from_utf16_lossy(&text).trim_end_matches('\0').parse().ok().filter(|_| done.is_ok()).unwrap_or(0);
+    [number(w!("CurrentMajorVersionNumber")), number(w!("CurrentMinorVersionNumber")), build, number(w!("UBR"))]
+}
+
 fn os_version() -> Os {
-    use windows::core::w;
-    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
-    let file = w!("kernel32.dll");
-    // SAFETY: the buffer is sized by the system's own answer, and the fixed info read stays inside it.
-    unsafe {
-        let n = GetFileVersionInfoSizeW(file, None);
-        if n == 0 {
-            return Os::default();
-        }
-        let mut buf = vec![0u8; n as usize];
-        if GetFileVersionInfoW(file, None, n, buf.as_mut_ptr().cast()).is_err() {
-            return Os::default();
-        }
-        let mut info: *mut core::ffi::c_void = std::ptr::null_mut();
-        let mut len = 0u32;
-        if !VerQueryValueW(buf.as_ptr().cast(), w!("\\"), &mut info, &mut len).as_bool()
-            || info.is_null()
-            || (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>()
-        {
-            return Os::default();
-        }
-        let f = &*(info as *const VS_FIXEDFILEINFO);
-        Os::new(f.dwProductVersionMS >> 16, f.dwProductVersionMS & 0xFFFF, f.dwProductVersionLS >> 16, f.dwProductVersionLS & 0xFFFF, "")
-    }
+    let [major, minor, build, revision] = windows_version();
+    Os::new(major, minor, build, revision, "")
 }
 
 fn facts() -> Option<Facts> {
@@ -849,9 +858,19 @@ fn facts() -> Option<Facts> {
 
 fn copy_diagnostics() -> Went {
     let Some(f) = facts() else { return Err(text::COPY_FAILED.to_string()) };
-    let body = diagnostics::text(&f);
+    let copied = copy(&diagnostics::text(&f));
+    log(&format!("settings: diagnostics {}", if copied { "copied" } else { "not copied" }));
+    if copied {
+        Ok(text::COPIED.to_string())
+    } else {
+        Err(text::COPY_FAILED.to_string())
+    }
+}
+
+/// `body` on the clipboard, for a button of a page.
+pub(super) fn copy(body: &str) -> bool {
     #[cfg(feature = "desktop-tests")]
-    let copied = hand("copy", &body);
+    let copied = hand("copy", body);
     #[cfg(not(feature = "desktop-tests"))]
     let copied = {
         // 03's copy path (REQ-331): through 02's engine when it runs, so the copy is collected with the source
@@ -865,14 +884,20 @@ fn copy_diagnostics() -> Went {
                 started: crate::copy::SHOWINGS.load(Ordering::SeqCst),
                 seen: &|_| {},
             };
-            run.copy_text(&body) == ActionOutcome::Done
+            run.copy_text(body) == ActionOutcome::Done
         })
     };
-    log(&format!("settings: diagnostics {}", if copied { "copied" } else { "not copied" }));
-    if copied {
-        Ok(text::COPIED.to_string())
+    copied
+}
+
+/// 反馈问题 (REQ-436): the page of a new issue, with nothing filled in.
+fn feedback() -> Went {
+    let opened = super::with(|a| a.system.clone()).is_some_and(|s| s.open_address(ft_common::crash::NEW_ISSUE) == ActionOutcome::Done);
+    log(&format!("settings: 反馈问题 {}", if opened { "opened" } else { "failed" }));
+    if opened {
+        Ok(text::PAGE_OPENED.to_string())
     } else {
-        Err(text::COPY_FAILED.to_string())
+        Err(text::PAGE_FAILED.to_string())
     }
 }
 
@@ -937,6 +962,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The build that Windows shows, which its files need not have.
+    #[test]
+    fn the_version_of_windows_is_the_one_it_shows() {
+        let shown = std::process::Command::new("cmd").args(["/d", "/c", "ver"]).output().unwrap().stdout;
+        let version = windows_version().map(|n| n.to_string()).join(".");
+        assert!(String::from_utf8_lossy(&shown).contains(&version), "{version}");
     }
 
     #[test]
