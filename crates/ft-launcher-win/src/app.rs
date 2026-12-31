@@ -170,6 +170,8 @@ pub use plugins::TEST_FILE as STORE_TEST_FILE;
 /// PR B: the update crates, reachable from the program's tests through this library (the root manifest names no
 /// other crate; decision 17 approved the dependency here).
 pub use ft_update_core as update_core;
+#[cfg(feature = "desktop-tests")]
+pub use ft_common::crash as crash_report;
 pub use ft_update_win as update_win;
 /// Plug-ins PR 3: the store's model and formats, for the desktop tests.
 pub use ft_plugin_core as plugin_core;
@@ -229,6 +231,10 @@ pub const WM_TEST_TRAY: u32 = WM_APP + 0x37;
 /// K-427's desktop test drives the import through it, with no window shown.
 #[cfg(feature = "desktop-tests")]
 pub const WM_TEST_BACKUP: u32 = WM_APP + 0x50;
+/// Test builds only: this program fails, for 04's K-470 to K-476. wParam 1 is a failure it goes on after, whose text no
+/// record may hold; 2 one that ends it.
+#[cfg(feature = "desktop-tests")]
+pub const WM_TEST_CRASH: u32 = WM_APP + 0x52;
 /// The sentence of a hotkey notice whose click opens the 快捷键 page (REQ-401 ③).
 const HOTKEY_LINK: Text = Text::new("点击此提示，打开设置", "Click this notification to open Settings");
 /// On the launcher window: paint a confirm step again that no frame has shown yet.
@@ -3160,6 +3166,14 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TEST_WRITE_FAULT => {
             with(|a| a.write_fault.fail_next_at(0));
             Some(LRESULT(1))
+        }
+        #[cfg(feature = "desktop-tests")]
+        WM_TEST_CRASH => {
+            if wp.0 == 2 {
+                // SAFETY: none; the program is meant to end here.
+                unsafe { std::ptr::null_mut::<u32>().with_addr(8).write_volatile(1) };
+            }
+            panic!("secret-words");
         }
         WM_SETTLE_DEACTIVATION => {
             settle_deactivation(wp.0);

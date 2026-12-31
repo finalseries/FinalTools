@@ -1462,3 +1462,40 @@ made two days before, was the look to follow. Every settings page is now cards o
   once what turns it on.
 - **What cannot be taken back stands last and in red**, with what it would remove on the same row, and still asks.
 - **A setting found by the search is brought into sight** and lit for a moment (`Scene::seek`), as its page can be longer than the window.
+
+## 19. Crash records (REQ-455, REQ-456, SAFE-414; 2026-12-31)
+
+| Part | Where | What |
+| --- | --- | --- |
+| What a record is, the report, the module list | `crates/ft-common/src/crash.rs` | Pure, with its tests. A note has no field for the text of an error, so none can be kept |
+| Noting a failure | `crates/ft-win-common/src/crash.rs` | A panic hook and a filter for unhandled exceptions, in all three programs |
+| The records and the line | `crates/ft-launcher-win/src/app/crashes.rs` | `crashes/records.json` in the data folder; the line in the input window's bar |
+| The page | `crates/ft-launcher-win/src/centre/more.rs` | 崩溃记录 and 反馈问题 on 关于 |
+
+- **A failing program only writes a note**, a small text file in `crashes/`. The main program takes the notes into the
+  records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder and the
+  version in their command line (`--crash-notes`); started by anyone else, they note nothing.
+- **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so its note says that the
+  program ended, and is written again two seconds later if the program is still there. A clean end sets the notes of its own
+  run right at once. While the main program runs it leaves its own notes that say "ended" alone.
+- **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
+  one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
+- **Limits:** 48 calls in a note, 100 notes a run, 64 KB read of a note, 20 records, 30 days. The address of a report is at
+  most 7000 characters: the last calls go until it fits, and the page shows the text after that. Windows handed an address of
+  8000 characters to the program for it whole (tried 2026-12-31 on Windows 11).
+- **The line** shows in the first input window a person calls up after the main program ended by its own failure, as long as
+  that window is up, and in no other. That it was told is kept as soon as a frame had it. It has no place over an open
+  extension or a question, and then waits for the next window. With 意外退出后提示 off, what happened until then is
+  not told later either.
+- **What no record is made of:** what ends a program without either hook running (Task Manager, a power cut, the end of
+  the session), a failure before the data folder is known, and Windows' fast fail, which skips the filter on purpose.
+- **The names a report may hold** (`KNOWN`), compared without regard to case and always written as here. Any other module is
+  「其他模块」, its real name shown on this computer only.
+  - FinalTools: `finaltools.exe`, `ft-screenshot.exe`, `ft-files.exe`
+  - Windows: `advapi32.dll`, `bcrypt.dll`, `bcryptprimitives.dll`, `clbcatq.dll`, `combase.dll`, `comctl32.dll`, `comdlg32.dll`, `coremessaging.dll`, `coreuicomponents.dll`, `crypt32.dll`, `d2d1.dll`, `d3d10warp.dll`, `d3d11.dll`, `d3d12.dll`, `d3d12core.dll`, `d3dcompiler_47.dll`, `dcomp.dll`, `dwmapi.dll`, `dwrite.dll`, `dxcore.dll`, `dxgi.dll`, `gdi32.dll`, `gdi32full.dll`, `imm32.dll`, `kernel32.dll`, `kernelbase.dll`, `mf.dll`, `mfplat.dll`, `mfreadwrite.dll`, `mmdevapi.dll`, `msctf.dll`, `msvcp_win.dll`, `msvcrt.dll`, `ntdll.dll`, `ole32.dll`, `oleaut32.dll`, `propsys.dll`, `rpcrt4.dll`, `sechost.dll`, `shcore.dll`, `shell32.dll`, `shlwapi.dll`, `textinputframework.dll`, `twinapi.appcore.dll`, `ucrtbase.dll`, `uiautomationcore.dll`, `user32.dll`, `uxtheme.dll`, `win32u.dll`, `windows.storage.dll`, `windowscodecs.dll`, `winhttp.dll`, `ws2_32.dll`
+  - Display drivers: `amdxc64.dll`, `amdxx64.dll`, `atidxx64.dll`, `igc64.dll`, `igd10iumd64.dll`, `igd10um64xe.dll`, `igd12umd64.dll`, `nvldumdx.dll`, `nvoglv64.dll`, `nvwgf2umx.dll`
+  - Input methods, security programs, recorders and overlays: `aswhook.dll`, `discordhook64.dll`, `gameoverlayrenderer64.dll`, `graphics-hook64.dll`, `rtsshooks64.dll`, `sogoupy.ime`, `sogoutsf.ime`, `sysfer.dll`
+- **To make it fail**, for K-470 to K-476. In a build with `desktop-tests`, send the launcher's window `WM_TEST_CRASH`
+  (`WM_APP + 0x52`): wParam 1 is a failure it goes on after, whose error text is `secret-words`; 2 ends the program with an
+  access violation. The screenshot program ends at its next start after `WM_TEST_SHOT` 7 with lParam 1. In a normal build,
+  a thread started from outside at an address that holds no code does the same as 2. `tests/desktop/crashes.rs` goes through them.

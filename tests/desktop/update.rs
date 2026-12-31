@@ -285,6 +285,11 @@ fn picked(s: &State) -> Option<&str> {
 /// Runs 设置 from a summon, then shows the page titled `title`.
 pub fn open_page(l: &Launcher, setup: &Setup, title: &str) -> HWND {
     l.summon();
+    open_page_from(l, setup, title)
+}
+
+/// The same from an input window that shows.
+pub fn open_page_from(l: &Launcher, setup: &Setup, title: &str) -> HWND {
     l.search("shezhi");
     l.wait("设置 selected", |s| picked(s) == Some("FinalTools 设置"));
     assert!(wait_until(WAIT, || l.input_window().is_some_and(|h| foreground() == h)), "the input window in front before Enter\n{}", desk_report());

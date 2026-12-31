@@ -3196,6 +3196,11 @@ pub fn test_lines() -> String {
                 out.push_str(&format!("settings_text_{texts}\t{}\n", esc(text)));
                 texts += 1;
             }
+            // The third parties' notices are too long for a state.
+            Item::Box { text, .. } if text.len() < 8192 => {
+                out.push_str(&format!("settings_text_{texts}\t{}\n", esc(text)));
+                texts += 1;
+            }
             Item::Heading(text) => {
                 out.push_str(&format!("settings_heading_{headings}\t{}\n", esc(text)));
                 headings += 1;
