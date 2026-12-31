@@ -3,7 +3,7 @@ use super::*;
 use ft_launcher_core::session::SUM_LINES;
 use ft_ui::input_window::SumCard;
 
-/// The plug-in rows over the session's lines for the typed text ([`plugins::Plugins::rows`]), a line always left
+/// The plug-in rows over the session's lines for the typed text ([`plugins::Plugins::rows_for`]), a line always left
 /// for the session's own (the session keeps its selection inside the rest, [`Session::set_reserved_lines`]); none
 /// in a confirm step, while a panel is open, or where a typed text is a sum (03's REQ-338). What a sum that was attached comes to
 /// stands over them (REQ-349).
@@ -13,12 +13,19 @@ pub(super) fn plugin_rows(a: &App) -> plugins::Rows {
 
 /// `room`: how many lines the window has room for.
 pub(super) fn rows_over(session: &Session, plugins: &plugins::Plugins, room: usize) -> plugins::Rows {
+    matching_rows(session, plugins, room).0
+}
+
+/// Keep the matches for drawing this scene only.
+fn matching_rows(session: &Session, plugins: &plugins::Plugins, room: usize) -> (plugins::Rows, Vec<plugins::Match>) {
     let under = session.view().sum_lines();
     if session.confirm().is_some() || plugins.is_open() || under > 0 && session.attachment().is_none() {
-        return plugins::Rows::default();
+        return Default::default();
     }
+    let found = plugins.matches(session.text());
     // All of the sum's lines are left for it.
-    plugins::Rows { under, ..plugins.rows(session.text(), room.saturating_sub(under.saturating_sub(1))) }
+    let rows = plugins.rows_for(session.text(), found.len(), room.saturating_sub(under.saturating_sub(1)));
+    (plugins::Rows { under, ..rows }, found)
 }
 
 /// How many of them the window shows.
@@ -36,12 +43,20 @@ pub(super) fn reserve_lines(a: &mut App) {
 
 /// The selected plug-in row, if it is one the arrow keys reach.
 pub(super) fn plugin_selected(a: &App) -> Option<usize> {
-    a.plugins.selected(a.session.view().first_is_settled).filter(|s| *s < plugin_rows(a).reach)
+    selected_in(a, || plugin_rows(a))
+}
+
+fn selected_in(a: &App, rows: impl FnOnce() -> plugins::Rows) -> Option<usize> {
+    a.plugins.selected(a.session.view().first_is_settled).filter(|s| *s < rows().reach)
 }
 
 /// Result lines shown now: the plug-in rows, then the session's from its first visible one, as many as the
 /// session's own lines (the placement's, less the rows); none while a plug-in's panel takes the area, or the first are held back.
 pub(super) fn shown_lines(a: &App) -> usize {
+    shown_lines_with(a, || plugin_lines(a))
+}
+
+fn shown_lines_with(a: &App, plugin_lines: impl FnOnce() -> usize) -> usize {
     if a.session.confirm().is_some() {
         return CONFIRM_LINES;
     }
@@ -53,7 +68,7 @@ pub(super) fn shown_lines(a: &App) -> usize {
         return 0;
     }
     let v = a.session.view();
-    let rows = plugin_lines(a);
+    let rows = plugin_lines();
     let own = a.session.session_lines().min(preview::line_room(a).saturating_sub(rows));
     rows + v.lines.len().saturating_sub(v.top).min(own)
 }
@@ -151,11 +166,11 @@ pub(super) fn esc_closes(panel: Option<&ft_ui::plugin_panel::PanelScene>) -> boo
 }
 
 /// What Enter does with the selected line, and whether it has a menu.
-fn launcher_footer(a: &App) -> Footer {
+fn launcher_footer(a: &App, selected: Option<usize>) -> Footer {
     if a.plugins.answers_hold() {
         return Footer::default();
     }
-    if let Some(row) = plugin_selected(a) {
+    if let Some(row) = selected {
         let text = a.session.text();
         let enter = a.plugins.answers_verb(row, text).unwrap_or_else(|| tr!("打开", "Open").into());
         return Footer { enter: Some(enter), more: a.plugins.key_of_row(row, text).is_some(), ..Footer::default() };
@@ -196,14 +211,15 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
         };
     }
     let chip = chip_label(a);
-    let rows = plugin_rows(a);
+    let (rows, found) = matching_rows(&a.session, &a.plugins, preview::line_room(a));
     let plugin_rows = rows.shown;
+    let total = shown_lines_with(a, || plugin_rows);
     // Once: what it leaves room for is what is drawn.
     let question = files::question(a);
     let over = if question.is_some() { ft_ui::input_window::QUESTION_LINES } else { 0 };
     let shown = Shown {
         step: a.session.confirm_unshown(),
-        front: a.session.front_unshown(lines_inside(height_px - px(dpi, over as u32 * LINE_HEIGHT_DIP), dpi, shown_lines(a)).saturating_sub(plugin_rows)),
+        front: a.session.front_unshown(lines_inside(height_px - px(dpi, over as u32 * LINE_HEIGHT_DIP), dpi, total).saturating_sub(plugin_rows)),
         files: a.session.files_unshown().filter(|_| !a.plugins.answers_hold()),
         answers: a.plugins.answers_unshown(),
         showing: None,
@@ -216,12 +232,12 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let one_line = a.session.attachment().is_some();
     let v = a.session.view();
     let icon_px = px(dpi, ICON_DIP) as u32;
-    let n = session_lines_shown(a);
+    let n = total.saturating_sub(plugin_rows);
     let mut lines = Vec::with_capacity(n + plugin_rows);
     // The plug-in rows first (08-plugins); while one of them is selected, no line of the session's is.
-    let plugin_selected = plugin_selected(a);
-    lines.extend(a.plugins.lines(a.session.text(), plugin_rows, plugin_selected, &a.session.user().pinned));
-    let plugin_selected = plugin_selected.is_some();
+    let selected = selected_in(a, || rows);
+    lines.extend(a.plugins.lines_for(a.session.text(), found, plugin_rows, selected, &a.session.user().pinned));
+    let plugin_selected = selected.is_some();
     let pinned = |section: Section, key: &EntryKey| section == Section::Results && a.session.user().pinned.contains(key);
     let icon = |of| a.icons.get(&(of, icon_px)).cloned().flatten();
     let entry_icon = |e: &ft_launcher_core::catalog::Entry| icon(IconOf::Entry(e.key.clone()));
@@ -409,7 +425,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let room = a.session.text().is_empty() && chip.is_none();
     let gauges = if room { a.plugins.gauges() } else { Vec::new() };
     let stickers = if room { shot::launcher::stickers() } else { None };
-    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, preview: preview::scene(a), info: preview::info(a), footer: launcher_footer(a), ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, preview: preview::scene(a), info: preview::info(a), footer: launcher_footer(a, selected), ..Scene::default() }
 }
 
 /// Line `at` of the `n` in sight as a part of the card of what a sum comes to (03's REQ-345), if it is one: the first of its
@@ -445,6 +461,21 @@ fn lines_inside(height_px: i32, dpi: u32, shown: usize) -> usize {
 mod tests {
     use super::*;
     use super::super::tests::shown_session;
+
+    #[test]
+    fn the_next_scene_omits_a_withdrawn_match_for_the_same_text() {
+        let (mut s, _) = shown_session();
+        let mut p = plugins::Plugins::new(Box::new(plugins::mock::MockRuntime::new()), Arc::new(|| {}));
+        s.handle(3, Event::TextChanged("mock".into()));
+        p.text_changed(s.text());
+        let (rows, found) = matching_rows(&s, &p, 8);
+        assert_eq!((rows.shown, rows.reach), (1, 1));
+        let lines = p.lines_for(s.text(), found, rows.shown, p.selected(false), &[]);
+        assert!(matches!(lines.as_slice(), [SceneLine::Row { selected: true, .. }]));
+
+        p.withdraw(plugins::mock::ID);
+        assert_eq!(matching_rows(&s, &p, 8), (plugins::Rows::default(), Vec::new()));
+    }
 
     /// The step's lines come from the one rule that decides whether it fits.
     #[test]
