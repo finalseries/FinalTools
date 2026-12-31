@@ -180,7 +180,9 @@ pub fn report(message: FromHelper) {
     }
 }
 
-unsafe extern "system" fn exception(_: *const EXCEPTION_POINTERS) -> i32 {
+unsafe extern "system" fn exception(info: *const EXCEPTION_POINTERS) -> i32 {
+    // The filter of the crash notes calls this one before it notes anything, and nothing runs after `crash`.
+    unsafe { ft_win_common::crash::note_exception(info) };
     crash()
 }
 
@@ -199,5 +201,63 @@ fn crash() -> ! {
         }
         let _ = TerminateProcess(GetCurrentProcess(), 1);
         ExitProcess(1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_common::crash::{Outcome, Program};
+    use std::process::{Command, Stdio};
+    use windows::Win32::{
+        Foundation::EXCEPTION_ACCESS_VIOLATION, System::Diagnostics::Debug::RaiseException,
+    };
+
+    /// However this program fails, it leaves a note and still tells the host.
+    #[test]
+    fn a_failure_is_noted_before_the_program_ends() {
+        const HOW: &str = "FT_SCREENSHOT_FAILS";
+        if let Ok(how) = std::env::var(HOW) {
+            // As `main` does it.
+            let _pipes = install().expect("two pipes");
+            ft_win_common::crash::install_as_told(Program::Screenshot);
+            if how == "panic" {
+                panic!("secret-words");
+            }
+            unsafe { RaiseException(EXCEPTION_ACCESS_VIOLATION.0 as u32, 0, None) };
+            unreachable!("nobody handles it");
+        }
+        for how in ["exception", "panic"] {
+            let dir = std::env::temp_dir()
+                .join(format!("ft-screenshot-fails-{how}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            // The test program takes what follows `--` as names of tests, of which only the first is one.
+            let run = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "platform::tests::a_failure_is_noted_before_the_program_ends",
+                    "--exact",
+                    "--nocapture",
+                    "--",
+                    "--crash-notes",
+                ])
+                .arg(dir.join(ft_win_common::crash::FOLDER))
+                .args(["9.8.7", "10.0.26300.4"])
+                .env(HOW, how)
+                .stdin(Stdio::piped())
+                .output()
+                .unwrap();
+            assert_eq!(run.status.code(), Some(1), "{how}: {run:?}");
+            assert!(run.stdout.ends_with(CRASH_FRAME), "{how}: {run:?}");
+            let notes = ft_win_common::crash::collect(&dir);
+            let [note] = &notes[..] else {
+                panic!("{how}: {notes:?}")
+            };
+            assert_eq!(
+                (note.crash.program, note.crash.outcome),
+                (Program::Screenshot, Outcome::Ended)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

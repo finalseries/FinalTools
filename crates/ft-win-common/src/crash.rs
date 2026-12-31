@@ -803,11 +803,22 @@ unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
     if on == GOES_ON {
         return on;
     }
-    let Some(notes) = NOTES.get() else { return on };
+    // SAFETY: it is what Windows handed to this filter.
+    unsafe { note_exception(info) };
+    on
+}
+
+/// Notes the exception that the program ends with. A filter that was there before ours and ends the program itself calls
+/// this first, as nothing after it runs. The second call for one exception does nothing.
+///
+/// # Safety
+/// `info` is what Windows handed to the filter that calls this, and that filter still runs.
+pub unsafe fn note_exception(info: *const EXCEPTION_POINTERS) {
+    let Some(notes) = NOTES.get() else { return };
     if FAILING.swap(true, Ordering::AcqRel) {
         // Another thread failed first: its note is waited for here too, or this one would end the program before.
         noted();
-        return on;
+        return;
     }
     // SAFETY: Windows hands the filter its own record, valid while the filter runs.
     if let Some(record) = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) } {
@@ -823,7 +834,6 @@ unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
     READY.store(true, Ordering::Release);
     notes.faults.unpark();
     noted();
-    on
 }
 
 fn noted() {
