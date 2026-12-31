@@ -1,5 +1,7 @@
 //! The source application of a copy (REQ-202, plan 1.4): the process of the window in the foreground when the
-//! update was handled, named by the file description of its executable, else by the executable's file name.
+//! update was handled, named by the file description of its executable, else by the executable's file name. The
+//! launcher describes itself as "FinalTools", which here marks its own writes (REQ-209), so an ordinary copy from
+//! its window goes by the file name.
 //! Looked up on the engine thread, after the clipboard is closed, and only for a copy that was admitted.
 
 use std::collections::HashMap;
@@ -24,10 +26,16 @@ impl Names {
         if let Some(n) = self.0.get(&exe) {
             return Some(n.clone());
         }
-        let name = description(&exe).or_else(|| Path::new(&exe).file_name().map(|f| f.to_string_lossy().into_owned()))?;
+        let name = display_name(description(&exe), &exe)?;
         self.0.insert(exe, name.clone());
         Some(name)
     }
+}
+
+/// The name of a copy's program: its file description, else its file name. A description that reads
+/// [`FINALTOOLS`] does not count, so that name stays with the writes FinalTools makes itself.
+fn display_name(description: Option<String>, exe: &str) -> Option<String> {
+    description.filter(|d| d != FINALTOOLS).or_else(|| Path::new(exe).file_name().map(|f| f.to_string_lossy().into_owned()))
 }
 
 /// The file name of a process's executable, such as `SnippingTool.exe`.
@@ -76,5 +84,19 @@ pub(crate) fn description(exe: &str) -> Option<String> {
         let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
         let s = String::from_utf16_lossy(&units[..end]).trim().to_string();
         (!s.is_empty()).then_some(s)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// REQ-202, REQ-209: an ordinary copy from the launcher's window is not marked as FinalTools' own write.
+    #[test]
+    fn an_ordinary_copy_from_the_launcher_goes_by_its_file_name() {
+        let named = |d: Option<&str>, exe| display_name(d.map(String::from), exe);
+        assert_eq!(named(Some("FinalTools"), r"C:\Apps\FinalTools\finaltools.exe").as_deref(), Some("finaltools.exe"));
+        assert_eq!(named(Some("Notepad"), r"C:\Windows\notepad.exe").as_deref(), Some("Notepad"));
+        assert_eq!(named(None, r"C:\Apps\plain.exe").as_deref(), Some("plain.exe"));
     }
 }
