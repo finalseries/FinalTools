@@ -14,7 +14,8 @@ use ft_launcher_core::settings::Settings;
 use ft_ui::input_window::preview::{FileCard, Info, Offer, Preview, PreviewAct};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAGS_AND_ATTRIBUTES, WIN32_FILE_ATTRIBUTE_DATA};
+use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, WIN32_FILE_ATTRIBUTE_DATA};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::UI::Shell::{SHFormatDateTimeW, SHGetFileInfoW, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES};
 
 use super::hosted::Window;
@@ -301,11 +302,16 @@ fn to_ask(asked: &mut Option<Asked>, card: Option<&FilePath>) -> Option<FilePath
     card.cloned()
 }
 
-/// Of its name alone, which Windows looks up among the kinds it knows; the file is not touched.
-fn kind(path: &[u16], attributes: u32) -> String {
+/// Of the end of its name alone, which Windows looks up among the kinds it knows; the file is not touched. The path itself may be
+/// longer than what Windows takes here. COM is there on this thread, see [`with_com`].
+fn kind(path: &FilePath, is_folder: bool) -> String {
+    let name = path.0.rsplit(|c| *c == u16::from(b'\\')).next().unwrap_or_default();
+    let ending = name.iter().rposition(|c| *c == u16::from(b'.')).filter(|_| !is_folder).map_or(&[][..], |at| &name[at..]);
+    let short: Vec<u16> = [u16::from(b'x')].iter().chain(ending).copied().chain([0]).collect();
+    let attributes = if is_folder { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
     let mut i = SHFILEINFOW::default();
-    // SAFETY: a terminated path, and the structure with its size.
-    let n = unsafe { SHGetFileInfoW(PCWSTR(path.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attributes), Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) };
+    // SAFETY: a terminated name, and the structure with its size.
+    let n = unsafe { SHGetFileInfoW(PCWSTR(short.as_ptr()), attributes, Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) };
     if n == 0 {
         return String::new();
     }
@@ -313,15 +319,26 @@ fn kind(path: &[u16], attributes: u32) -> String {
     String::from_utf16_lossy(&i.szTypeName[..end])
 }
 
+/// `f` on this thread with COM, which the shell needs to name a kind. Where there is none the rest is known all the same.
+fn with_com<T>(f: impl FnOnce() -> T) -> T {
+    // SAFETY: COM is set up and torn down on this thread around `f`.
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    let is = f();
+    if init.is_ok() {
+        // SAFETY: as above, once for the one that worked.
+        unsafe { CoUninitialize() };
+    }
+    is
+}
+
 fn facts(path: &FilePath) -> Option<Facts> {
-    let path: Vec<u16> = path.0.iter().copied().chain([0]).collect();
+    let whole: Vec<u16> = path.0.iter().copied().chain([0]).collect();
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     // SAFETY: a terminated path, and the structure the level names.
-    unsafe { GetFileAttributesExW(PCWSTR(path.as_ptr()), GetFileExInfoStandard, std::ptr::from_mut(&mut d).cast()) }.ok()?;
+    unsafe { GetFileAttributesExW(PCWSTR(whole.as_ptr()), GetFileExInfoStandard, std::ptr::from_mut(&mut d).cast()) }.ok()?;
     let is_folder = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     let size = u64::from(d.nFileSizeHigh) << 32 | u64::from(d.nFileSizeLow);
-    let kind = kind(&path, d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0);
-    Some(Facts { size: (!is_folder).then_some(size), changed: d.ftLastWriteTime, kind })
+    Some(Facts { size: (!is_folder).then_some(size), changed: d.ftLastWriteTime, kind: with_com(|| kind(path, is_folder)) })
 }
 
 fn size_text(bytes: u64) -> String {
@@ -1137,6 +1154,21 @@ mod tests {
         assert_eq!(of(&dir.join("gone")), None);
         assert_eq!(detail(&Facts { size: Some(0), changed: FILETIME::default(), kind: String::new() }), "0 字节");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What Windows calls a file is asked with the end of its name only, however long its path is.
+    #[test]
+    fn a_kind_is_told_by_the_end_of_the_name() {
+        let of = |path: &str, is_folder| with_com(|| kind(&FilePath(path.encode_utf16().collect()), is_folder));
+        let deep = format!("C:\\{}", "一个很深的文件夹.d\\".repeat(60));
+        let text = of("C:\\a.txt", false);
+        assert!(!text.is_empty());
+        assert_eq!(of(&format!("{deep}报告.v2.txt"), false), text);
+        assert_eq!(of(&format!("C:\\{}.txt", "长".repeat(251)), false), text);
+        let folder = of("C:\\a", true);
+        assert!(!folder.is_empty() && folder != text);
+        assert_eq!(of(&format!("{deep}报告.txt"), true), folder, "a folder with a file's ending");
+        assert_ne!(of(&format!("{deep}没有扩展名"), false), of("C:\\a.d", false), "the ending of a folder over it is not its own");
     }
 
     /// Once each time a file's name comes to be seen, one after another.

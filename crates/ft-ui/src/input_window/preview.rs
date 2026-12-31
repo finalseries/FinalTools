@@ -184,7 +184,7 @@ fn offer(offer: &Offer, still: bool, t: &Theme) -> (Vec<Div>, Option<&'static st
     }
 }
 
-/// What is known of the file, right of the place `at`.
+/// What is known of the file, right of the place `at`. In a low window the wheel shows the rest of it, from the top for each file.
 fn known(info: &Info, at: Bounds<Pixels>, still: bool, t: &Theme) -> AnyElement {
     let row = |(k, (what, is)): (usize, &(String, String))| {
         div()
@@ -200,13 +200,14 @@ fn known(info: &Info, at: Bounds<Pixels>, still: bool, t: &Theme) -> AnyElement 
             .child(div().flex_1().min_w_0().line_clamp(2).text_ellipsis().text_right().text_color(t.text).child(SharedString::from(is.clone())))
     };
     let all = div()
+        .id(SharedString::from(format!("ft-info {}\\{}", info.folder, info.name)))
         .debug_selector(|| "ft-info".into())
         .absolute()
         .left(at.right() + px(MARGIN))
         .top(at.top())
         .w(px(INFO))
         .h(at.size.height)
-        .overflow_hidden()
+        .overflow_y_scroll()
         .text_size(px(SMALL.0))
         .line_height(px(SMALL.1))
         .when(!info.name.is_empty(), |d| {

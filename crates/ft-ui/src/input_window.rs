@@ -5842,6 +5842,22 @@ mod tests {
             assert!(parts.iter().all(|p| p.left() >= all.left() && p.right() <= all.right() && p.bottom() <= all.bottom()), "{parts:?} in {all:?}");
             assert!(drawn(cx, window, "ft-preview-folder").is_none() && drawn(cx, window, "ft-preview-detail").is_none());
         }
+        // In a window with room for three lines the wheel brings the last of it, and the next file begins at the top again.
+        resize(cx, &view, window, (LARGE.0, 208.0));
+        let ends = |cx: &mut TestAppContext| (drawn(cx, window, "ft-info").expect("what is known"), drawn(cx, window, "ft-info/0").expect("the first"), drawn(cx, window, "ft-info-folder").expect("the last"));
+        let (all, first, last) = ends(cx);
+        assert!(first.top() >= all.top() && last.bottom() > all.bottom(), "{first:?} {last:?} in {all:?}");
+        gpui::VisualTestContext::from_window(window, cx).simulate_event(gpui::ScrollEvent { position: all.center(), delta: gpui::ScrollDelta::Pixels(point(px(0.0), px(-100_000.0))), ..Default::default() });
+        redraw(cx, &view, window);
+        let (all, first, last) = ends(cx);
+        assert!(first.top() < all.top() && last.top() >= all.top() && last.bottom() <= all.bottom(), "{first:?} {last:?} in {all:?}");
+        if let Some(info) = &mut host.0.borrow_mut().info {
+            info.name = "下一个.pdf".into();
+        }
+        redraw(cx, &view, window);
+        let (all, first, _) = ends(cx);
+        assert!(first.top() >= all.top(), "{first:?} in {all:?}");
+        resize(cx, &view, window, LARGE);
         // No file is selected: what is said of that has the room of both.
         let (was, all_right) = (drawn(cx, window, "ft-preview"), drawn(cx, window, "ft-info").expect("what is known").right());
         host.0.borrow_mut().preview = Some(Preview::Nothing);
