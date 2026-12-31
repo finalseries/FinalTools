@@ -86,7 +86,7 @@ fn the_one_that_fails() {
         // SAFETY: the filter is a plain function that lives as long as the program.
         unsafe { SetUnhandledExceptionFilter(Some(deals)) };
     }
-    install(dir, "9.8.7", Program::Main);
+    install(dir, "9.8.7", [10, 0, 1, 2], Program::Main);
     HOLDS.store(how != "caught", Ordering::Release);
     let secret = String::from("secret-原文");
     // Of another thread than the main one, which is the one that installed.
@@ -522,7 +522,7 @@ fn a_helper_notes_where_it_was_told() {
         install_as_told(Program::Files);
         let quoted: Vec<String> = tells().iter().map(|w| format!(" \"{}\"", w.display())).collect();
         // Not by a panic: that is what the case is about.
-        if quoted.len() != 3 || tells_line().display().to_string() != quoted.concat() || how != "panic" {
+        if quoted.len() != 4 || tells_line().display().to_string() != quoted.concat() || how != "panic" {
             std::process::exit(8);
         }
         panic!("secret-原文");
@@ -533,14 +533,14 @@ fn a_helper_notes_where_it_was_told() {
     let run = Command::new(me)
         .args(["crash::tests::a_helper_notes_where_it_was_told", "--exact", "--nocapture", "--", "--crash-notes"])
         .arg(dir.join("crashes"))
-        .arg("9.8.7")
+        .args(["9.8.7", "10.0.26300.4"])
         .env("FT_CRASH_HELPER", "panic")
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(7), "{run:?}");
     let all = taken(&dir);
     assert_eq!(all.len(), 1);
-    assert_eq!((all[0].program, all[0].outcome, all[0].version.as_str()), (Program::Files, Outcome::Ended, "9.8.7"));
+    assert_eq!((all[0].program, all[0].outcome, all[0].version.as_str(), all[0].windows), (Program::Files, Outcome::Ended, "9.8.7", [10, 0, 26300, 4]));
 }
 
 #[test]
@@ -718,12 +718,16 @@ fn an_exception_goes_before_a_panic_that_ended_it() {
     assert!(collect(&dir).iter().map(|n| (n.turn.1, n.crash.outcome)).eq([(0, Outcome::WentOn), (1, Outcome::Ended)]));
 }
 
-/// The build that Windows shows, which its files need not have.
+/// A folder in the place of what the run said does not open, whoever asks.
 #[test]
-fn the_version_of_windows_is_the_one_it_shows() {
-    let shown = Command::new("cmd").args(["/d", "/c", "ver"]).output().unwrap().stdout;
-    let version = windows_version().map(|n| n.to_string()).join(".");
-    assert!(String::from_utf8_lossy(&shown).contains(&version), "{version}");
+fn a_run_that_cannot_be_asked_counts_as_one_that_lives() {
+    let dir = folder("asked");
+    let run = dir.join(FOLDER).join("1-2.run");
+    std::fs::create_dir_all(&run).unwrap();
+    std::fs::write(dir.join(FOLDER).join("1-2-1-0-0.txt"), a_crash().encode()).unwrap();
+    assert!(lives(&run) && collect(&dir).is_empty());
+    std::fs::remove_dir(&run).unwrap();
+    assert!(!lives(&run) && collect(&dir).len() == 1);
 }
 
 /// Whoever clears cannot take one away that is not whole yet, and says so.

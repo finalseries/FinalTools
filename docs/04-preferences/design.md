@@ -919,7 +919,7 @@ places.
 | The hold | `ft-prefs-core/src/cliphold.rs`, `app/pr9.rs` | The two records and the decisions of section 11.3 over a `Host` trait, so tests can force any order of events; the app is the real host. |
 | 03's fields | `ft-prefs-core/src/actionfields.rs` | 带入时限, one switch per built-in action but 设置, the engine list and the terminal. Every rule is 03's: `Engine::new` and `TerminalSetting::new` decide, and the page shows their reasons. |
 | The hub | `app/pr9.rs` | Each edit reads the store's generation, then drains the mailboxes, compares with the values the page showed, and saves under that generation. A clipboard edit that is stale is declined. 详细日志 and 03's edits are rebuilt once on the newer values, as `general_apply` does. |
-| Diagnostics | `ft-prefs-core/src/diagnostics.rs` | Built from numbers only: version, Windows version (the product version of `kernel32.dll`), each monitor's size and DPI, and counts. The type holds no string from user data. |
+| Diagnostics | `ft-prefs-core/src/diagnostics.rs` | Built from numbers only: version, Windows version (the one `ver` shows, section 19), each monitor's size and DPI, and counts. The type holds no string from user data. |
 | Notices | `ft-launcher-win/build.rs` | Generated into `OUT_DIR` from `Cargo.lock` and Cargo's unpacked registry sources (D13), so no licence text of another project is committed and `--offline` builds work. |
 
 ### 11.1 Choices and their reasons
@@ -1473,8 +1473,8 @@ made two days before, was the look to follow. Every settings page is now cards o
 | The page | `crates/ft-launcher-win/src/centre/more.rs` | 崩溃记录 and 反馈问题 on 关于 |
 
 - **A failing program only writes a note**, a small text file in `crashes/`. The main program takes the notes into the
-  records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder and the
-  version in their command line (`--crash-notes`); started by anyone else, they note nothing.
+  records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder, the
+  version and that of Windows in their command line (`--crash-notes`); started by anyone else, they note nothing.
 - **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so a note does not decide it.
   Beside the notes of one run stands one more file, `<when the run began>-<process>.run`, made before the first note. That
   run alone writes it, and holds it open as long as it lives. It gets the numbers of the notes the run went on after:
@@ -1502,7 +1502,8 @@ made two days before, was the look to follow. Every settings page is now cards o
   one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
   A filter that was there before is asked first: where it lets the program go on, nothing failed.
 - **The version of Windows** is the one it shows (`ver`), also in 复制诊断信息. Until 2026-12-31 that took it from `kernel32.dll`,
-  which stays at an earlier build where an update only switches on what was there.
+  which stays at an earlier build where an update only switches on what was there. The launcher reads it from the registry and
+  tells the other two programs.
 - **Limits:** 48 calls in a note, 100 notes a run of what it went on after (one beyond these goes as soon as it is known that the run went on after it), 64 KB read of a note, 1 MB of what a run said (with more, its notes wait for 清空日志), 20 records, 30 days. The address of a report is at
   most 7000 characters: the last calls go until it fits, and the page shows the text after that. Windows handed an address of
   8000 characters to the program for it whole (tried 2026-12-31 on Windows 11).

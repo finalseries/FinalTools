@@ -83,7 +83,7 @@ fn now() -> u64 {
 /// on this data folder.
 pub(super) fn start(data_dir: &Path, version: &str) {
     let kept = Kept::open(data_dir, now());
-    notes::install(data_dir, version, Program::Main);
+    notes::install(data_dir, version, pr9::windows_version(), Program::Main);
     let quit = kept.untold().is_some();
     log(&format!("crashes: {} record(s) kept{}", kept.records.len(), if quit { ", the last run quit unexpectedly" } else { "" }));
     KEPT.with(|k| *k.borrow_mut() = Some(kept));
@@ -227,7 +227,7 @@ fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, boo
     }
     let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
     let records = list("records");
-    let there = records.len();
+    let there = (records.len(), list("taken").len());
     let records: Vec<Record> = crash::checked(records.into_iter().filter_map(|r| serde_json::from_value(r).ok()), now);
     let mut taken: BTreeSet<String> = list("taken").into_iter().filter_map(|t| t.as_str().map(str::to_string)).collect();
     if taken.len() > TAKEN {
@@ -235,8 +235,8 @@ fn read(file: &Path, now: u64) -> std::io::Result<(Vec<Record>, Vec<String>, boo
         let there: HashSet<_> = std::fs::read_dir(file.parent().unwrap_or(file))?.map(|e| Ok(e?.file_name())).collect::<std::io::Result<_>>()?;
         taken.retain(|name| there.contains(OsStr::new(name)));
     }
-    let taken = taken.into_iter().collect();
-    let more = there != records.len();
+    let taken: Vec<_> = taken.into_iter().collect();
+    let more = there != (records.len(), taken.len());
     Ok((records, taken, more))
 }
 
@@ -503,8 +503,11 @@ mod tests {
         names.extend(["1-1-0-0-0.txt".to_string(), "1-1-0-0-0.txt".to_string()]);
         let file = dir.join(notes::FOLDER).join(FILE);
         std::fs::write(&file, serde_json::json!({ "v": FORMAT, "records": [], "taken": names }).to_string()).unwrap();
-        assert_eq!(read(&file, NOW).unwrap().1, ["1-1-0-0-0.txt"]);
+        assert_eq!(read(&file, NOW).unwrap(), (Vec::new(), vec!["1-1-0-0-0.txt".to_string()], true));
         assert!(Kept::open(&dir, NOW).records.is_empty(), "it was in the records once");
+        // None of them is there: the list leaves the file as well.
+        std::fs::write(&file, serde_json::json!({ "v": FORMAT, "records": [], "taken": names[..TAKEN + 1] }).to_string()).unwrap();
+        assert!(Kept::open(&dir, NOW).taken.is_empty() && !file.exists());
     }
 
     #[test]

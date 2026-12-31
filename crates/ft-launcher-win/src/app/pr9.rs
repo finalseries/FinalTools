@@ -812,8 +812,28 @@ fn open(_folder: Folder) -> String {
     }
 }
 
+/// The version of Windows as it says it of itself; zeros for what cannot be read. Its files may all be of an earlier build,
+/// where an update only switched on what was there.
+pub(super) fn windows_version() -> [u32; 4] {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let number = |name: PCWSTR| {
+        let (mut value, mut size) = (0u32, std::mem::size_of::<u32>() as u32);
+        // SAFETY: the value is as large as the call is told.
+        let done = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut size)) };
+        if done.is_ok() { value } else { 0 }
+    };
+    let mut text = [0u16; 16];
+    let mut size = size_of_val(&text) as u32;
+    // SAFETY: the buffer is as large as the call is told.
+    let done = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
+    let build = String::from_utf16_lossy(&text).trim_end_matches('\0').parse().ok().filter(|_| done.is_ok()).unwrap_or(0);
+    [number(w!("CurrentMajorVersionNumber")), number(w!("CurrentMinorVersionNumber")), build, number(w!("UBR"))]
+}
+
 fn os_version() -> Os {
-    let [major, minor, build, revision] = ft_win_common::crash::windows_version();
+    let [major, minor, build, revision] = windows_version();
     Os::new(major, minor, build, revision, "")
 }
 
@@ -942,6 +962,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// The build that Windows shows, which its files need not have.
+    #[test]
+    fn the_version_of_windows_is_the_one_it_shows() {
+        let shown = std::process::Command::new("cmd").args(["/d", "/c", "ver"]).output().unwrap().stdout;
+        let version = windows_version().map(|n| n.to_string()).join(".");
+        assert!(String::from_utf8_lossy(&shown).contains(&version), "{version}");
     }
 
     #[test]

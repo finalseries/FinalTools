@@ -23,14 +23,13 @@ use std::thread::{Thread, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
-use windows::core::{w, HSTRING, PCWSTR};
-use windows::Win32::Foundation::{ERROR_SHARING_VIOLATION, HMODULE};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Storage::FileSystem::{MoveFileExW, DELETE, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ, MOVE_FILE_FLAGS};
 use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
 /// The folder of the notes, in the data folder.
 pub const FOLDER: &str = "crashes";
@@ -54,7 +53,7 @@ const WELL: &str = "well ";
 const ENDED: &str = "ended ";
 /// Before the number of a note beyond [`MOST`] that could not be removed.
 const BEYOND: &str = "beyond ";
-/// Before the folder and the version in the command line of a program that notes for another.
+/// Before the folder, the version and that of Windows in the command line of a program that notes for another.
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
 const READS: u64 = 64 * 1024;
@@ -192,15 +191,15 @@ static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 
 /// Notes this program's failures from here on, under `data_dir`. For the main thread to call. The hook that was there before still
 /// runs, after ours, and the filter before ours. Without the threads nothing is noted: the program works as well without.
-pub fn install(data_dir: &Path, version: &str, program: Program) {
+pub fn install(data_dir: &Path, version: &str, windows: [u32; 4], program: Program) {
     let folder = data_dir.join(FOLDER);
-    install_in(folder, version, program);
+    install_in(folder, version, windows, program);
 }
 
 /// What the command line of a program that comes with this one ends with, for [`install_as_told`] there; nothing while
 /// this one notes nothing.
 pub fn tells() -> Vec<OsString> {
-    NOTES.get().map_or_else(Vec::new, |n| vec![TOLD.into(), n.folder.clone().into(), n.version.clone().into()])
+    NOTES.get().map_or_else(Vec::new, |n| vec![TOLD.into(), n.folder.clone().into(), n.version.clone().into(), n.windows.map(|n| n.to_string()).join(".").into()])
 }
 
 /// The same as a command line has it after what is there: a folder's name holds no quote, and this one does not end with
@@ -218,12 +217,15 @@ pub fn tells_line() -> OsString {
 /// As the program that started this one said ([`tells`]); nothing is noted where it said nothing.
 pub fn install_as_told(program: Program) {
     let mut words = std::env::args_os().skip_while(|w| w != TOLD).skip(1);
-    if let (Some(folder), Some(version)) = (words.next(), words.next()) {
-        install_in(folder.into(), &version.to_string_lossy(), program);
+    if let (Some(folder), Some(version), Some(windows)) = (words.next(), words.next(), words.next()) {
+        // Zeros for what is no number.
+        let windows = windows.to_string_lossy();
+        let mut numbers = windows.split('.').map(|n| n.parse().unwrap_or(0));
+        install_in(folder.into(), &version.to_string_lossy(), std::array::from_fn(|_| numbers.next().unwrap_or(0)), program);
     }
 }
 
-fn install_in(folder: PathBuf, version: &str, program: Program) {
+fn install_in(folder: PathBuf, version: &str, windows: [u32; 4], program: Program) {
     if INSTALLED.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -255,7 +257,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         folder,
         version: version.to_string(),
         program,
-        windows: windows_version(),
+        windows,
         run: format!("{}-{}", since_1970().as_nanos(), std::process::id()),
         next: AtomicU64::new(0),
         kept: AtomicU64::new(0),
@@ -303,12 +305,13 @@ pub fn ends_well() {
 
 /// The files of this kind that are named as this program names them. Any other is somebody else's and stays.
 fn found(folder: &Path, kind: &str) -> std::io::Result<Vec<PathBuf>> {
-    let mut all = Vec::new();
-    for entry in std::fs::read_dir(folder)? {
-        all.push(entry?.path());
-    }
+    let mut all = everything(folder)?;
     all.retain(|p| named(p, kind));
     Ok(all)
+}
+
+fn everything(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
+    std::fs::read_dir(folder)?.map(|entry| Ok(entry?.path())).collect()
 }
 
 /// `<when the run began>-<process>-<1 for the main thread>-<number>-<when it was>`; the run's own file has the first two.
@@ -427,18 +430,18 @@ fn text(path: &Path) -> std::io::Result<Option<String>> {
     }
 }
 
-/// Whether the run whose own file this is still holds it.
+/// Whether the run whose own file this is still holds it, or that cannot be told now: then nothing it may still go on after
+/// is taken for its end.
 fn lives(run: &Path) -> bool {
-    // Together with somebody who may write it, it does not open. Any other reason is not one.
+    // Together with somebody who may write it, it does not open.
     let open = OpenOptions::new().read(true).share_mode((FILE_SHARE_READ | FILE_SHARE_DELETE).0).open(run);
-    open.is_err_and(|e| e.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32))
+    open.is_err_and(|e| e.kind() != ErrorKind::NotFound)
 }
 
 /// The space all of it takes.
 pub fn size(data_dir: &Path) -> u64 {
-    let folder = data_dir.join(FOLDER);
-    let all = [NOTE, PART, RUN].into_iter().flat_map(|kind| found(&folder, kind).unwrap_or_default());
-    all.filter(|p| is_note(p).unwrap_or(true)).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
+    let all = everything(&data_dir.join(FOLDER)).unwrap_or_default();
+    all.iter().filter(|p| [NOTE, PART, RUN].iter().any(|kind| named(p, kind))).filter(|p| is_note(p).unwrap_or(true)).filter_map(|p| std::fs::metadata(p).ok()).map(|m| m.len()).sum()
 }
 
 /// Removes what a program left that ended while it wrote. At the start only, when no other is at it.
@@ -483,7 +486,7 @@ fn runs(folder: &Path) -> std::io::Result<Runs> {
     for note in found(folder, NOTE)? {
         if let Some(n) = numbers(&note) {
             // One that has its file only now has just begun.
-            runs.entry(n[..2].to_vec()).or_insert_with_key(|run| (file_of(folder, run).exists(), Vec::new())).1.push(note);
+            runs.entry(n[..2].to_vec()).or_insert_with_key(|run| (file_of(folder, run).try_exists().unwrap_or(true), Vec::new())).1.push(note);
         }
     }
     Ok(runs)
@@ -806,24 +809,6 @@ fn module_at(address: *const c_void) -> (String, usize) {
 fn name_in(buf: &[u16], n: usize) -> Option<String> {
     let path = String::from_utf16_lossy(buf.get(..n).filter(|p| p.len() < buf.len())?);
     path.rsplit('\\').next().filter(|name| !name.is_empty()).map(str::to_string)
-}
-
-/// The version of Windows as it says it of itself; zeros for what cannot be read. Its files may all be of an earlier build,
-/// where an update only switched on what was there.
-pub fn windows_version() -> [u32; 4] {
-    let key = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
-    let number = |name: PCWSTR| {
-        let (mut value, mut size) = (0u32, size_of::<u32>() as u32);
-        // SAFETY: the value is as large as the call is told.
-        let done = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD, None, Some((&raw mut value).cast()), Some(&mut size)) };
-        if done.is_ok() { value } else { 0 }
-    };
-    let mut text = [0u16; 16];
-    let mut size = size_of_val(&text) as u32;
-    // SAFETY: the buffer is as large as the call is told.
-    let done = unsafe { RegGetValueW(HKEY_LOCAL_MACHINE, key, w!("CurrentBuildNumber"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size)) };
-    let build = String::from_utf16_lossy(&text).trim_end_matches('\0').parse().ok().filter(|_| done.is_ok()).unwrap_or(0);
-    [number(w!("CurrentMajorVersionNumber")), number(w!("CurrentMinorVersionNumber")), build, number(w!("UBR"))]
 }
 
 #[cfg(test)]
