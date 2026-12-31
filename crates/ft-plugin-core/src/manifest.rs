@@ -13,6 +13,7 @@ use crate::url::{self, Url};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::script::Scripts;
 use crate::version::Version;
 use crate::API;
 
@@ -133,6 +134,10 @@ pub struct Answers {
     /// What is typed without a keyword, where it is of this kind. One of a later host's is as none.
     #[serde(default, deserialize_with = "known", skip_serializing_if = "Option::is_none")]
     pub typed: Option<Typed>,
+    /// What is typed without a keyword, where it is written in one of these: `["kana"]`. A field beside `typed`, since a host from
+    /// before it takes a `typed` it does not know as none, and passes over a field.
+    #[serde(default, skip_serializing_if = "Scripts::is_empty")]
+    pub scripts: Scripts,
 }
 
 /// A kind of typed text that a plug-in is asked about.
@@ -159,12 +164,13 @@ impl Answers {
     /// Whether it is asked about this text, typed without a keyword. White space at either end does not count.
     pub fn takes_typed(&self, text: &str) -> bool {
         let text = text.trim();
-        match self.typed {
+        let latin = match self.typed {
             Some(Typed::Latin) => {
                 TYPED_LATIN.contains(&text.len()) && text.starts_with(|c: char| c.is_ascii_alphabetic()) && text.bytes().all(|b| b.is_ascii_alphabetic() || matches!(b, b' ' | b'-' | b'\''))
             }
             None => false,
-        }
+        };
+        latin || self.scripts.wrote(text)
     }
 }
 
@@ -576,7 +582,7 @@ mod tests {
             strip: true,
             settings: true,
             previews: true,
-            answers: Some(Answers { attached: Some(MAX_ATTACHED), typed: Some(Typed::Latin) }),
+            answers: Some(Answers { attached: Some(MAX_ATTACHED), typed: Some(Typed::Latin), scripts: Scripts::named(["kana"]) }),
             icon: Some("icon.png".into()),
             app: Some(app("gmail", &["GMAIL_FETCH_EMAILS"])),
             account: Some(AccountUse::Send),
@@ -605,7 +611,7 @@ mod tests {
             whole["answers"] = serde_json::from_str(value).unwrap();
             decode(&whole.to_string()).map(|p| p.answers)
         };
-        let answers = |attached, typed| Ok(Some(Answers { attached, typed }));
+        let answers = |attached, typed| Ok(Some(Answers { attached, typed, ..Answers::default() }));
         assert_eq!(with(r#"{"attached":2000,"typed":"latin"}"#), answers(Some(2000), Some(Typed::Latin)));
         assert_eq!(with(r#"{"attached":1}"#), answers(Some(1), None));
         assert_eq!(with("{}"), answers(None, None), "after its keyword alone");
@@ -613,6 +619,12 @@ mod tests {
         for later in [r#""kana""#, r#"["latin","kana"]"#, r#"{"latin":null}"#, "7", "null"] {
             assert_eq!(with(&format!(r#"{{"typed":{later},"files":true}}"#)), answers(None, None), "{later}");
         }
+        // A host from before `scripts` reads the rest as it always did.
+        let both = with(r#"{"typed":"latin","scripts":["kana","of a later host"]}"#).unwrap().unwrap();
+        assert_eq!(both, Answers { typed: Some(Typed::Latin), scripts: Scripts::named(["kana"]), ..Answers::default() });
+        assert!(both.takes_typed("love") && both.takes_typed(" 食べる ") && !both.takes_typed("사랑"));
+        let kana = Answers { typed: None, ..both };
+        assert!(kana.takes_typed("食べる") && !kana.takes_typed("love"));
         for bad in [0, 2001, u16::MAX] {
             assert_eq!(with(&format!(r#"{{"attached":{bad}}}"#)), Err(Refusal::Answers), "{bad}");
         }
@@ -654,13 +666,13 @@ mod tests {
             ("苹果树", false),
         ] {
             assert_eq!(latin.takes_typed(text), asked, "{text:?}");
-            assert!(!Answers { attached: Some(2000), typed: None }.takes_typed(text), "{text:?}");
+            assert!(!Answers { attached: Some(2000), ..Answers::default() }.takes_typed(text), "{text:?}");
         }
     }
 
     #[test]
     fn a_text_brought_along_is_asked_about_up_to_its_length_in_characters() {
-        let upto = |attached| Answers { attached, typed: Some(Typed::Latin) };
+        let upto = |attached| Answers { attached, typed: Some(Typed::Latin), ..Answers::default() };
         for (most, text, asked) in [
             (Some(5), "hello", true),
             (Some(5), " \nhello\r\n", true),

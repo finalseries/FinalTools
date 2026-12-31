@@ -1813,6 +1813,23 @@ mod tests {
         }
     }
 
+    /// Nobody is told what is in none of the writing systems it named, nor what the program knows itself.
+    #[test]
+    fn a_text_in_a_script_a_plug_in_named_is_asked_about() {
+        let mut p = answering();
+        let now = Instant::now();
+        for text in ["東京", "苹果树", "사랑", "食", "食べる。", "ねこ.txt"] {
+            typed(&mut p, text, now);
+            assert!(p.answers.question.is_none() && p.running().is_empty(), "{text}");
+        }
+        p.text_changed("食べる");
+        p.answers_settle(&Look { bare: false, ..look("食べる", None) }, now);
+        assert!(p.answers.question.is_none(), "something of the program goes by it");
+        typed(&mut p, "食べる", now);
+        until(&mut p, |p| p.rows("食べる", 8).shown == 1);
+        assert_eq!((titles(&p, "食べる"), p.selected(false)), (vec!["食べる|吃".to_string()], Some(0)));
+    }
+
     #[test]
     fn a_question_waiting_behind_another_gives_way_to_the_newest() {
         let mut p = answering();
