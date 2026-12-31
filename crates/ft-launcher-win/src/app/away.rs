@@ -139,7 +139,8 @@ pub(super) fn look() {
     } else {
         Front::Other(fg.0 as isize)
     };
-    if front == Front::Plugin && previewer.is_some() && !button_held() {
+    // Another window of the plug-in's is the person's to type in.
+    if front == Front::Plugin && hosted::is_preview(fg) && !button_held() {
         ask_back();
     }
     let next = next(&mut drag, takes_files, Seen { front, held: button_held(), over: over_input() });

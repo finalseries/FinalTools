@@ -35,6 +35,8 @@ pub struct PreviewNow {
     pub on: bool,
     /// What there is to do about the plug-in that shows files; nothing while it is here.
     pub offer: Option<PluginOffer>,
+    /// The name of the one that is here, if it is not 文件预览.
+    pub other: Option<String>,
 }
 
 /// What the page shows.
@@ -232,7 +234,7 @@ pub mod text {
     pub const PREVIEW: Text = Text::new("预览", "Preview");
     pub const PREVIEW_FILES: Text = Text::new("预览文件", "Preview Files");
     pub const PREVIEW_NOTE: Text = Text::new("在输入窗选到文件时，右边会显示它的内容。会读取高亮的那一个文件，内容不会离开这台电脑。快捷键是 Alt+P。", "When a file is selected in the launcher, what is in it is shown on the right. The one file that is highlighted is read, and what is in it never leaves this PC. The shortcut is Alt+P.");
-    pub const PREVIEWER: Text = Text::new("「文件预览」扩展", "File Preview Extension");
+    pub const PREVIEWER: Text = Text::new("预览扩展", "Preview Extension");
     pub const PREVIEW_BY: Text = Text::new("内容由「文件预览」扩展显示。", "The “File Preview” extension shows it.");
     pub const PREVIEW_MISSING: Text = Text::new("它还没有安装。", "It isn’t installed yet.");
     pub const PREVIEW_OFF: Text = Text::new("它已停用。", "It is turned off.");
@@ -703,7 +705,7 @@ fn previewer(now: &PreviewNow) -> (String, Option<&'static str>) {
     use ft_plugin_store::text as store;
     let by = text::PREVIEW_BY.s();
     let (more, button) = match &now.offer {
-        None => return (by.into(), None),
+        None => return (now.other.as_ref().map_or_else(|| by.into(), |name| trf!("内容由「{name}」扩展显示。", "The “{name}” extension shows it.")), None),
         Some(PluginOffer::Install) => (text::PREVIEW_MISSING.s(), Some(store::INSTALL.s())),
         Some(PluginOffer::Enable) => (text::PREVIEW_OFF.s(), Some(text::PREVIEW_ENABLE.s())),
         Some(PluginOffer::Update) => (text::PREVIEW_OLD.s(), Some(store::UPDATE.s())),
@@ -792,7 +794,7 @@ mod tests {
     }
 
     fn now(range: FileRange, health: Health) -> FilesNow {
-        FilesNow { choice: FileSearch { range, ..FileSearch::default() }, health, computer: Some(computer(32)), preview: PreviewNow { on: true, offer: None } }
+        FilesNow { choice: FileSearch { range, ..FileSearch::default() }, health, computer: Some(computer(32)), preview: PreviewNow { on: true, offer: None, other: None } }
     }
 
     fn running(names: u64) -> Health {
@@ -858,15 +860,17 @@ mod tests {
             assert_eq!(row(&page(&n), ID_PREVIEW).detail, text::PREVIEW_NOTE.s(), "{range:?}");
             assert_eq!(said(&Event::Click(ID_PREVIEW), &n), if on { FilesSaid::Preview(false) } else { FilesSaid::Nothing });
             assert_eq!(said(&Event::Click(ID_PREVIEWER), &n), FilesSaid::Nothing, "there is no button");
-            let n = FilesNow { preview: PreviewNow { on: false, offer: Some(PluginOffer::Install) }, ..n };
+            let n = FilesNow { preview: PreviewNow { on: false, offer: Some(PluginOffer::Install), other: None }, ..n };
             assert_eq!((switch(&page(&n)), button(&page(&n))), (Some((false, on)), Some(("安装".into(), on))));
             assert_eq!(said(&Event::Click(ID_PREVIEWER), &n), if on { FilesSaid::Previewer } else { FilesSaid::Nothing });
         }
-        let of = |offer| FilesNow { preview: PreviewNow { on: true, offer: Some(offer) }, ..now(FileRange::Usual, Health::Off) };
+        let of = |offer| FilesNow { preview: PreviewNow { on: true, offer: Some(offer), other: None }, ..now(FileRange::Usual, Health::Off) };
         for (offer, label) in [(PluginOffer::Enable, Some("启用")), (PluginOffer::Update, Some("更新")), (PluginOffer::Getting(None), None), (PluginOffer::Failed("连不上商店。".into()), Some("重试"))] {
             assert_eq!(button(&page(&of(offer))).map(|b| b.0).as_deref(), label);
         }
         assert_eq!(row(&page(&of(PluginOffer::Failed("连不上商店。".into()))), ID_PREVIEWER).warns, "内容由「文件预览」扩展显示。连不上商店。");
+        let other = previewer(&PreviewNow { on: true, offer: None, other: Some("看图".into()) });
+        assert_eq!((other.0.as_str(), other.1), ("内容由「看图」扩展显示。", None));
         assert!(previewer(&of(PluginOffer::Getting(Some(0.42))).preview).0.contains("42%"));
         for lang in [Lang::Zh, Lang::En] {
             let says = lang::with(lang, || text::PREVIEW_NOTE.s());

@@ -2026,7 +2026,9 @@ impl PluginLoop {
                 (self.wake)();
             }
         }
-        let newest = actions.extract_if(.., |a| matches!(a, Action::Preview { .. })).last();
+        // What is late, of a file before, takes nothing from the one it was handed last.
+        let handed = self.status.preview.handed.load(Ordering::Acquire);
+        let newest = actions.extract_if(.., |a| matches!(a, Action::Preview { .. })).filter(|a| matches!(a, Action::Preview { number, .. } if *number == handed)).last();
         if let Some(Action::Preview { number, window, trouble }) = newest.filter(|_| self.status.run != 0 && !self.closing) {
             if self.status.preview.say(number, preview::said(running, &self.id, window, trouble)) {
                 (self.wake)();

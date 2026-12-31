@@ -6,6 +6,9 @@
 //! nothing is started for a preview after a crash, but for a file the crashed process never was handed. No path is written to
 //! the log (SAFE-1404).
 
+// The plug-in with this id goes before any other that shows files.
+use crate::app::preview::ID;
+
 use super::*;
 use std::sync::atomic::AtomicU32;
 
@@ -19,9 +22,6 @@ const LINGERS: Duration = Duration::from_secs(30);
 const SAME_AGAIN: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(10), Duration::from_secs(60)];
 /// How often a window that shows is looked at.
 const LOOKS: Duration = Duration::from_millis(500);
-
-/// The plug-in with this id shows files, and goes before any other that does.
-const ID: &str = "preview";
 
 const CRASHED: Text = Text::new("预览扩展意外退出。选择其他文件会再试一次", "The preview extension quit unexpectedly. Select another file to try again");
 const NO_ANSWER: Text = Text::new("预览扩展没有响应（已等待 10 秒）。选择其他文件会再试一次", "The preview extension didn’t respond within 10 seconds. Select another file to try again");
@@ -189,7 +189,12 @@ impl Plugins {
         plugins.min_by_key(|(_, p)| (p.id != ID, &p.id)).map(|(index, _)| index)
     }
 
-    /// Whether there is a plug-in for the preview. One that is only allowed to run on the 我的扩展 page counts as none.
+    /// The name of the plug-in that is given the files, if it is not 文件预览.
+    pub fn other_previewer(&self) -> Option<String> {
+        self.shows_files().map(|i| &self.runtime.plugins()[i]).filter(|p| p.id != ID).map(|p| p.name.clone())
+    }
+
+    /// Whether there is a plug-in for the preview. Of those that may not run only 文件预览 is offered: its name is on the button. One that is only allowed to run on the 我的扩展 page counts as none.
     pub fn previewer(&self) -> Previewer {
         if self.shows_files().is_some() {
             return Previewer::Here;
@@ -204,7 +209,7 @@ impl Plugins {
                     return (f.id == ID).then(|| Previewer::Old(f.id.clone()));
                 }
                 if l.disabled.as_ref().is_some_and(|d| d.contains(&f.id)) {
-                    return Some(Previewer::Off(f.id.clone()));
+                    return (f.id == ID).then(|| Previewer::Off(f.id.clone()));
                 }
                 // The input window's list has it in a moment.
                 f.may_run(&l.record).then_some(Previewer::Here)
@@ -551,10 +556,14 @@ mod tests {
         manifest("b-view", 2, PREVIEWS);
         manifest("a-view", 2, PREVIEWS);
         assert_eq!(which(), (Previewer::Here, Some("a-view".into())), "one that may run goes before one that is off");
+        assert_eq!(native(&data, Limits::default()).other_previewer().as_deref(), Some("a-view"));
         off("");
         assert_eq!(which(), (Previewer::Here, Some("preview".into())), "of several this one");
+        assert_eq!(native(&data, Limits::default()).other_previewer(), None);
         off("a-view\nb-view\npreview");
         assert_eq!(which(), (Previewer::Off("preview".into()), None));
+        std::fs::remove_dir_all(data.join("plugins").join("preview")).unwrap();
+        assert_eq!(which(), (Previewer::Missing, None), "another is not switched on under this one's name");
         LIVE.with(|l| *l.borrow_mut() = None);
         gone(&data);
     }

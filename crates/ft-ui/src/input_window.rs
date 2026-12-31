@@ -5518,11 +5518,20 @@ mod tests {
                         assert!(at.size.height > px(0.0) && at.left() >= place.left() && at.right() <= place.right() && at.top() >= place.top() && at.bottom() <= place.bottom(), "{id}: {at:?} in {place:?}, {preview:?}");
                     }
                 }
-                // In a low window it is the words that are cut.
+                // In a low window it is the words that are cut, and a line of what is said of the file is there all the same.
                 resize(cx, &view, window, (LARGE.0, 200.0));
                 let place = drawn(cx, window, "ft-preview").expect("the place");
                 for at in buttons.iter().filter_map(|id| drawn(cx, window, id)) {
                     assert!(at.top() >= place.top() && at.bottom() <= place.bottom(), "{at:?} in {place:?}");
+                }
+                let said = match &preview {
+                    Preview::Trouble(..) => Some("ft-preview-why"),
+                    Preview::Reading(_) => Some("ft-preview-reading"),
+                    Preview::Offer(_, Offer::Getting(_)) => Some("ft-preview-getting"),
+                    _ => None,
+                };
+                if let Some(at) = said.and_then(|id| drawn(cx, window, id)) {
+                    assert!(at.top() >= place.top() && at.top() + px(19.0) <= place.bottom() - px(8.0), "{at:?} in {place:?}, {preview:?}");
                 }
             }
         }

@@ -497,7 +497,7 @@ fn offer_now(a: &App) -> Option<Offer> {
 
 /// What the settings page shows of it.
 pub(super) fn on_the_page(a: &App) -> settings::files::PreviewNow {
-    settings::files::PreviewNow { on: a.session.settings().preview_files, offer: offer_now(a) }
+    settings::files::PreviewNow { on: a.session.settings().preview_files, offer: offer_now(a), other: a.plugins.other_previewer() }
 }
 
 /// Time went by, or something came back: the place is what it is to be now, and the window has the size for it. Whether something

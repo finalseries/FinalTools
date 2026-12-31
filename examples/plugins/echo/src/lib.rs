@@ -108,6 +108,9 @@ pub struct Echo {
     window: Option<u64>,
     /// The one a file is shown in.
     shown: Option<u64>,
+    /// Whoever answers late waits for this one's end.
+    #[cfg(windows)]
+    late: Option<std::sync::mpsc::Sender<()>>,
     /// The one that takes the keys.
     #[cfg(windows)]
     active: Option<u64>,
@@ -579,10 +582,14 @@ impl Echo {
         };
         let (remote, window) = (host.remote(), window.unwrap_or(0));
         match how.parse().ok().filter(|_| what == "late") {
+            // One waits at a time: the one before ends when its sender goes.
             Some(ms) => {
+                let (waits, over) = std::sync::mpsc::channel();
+                self.late = Some(waits);
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(ms));
-                    remote.preview(number, window);
+                    if over.recv_timeout(std::time::Duration::from_millis(ms)) == Err(std::sync::mpsc::RecvTimeoutError::Timeout) {
+                        remote.preview(number, window);
+                    }
                 });
             }
             None => remote.preview(number, window),

@@ -14,7 +14,7 @@ pub(super) const HEIGHT: f32 = LINES as f32 * LINE_HEIGHT;
 const TITLE: (f32, f32) = (13.0, 18.0);
 const NOTE: (f32, f32) = (12.0, 16.0);
 const NOTE_LINES: usize = 3;
-const BUTTON: f32 = 28.0;
+pub(super) const BUTTON: f32 = 28.0;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Question {

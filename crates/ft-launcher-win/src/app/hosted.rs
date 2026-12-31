@@ -128,6 +128,11 @@ pub(super) fn previewer() -> Option<u32> {
     standing(true).map(|w| w.process)
 }
 
+/// Whether that is the window which shows it.
+pub(super) fn is_preview(window: HWND) -> bool {
+    standing(true).is_some_and(|w| w.hwnd() == window)
+}
+
 /// Whether there is one.
 pub(super) fn previews() -> bool {
     previewer().is_some()

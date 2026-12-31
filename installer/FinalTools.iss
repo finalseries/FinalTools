@@ -317,7 +317,6 @@ const
   FILE_SHARE_ALL = 7;
   OPEN_EXISTING = 3;
   GENERIC_WRITE = $40000000;
-  INVALID_HANDLE = THandle(-1);
   ERROR_SHARING_VIOLATION = 32;
   ERROR_LOCK_VIOLATION = 33;
   FILE_FLAG_BACKUP_SEMANTICS = $02000000;
@@ -659,7 +658,7 @@ var
 begin
   Handle := CreateFile(FileName, GENERIC_WRITE, FILE_SHARE_ALL, 0, OPEN_EXISTING, 0, 0);
   Code := DLLGetLastError;
-  if Handle <> INVALID_HANDLE then
+  if Handle <> THandle(-1) then
   begin
     { Free again by now: it was. }
     CloseHandle(Handle);

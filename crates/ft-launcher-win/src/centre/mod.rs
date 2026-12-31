@@ -3485,11 +3485,11 @@ mod tests {
             use ft_files_core::tier::Tier;
             use ft_launcher_core::settings::{FileRange, FileSearch};
             thread_local! {
-                static NOW: RefCell<FilesNow> = RefCell::new(FilesNow { choice: FileSearch::default(), health: crate::files::Health::Off, computer: None, preview: files::PreviewNow { on: true, offer: None } });
+                static NOW: RefCell<FilesNow> = RefCell::new(FilesNow { choice: FileSearch::default(), health: crate::files::Health::Off, computer: None, preview: files::PreviewNow { on: true, offer: None, other: None } });
                 static REBUILT: Cell<u32> = const { Cell::new(0) };
                 static INSTALLS: Cell<u32> = const { Cell::new(0) };
             }
-            let preview = |on| NOW.with(|n| n.borrow_mut().preview = files::PreviewNow { on, offer: Some(ft_ui::input_window::preview::Offer::Install) });
+            let preview = |on| NOW.with(|n| n.borrow_mut().preview = files::PreviewNow { on, offer: Some(ft_ui::input_window::preview::Offer::Install), other: None });
             let previewer = || INSTALLS.with(|i| i.set(i.get() + 1));
             let apply = |edit| {
                 NOW.with(|n| {
