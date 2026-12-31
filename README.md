@@ -7,7 +7,7 @@
 
 **A native Windows utility in Rust: app launcher, clipboard history, screenshots and extensions, each one shortcut or a few letters away.**
 
-[Download][latest] · [Features][features] · [Updates and privacy][privacy] · [Report a bug][issues]
+[Download][latest] · [Features][features] · [Updates and privacy][privacy] · [Report a bug][issues] · [Discord][discord]
 
 <!-- block:badges · service -->
 [![Latest release][release-badge]][latest]
@@ -19,7 +19,7 @@
 <!-- block:callouts · preview -->
 > [!IMPORTANT]
 > **FinalTools is very new and changing quickly.** Expect rough edges, and expect things to change between versions.
-> If something breaks or could work better, please [open an issue][new-issue]. Every report helps improve it. Thank you.
+> If something breaks or could work better, please [open an issue][new-issue] or post a screenshot on [Discord][discord]. Every report helps improve it. Thank you.
 
 <!-- block:demo · light and dark pair -->
 <div align="center">
@@ -146,6 +146,7 @@ Unless you explicitly state otherwise, any contribution intentionally submitted 
 [releases]: https://github.com/finalseries/FinalTools/releases
 [issues]: https://github.com/finalseries/FinalTools/issues
 [new-issue]: https://github.com/finalseries/FinalTools/issues/new
+[discord]: https://discord.gg/HBupZNBK5g
 [plugins]: https://github.com/finalseries/FinalTools-plugins
 [cleanroom]: https://github.com/finalseries/cleanroom-ai
 [release-badge]: https://img.shields.io/github/v/release/finalseries/FinalTools
