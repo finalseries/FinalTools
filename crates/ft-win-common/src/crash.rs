@@ -6,11 +6,13 @@
 
 use std::cell::Cell;
 use std::ffi::{c_void, OsString};
-use std::io::ErrorKind;
+use std::fs::OpenOptions;
+use std::io::{ErrorKind, Read, Write};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, OnceLock};
 use std::thread::Thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +36,8 @@ const MOST: usize = 100;
 /// What a note's name ends with, and that of one that is being written.
 const NOTE: &str = "txt";
 const PART: &str = "part";
+/// What a note begins with, whatever its version.
+const BEGINS: &[u8] = b"ft-crash ";
 /// Before the folder and the version in the command line of a program that notes for another.
 const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
@@ -63,8 +67,6 @@ static ADDRESS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CALLS: [AtomicPtr<c_void>; FRAMES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; FRAMES];
 static READY: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
-/// Held while a note is written again, and while all are removed: one that was removed does not come back.
-static AGAIN: Mutex<()> = Mutex::new(());
 /// The filter that was there before ours.
 static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 
@@ -150,32 +152,57 @@ pub fn ends_well() {
     }
 }
 
-/// The notes of this kind. Whatever is not named as [`write`] names them is somebody else's and stays.
+/// The files of this kind that are named as [`write`] names them. Any other is somebody else's and stays.
 fn found(folder: &Path, kind: &'static str) -> impl Iterator<Item = PathBuf> {
     let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
-    entries.map(|e| e.path()).filter(move |p| p.extension().is_some_and(|x| x == kind) && p.file_stem().and_then(|n| n.to_str()).is_some_and(ours))
+    entries.map(|e| e.path()).filter(move |p| named(p, kind))
 }
 
 /// `<seconds>-<process>-<number>`.
-fn ours(stem: &str) -> bool {
+fn named(path: &Path, kind: &str) -> bool {
     let number = |n: &str| !n.is_empty() && n.len() <= 20 && n.bytes().all(|b| b.is_ascii_digit());
-    stem.split('-').count() == 3 && stem.split('-').all(number)
+    let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or_default();
+    path.extension().is_some_and(|x| x == kind) && stem.split('-').count() == 3 && stem.split('-').all(number)
 }
 
-fn again() -> MutexGuard<'static, ()> {
-    AGAIN.lock().unwrap_or_else(PoisonError::into_inner)
+/// Whether what is in it begins as a note does, as far as it was written.
+fn is_note(path: &Path) -> std::io::Result<bool> {
+    let mut begins = Vec::new();
+    std::fs::File::open(path)?.take(BEGINS.len() as u64).read_to_end(&mut begins)?;
+    Ok(BEGINS.starts_with(&begins))
 }
 
-/// Removes every note, those that wait for how it went too; false when one stays.
+/// Another program may have the file open, for a moment.
+fn patiently<T>(f: impl Fn() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..10 {
+        match f() {
+            Err(e) if e.kind() != ErrorKind::NotFound => std::thread::sleep(Duration::from_millis(20)),
+            done => return done,
+        }
+    }
+    f()
+}
+
+/// Removes every note, those that wait for how it went too; false when one stays, or may.
 pub fn clear(data_dir: &Path) -> bool {
-    let folder = data_dir.join(FOLDER);
-    let _again = again();
-    let readable = match std::fs::read_dir(&folder) {
-        Err(e) => e.kind() == ErrorKind::NotFound,
-        Ok(_) => true,
+    let gone = |e: &std::io::Error| e.kind() == ErrorKind::NotFound;
+    let entries = match std::fs::read_dir(data_dir.join(FOLDER)) {
+        Ok(entries) => entries,
+        Err(e) => return gone(&e),
     };
-    let stays = |p: PathBuf| std::fs::remove_file(p).is_err_and(|e| e.kind() != ErrorKind::NotFound);
-    readable && found(&folder, NOTE).chain(found(&folder, PART)).filter(|p| stays(p.clone())).count() == 0
+    let mut all = true;
+    for entry in entries {
+        let Ok(path) = entry.map(|e| e.path()) else {
+            all = false;
+            continue;
+        };
+        if !named(&path, NOTE) && !named(&path, PART) {
+            continue;
+        }
+        let done = patiently(|| if is_note(&path)? { std::fs::remove_file(&path) } else { Ok(()) });
+        all &= done.is_ok() || done.is_err_and(|e| gone(&e));
+    }
+    all
 }
 
 fn read(path: &Path) -> Option<Crash> {
@@ -183,25 +210,22 @@ fn read(path: &Path) -> Option<Crash> {
     small.then(|| std::fs::read_to_string(path).ok()).flatten().as_deref().and_then(Crash::decode)
 }
 
-/// Takes the notes there are, oldest first, and removes them. A note that cannot be removed is not taken: it would
+/// Takes the notes there are, oldest first, and removes them. What does not read as one stays. A note that cannot be removed is not taken: it would
 /// come again. `running` is the program that asks while it runs: a note that says it ended waits, for it is still
 /// here, and the note will say so in a moment.
 pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<Crash> {
     let folder = data_dir.join(FOLDER);
     if running.is_none() {
         // Left by a program that ended while it wrote.
-        for part in found(&folder, PART) {
+        for part in found(&folder, PART).filter(|p| is_note(p).unwrap_or(false)) {
             let _ = std::fs::remove_file(part);
         }
     }
     let mut all: Vec<Crash> = found(&folder, NOTE)
         .filter_map(|p| {
-            let crash = read(&p);
-            if crash.as_ref().is_some_and(|c| c.outcome == Outcome::Ended && Some(c.program) == running) {
-                return None;
-            }
-            std::fs::remove_file(&p).ok()?;
-            crash
+            let crash = read(&p)?;
+            let waits = crash.outcome == Outcome::Ended && Some(crash.program) == running;
+            (!waits && std::fs::remove_file(&p).is_ok()).then_some(crash)
         })
         .collect();
     all.sort_by_key(|c| c.at);
@@ -224,12 +248,15 @@ fn put(path: &Path, crash: &Crash) -> bool {
     std::fs::write(&whole, crash.encode()).and_then(|()| std::fs::rename(&whole, path)).is_ok()
 }
 
-/// The program still runs. A note that was taken meanwhile stays taken.
+/// The program still runs. A note that was taken or cleared meanwhile, by whichever program, stays away: the file is
+/// opened, never made, and nobody can remove or read it while it is open here.
 fn went_on(path: &Path, crash: Crash) {
-    let _again = again();
-    if path.exists() {
-        put(path, &Crash { outcome: Outcome::WentOn, ..crash });
-    }
+    let text = Crash { outcome: Outcome::WentOn, ..crash }.encode();
+    let _ = patiently(|| {
+        let mut file = OpenOptions::new().write(true).share_mode(0).open(path)?;
+        file.write_all(text.as_bytes())?;
+        file.set_len(text.len() as u64)
+    });
 }
 
 fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> Crash {

@@ -166,15 +166,17 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     assert!(collect(&dir, None).is_empty());
     let notes = dir.join("crashes");
     std::fs::create_dir_all(&notes).unwrap();
-    // Named as a note is, and none that can be read.
-    std::fs::write(notes.join("1-2-0.txt"), "hello").unwrap();
-    std::fs::write(notes.join("1-2-1.txt"), vec![b'x'; 100_000]).unwrap();
-    std::fs::write(notes.join("1-2-2.part"), "ft-cr").unwrap();
-    let strangers = ["2026-12-31.log.txt", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt"];
+    std::fs::write(notes.join("1-2-0.part"), "ft-cr").unwrap();
+    // Even one that is named as a note is.
+    let strangers = ["2026-12-31.txt", "2026-12-31.part", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt"];
     for name in strangers {
         std::fs::write(notes.join(name), "hello").unwrap();
     }
-    assert!(collect(&dir, None).is_empty() && clear(&dir));
+    // A note of another version is left for the version that knows it, until all are cleared.
+    std::fs::write(notes.join("1-2-1.txt"), "ft-crash 2\nnew").unwrap();
+    assert!(collect(&dir, None).is_empty());
+    assert!(notes.join("1-2-1.txt").exists() && !notes.join("1-2-0.part").exists());
+    assert!(clear(&dir));
     let mut left: Vec<_> = std::fs::read_dir(&notes).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     left.sort();
     let mut all = strangers.to_vec();
