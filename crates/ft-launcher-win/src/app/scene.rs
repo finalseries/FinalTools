@@ -163,6 +163,7 @@ fn launcher_footer(a: &App) -> Footer {
     let v = a.session.view();
     let (enter, more) = match v.selected.and_then(|n| v.pick(n)) {
         None => return Footer::default(),
+        Some(Pick::File(f)) if preview::shows(a) => return Footer { enter: Some(tr!("打开", "Open").into()), more: true, place: Some(f.folder.clone()), ..Footer::default() },
         Some(Pick::Entry(_) | Pick::Extension(_) | Pick::Note(_) | Pick::File(_) | Pick::Shot(_)) => (tr!("打开", "Open"), true),
         Some(Pick::MoreFiles | Pick::MoreShots(_)) => (tr!("显示", "Show"), false),
         Some(Pick::ReadAnswer(on)) => (shot_results::answer_label(on), false),
@@ -396,7 +397,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     let room = a.session.text().is_empty() && chip.is_none();
     let gauges = if room { a.plugins.gauges() } else { Vec::new() };
     let stickers = if room { shot::launcher::stickers() } else { None };
-    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, preview: preview::scene(a), footer: launcher_footer(a), ..Scene::default() }
+    Scene { lines, extent, chip, shown, hint, gauges, stickers, pins_stamp: a.session.pins_stamp(), pin_look: a.session.pin_look(), question, preview: preview::scene(a), info: preview::info(a), footer: launcher_footer(a), ..Scene::default() }
 }
 
 /// Line `at` of the `n` in sight as a part of the card of what a sum comes to (03's REQ-345), if it is one: the first of its

@@ -1136,6 +1136,7 @@ pub enum Effect {
     RememberFromNow,
     /// 预览文件 was switched in a file's menu (14's REQ-1441). A change of the settings may wait outside this session, as above.
     PreviewFiles(bool),
+    PreviewInfo(bool),
     /// Ask the program to end (04-preferences' REQ-407). The last effect of its step.
     Quit,
 }
@@ -1959,6 +1960,9 @@ impl Session {
         }
         if let (true, Some(Pick::File(row))) = (self.visible, self.view.pick(n)) {
             let (path, mut items) = (row.path.clone(), row.menu());
+            if self.settings.preview_files {
+                items.insert(1, FileItem::Info(!self.settings.preview_info));
+            }
             items.push(FileItem::Preview(!self.settings.preview_files));
             self.view.selected = Some(n);
             self.late.moved = true;
@@ -2148,8 +2152,8 @@ impl Session {
     }
 
     fn file_menu_chosen(&mut self, now: u64, path: FilePath, item: FileItem, out: &mut Vec<Effect>) {
-        // That of the preview is none of the row's own ([`Session::row_menu`]).
-        let has = |f: &&FileRow| f.path == path && (matches!(item, FileItem::Preview(_)) || f.menu().contains(&item));
+        // Those of the preview are none of the row's own ([`Session::row_menu`]).
+        let has = |f: &&FileRow| f.path == path && (matches!(item, FileItem::Preview(_) | FileItem::Info(_)) || f.menu().contains(&item));
         let Some(row) = self.view.files.iter().find(has) else { return };
         let is_dir = row.is_folder;
         match item {
@@ -2161,6 +2165,7 @@ impl Session {
                 self.run_as(now, ran, Action::Content(ContentAction::CopyPath(CopyPath::of(path.text()))), None, out);
             }
             FileItem::Preview(on) => out.push(Effect::PreviewFiles(on)),
+            FileItem::Info(on) => out.push(Effect::PreviewInfo(on)),
         }
     }
 
@@ -2627,8 +2632,8 @@ impl Session {
                 }
                 // Where the next summon goes is nothing that shows: a drag, which changes it, leaves the selection. What stands
                 // beside the lines is nothing in them.
-                let (summon_position, preview_files) = (self.settings.summon_position, self.settings.preview_files);
-                let shows = Settings { summon_position, preview_files, ..settings.clone() } != self.settings;
+                let (summon_position, preview_files, preview_info) = (self.settings.summon_position, self.settings.preview_files, self.settings.preview_info);
+                let shows = Settings { summon_position, preview_files, preview_info, ..settings.clone() } != self.settings;
                 let read = (self.settings.shots.read, settings.shots.read);
                 if read.0 != read.1 {
                     self.shots.asked = None;

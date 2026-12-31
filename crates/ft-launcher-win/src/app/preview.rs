@@ -11,11 +11,12 @@ use ft_common::placement::{beside, PREVIEW_SURFACE};
 use ft_launcher_core::files::FilePath;
 use ft_launcher_core::placement::Placement;
 use ft_launcher_core::settings::Settings;
-use ft_ui::input_window::preview::{FileCard, Offer, Preview, PreviewAct};
+use ft_ui::input_window::preview::{FileCard, Info, Offer, Preview, PreviewAct};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY, WIN32_FILE_ATTRIBUTE_DATA};
-use windows::Win32::UI::Shell::SHFormatDateTimeW;
+use windows::Win32::Storage::FileSystem::{GetFileAttributesExW, GetFileExInfoStandard, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, WIN32_FILE_ATTRIBUTE_DATA};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+use windows::Win32::UI::Shell::{SHFormatDateTimeW, SHGetFileInfoW, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES};
 
 use super::hosted::Window;
 use super::plugins::{Previewer, Shows};
@@ -188,12 +189,12 @@ impl<W: Clone + PartialEq> Pane<W> {
         [selected, left, late, unsure].into_iter().flatten().filter(|t| *t > now).min()
     }
 
-    /// The file whose name is seen there, once it was selected long enough to be looked at. Not while it may be among the results
-    /// no more.
-    fn card(&self, now: Instant) -> Option<&File> {
+    /// The file whose name is seen there, or beside it with `info`, once it was selected long enough to be looked at. Not while it
+    /// may be among the results no more.
+    fn card(&self, info: bool, now: Instant) -> Option<&File> {
         let (file, since) = self.file.as_ref().filter(|_| self.unsure.is_none())?;
         let named = matches!(&self.view, View::Reading(f) | View::Trouble(f, _) | View::Offer(f) if f == file);
-        (named && now >= *since + WAIT).then_some(file)
+        ((named || info) && now >= *since + WAIT).then_some(file)
     }
 }
 
@@ -272,10 +273,12 @@ fn offer(from: &Previewer, got: Option<&Got>) -> Option<Offer> {
 
 // ---- the size and the date of a file, without opening it
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Facts {
     size: Option<u64>,
     changed: FILETIME,
+    /// What Windows calls this kind of file.
+    kind: String,
 }
 
 /// Asked of its folder's drive on a thread of its own: one that sleeps takes seconds to answer.
@@ -299,14 +302,44 @@ fn to_ask(asked: &mut Option<Asked>, card: Option<&FilePath>) -> Option<FilePath
     card.cloned()
 }
 
+/// Of the end of its name alone, which Windows looks up among the kinds it knows; the file is not touched. The path itself may be
+/// longer than what Windows takes here. COM is there on this thread, see [`with_com`].
+fn kind(path: &FilePath, is_folder: bool) -> String {
+    let name = path.0.rsplit(|c| *c == u16::from(b'\\')).next().unwrap_or_default();
+    let ending = name.iter().rposition(|c| *c == u16::from(b'.')).filter(|_| !is_folder).map_or(&[][..], |at| &name[at..]);
+    let short: Vec<u16> = [u16::from(b'x')].iter().chain(ending).copied().chain([0]).collect();
+    let attributes = if is_folder { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    let mut i = SHFILEINFOW::default();
+    // SAFETY: a terminated name, and the structure with its size.
+    let n = unsafe { SHGetFileInfoW(PCWSTR(short.as_ptr()), attributes, Some(&mut i), size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) };
+    if n == 0 {
+        return String::new();
+    }
+    let end = i.szTypeName.iter().position(|c| *c == 0).unwrap_or(i.szTypeName.len());
+    String::from_utf16_lossy(&i.szTypeName[..end])
+}
+
+/// `f` on this thread with COM, which the shell needs to name a kind. Where COM cannot be had it is not asked: `None`.
+fn with_com<T>(f: impl FnOnce() -> T) -> Option<T> {
+    // SAFETY: COM is set up on this thread, and torn down below when that worked.
+    if unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_err() {
+        return None;
+    }
+    let is = f();
+    // SAFETY: once for the one above.
+    unsafe { CoUninitialize() };
+    Some(is)
+}
+
 fn facts(path: &FilePath) -> Option<Facts> {
-    let path: Vec<u16> = path.0.iter().copied().chain([0]).collect();
+    let whole: Vec<u16> = path.0.iter().copied().chain([0]).collect();
     let mut d = WIN32_FILE_ATTRIBUTE_DATA::default();
     // SAFETY: a terminated path, and the structure the level names.
-    unsafe { GetFileAttributesExW(PCWSTR(path.as_ptr()), GetFileExInfoStandard, std::ptr::from_mut(&mut d).cast()) }.ok()?;
+    unsafe { GetFileAttributesExW(PCWSTR(whole.as_ptr()), GetFileExInfoStandard, std::ptr::from_mut(&mut d).cast()) }.ok()?;
     let is_folder = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
     let size = u64::from(d.nFileSizeHigh) << 32 | u64::from(d.nFileSizeLow);
-    Some(Facts { size: (!is_folder).then_some(size), changed: d.ftLastWriteTime })
+    let kind = with_com(|| kind(path, is_folder)).unwrap_or_default();
+    Some(Facts { size: (!is_folder).then_some(size), changed: d.ftLastWriteTime, kind })
 }
 
 fn size_text(bytes: u64) -> String {
@@ -341,6 +374,16 @@ fn detail(f: &Facts) -> String {
     let date = date_text(f.changed);
     let date = (!date.is_empty()).then(|| trf!("修改于 {date}", "Modified {date}"));
     [f.size.map(size_text), date].into_iter().flatten().collect::<Vec<_>>().join("  ·  ")
+}
+
+/// The rows of 信息, from the top: what is known, each with what it is.
+fn rows(f: &Facts) -> Vec<(String, String)> {
+    let all = [
+        (tr!("类型", "Kind"), f.kind.clone()),
+        (tr!("大小", "Size"), f.size.map(size_text).unwrap_or_default()),
+        (tr!("修改时间", "Modified"), date_text(f.changed)),
+    ];
+    all.into_iter().filter(|(_, is)| !is.is_empty()).map(|(what, is)| (what.to_string(), is)).collect()
 }
 
 // ---- in the program
@@ -483,6 +526,19 @@ pub(super) fn scene(a: &App) -> Option<Preview> {
     })
 }
 
+/// What is known of the selected file, with 显示信息 on.
+pub(super) fn info(a: &App) -> Option<Info> {
+    if !shows(a) || !a.session.settings().preview_info {
+        return None;
+    }
+    PANE.with(|p| {
+        let p = p.borrow();
+        let Some((f, _)) = &p.file else { return Some(Info::default()) };
+        let rows = ASKED.with(|x| x.borrow().as_ref().filter(|x| x.path == f.path).and_then(|x| x.facts.as_ref().map(rows)));
+        Some(Info { name: f.name.clone(), rows: rows.unwrap_or_default(), folder: f.folder.clone() })
+    })
+}
+
 /// The plug-in's window that is to stand in the place.
 pub(super) fn window(a: &App) -> Option<Window> {
     if !shows(a) {
@@ -511,14 +567,14 @@ pub(super) fn settle() -> bool {
         reserve_lines(a);
         // A hidden window is placed when it shows, and one that is being changed for a panel once that has something to show.
         let sized = a.surface.shown() == Some(Mode::Launcher) && !glide::holds(a);
-        Some((a.session.placement().copied().filter(|_| sized), offer_now(a)))
+        Some((a.session.placement().copied().filter(|_| sized), offer_now(a), a.session.settings().preview_info))
     });
-    let Some((placement, offer)) = looked else { return false };
+    let Some((placement, offer, info)) = looked else { return false };
     if let Some(p) = placement.filter(|_| FLIPPED.with(Cell::get) && !gui::dragged()) {
         resize(p);
         ask_icons();
     }
-    ask_facts(now);
+    ask_facts(info, now);
     wake_at(now);
     if TOLD.with(|t| t.replace(offer.clone()) != offer) {
         CHANGED.with(|c| c.set(true));
@@ -554,7 +610,7 @@ pub(super) fn tick() {
 }
 
 /// Has the size and the date of the file whose name is seen found out, one after another.
-fn ask_facts(now: Instant) {
+fn ask_facts(info: bool, now: Instant) {
     let came = ASKED.with(|x| {
         let mut x = x.borrow_mut();
         let x = x.as_mut()?;
@@ -565,7 +621,7 @@ fn ask_facts(now: Instant) {
     if came.is_some() {
         CHANGED.with(|c| c.set(true));
     }
-    let next = PANE.with(|p| ASKED.with(|x| to_ask(&mut x.borrow_mut(), p.borrow().card(now).map(|f| &f.path))));
+    let next = PANE.with(|p| ASKED.with(|x| to_ask(&mut x.borrow_mut(), p.borrow().card(info, now).map(|f| &f.path))));
     let Some(path) = next else { return };
     let (told, answer) = std::sync::mpsc::channel();
     let (hwnd, of) = (handles().hwnd.0 as isize, path.clone());
@@ -592,6 +648,12 @@ pub(super) fn done(act: PreviewAct) {
                 set(on);
             }
         }
+        PreviewAct::Info => {
+            // It is beside the preview, so there is nothing to switch without one.
+            if let Some(on) = with(|a| shows(a).then(|| !a.session.settings().preview_info)).flatten() {
+                inform(on);
+            }
+        }
         PreviewAct::Take => take(),
         PreviewAct::Decline => set(false),
     }
@@ -602,6 +664,19 @@ pub(super) fn set(on: bool) {
     let Some(next) = with(|a| switched(a.settings_link.take(), a.session.settings(), on)).flatten() else { return };
     log(&format!("preview: {}", if on { "on" } else { "off" }));
     apply_settings(next);
+}
+
+/// 信息 is beside the preview from now on, or no more.
+pub(super) fn inform(on: bool) {
+    let next = with(|a| {
+        let (waiting, now) = (a.settings_link.take(), a.session.settings());
+        let next = Settings { preview_info: on, ..waiting.unwrap_or_else(|| now.clone()) };
+        (next != *now).then_some(next)
+    });
+    if let Some(next) = next.flatten() {
+        log(&format!("preview: info {}", if on { "on" } else { "off" }));
+        apply_settings(next);
+    }
 }
 
 /// The settings with it, and with those that still wait to be applied, or they would undo it later. None when nothing is another.
@@ -967,7 +1042,7 @@ mod tests {
         d.here = false;
         d.turn();
         assert_eq!((d.sees().as_str(), d.told().last()), ("offer b", Some(&(5_010, None))));
-        let card = |ms| d.pane.card(d.time(ms)).map(|f| f.name.as_str());
+        let card = |ms| d.pane.card(false, d.time(ms)).map(|f| f.name.as_str());
         assert_eq!(card(5_010), Some("b"), "its size is looked for");
     }
 
@@ -976,14 +1051,15 @@ mod tests {
         let mut d = Desk::new(10);
         d.here = false;
         d.file("a");
-        assert!(d.pane.card(d.time(149)).is_none());
+        assert!(d.pane.card(false, d.time(149)).is_none());
         assert_eq!(d.pane.due(d.time(0)), Some(d.time(150)));
-        assert_eq!(d.pane.card(d.time(150)), Some(&file("a")));
+        assert_eq!(d.pane.card(false, d.time(150)), Some(&file("a")));
         // One that is shown has no use for it.
         let mut d = Desk::new(10);
         d.file("a");
         d.until(1_000);
-        assert_eq!(d.pane.card(d.time(1_000)), None);
+        assert_eq!(d.pane.card(false, d.time(1_000)), None);
+        assert_eq!(d.pane.card(true, d.time(1_000)), Some(&file("a")), "信息 has");
     }
 
     fn over(now: PluginsNow, ok: bool, of: Option<&str>) -> PluginsNow {
@@ -1070,10 +1146,30 @@ mod tests {
         let text = detail(&there);
         assert!(text.starts_with("2.0 KB  ·  修改于 ") && text.chars().filter(char::is_ascii_digit).count() > 6, "{text}");
         assert!(text.chars().all(|c| !matches!(c, '\u{200E}' | '\u{200F}' | '\0')), "{text:?}");
+        assert!(!there.kind.is_empty());
+        let known = rows(&there);
+        assert_eq!(known.iter().map(|(what, _)| what.as_str()).collect::<Vec<_>>(), ["类型", "大小", "修改时间"]);
+        assert_eq!(known[1].1, "2.0 KB");
+        assert_eq!(rows(&of(&dir).unwrap()).len(), 2, "a folder has no size");
         assert_eq!(of(&dir).unwrap().size, None, "a folder");
         assert_eq!(of(&dir.join("gone")), None);
-        assert_eq!(detail(&Facts { size: Some(0), changed: FILETIME::default() }), "0 字节");
+        assert_eq!(detail(&Facts { size: Some(0), changed: FILETIME::default(), kind: String::new() }), "0 字节");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What Windows calls a file is asked with the end of its name only, however long its path is.
+    #[test]
+    fn a_kind_is_told_by_the_end_of_the_name() {
+        let of = |path: &str, is_folder| with_com(|| kind(&FilePath(path.encode_utf16().collect()), is_folder)).expect("COM");
+        let deep = format!("C:\\{}", "一个很深的文件夹.d\\".repeat(60));
+        let text = of("C:\\a.txt", false);
+        assert!(!text.is_empty());
+        assert_eq!(of(&format!("{deep}报告.v2.txt"), false), text);
+        assert_eq!(of(&format!("C:\\{}.txt", "长".repeat(251)), false), text);
+        let folder = of("C:\\a", true);
+        assert!(!folder.is_empty() && folder != text);
+        assert_eq!(of(&format!("{deep}报告.txt"), true), folder, "a folder with a file's ending");
+        assert_ne!(of(&format!("{deep}没有扩展名"), false), of("C:\\a.d", false), "the ending of a folder over it is not its own");
     }
 
     /// Once each time a file's name comes to be seen, one after another.

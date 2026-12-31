@@ -94,6 +94,8 @@ pub struct Footer {
     pub back: bool,
     /// Keys and what they do, after what the window is showing.
     pub says: Option<(String, String)>,
+    /// Where what is selected is, while the lines have no room to say it.
+    pub place: Option<String>,
     /// What there is of an update.
     pub renewal: Option<Renewal>,
     /// What a press on it asks for, in the host's own terms: the press brings it back, so that the host does what was drawn.
@@ -426,7 +428,13 @@ pub(crate) fn draw(
         )
         .children(footer.says.as_ref().map(|(keys, does)| part("ft-footer-says", does, keys, t.secondary.into(), t, None::<fn(&ClickEvent, &mut Window, &mut App)>)))
         // What no part takes moves the window (01's REQ-11).
-        .child(div().debug_selector(|| "ft-footer-grip".into()).flex_1().h_full().window_control_area(WindowControlArea::Drag))
+        .child(
+            div().debug_selector(|| "ft-footer-grip".into()).flex_1().min_w_0().h_full().flex().items_center().window_control_area(WindowControlArea::Drag).children(footer.place.as_ref().map(|at| {
+                let at: String = at.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                // The end of a folder tells which one it is.
+                div().debug_selector(|| "ft-footer-place".into()).min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis_middle().text_size(px(RENEWAL_FONT)).text_color(t.secondary).child(SharedString::from(at))
+            })),
+        )
         .child(
             div()
                 .min_w_0()

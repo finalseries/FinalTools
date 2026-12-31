@@ -60,6 +60,8 @@ pub enum FileItem {
     AddUserItem,
     /// 预览文件 (REQ-1441), for all of them: shown beside the results from now on, or no more.
     Preview(bool),
+    /// 信息, for all of them as well: right of the preview from now on, or no more. Not without a preview.
+    Info(bool),
 }
 
 impl FileRow {
@@ -72,7 +74,7 @@ impl FileRow {
             FileItem::OpenLocation => true,
             FileItem::RunAsAdmin => exe,
             FileItem::CopyPath | FileItem::AddUserItem => text,
-            FileItem::Preview(_) => false,
+            FileItem::Preview(_) | FileItem::Info(_) => false,
         };
         [FileItem::OpenLocation, FileItem::RunAsAdmin, FileItem::CopyPath, FileItem::AddUserItem].into_iter().filter(offered).collect()
     }

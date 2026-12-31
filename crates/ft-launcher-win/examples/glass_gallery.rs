@@ -59,8 +59,10 @@ fn backdrop_title() -> String {
 /// Its place and size in logical units.
 const PLACE: (f32, f32) = (60.0, 40.0);
 const SIZE: (f32, f32) = (1152.0, 732.0);
+/// How wide the input window is.
+const WIDTH: f32 = ft_common::placement::LAUNCHER_SURFACE.width_dip as f32;
 /// The part of it that a store's picture of a panel is: the first of these with room for the panel, or the last.
-const SHOWN: [(f32, f32); 2] = [(720.0, 450.0), (880.0, 550.0)];
+const SHOWN: [(f32, f32); 2] = [(920.0, 575.0), (1040.0, 650.0)];
 /// The part for a large panel, which has its size whatever is on it.
 const SHOWN_LARGE: (f32, f32) = (1120.0, 700.0);
 /// That size, as the program's (`LARGE_PANEL_SURFACE`).
@@ -1640,7 +1642,7 @@ fn main() {
                 let seen = *SHOWN.iter().find(|s| high <= room(s)).unwrap_or(&SHOWN[1]);
                 let (seen, (wide, high)) = match large {
                     true => (SHOWN_LARGE, LARGE),
-                    false => (seen, (640.0, high.min(room(&seen)))),
+                    false => (seen, (WIDTH, high.min(room(&seen)))),
                 };
                 input::open(cx, Rc::new(input), move |h| {
                     let h = h.expect("the window");
@@ -1721,7 +1723,7 @@ fn main() {
                 input::open(cx, Rc::new(Gauges(icons, glow, args.iter().any(|a| a == "halo"))), move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
-                    show(h.hwnd(), 640.0, input::INPUT_HEIGHT + input::LINE_HEIGHT + footer::HEIGHT, &palette);
+                    show(h.hwnd(), WIDTH, input::INPUT_HEIGHT + input::LINE_HEIGHT + footer::HEIGHT, &palette);
                 })
             }
             "renewal" | "renewal=plugins" => {
@@ -1730,7 +1732,7 @@ fn main() {
                     let h = h.expect("the window");
                     h.set_rounded(true);
                     h.set_text("记");
-                    show(h.hwnd(), 640.0, input::INPUT_HEIGHT + 7.0 * input::LINE_HEIGHT + footer::HEIGHT, &palette);
+                    show(h.hwnd(), WIDTH, input::INPUT_HEIGHT + 7.0 * input::LINE_HEIGHT + footer::HEIGHT, &palette);
                     // Nothing else tells the window that the next part has begun.
                     TICKED.with(|w| *w.borrow_mut() = Some(h));
                 });
@@ -1750,7 +1752,7 @@ fn main() {
                 input::open(cx, Rc::new(host), move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
-                    show(h.hwnd(), 640.0, high, &palette);
+                    show(h.hwnd(), WIDTH, high, &palette);
                 })
             }
             "panel" => input::open(
@@ -1764,7 +1766,7 @@ fn main() {
                 move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
-                    show(h.hwnd(), 640.0, 440.0, &palette);
+                    show(h.hwnd(), WIDTH, 440.0, &palette);
                 },
             ),
             "rings" => {
@@ -1796,7 +1798,7 @@ fn main() {
                 move |h| {
                     let h = h.expect("the window");
                     h.set_rounded(true);
-                    show(h.hwnd(), 640.0, 500.0, &palette);
+                    show(h.hwnd(), WIDTH, 500.0, &palette);
                 },
             ),
             _ => input::open(cx, Rc::new(Input { panel: None, chip: String::new(), icon: None, lines: false }), move |h| {
@@ -1805,7 +1807,7 @@ fn main() {
                 h.set_text("记");
                 show(
                     h.hwnd(),
-                    640.0,
+                    WIDTH,
                     input::INPUT_HEIGHT + 7.0 * input::LINE_HEIGHT + footer::HEIGHT,
                     &palette,
                 );

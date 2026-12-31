@@ -44,7 +44,7 @@ enum Place {
     /// All of it under the input row, but for what is kept free at the bottom.
     Panel { under: u32 },
     /// Beside the lines, over the bar and the question over that where one is asked.
-    Preview { asks: bool },
+    Preview { asks: bool, info: bool },
 }
 
 /// What is to be seen now: the window, and its place.
@@ -84,7 +84,7 @@ fn wanted(a: &App) -> Option<Wanted> {
         return None;
     }
     if !panel_shows(a) {
-        return preview::window(a).map(|window| Wanted { window, place: Place::Preview { asks: super::files::question_lines(a) > 0 } });
+        return preview::window(a).map(|window| Wanted { window, place: Place::Preview { asks: super::files::question_lines(a) > 0, info: a.session.settings().preview_info } });
     }
     let under = FOOTER_HEIGHT_DIP + if a.plugins.notice().is_some() { NOTICE_HEIGHT as u32 } else { 0 };
     Some(Wanted { window: a.plugins.window()?, place: Place::Panel { under } })
@@ -142,9 +142,9 @@ pub(super) fn previews() -> bool {
 fn place(input: RECT, place: Place, dpi: Dpi) -> Option<RECT> {
     let r = match place {
         Place::Panel { under } => RECT { top: input.top + dpi.px(INPUT_HEIGHT_DIP), bottom: input.bottom - dpi.px(under), ..input },
-        Place::Preview { asks } => {
+        Place::Preview { asks, info } => {
             let dip = |px: i32| px as f32 * 96.0 / dpi.0 as f32;
-            let b = ft_ui::input_window::preview::place(dip(input.right - input.left), dip(input.bottom - input.top), ft_ui::input_window::foot(asks));
+            let b = ft_ui::input_window::preview::place(dip(input.right - input.left), dip(input.bottom - input.top), ft_ui::input_window::foot(asks), info);
             let (at, size) = (b.origin, b.size);
             inside(input, [at.x, at.y, at.x + size.width, at.y + size.height].map(f32::from), dpi)
         }
