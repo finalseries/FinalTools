@@ -90,8 +90,9 @@ static NOTES: OnceLock<Notes> = OnceLock::new();
 thread_local! {
     /// When this thread was noted last: a panic that cannot unwind is reported to the hook a second time.
     static NOTED: Cell<Option<Instant>> = const { Cell::new(None) };
-    /// The note of this thread's panic that nobody is known to have caught.
-    static OPEN: RefCell<Option<(PathBuf, Crash)>> = const { RefCell::new(None) };
+    /// The main thread's panics that nobody is known to have caught, the last one last, and their notes: while it is on
+    /// its way out for one, another may come and be caught.
+    static OPEN: RefCell<Vec<Option<(PathBuf, Crash)>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// What the filter leaves for the thread that writes. Only the first failing thread writes it.
@@ -181,9 +182,9 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
     let _ = BEFORE.set(unsafe { SetUnhandledExceptionFilter(Some(filter)) });
 }
 
-/// This thread's panic was caught and the program goes on. For whoever catches one that the main thread may have.
+/// This thread's last panic was caught and it goes on. For whoever catches one that the main thread may have.
 pub fn caught() {
-    if let Some((path, crash)) = OPEN.try_with(|o| o.take()).ok().flatten() {
+    if let Some((path, crash)) = OPEN.try_with(|o| o.borrow_mut().pop()).ok().flatten().flatten() {
         went_on(&path, crash);
     }
 }
@@ -197,7 +198,7 @@ pub fn ends_well() {
 
 fn panics_went_on(notes: &Notes) {
     for path in found(&notes.folder, NOTE).filter(|p| notes.wrote(p)) {
-        if let Some(crash) = read(&path).filter(|c| c.fault == Fault::Panic && c.outcome == Outcome::Ended) {
+        if let Some(crash) = read(&path).ok().flatten().filter(|c| c.fault == Fault::Panic && c.outcome == Outcome::Ended) {
             went_on(&path, crash);
         }
     }
@@ -256,9 +257,18 @@ pub fn clear(data_dir: &Path) -> bool {
     all
 }
 
-fn read(path: &Path) -> Option<Crash> {
-    let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= READS);
-    small.then(|| std::fs::read_to_string(path).ok()).flatten().as_deref().and_then(Crash::decode)
+/// None when it is gone or no note; an error when that cannot be told now.
+fn read(path: &Path) -> std::io::Result<Option<Crash>> {
+    let bytes = match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= READS => std::fs::read(path),
+        Ok(_) => return Ok(None),
+        Err(e) => Err(e),
+    };
+    match bytes {
+        Ok(bytes) => Ok(std::str::from_utf8(&bytes).ok().and_then(Crash::decode)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Removes what a program left that ended while it wrote. At the start only, when no other is at it.
@@ -278,22 +288,25 @@ pub struct Note {
 }
 
 /// The notes there are, oldest first. They stay until [`forget`]. One that says the program ended, and has a later one of
-/// the same run, is known to have gone on; the main thread's only when the later one is its own too, for it may still be on
-/// its way out. Else one of this very run waits: this program is still here.
+/// the same run, is known to have gone on; not so the main thread's, for it may have been on its way out. Else one of this
+/// very run waits: this program is still here. While one of a run cannot be read, its later ones wait too: they say how
+/// that one went.
 pub fn collect(data_dir: &Path) -> Vec<Note> {
     if let Some(mut late) = NOTES.get().and_then(|n| n.late.lock().ok()) {
         late.retain(|(path, crash)| went_on_now(path, crash).is_err());
     }
     let names: Vec<PathBuf> = found(&data_dir.join(FOLDER), NOTE).collect();
-    let later = |p: &Path| names.iter().any(|other| run(other) == run(p) && turn(other).1 > turn(p).1 && (is_mains(other) || !is_mains(p)));
-    let mut all: Vec<Note> = names
+    let later = |p: &Path| names.iter().any(|other| run(other) == run(p) && turn(other).1 > turn(p).1) && !is_mains(p);
+    let read: Vec<_> = names.iter().map(|p| (p, read(p))).collect();
+    let waits_for_other = |p: &Path| read.iter().any(|(other, there)| there.is_err() && run(other) == run(p) && turn(other).1 < turn(p).1);
+    let mut all: Vec<Note> = read
         .iter()
-        .filter_map(|p| {
-            let mut crash = read(p)?;
+        .filter_map(|(p, there)| {
+            let mut crash = there.as_ref().ok()?.clone()?;
             if crash.outcome == Outcome::Ended && later(p) {
                 crash.outcome = Outcome::WentOn;
             }
-            let waits = crash.outcome == Outcome::Ended && NOTES.get().is_some_and(|n| n.wrote(p));
+            let waits = waits_for_other(p) || crash.outcome == Outcome::Ended && NOTES.get().is_some_and(|n| n.wrote(p));
             let name = p.file_name()?.to_str()?.to_string();
             (!waits).then_some(Note { name, crash, turn: turn(p) })
         })
@@ -421,7 +434,7 @@ fn note_panic(at: Option<(&str, u32)>) {
     let Ok(last) = NOTED.try_with(|n| n.replace(Some(Instant::now()))) else { return };
     // The second report comes from the core library's own file, not from where the program failed.
     let again = at.is_some_and(|(file, _)| file.ends_with("panicking.rs"));
-    let open = OPEN.try_with(|o| o.borrow().is_some()).unwrap_or(false);
+    let open = OPEN.try_with(|o| !o.borrow().is_empty()).unwrap_or(false);
     if again && (open || last.is_some_and(|l| l.elapsed() < SETTLES)) {
         return;
     }
@@ -434,11 +447,11 @@ fn note_panic(at: Option<(&str, u32)>) {
     let crash = crash(notes, Fault::Panic, place, calls);
     let mains = std::thread::current().id() == notes.main;
     let number = notes.panics.fetch_add(1, Ordering::Relaxed).min(MOST + usize::from(mains));
-    if let Some(path) = write(notes, &crash, mains, number) {
-        let _ = OPEN.try_with(|o| o.replace(Some((path.clone(), crash.clone()))));
-        if mains {
-            return;
-        }
+    // While it is on its way out for one that has the last place, that one keeps it.
+    let path = if mains && open && number >= MOST { None } else { write(notes, &crash, mains, number) };
+    if mains {
+        let _ = OPEN.try_with(|o| o.borrow_mut().push(path.map(|path| (path, crash))));
+    } else if let Some(path) = path {
         if let Ok(settle) = notes.settle.lock() {
             let _ = settle.send(Waiting { path, crash, from: Instant::now() });
         }

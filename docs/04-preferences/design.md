@@ -1478,7 +1478,7 @@ made two days before, was the look to follow. Every settings page is now cards o
 - **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so its note says that the
   program ended. It is written again once it is known that it went on: `guarded`, which catches the main thread's, says so
   at once (`crash::caught`; whoever else catches one there has to as well), a clean end says it of all of its run, and so
-  does a later note of the same run (of the main thread again, if it is the main thread's). A panic of any other thread ends no program by itself, so there two seconds are enough. While the main program runs it leaves the notes of its own run that say "ended" alone.
+  does a later note of the same run, of any but the main thread's. A panic of any other thread ends no program by itself, so there two seconds are enough. While the main program runs it leaves the notes of its own run that say "ended" alone.
   清空日志 removes them all the same, and the thread that writes again brings none back.
   It opens the file that is there and never makes one, so this holds between programs too.
 - **A note goes once the records are written.** `records.json` also names the notes in it whose files could not be removed

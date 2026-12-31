@@ -88,7 +88,18 @@ impl Place {
     fn read(text: &str) -> Option<Place> {
         let (module, at) = text.split_once('\t')?;
         let fine = |s: &str| !s.is_empty() && s.chars().count() <= WORD && !s.chars().any(char::is_control);
-        (fine(module) && fine(at)).then(|| Place { module: file_name(module), at: file_name(at) })
+        let place = Place { module: file_name(module), at: at.to_string() };
+        (fine(module) && !place.module.is_empty() && fine(at) && (place.is_offset() || place.is_line())).then_some(place)
+    }
+
+    fn is_offset(&self) -> bool {
+        self.at.strip_prefix("0x").is_some_and(|n| (1..=16).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    /// `at` goes into a report whatever the module is, so nothing but a source file of ours may stand there.
+    fn is_line(&self) -> bool {
+        let Some((file, line)) = self.at.split_once(".rs:") else { return false };
+        !file.is_empty() && file.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b)) && line.len() <= 10 && line.parse::<u32>().is_ok()
     }
 
     /// As the report says it: a module that is not [`KNOWN`] has no name there.
@@ -171,7 +182,7 @@ impl Crash {
             code => Fault::Exception(u32::from_str_radix(code, 16).ok()?),
         };
         let place = Place::read(field("place")?)?;
-        let calls = lines.filter_map(|l| Place::read(l.strip_prefix("call ")?)).take(FRAMES).collect();
+        let calls = lines.filter_map(|l| Place::read(l.strip_prefix("call ")?).filter(Place::is_offset)).take(FRAMES).collect();
         Some(Crash { version: version.to_string(), program, windows, at, outcome, fault, place, calls })
     }
 
@@ -512,16 +523,22 @@ mod tests {
             Crash { version: "9".repeat(33), ..crash(1, 1) },
             Crash { place: Place { module: "a.dll".into(), at: long.clone() }, ..crash(1, 1) },
             Crash { place: Place { module: String::new(), at: "0x1".into() }, ..crash(1, 1) },
+            Crash { place: Place { module: "a.dll".into(), at: "my words".into() }, ..crash(1, 1) },
+            Crash { place: Place { module: "a.dll".into(), at: "my words.rs:1".into() }, ..crash(1, 1) },
+            Crash { place: Place { module: "a.dll".into(), at: "a.rs:1 and more".into() }, ..crash(1, 1) },
+            Crash { place: Place { module: "a.dll".into(), at: "0xwords".into() }, ..crash(1, 1) },
         ] {
             assert_eq!(Record { crash: bad, ..good.clone() }.checked(), None);
         }
         let mut calls = vec![Place { module: r"C:\Users\me\a.dll".into(), at: "0x1".into() }; 10_000];
         calls[0].at = long;
+        calls[1].at = "words".into();
+        calls[2].at = "a.rs:1".into();
         let read = Record { crash: Crash { calls, ..crash(1, 1) }, times: 0, told: true, turn: (0, 0) }.checked().unwrap();
-        assert_eq!((read.crash.calls.len(), read.times), (FRAMES - 1, 1));
+        assert_eq!((read.crash.calls.len(), read.times), (FRAMES - 3, 1));
         assert!(read.crash.calls.iter().all(|c| c.module == "a.dll"));
         // The longest a note may hold still fits, with no call left to leave out.
-        let most = Crash { version: "9".repeat(32), place: Place { module: "a.dll".into(), at: "𠀀".repeat(WORD) }, windows: [u32::MAX; 4], ..crash(1, 1) };
+        let most = Crash { version: "9".repeat(32), place: Place { module: "a.dll".into(), at: format!("{}.rs:{}", "a".repeat(WORD - 14), u32::MAX) }, windows: [u32::MAX; 4], ..crash(1, 1) };
         let most = Record { crash: most, times: u32::MAX, told: true, turn: (0, 0) }.checked().unwrap();
         for lang in [Lang::Zh, Lang::En] {
             with(lang, || assert!(address(&most.report()).len() <= ADDRESS));

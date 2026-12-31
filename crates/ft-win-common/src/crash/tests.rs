@@ -146,8 +146,8 @@ fn the_one_that_fails() {
             std::process::exit(3);
         }
         // Another thread fails and is over it while the main one is still on its way out.
-        "both" | "many, then both" => {
-            for _ in 0..if how == "both" { 0 } else { 130 } {
+        "both" | "many, then both" | "one within" | "many, then one within" => {
+            for _ in 0..if how.contains("many") { 130 } else { 0 } {
                 caught();
             }
             struct Last<F: Fn()>(F);
@@ -157,7 +157,7 @@ fn the_one_that_fails() {
                 }
             }
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _last = Last(caught);
+                let _last = Last(|| if how.contains("one within") { let _: Option<u8> = crate::util::guarded("a test", || panic!("{secret}")); } else { caught() });
                 std::panic::panic_any(1);
             }));
             std::process::exit(3);
@@ -249,6 +249,19 @@ fn those_of_one_second_come_as_they_were_written() {
 }
 
 #[test]
+fn what_says_how_one_went_waits_until_that_one_can_be_read() {
+    let dir = folder("unread");
+    std::fs::create_dir_all(dir.join(FOLDER)).unwrap();
+    let put = |name: &str| std::fs::write(dir.join(FOLDER).join(name), a_crash().encode()).unwrap();
+    ["1-2-0-0.txt", "1-2-1-1.txt", "3-2-0-0.txt"].iter().for_each(|name| put(name));
+    let held = OpenOptions::new().read(true).share_mode(0).open(dir.join(FOLDER).join("1-2-0-0.txt")).unwrap();
+    assert!(collect(&dir).iter().map(|n| n.name.as_str()).eq(["3-2-0-0.txt"]));
+    drop(held);
+    let how: Vec<_> = collect(&dir).into_iter().map(|n| (n.name, n.crash.outcome)).collect();
+    assert_eq!(how, [("1-2-0-0.txt".into(), Outcome::WentOn), ("1-2-1-1.txt".into(), Outcome::Ended), ("3-2-0-0.txt".into(), Outcome::Ended)]);
+}
+
+#[test]
 fn what_was_cleared_stays_away() {
     let dir = folder("cleared");
     assert!(clear(&dir), "nothing there yet");
@@ -303,7 +316,7 @@ fn the_main_threads_own_went_on_once_it_is_said_to_be_caught_and_not_by_time() {
     assert_eq!(taken(&dir).len(), 2);
     let dir = folder("held");
     assert!(fails("held", &dir));
-    for how in ["both", "many, then both"] {
+    for how in ["both", "many, then both", "one within", "many, then one within"] {
         let dir = folder(how);
         assert!(!fails(how, &dir));
         let mut all = collect(&dir);
@@ -386,8 +399,7 @@ fn a_crash() -> Crash {
 
 #[test]
 fn a_note_takes_no_other_files_place() {
-    let dir = std::env::temp_dir().join(format!("ft-crash-put-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = folder("put");
     let (path, part) = (dir.join("1-2-0-0.txt"), dir.join("1-2-0-0.part"));
     let crash = a_crash();
     for there in [&part, &path] {
@@ -398,7 +410,7 @@ fn a_note_takes_no_other_files_place() {
         std::fs::remove_file(there).unwrap();
     }
     put(&part, &path, &crash).unwrap();
-    assert!(read(&path) == Some(crash.clone()) && !part.exists());
+    assert!(read(&path).unwrap() == Some(crash.clone()) && !part.exists());
     // The last one's place is taken by a later one, not by one that is no note, and only it itself leaves it.
     let last = dir.join("1-2-0-100.txt");
     std::fs::write(&last, "mine").unwrap();
@@ -410,7 +422,7 @@ fn a_note_takes_no_other_files_place() {
     put(&part, &last, &crash).unwrap();
     put(&part, &last, &later).unwrap();
     went_on(&last, crash);
-    assert_eq!(read(&last), Some(later.clone()));
+    assert_eq!(read(&last).unwrap(), Some(later.clone()));
     went_on(&last, later);
     assert!(!last.exists());
     let _ = std::fs::remove_dir_all(&dir);
@@ -418,13 +430,12 @@ fn a_note_takes_no_other_files_place() {
 
 #[test]
 fn only_the_note_itself_is_written_again() {
-    let dir = std::env::temp_dir().join(format!("ft-crash-again-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = folder("again");
     let (note, other) = (dir.join("1-2-0-0.txt"), dir.join("other.txt"));
     let crash = a_crash();
     std::fs::write(&note, crash.encode()).unwrap();
     went_on(&note, crash.clone());
-    assert_eq!(read(&note), Some(Crash { outcome: Outcome::WentOn, ..crash.clone() }));
+    assert_eq!(read(&note).unwrap(), Some(Crash { outcome: Outcome::WentOn, ..crash.clone() }));
     std::fs::remove_file(&note).unwrap();
     went_on(&note, crash.clone());
     assert!(!note.exists());
