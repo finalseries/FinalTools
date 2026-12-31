@@ -182,8 +182,13 @@ impl Kept {
     }
 
     fn clear(&mut self) -> bool {
-        // Those of a later version are nothing this one knows, but they are to go as well.
-        if !self.known() && read(&self.folder.join(FILE)).is_err_and(|e| e.kind() == ErrorKind::Unsupported) {
+        if !self.known() {
+            // Those of a later version, or too many to read, are nothing this one knows, but they are to go as well.
+            let file = self.folder.join(FILE);
+            let never = read(&file).is_err_and(|e| matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::FileTooLarge));
+            if !never || notes::patiently(|| std::fs::remove_file(&file)).is_err() {
+                return false;
+            }
             (self.records, self.taken, self.unread) = (Vec::new(), Vec::new(), false);
         }
         self.drop_if(|_| true) && self.folder.parent().is_none_or(notes::clear)
@@ -450,7 +455,20 @@ mod tests {
         kept.take(notes::collect(&dir), NOW);
         assert!(kept.records.is_empty() && !kept.save() && !kept.drop_if(|_| true) && notes::collect(&dir).len() == 1);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), later);
+        // It can be read, and not removed: no later look tries again by itself.
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 1).open(&file).unwrap();
+        assert!(!kept.clear());
+        drop(held);
+        kept.take(notes::collect(&dir), NOW);
+        assert!(kept.unread && std::fs::read_to_string(&file).unwrap() == later);
         assert!(kept.clear() && !file.exists() && notes::collect(&dir).is_empty());
+        // So does what is too long to be read, and then there is room for the next one.
+        std::fs::write(&file, vec![b' '; READS as usize + 1]).unwrap();
+        let mut kept = Kept::open(&dir, NOW);
+        assert!(kept.unread && kept.clear() && !file.exists());
+        note(&dir, "2-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        kept.take(notes::collect(&dir), NOW);
+        assert_eq!(kept.records.len(), 1);
     }
 
     #[test]

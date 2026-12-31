@@ -466,9 +466,9 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::write(notes.join("1-2-0-0.part"), "ft-crash 1\nver").unwrap();
     // Even one that is named as a note is.
-    let strangers = ["2026-12-31-1.txt", "2026-12-31-1.part", "2026-12-31.txt", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt", "3-4.run", "1.run"];
+    let strangers = ["2026-12-31-1.txt", "2026-12-31-2.txt", "2026-12-31-2.part", "2026-12-31-1.part", "2026-12-31.txt", "2026-12-x.txt", "1-2.txt", "a.part", "todo.txt", "3-4.run", "1.run"];
     for name in strangers {
-        std::fs::write(notes.join(name), if name == "2026-12-31-1.part" { "f" } else { "hello" }).unwrap();
+        std::fs::write(notes.join(name), if name.contains("31-2") { "ft-crash 1\n" } else { "hello" }).unwrap();
     }
     // A note of another version is left for the version that knows it, until all are cleared.
     std::fs::write(notes.join("1-2-0-1.txt"), "ft-crash 2\nnew").unwrap();
@@ -517,6 +517,16 @@ fn a_note_takes_no_other_files_place() {
     put(&path, &crash).unwrap();
     assert!(read(&path).unwrap() == Some(crash) && !part.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_the_core_library_reports_a_panic_twice() {
+    for file in ["/rustc/0123/library/core/src/panicking.rs", r"C:\rust\library\core\src\panicking.rs"] {
+        assert!(is_cores(file), "{file}");
+    }
+    for file in ["src/panicking.rs", "crates/a/src/panicking.rs", "core/src/panicking.rs", "panicking.rs", "library/core/src/my_panicking.rs"] {
+        assert!(!is_cores(file), "{file}");
+    }
 }
 
 #[test]

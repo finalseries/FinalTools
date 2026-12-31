@@ -242,7 +242,7 @@ fn found(folder: &Path, kind: &str) -> std::io::Result<Vec<PathBuf>> {
 
 /// `<when the run began>-<process>-<1 for the main thread>-<number>`; the run's own file has the first two.
 fn named(path: &Path, kind: &str) -> bool {
-    path.extension().is_some_and(|x| x == kind) && numbers(path).is_some_and(|n| n.len() == if kind == RUN { 2 } else { 4 })
+    path.extension().is_some_and(|x| x == kind) && numbers(path).is_some_and(|n| if kind == RUN { n.len() == 2 } else { matches!(n[..], [_, _, 0 | 1, _]) })
 }
 
 fn numbers(path: &Path) -> Option<Vec<u64>> {
@@ -276,12 +276,14 @@ pub fn clear(data_dir: &Path) -> bool {
         Ok(()) => true,
         Err(e) => e.kind() == ErrorKind::NotFound,
     };
-    let (runs, parts) = match runs(&folder).and_then(|r| Ok((r, found(&folder, PART)?))) {
+    // Each, whatever became of the one before. What is still being written goes first: what became a note meanwhile is
+    // among the notes then.
+    let parts = found(&folder, PART).map(|parts| parts.iter().filter(|p| !gone(p)).count());
+    let (parts, runs) = match parts.and_then(|n| Ok((n, runs(&folder)?))) {
         Ok(there) => there,
         Err(e) => return e.kind() == ErrorKind::NotFound,
     };
-    // Each, whatever became of the one before.
-    let mut all = parts.iter().filter(|p| !gone(p)).count() == 0;
+    let mut all = parts == 0;
     for (run, (lives, notes)) in &runs {
         let run = file_of(&folder, run);
         all &= patiently(|| judged(&run, notes, false)).is_ok_and(|judged| {
@@ -504,11 +506,15 @@ fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> Crash 
     }
 }
 
+fn is_cores(file: &str) -> bool {
+    file.rsplit(['/', '\\']).take(4).eq(["panicking.rs", "src", "core", "library"])
+}
+
 fn note_panic(at: Option<(&str, u32)>) {
     let Some(notes) = NOTES.get() else { return };
     let Ok(last) = NOTED.try_with(|n| n.replace(Some(Instant::now()))) else { return };
     // The second report comes from the core library's own file, not from where the program failed.
-    let again = at.is_some_and(|(file, _)| file.ends_with("panicking.rs"));
+    let again = at.is_some_and(|(file, _)| is_cores(file));
     let open = OPEN.try_with(|o| !o.borrow().is_empty()).unwrap_or(false);
     if again && (open || last.is_some_and(|l| l.elapsed() < SETTLES)) {
         return;
