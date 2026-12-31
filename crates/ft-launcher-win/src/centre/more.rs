@@ -645,13 +645,13 @@ pub fn notes_exported(how: Went) -> bool {
     shows
 }
 
-/// The report of this crash shows; the title of its row, if it is still there.
-pub fn open_crash(crash: &Crash) -> Option<String> {
+/// The report of this crash shows; its row, if it is still there.
+pub fn open_crash(crash: &Crash) -> Option<Id> {
     with_live(|l| {
         let Shown::About(_, _, now) = &l.shown else { return None };
-        let last = now.crashes.iter().find(|c| c.record.crash.same(crash))?;
-        l.crash = Some(last.record.crash.clone());
-        Some(crash_title(last))
+        let (at, record) = (0..).zip(&now.crashes).find(|(_, c)| c.record.crash.same(crash))?;
+        l.crash = Some(record.record.crash.clone());
+        Some(ids::CRASHES + ids::CRASH_IDS * at)
     })
     .flatten()
 }
@@ -1630,7 +1630,7 @@ mod tests {
         let id = |at: Id, what: Id| ids::CRASHES + ids::CRASH_IDS * at + what;
         assert!(groups_shown().iter().flat_map(|g| &g.rows).all(|r| r.id != ids::NO_CRASHES && r.id != id(1, ids::REPORT_TEXT)));
         // The line in the input window leads to the one it is about, though another is newer.
-        assert_eq!(open_crash(&quit), Some(row_of(id(1, 0)).title));
+        assert_eq!(open_crash(&quit), Some(id(1, 0)));
         let Set::Box(shown, _) = row_of(id(1, ids::REPORT_TEXT)).set else { panic!("the report") };
         assert!(!shown.contains("secret-名") && !shown.contains("at 100"), "{shown}");
         let here = row_of(id(1, ids::HERE_ONLY)).detail;

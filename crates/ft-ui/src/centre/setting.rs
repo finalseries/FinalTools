@@ -204,7 +204,7 @@ impl Rows {
     }
 
     /// The row `asked` for, once for each new number.
-    pub(super) fn seek(&mut self, asked: Option<&(String, u32)>) {
+    pub(super) fn seek(&mut self, asked: Option<&(Sought, u32)>) {
         let number = asked.map(|(_, number)| *number);
         self.brings = number.is_some() && self.sought != number;
         if number.is_none() {
@@ -222,6 +222,24 @@ impl Rows {
         self.local.finish_frame(|p| {
             let _ = window.drop_image(p.0);
         });
+    }
+}
+
+/// Which row is looked for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Sought {
+    /// The one with this title, or the first of the group with it.
+    Titled(String),
+    /// Of rows that may have the same title.
+    Row(Id),
+}
+
+impl Sought {
+    fn is(&self, row: &Setting, group: &Group) -> bool {
+        match self {
+            Sought::Titled(title) => *title == row.title || !group.title.is_empty() && *title == group.title && row.id == group.rows[0].id,
+            Sought::Row(id) => *id == row.id,
+        }
     }
 }
 
@@ -292,7 +310,7 @@ impl Centre {
             if let Some(b) = brought.as_mut().filter(|b| b.end == first && row.title.is_empty()) {
                 b.end = lines.len();
             }
-            if let Some((_, number)) = scene.seek.as_ref().filter(|(title, _)| *title == row.title || !group.title.is_empty() && *title == group.title && row.id == group.rows[0].id) {
+            if let Some((_, number)) = scene.seek.as_ref().filter(|(what, _)| what.is(row, group)) {
                 // What the person looked for is brought into sight, and lit until they have seen which it is.
                 if std::mem::take(&mut self.rows.brings) && lines.len() > first {
                     self.rows.sought = Some(*number);

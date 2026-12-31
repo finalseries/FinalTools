@@ -1475,21 +1475,25 @@ made two days before, was the look to follow. Every settings page is now cards o
 - **A failing program only writes a note**, a small text file in `crashes/`. The main program takes the notes into the
   records at its start, and whenever 关于 or 数据 is looked at. `ft-screenshot` and `ft-files` are told the folder and the
   version in their command line (`--crash-notes`); started by anyone else, they note nothing.
-- **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so its note says that the
-  program ended. It is written again once it is known that it went on: `guarded`, which catches the main thread's, says so
-  at once (`crash::caught`; whoever else catches one there has to as well), a clean end says it of all of its run, and so
-  does a later note of the same run, of any but the main thread's. A panic of any other thread ends no program by itself, so there two seconds are enough. While the main program runs it leaves the notes of its own run that say "ended" alone.
-  清空日志 removes them all the same, and the thread that writes again brings none back.
-  It opens the file that is there and never makes one, so this holds between programs too.
+- **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so a note does not decide it.
+  Beside the notes of one run stands one more file, `<when the run began>-<process>.run`, made before the first note. That
+  run alone writes it, and holds it open as long as it lives. It gets the numbers of the notes the run went on after:
+  `guarded`, which catches the main thread's, says so at once (`crash::caught`; whoever else catches one there has to as
+  well); a panic of any other thread ends no program by itself, so there two seconds are enough. A clean end adds `well`
+  with how many notes there were, and all panics before that were caught.
+- **How the notes are read** (`collect`). While a run lives, only what it says it went on after is taken; the rest waits.
+  Once it is over, at most one of its notes is what it ended with: the exception, else the main thread's first panic nobody
+  caught, else the last of another thread. All others went on. If a note of an ended run cannot be read, all of that run
+  waits. The run's file goes after its last note. 清空日志 removes the notes of a run that lives too, and only leaves its file.
 - **A note goes once the records are written.** `records.json` also names the notes in it whose files could not be removed
   yet (`taken`), so a note is neither lost nor counted twice, whatever fails in between. While the file is there and
   cannot be read, nothing is written and no note is taken; the next look tries again. A record is not said to be deleted
   while such a note is still there.
-- **Only a file named as a note is** (`<when the run began>-<process>-<1 for the main thread>-<number>`) that also begins as one is taken or removed;
+- **Only a file named as a note or a run's file is** (a note: `<when the run began>-<process>-<1 for the main thread>-<number>`) that also begins as one is taken or removed;
   anything else in `crashes/` stays. `records.json` is held to the same limits as a note when it is read.
 - **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
   one waits for it for two seconds at most; then the program ends as it did before, Windows' own error reporting included.
-- **Limits:** 48 calls in a note, 100 notes a run of what it went on after (beyond these one file has the last one, in case it ends the program), 64 KB read of a note, 20 records, 30 days. The address of a report is at
+- **Limits:** 48 calls in a note, 100 notes a run of what it went on after (beyond these the main thread and all others have one each, for the last one, in case it ends the program), 64 KB read of a note, 20 records, 30 days. The address of a report is at
   most 7000 characters: the last calls go until it fits, and the page shows the text after that. Windows handed an address of
   8000 characters to the program for it whole (tried 2026-12-31 on Windows 11).
 - **The line** shows in the first input window a person calls up after the main program ended by its own failure, as long as

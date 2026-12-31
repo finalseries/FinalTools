@@ -121,11 +121,16 @@ impl Kept {
         crash::tidy(&mut self.records, now);
         let mut more = false;
         for n in new {
-            if !self.taken.contains(&n.name) && self.taken.len() < TAKEN {
-                crash::take(&mut self.records, n.crash, n.turn, now);
-                self.taken.push(n.name);
-                more = true;
+            if self.taken.contains(&n.name) {
+                continue;
             }
+            // Those before it may go first. When none can, the rest wait as files, in the order they came in.
+            if self.taken.len() >= TAKEN && !(self.save() && self.taken.len() < TAKEN) {
+                break;
+            }
+            crash::take(&mut self.records, n.crash, n.turn, now);
+            self.taken.push(n.name);
+            more = true;
         }
         if self.unsaved || more || self.records != before {
             self.save();
@@ -173,7 +178,7 @@ impl Kept {
 
     /// The last one the person was not told of.
     fn untold(&self) -> Option<&crash::Crash> {
-        self.records.iter().find(|r| !r.told).map(|r| &r.crash)
+        self.records.iter().find(|r| !r.told && r.crash.program == Program::Main && r.crash.outcome == Outcome::Ended).map(|r| &r.crash)
     }
 
     fn clear(&mut self) -> bool {
@@ -408,10 +413,14 @@ mod tests {
     #[test]
     fn what_others_noted_or_was_caught_has_no_line() {
         let dir = folder("others");
-        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::WentOn, 1, NOW));
+        note(&dir, "1-1-0-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        std::fs::write(dir.join(notes::FOLDER).join("1-1.run"), "ft-crash run 1\n0\n").unwrap();
         note(&dir, "2-1-0-0.txt", &crash(Program::Files, Outcome::Ended, 2, NOW));
-        let kept = Kept::open(&dir, NOW);
+        let mut kept = Kept::open(&dir, NOW);
         assert!(kept.records.len() == 2 && kept.untold().is_none());
+        // Whatever the file says of them.
+        kept.records.iter_mut().for_each(|r| r.told = false);
+        assert!(kept.untold().is_none());
     }
 
     #[test]
@@ -479,11 +488,14 @@ mod tests {
         assert!(kept.drop_if(|_| true) && kept.records.is_empty() && !first.exists());
         assert!(!file.exists() && Kept::open(&dir, NOW).taken.is_empty());
         // More than can be kept in mind wait their turn as files.
-        let many: Vec<_> = (0..TAKEN + 1).map(|i| notes::Note { name: format!("1-1-0-{i}.txt"), crash: crash(Program::Main, Outcome::Ended, 1, NOW), turn: (1, i as u64) }).collect();
+        let many = |n: usize| -> Vec<_> { (0..n).map(|i| notes::Note { name: format!("1-1-0-{i}.txt"), crash: crash(Program::Main, Outcome::Ended, 1, NOW), turn: (1, i as u64) }).collect() };
         std::fs::create_dir(&file).unwrap();
-        kept.take(many, NOW);
+        kept.take(many(TAKEN + 1), NOW);
         assert!(kept.taken.len() == TAKEN && kept.records[0].times == TAKEN as u32);
         std::fs::remove_dir(&file).unwrap();
+        // Once they can go, any number is taken at once.
+        kept.take(many(3 * TAKEN), NOW);
+        assert!(kept.taken.is_empty() && !kept.unsaved && kept.records[0].times == 3 * TAKEN as u32);
         // The longest list there can be is one that is read again.
         std::fs::write(&file, vec![b' '; READS as usize + 1]).unwrap();
         assert!(Kept::open(&dir, NOW).unread && std::fs::metadata(&file).unwrap().len() > READS);

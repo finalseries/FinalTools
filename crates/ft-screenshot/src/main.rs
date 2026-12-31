@@ -125,6 +125,13 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
     }
     record::leave();
     // EOF also has to work while the overlay thread cannot pump messages.
+    end()
+}
+
+/// Whatever panicked before was caught: its note must not say that the program
+/// ended with it.
+fn end() -> ! {
+    ft_win_common::crash::ends_well();
     unsafe { ExitProcess(0) }
 }
 
@@ -520,7 +527,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             let done = matches!(message, FromHelper::IdleExit {});
             report(message);
             if done {
-                unsafe { ExitProcess(0) }
+                end()
             }
         }
     }
@@ -571,7 +578,7 @@ unsafe extern "system" fn control_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) ->
     match m {
         WM_CLOSE => {
             record::leave();
-            ExitProcess(0)
+            end()
         }
         WM_DISPLAYCHANGE => {
             DISPLAY_CHANGED.set(true);
@@ -600,7 +607,7 @@ unsafe fn session_message(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
         WM_QUERYENDSESSION => LRESULT(1),
         WM_ENDSESSION if w.0 != 0 => {
             record::leave();
-            ExitProcess(0)
+            end()
         }
         _ => DefWindowProcW(h, m, w, l),
     }

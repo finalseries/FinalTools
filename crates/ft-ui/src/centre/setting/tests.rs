@@ -28,7 +28,7 @@ struct Page {
     sheet: RefCell<Option<Sheet>>,
     visit: Cell<u32>,
     comes: Cell<Comes>,
-    seek: RefCell<Option<(String, u32)>>,
+    seek: RefCell<Option<(Sought, u32)>>,
     told: RefCell<Vec<Event>>,
 }
 
@@ -522,7 +522,7 @@ fn the_row_looked_for_is_brought_into_sight_once(cx: &mut TestAppContext) {
     let rows = |n: Id| (0..60).map(|i| row(n + i, Set::Switch(false))).collect::<Vec<_>>();
     let (host, view, mut cx) = shown(cx, vec![group(rows(100))]);
     assert!(cx.debug_bounds("ft-sought").is_none());
-    host.seek.replace(Some(("第 155 行".into(), 1)));
+    host.seek.replace(Some((Sought::Titled("第 155 行".into()), 1)));
     again(&view, &mut cx);
     again(&view, &mut cx);
     let there = at(&mut cx, "ft-sought");
@@ -530,7 +530,7 @@ fn the_row_looked_for_is_brought_into_sight_once(cx: &mut TestAppContext) {
     view.update(&mut cx, |v, _| v.scroll.set_offset(gpui::point(px(0.0), px(0.0))));
     again(&view, &mut cx);
     assert_eq!(view.read_with(&cx, |v, _| v.scroll.offset().y), px(0.0), "the person scrolls away from it as they like");
-    host.seek.replace(Some(("第 155 行".into(), 2)));
+    host.seek.replace(Some((Sought::Titled("第 155 行".into()), 2)));
     again(&view, &mut cx);
     assert!(view.read_with(&cx, |v, _| v.scroll.offset().y) < px(0.0), "looked for again");
 }
@@ -542,8 +542,10 @@ fn what_belongs_to_the_row_looked_for_comes_into_sight_with_it(cx: &mut TestAppC
     for r in &mut rows[56..58] {
         r.title = String::new();
     }
+    // Another of the same name comes before it.
+    rows[3].title = rows[55].title.clone();
     let (host, view, mut cx) = shown(cx, vec![group(rows)]);
-    host.seek.replace(Some(("第 155 行".into(), 1)));
+    host.seek.replace(Some((Sought::Row(155), 1)));
     again(&view, &mut cx);
     again(&view, &mut cx);
     let (there, last, next) = (at(&mut cx, "ft-sought"), at(&mut cx, "ft-item-157"), at(&mut cx, "ft-item-158"));
@@ -556,7 +558,7 @@ fn what_belongs_to_the_row_looked_for_comes_into_sight_with_it(cx: &mut TestAppC
 fn a_row_that_comes_later_is_brought_into_sight_too(cx: &mut TestAppContext) {
     let rows = |to: Id| vec![group((100..to).map(|i| row(i, Set::Switch(false))).collect::<Vec<_>>())];
     let (host, view, mut cx) = shown(cx, rows(140));
-    host.seek.replace(Some(("第 155 行".into(), 1)));
+    host.seek.replace(Some((Sought::Titled("第 155 行".into()), 1)));
     again(&view, &mut cx);
     assert_eq!(view.read_with(&cx, |v, _| v.scroll.offset().y), px(0.0));
     host.items.replace(rows(160));

@@ -35,7 +35,7 @@ mod sketch;
 
 pub use offers::Offer;
 pub use roster::{Entering, Member, PickRow, Roster, RosterLine, Token};
-pub use setting::{Bar, Comes, Group, Set, Setting, Sketch, Stage, View};
+pub use setting::{Bar, Comes, Group, Set, Setting, Sketch, Sought, Stage, View};
 pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Strip, Ware, SHEET};
 pub use sign::Sign;
 
@@ -319,9 +319,9 @@ pub struct Scene {
     /// The button, the text field or the column's rows to give the keyboard to and bring into view, once for each new number: a
     /// question's 取消, as it is asked.
     pub focus: Option<(Id, u32)>,
-    /// The row of a [`Group`] with this title, or the first under this name, is brought into sight and lit for a moment, once for each new number: what the
+    /// This row of a [`Group`] is brought into sight and lit for a moment, once for each new number: what the
     /// box's text found on the page.
-    pub seek: Option<(String, u32)>,
+    pub seek: Option<(Sought, u32)>,
     /// Over the page and not scrolled with it.
     pub bar: Option<Bar>,
     /// How this page takes the place of the one before.

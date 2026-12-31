@@ -44,7 +44,7 @@ use ft_prefs_core::fields::{self, LauncherField, LimitField, Pending};
 use ft_prefs_core::table::{Binding, Slot};
 use ft_common::matcher::Matcher;
 use ft_common::text::Query;
-use ft_ui::centre::{CentreHandle, CentreHost, NavGroup, NavPage, Scene, Travel, SEARCH};
+use ft_ui::centre::{CentreHandle, CentreHost, NavGroup, NavPage, Scene, Sought, Travel, SEARCH};
 use ft_ui::picture::Picture;
 use windows::core::{BOOL, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -193,7 +193,7 @@ thread_local! {
     /// What the window is to give the keyboard to ([`focus_on`]), with the count of such asks.
     static FOCUS: Cell<Option<(kit::Id, u32)>> = const { Cell::new(None) };
     /// The setting the box's text found on the page gone to, and how many were gone to so.
-    static SEEK: RefCell<Option<(String, u32)>> = const { RefCell::new(None) };
+    static SEEK: RefCell<Option<(Sought, u32)>> = const { RefCell::new(None) };
     static SEEKS: Cell<u32> = const { Cell::new(0) };
     static FOCUS_ASKS: Cell<u32> = const { Cell::new(0) };
 
@@ -707,14 +707,14 @@ fn go_to(id: PageId) {
             let what = found().into_iter().find(|(p, what)| *p == id && !what.is_empty()).map(|(_, what)| what.to_string());
             switch_to(id);
             if shows(id) {
-                seek(what);
+                seek(what.map(Sought::Titled));
             }
         }
     }
 }
 
-/// The page shown brings the setting called `what` into sight and lights it, or none.
-fn seek(what: Option<String>) {
+/// The page shown brings the setting `what` into sight and lights it, or none.
+fn seek(what: Option<Sought>) {
     let number = SEEKS.with(|n| n.replace(n.get().wrapping_add(1)));
     SEEK.with(|s| *s.borrow_mut() = what.map(|what| (what, number)));
     dirty();
@@ -1933,7 +1933,7 @@ pub fn show_installed(id: &str) {
 /// 关于, if it is shown, has the record of this crash open and in sight (REQ-456).
 pub fn show_crash(crash: &ft_common::crash::Crash) {
     if shows(PageId::About) {
-        seek(more::open_crash(crash));
+        seek(more::open_crash(crash).map(Sought::Row));
     }
 }
 
