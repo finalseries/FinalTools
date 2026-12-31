@@ -250,9 +250,15 @@ fn an_opened_plugin_is_the_most_recent_one() {
     // One that is gone does not show, and is where it was once it is back.
     s.replace_plugins(vec![disk.clone()]);
     assert_eq!(recent(&s), ["磁盘空间", "FinalTools 截图"]);
-    assert!(s.handle(13, Event::PluginOpened(volume.key.clone())).is_empty());
     s.replace_plugins(vec![volume.clone(), disk.clone()]);
     assert_eq!(recent(&s), ["音量", "磁盘空间", "FinalTools 截图"]);
+    // It was switched off before the window heard that it had opened.
+    s.replace_plugins(vec![volume.clone()]);
+    assert!(s.handle(13, Event::PluginOpened(disk.key.clone())).contains(&Effect::SaveUserData));
+    assert_eq!(recent(&s), ["音量", "FinalTools 截图"]);
+    s.replace_plugins(vec![volume.clone(), disk.clone()]);
+    assert_eq!(recent(&s), ["磁盘空间", "音量", "FinalTools 截图"]);
+    s.handle(13, Event::PluginOpened(volume.key.clone()));
 
     let menu = s.handle(14, Event::RowMenu(0));
     assert!(matches!(menu.last(), Some(Effect::ShowMenu { items, .. }) if items == &[MenuItem::Pin, MenuItem::RemoveFromRecents]));

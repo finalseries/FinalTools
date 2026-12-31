@@ -2448,12 +2448,10 @@ impl Session {
                 }
             }
             Event::PluginOpened(key) => {
-                // Not one that is gone by now.
-                if self.is_plugin(&key) {
-                    self.user.note_recent(&key);
-                    out.push(Effect::SaveUserData);
-                    self.refresh(&mut out);
-                }
+                // One that was switched off or removed since opened all the same: it is first once it is back.
+                self.user.note_recent(&key);
+                out.push(Effect::SaveUserData);
+                self.refresh(&mut out);
             }
             Event::MenuChosen { key, item } => {
                 if self.visible {
