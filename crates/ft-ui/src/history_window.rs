@@ -302,7 +302,7 @@ pub fn open(cx: &mut App, host: Rc<dyn HistoryHost>, ready: impl FnOnce(gpui::Re
 
 impl HistoryWindow {
     fn new(host: Rc<dyn HistoryHost>, shared: Rc<Shared>, window: &mut Window, cx: &mut Context<Self>) -> HistoryWindow {
-        let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx));
+        let field = cx.new(|cx| TextField::new(PLACEHOLDER.s(), px(FIELD_FONT), cx).moves_window());
         window.focus(&field.focus_handle(cx), cx);
         let changes = cx.subscribe(&field, |this: &mut HistoryWindow, field, _: &TextFieldEvent, cx| {
             let (text, composing) = {
@@ -773,7 +773,7 @@ impl Render for HistoryWindow {
             .items_center()
             .pl(px(MARGIN))
             .child(glass::hairline(&t, MARGIN).bottom_0())
-            // The row outside the search box and the chips moves the window (REQ-257).
+            // The row outside the text and the chips moves the window (REQ-257), and so does the status line.
             .child(div().absolute().top_0().left_0().size_full().window_control_area(WindowControlArea::Drag))
             .child(
                 div()
@@ -850,6 +850,7 @@ impl Render for HistoryWindow {
             .child(div().flex_1().min_h_0().w_full().flex().flex_row().overflow_hidden().child(rows).children(preview))
             .child(
                 div()
+                    .relative()
                     .w_full()
                     .h(px(STATUS_DIP as f32))
                     .flex_none()
@@ -860,6 +861,7 @@ impl Render for HistoryWindow {
                     .text_color(t.secondary)
                     .whitespace_nowrap()
                     .overflow_hidden()
+                    .child(div().absolute().top_0().left_0().size_full().window_control_area(WindowControlArea::Drag))
                     .child(div().flex_none().child(SharedString::from(scene.status.clone())))
                     // What does not fit goes to a second line, which the status line's height cuts off.
                     .child(

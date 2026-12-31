@@ -336,7 +336,7 @@ pub(super) struct Rows {
 
 impl Element for Rows {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = Option<Hitbox>;
 
     fn id(&self) -> Option<gpui::ElementId> {
         None
@@ -353,7 +353,7 @@ impl Element for Rows {
         (window.request_layout(style, [], cx), ())
     }
 
-    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) {
+    fn prepaint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), window: &mut Window, cx: &mut App) -> Option<Hitbox> {
         let (font, row_height) = (window.text_style().font(), window.line_height());
         self.field.update(cx, |field, _| {
             let focused = field.focus.is_focused(window);
@@ -380,10 +380,18 @@ impl Element for Rows {
             let most = area.most(bounds.size.height);
             area.place.set((bounds, area.down, most));
             field.bounds = Some(bounds);
+            let end = match area.rows.as_slice() {
+                [] => Some(px(0.0)),
+                [row] => Some(row.line.width),
+                _ => None,
+            };
+            field.grip = end.and_then(|end| field.grip_in(bounds, end));
         });
+        self.field.read(cx).grip.map(|g| window.insert_hitbox(g, HitboxBehavior::Normal))
     }
 
-    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), _: &mut (), window: &mut Window, cx: &mut App) {
+    fn paint(&mut self, _: Option<&GlobalElementId>, _: Option<&InspectorElementId>, bounds: Bounds<Pixels>, _: &mut (), grip: &mut Option<Hitbox>, window: &mut Window, cx: &mut App) {
+        hold(grip.as_ref(), window);
         let focus = self.field.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.field.clone()), cx);
         let focused = focus.is_focused(window);

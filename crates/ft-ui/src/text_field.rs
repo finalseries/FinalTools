@@ -11,9 +11,9 @@ use std::ops::Range;
 
 use gpui::{
     div, fill, point, prelude::*, px, relative, size, App, Bounds, ClipboardItem, Context, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, KeyDownEvent, LayoutId,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window,
+    TextRun, UTF16Selection, UnderlineStyle, Window, WindowControlArea,
 };
 
 mod area;
@@ -45,6 +45,11 @@ pub(crate) fn is_long(text: &str) -> bool {
 
 /// Steps of the undo history: at most this many are kept.
 const UNDO_STEPS: usize = 200;
+
+/// In a field that moves its window ([`TextField::moves_window`]): how far after the text the pointer still selects, and how far
+/// above and below the line it moves the window, in logical units.
+const SELECTS: f32 = 32.0;
+const AROUND: f32 = 2.0;
 
 /// What the field held at some moment.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +121,9 @@ pub struct TextField {
     /// How far the text is moved left so the caret stays in view.
     scroll: Pixels,
     selecting: bool,
+    /// What is free of text moves the window, and where that was drawn.
+    moves_window: bool,
+    grip: Option<Bounds<Pixels>>,
     /// The rows of a field of many lines; none in one of one line.
     area: Option<area::Area>,
     /// The holder selected the whole text ([`TextField::offer`]), and the person has selected nothing else since.
@@ -153,6 +161,8 @@ impl TextField {
             bounds: None,
             scroll: px(0.0),
             selecting: false,
+            moves_window: false,
+            grip: None,
             area: None,
             offered: false,
             broken: Vec::new(),
@@ -163,6 +173,19 @@ impl TextField {
     pub fn tab_stop(mut self) -> TextField {
         self.focus = self.focus.clone().tab_index(0).tab_stop(true);
         self
+    }
+
+    /// What the text leaves free of the field moves the window when dragged: all of it while it is empty, and else what is some way
+    /// after the text, which can still be selected from its end. A click there puts the caret as anywhere in the field.
+    pub fn moves_window(mut self) -> TextField {
+        self.moves_window = true;
+        self
+    }
+
+    /// The part of a field drawn in `bounds` that moves the window, with the text ending at `end`; none while the text fills it.
+    fn grip_in(&self, bounds: Bounds<Pixels>, end: Pixels) -> Option<Bounds<Pixels>> {
+        let from = if self.text.is_empty() { bounds.left() } else { bounds.left() + end.max(px(0.0)) + px(SELECTS) };
+        (self.moves_window && from < bounds.right()).then(|| Bounds::from_corners(point(from, bounds.top() - px(AROUND)), point(bounds.right(), bounds.bottom() + px(AROUND))))
     }
 
     /// The field holds at most `units` UTF-16 units, as a Win32 edit control with a text limit does. An insertion
@@ -651,7 +674,8 @@ impl TextField {
         if self.marked.is_some() {
             return;
         }
-        self.selecting = true;
+        // From the grip on the system moves the window, and the release is not told.
+        self.selecting = !self.grip.is_some_and(|g| g.contains(&event.position));
         let (at, row_end) = self.place_at(event.position, window);
         if event.click_count >= 2 {
             self.offered = false;
@@ -873,6 +897,15 @@ struct Prepaint {
     caret: Option<PaintQuad>,
     selection: Option<PaintQuad>,
     scroll: Pixels,
+    grip: Option<Hitbox>,
+}
+
+/// The system moves the window from `grip`. The pointer is an arrow there, since no text can be selected from it.
+fn hold(grip: Option<&Hitbox>, window: &mut Window) {
+    if let Some(grip) = grip {
+        window.set_cursor_style(CursorStyle::Arrow, grip);
+        window.insert_window_control_hitbox(WindowControlArea::Drag, grip.clone());
+    }
 }
 
 impl Element for Line {
@@ -939,7 +972,8 @@ impl Element for Line {
             let to = bounds.left() + line.x_for_index(field.shown_at(field.selection.end)) - scroll;
             (Some(fill(Bounds::from_corners(point(from, bounds.top()), point(to, bounds.bottom())), self.colours.selection)), None)
         };
-        Prepaint { line: Some(line), caret, selection, scroll }
+        let grip = field.grip_in(bounds, text_width - scroll).map(|g| window.insert_hitbox(g, HitboxBehavior::Normal));
+        Prepaint { line: Some(line), caret, selection, scroll, grip }
     }
 
     fn paint(
@@ -954,6 +988,7 @@ impl Element for Line {
     ) {
         let focus = self.field.read(cx).focus.clone();
         window.handle_input(&focus, ElementInputHandler::new(bounds, self.field.clone()), cx);
+        hold(prepaint.grip.as_ref(), window);
         let Some(line) = prepaint.line.take() else { return };
         let scroll = prepaint.scroll;
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
@@ -971,6 +1006,7 @@ impl Element for Line {
             field.line = Some(line);
             field.bounds = Some(bounds);
             field.scroll = scroll;
+            field.grip = prepaint.grip.as_ref().map(|g| g.bounds);
         });
     }
 }
@@ -1042,7 +1078,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui::{AnyWindowHandle, Render, TestAppContext};
+    use gpui::{AnyWindowHandle, Modifiers, Render, TestAppContext, VisualTestContext};
 
     /// A window with nothing but one field in it, the keyboard in the field.
     struct Harness {
@@ -1100,6 +1136,66 @@ mod tests {
         })
         .expect("the window is there");
         cx.run_until_parked();
+    }
+
+    /// The whole empty field moves the window, then what is some way after its text, and nothing once the text fills it. A press there
+    /// puts the caret and begins no selection, whose end the system would not tell; one nearer to the text selects from its end.
+    #[gpui::test]
+    fn what_is_free_of_text_moves_the_window(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        let grip = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            field.read_with(cx, |f, _| (f.grip, f.bounds.expect("it was drawn"), f.line.as_ref().map_or(px(0.0), |l| l.width)))
+        };
+        assert_eq!(grip(cx).0, None, "only in a field that says so");
+        field.update(cx, |f, cx| {
+            f.moves_window = true;
+            cx.notify();
+        });
+        let (all, bounds, _) = grip(cx);
+        let all = all.expect("an empty field");
+        assert_eq!((all.left(), all.right()), (bounds.left(), bounds.right()));
+
+        cx.simulate_input(window, "abc");
+        let (part, _, width) = grip(cx);
+        let part = part.expect("there is room after the text");
+        assert_eq!((part.left(), part.right()), (bounds.left() + width + px(SELECTS), bounds.right()));
+
+        cx.simulate_keystrokes(window, "home");
+        let mut cx = VisualTestContext::from_window(window, cx);
+        let start = point(bounds.left(), bounds.center().y);
+        let drag = |cx: &mut VisualTestContext, from: Pixels| {
+            cx.simulate_mouse_down(point(from, start.y), MouseButton::Left, Modifiers::default());
+            let pressed = field.read_with(cx, |f, _| f.selection.clone());
+            cx.simulate_mouse_move(start, Some(MouseButton::Left), Modifiers::default());
+            let moved = field.read_with(cx, |f, _| f.selection.clone());
+            cx.simulate_mouse_up(start, MouseButton::Left, Modifiers::default());
+            (pressed, moved)
+        };
+        assert_eq!(drag(&mut cx, part.left() + px(5.0)), (3..3, 3..3));
+        assert_eq!(drag(&mut cx, part.left() - px(5.0)), (3..3, 0..3));
+
+        cx.simulate_input(&"long ".repeat(200));
+        assert_eq!(grip(&mut cx).0, None);
+    }
+
+    /// The same in a field of many lines while its text is one row; more rows leave no place that is always free.
+    #[gpui::test]
+    fn a_field_of_lines_moves_the_window_beside_one_row(cx: &mut TestAppContext) {
+        let (field, window, _) = field(cx, None);
+        field.update(cx, |f, cx| {
+            f.moves_window = true;
+            f.set_lines(true, cx);
+        });
+        let left = |cx: &mut TestAppContext| {
+            cx.run_until_parked();
+            field.read_with(cx, |f, _| f.grip.map(|g| g.left()))
+        };
+        let empty = left(cx).expect("an empty field");
+        cx.simulate_input(window, "abc");
+        assert!(left(cx).expect("there is room after the row") > empty + px(SELECTS));
+        cx.simulate_keystrokes(window, "enter");
+        assert_eq!(left(cx), None);
     }
 
     /// A run of typing is one step: Ctrl+Z takes it all back, Ctrl+Y and Ctrl+Shift+Z each put it back again, and a

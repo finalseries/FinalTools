@@ -33,7 +33,8 @@ const CLOSE_GLYPH: &str = "\u{E711}";
 const CLOSE_SIZE: f32 = 10.0;
 const CLOSE_MARK: f32 = 18.0;
 
-/// The row, empty: outside what is put in it, it moves the window (REQ-11). `more`: how much higher it is than one line of the
+/// The row, empty: outside what is put in it, it moves the window (REQ-11). In the input window what is free of text in the box does
+/// so too ([`TextField::moves_window`]). `more`: how much higher it is than one line of the
 /// box takes; what stands beside the box stays at the first.
 pub(crate) fn row(more: f32) -> Div {
     div()
