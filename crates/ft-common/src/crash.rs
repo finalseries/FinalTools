@@ -176,6 +176,11 @@ impl Crash {
         Some(Crash { version: version.to_string(), program, windows, at, outcome, fault, place, calls })
     }
 
+    /// Whether both are the same failure, of which one may say by now that the program went on.
+    pub fn is_note_of(&self, other: &Crash) -> bool {
+        *self == Crash { outcome: self.outcome, ..other.clone() }
+    }
+
     /// Whether both are kept as one record (REQ-455 ④).
     pub fn same(&self, other: &Crash) -> bool {
         (&self.version, self.program, self.outcome, &self.place) == (&other.version, other.program, other.outcome, &other.place)

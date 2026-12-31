@@ -81,7 +81,7 @@ fn a_quit_is_told_once_and_reported_by_the_person_alone() {
     click(&l, ids::CRASHES + ids::COPY_REPORT);
     query(&l, &setup, "copied", |m| m.values().any(|v| v.ends_with("已复制报告。")));
     let copied = std::fs::read_to_string(setup.data.join("desk-handed.txt")).unwrap();
-    assert!(copied.contains(&format!("copy\t{}", shown.replace('\n', "\\n"))), "{copied}");
+    assert_eq!(copied, format!("copy\t{}\n", shown.replace('\\', "\\\\").replace('\n', "\\n")));
     click(&l, ids::CRASHES + ids::REPORT);
     let s = l.wait("the browser's part", |s| !s.opened.is_empty());
     assert_eq!(s.opened, [ft_launcher_win::app::crash_report::address(&shown)]);

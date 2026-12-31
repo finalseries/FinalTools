@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use ft_common::crash::{Crash, Fault, Outcome, Program};
-use ft_win_common::crash::{clear, ends_well, forget, install, install_as_told, tells, tells_line};
+use ft_win_common::crash::{clear, ends_well, forget, tidy, install, install_as_told, tells, tells_line};
 
 const HOW: &str = "FT_CRASH_HOW";
 const WHERE: &str = "FT_CRASH_WHERE";
@@ -19,13 +19,13 @@ fn folder(name: &str) -> PathBuf {
 }
 
 /// The notes there are, taken for good.
-fn collect(dir: &Path, running: Option<Program>) -> Vec<Crash> {
-    let all = ft_win_common::crash::collect(dir, running);
-    let again = ft_win_common::crash::collect(dir, running);
+fn collect(dir: &Path) -> Vec<Crash> {
+    let all = ft_win_common::crash::collect(dir);
+    let again = ft_win_common::crash::collect(dir);
     assert_eq!(all, again, "a note stays until it is forgotten");
     all.into_iter()
         .map(|(name, crash)| {
-            assert!(forget(dir, &name) && forget(dir, &name));
+            assert!(forget(dir, &name, &crash) && forget(dir, &name, &crash));
             crash
         })
         .collect()
@@ -59,7 +59,12 @@ fn the_one_that_fails() {
         // Before the note could settle.
         "well after all" => {
             let _ = std::panic::catch_unwind(|| panic!("{secret}"));
-            assert!(collect(Path::new(&dir), Some(Program::Main)).is_empty(), "it is still here");
+            assert!(collect(Path::new(&dir)).is_empty(), "it is still here");
+            // One of an earlier run is not, though that one had the same number.
+            let note = std::fs::read_dir(Path::new(&dir).join("crashes")).unwrap().next().unwrap().unwrap().path();
+            let earlier = note.with_file_name(format!("5-{}-0.txt", std::process::id()));
+            std::fs::copy(note, earlier).unwrap();
+            assert_eq!(collect(Path::new(&dir)).len(), 1);
             ends_well();
         }
         "ended" => {
@@ -81,9 +86,9 @@ fn the_one_that_fails() {
 }
 
 fn one(dir: &Path) -> Crash {
-    let mut all = collect(dir, None);
+    let mut all = collect(dir);
     assert_eq!(all.len(), 1, "{all:?}");
-    assert!(collect(dir, None).is_empty(), "a note is taken once");
+    assert!(collect(dir).is_empty(), "a note is taken once");
     let c = all.remove(0);
     let text = c.encode();
     assert!(!text.contains("secret") && !text.contains('\\'), "{text}");
@@ -96,7 +101,7 @@ fn one(dir: &Path) -> Crash {
 fn a_failure_that_was_caught_went_on() {
     let dir = folder("caught");
     assert!(fails("caught", &dir));
-    let all = collect(&dir, Some(Program::Main));
+    let all = collect(&dir);
     assert_eq!(all.len(), 2, "each time it comes: {all:?}");
     assert!(all.iter().all(|c| c.outcome == Outcome::WentOn && c.fault == Fault::Panic), "{all:?}");
     assert!(all[0].encode().contains("crash_notes.rs:"));
@@ -143,7 +148,7 @@ fn a_helper_notes_where_it_was_told() {
         .output()
         .unwrap();
     assert_eq!(run.status.code(), Some(7), "{run:?}");
-    let all = collect(&dir, Some(Program::Main));
+    let all = collect(&dir);
     assert_eq!(all.len(), 1);
     assert_eq!((all[0].program, all[0].outcome, all[0].version.as_str()), (Program::Files, Outcome::Ended, "9.8.7"));
 }
@@ -176,7 +181,7 @@ fn an_exception_of_windows_is_noted_with_its_code() {
 fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     let dir = folder("well");
     assert!(fails("well", &dir));
-    assert!(collect(&dir, None).is_empty());
+    assert!(collect(&dir).is_empty());
     let notes = dir.join("crashes");
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::write(notes.join("1-2-0.part"), "ft-crash 1\nver").unwrap();
@@ -187,12 +192,21 @@ fn a_program_that_ended_well_leaves_nothing_and_a_strangers_file_stays() {
     }
     // A note of another version is left for the version that knows it, until all are cleared.
     std::fs::write(notes.join("1-2-1.txt"), "ft-crash 2\nnew").unwrap();
-    assert!(collect(&dir, None).is_empty());
+    assert!(collect(&dir).is_empty());
+    tidy(&dir);
     assert!(notes.join("1-2-1.txt").exists() && !notes.join("1-2-0.part").exists());
     assert!(clear(&dir));
+    // One that has the name of another by now stays; how it went makes no other of it.
+    let crash = |line: &str, outcome: &str| format!("ft-crash 1\nversion 1\nprogram main\nwindows 10.0.1.1\nat 1\noutcome {outcome}\nfault panic\nplace a.exe\ta.rs:{line}\n");
+    let other = Crash::decode(&crash("2", "ended")).unwrap();
+    std::fs::write(notes.join("1-2-3.txt"), crash("1", "wenton")).unwrap();
+    assert!(forget(&dir, "1-2-3.txt", &other) && notes.join("1-2-3.txt").exists());
+    assert!(forget(&dir, "1-2-3.txt", &Crash::decode(&crash("1", "ended")).unwrap()) && !notes.join("1-2-3.txt").exists());
     // Nothing outside the folder, and nothing that is no note, by whatever name.
     std::fs::write(dir.join("1-2-1.txt"), "ft-crash 1\n").unwrap();
-    assert!(forget(&dir, r"..\1-2-1.txt") && forget(&dir, "../1-2-1.txt") && forget(&dir, "2026-12-31.txt"));
+    for name in [r"..\1-2-1.txt", "../1-2-1.txt", "2026-12-31.txt"] {
+        assert!(forget(&dir, name, &other));
+    }
     assert!(dir.join("1-2-1.txt").exists());
     let mut left: Vec<_> = std::fs::read_dir(&notes).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
     left.sort();

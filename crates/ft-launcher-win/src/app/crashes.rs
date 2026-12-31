@@ -41,14 +41,20 @@ mod text {
     pub const NOT_DELETED: Text = Text::new("没能删除，请稍后重试。", "It couldn’t be deleted. Try again later.");
 }
 
+/// What each file is called, and what it says.
+type Taken = Vec<(String, crash::Crash)>;
+
 struct Kept {
     folder: PathBuf,
     records: Vec<Record>,
     /// The notes that are in the records and still there as files. They go once the records are written, and the list is
     /// written with these: a note counts once, whatever could not be written or removed.
-    taken: Vec<String>,
+    taken: Taken,
     /// The file says something else: the next look tries again.
     unsaved: bool,
+    /// The file is there and could not be read, so what it holds is not known: it is not written, and no note is taken,
+    /// until it could be.
+    unread: bool,
 }
 
 /// The line in the input window: it stands for one showing of the window.
@@ -88,21 +94,34 @@ pub(super) fn end() {
 
 impl Kept {
     fn open(data_dir: &Path, now: u64) -> Kept {
-        let mut kept = Kept { folder: data_dir.join(notes::FOLDER), records: Vec::new(), taken: Vec::new(), unsaved: false };
-        (kept.records, kept.taken) = read(&kept.folder.join(FILE));
-        kept.take(notes::collect(data_dir, None), now);
+        let mut kept = Kept { folder: data_dir.join(notes::FOLDER), records: Vec::new(), taken: Vec::new(), unsaved: false, unread: true };
+        notes::tidy(data_dir);
+        kept.take(notes::collect(data_dir), now);
         kept
+    }
+
+    /// Whether the file was read, by now.
+    fn known(&mut self) -> bool {
+        if self.unread {
+            if let Ok((records, taken)) = read(&self.folder.join(FILE)) {
+                (self.records, self.taken, self.unread) = (records, taken, false);
+            }
+        }
+        !self.unread
     }
 
     /// Takes `new` in and drops what is too old by now, in the file too.
     fn take(&mut self, new: Vec<(String, crash::Crash)>, now: u64) {
+        if !self.known() {
+            return;
+        }
         let before = self.records.clone();
         crash::tidy(&mut self.records, now);
         let mut more = false;
         for (name, c) in new {
-            if !self.taken.contains(&name) {
-                crash::take(&mut self.records, c, now);
-                self.taken.push(name);
+            if !self.taken.iter().any(|(n, t)| *n == name && t.is_note_of(&c)) {
+                crash::take(&mut self.records, c.clone(), now);
+                self.taken.push((name, c));
                 more = true;
             }
         }
@@ -115,23 +134,22 @@ impl Kept {
 
     /// The records are in the file, so the notes in them are not needed any more.
     fn forget(&mut self) {
+        let before = self.taken.len();
         if let Some(data_dir) = self.folder.parent() {
-            self.taken.retain(|name| !notes::forget(data_dir, name));
+            self.taken.retain(|(name, crash)| !notes::forget(data_dir, name, crash));
+        }
+        if self.taken.len() != before {
+            self.unsaved = !self.write();
         }
     }
 
     fn save(&mut self) -> bool {
-        self.unsaved = !self.write();
-        if self.unsaved {
-            return false;
-        }
-        if !self.taken.is_empty() {
+        let done = !self.unread && self.write();
+        self.unsaved = !done;
+        if done {
             self.forget();
-            if self.records.is_empty() && self.taken.is_empty() {
-                self.write();
-            }
         }
-        true
+        done
     }
 
     fn write(&self) -> bool {
@@ -162,6 +180,9 @@ impl Kept {
 
     /// `gone` of the records go, unless the file cannot be written: then nothing changes.
     fn drop_if(&mut self, gone: impl Fn(&Record) -> bool) -> bool {
+        if !self.known() {
+            return false;
+        }
         let before = self.records.clone();
         self.records.retain(|r| !gone(r));
         let saved = self.save();
@@ -172,18 +193,22 @@ impl Kept {
     }
 }
 
-/// What cannot be read is none.
-fn read(file: &Path) -> (Vec<Record>, Vec<String>) {
-    let small = std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() <= READS);
-    let text = small.then(|| notes::patiently(|| std::fs::read_to_string(file)).ok()).flatten().unwrap_or_default();
-    let Ok(mut all) = serde_json::from_str::<serde_json::Value>(&text) else { return Default::default() };
+/// The records and the notes in them. No file, or one with something else in it, holds none; one that cannot be read now
+/// is an error.
+fn read(file: &Path) -> std::io::Result<(Vec<Record>, Taken)> {
+    let bytes = notes::patiently(|| match std::fs::metadata(file) {
+        Ok(m) if m.is_file() && m.len() <= READS => std::fs::read(file),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(Vec::new()),
+    })?;
+    let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Default::default()) };
     if all["v"] != FORMAT {
-        return Default::default();
+        return Ok(Default::default());
     }
-    let taken = all["taken"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
-    let records = all["records"].take();
-    let records = records.as_array().into_iter().flatten().filter_map(|r| serde_json::from_value::<Record>(r.clone()).ok()?.checked()).collect();
-    (records, taken)
+    let list = |name: &str| all[name].as_array().cloned().unwrap_or_default();
+    let records = list("records").into_iter().filter_map(|r| serde_json::from_value::<Record>(r).ok()?.checked()).collect();
+    let taken = list("taken").into_iter().filter_map(|t| serde_json::from_value(t).ok()).collect();
+    Ok((records, taken))
 }
 
 fn with_kept<R>(f: impl FnOnce(&mut Kept) -> R) -> Option<R> {
@@ -194,7 +219,7 @@ fn with_kept<R>(f: impl FnOnce(&mut Kept) -> R) -> Option<R> {
 fn look() {
     let _ = with_kept(|k| {
         let Some(data_dir) = k.folder.parent() else { return };
-        let new = notes::collect(data_dir, Some(Program::Main));
+        let new = notes::collect(data_dir);
         k.take(new, now());
     });
 }
@@ -221,12 +246,9 @@ pub(super) fn called() {
     if LINE.replace(Line::None) == Line::Drawn {
         return;
     }
-    let waits = with_kept(|k| {
-        // It may have run for so long that the record is too old by now.
-        k.take(Vec::new(), now());
-        k.untold().cloned()
-    });
-    let Some(quit) = waits.flatten() else { return };
+    // What could not be read at the start may be there now, and a record may be too old by now.
+    look();
+    let Some(quit) = with_kept(|k| k.untold().cloned()).flatten() else { return };
     if with(|a| a.prefs.crash_notice).unwrap_or(false) {
         ABOUT.set(Some(quit));
         LINE.set(Line::Waits);
@@ -394,11 +416,11 @@ mod tests {
         let file = dir.join(notes::FOLDER).join(FILE);
         for text in ["", "{", "[]", r#"{"v":2,"records":[]}"#, r#"{"v":1}"#, r#"{"v":1,"records":[1,{}]}"#] {
             std::fs::write(&file, text).unwrap();
-            assert!(read(&file).0.is_empty(), "{text}");
+            assert!(read(&file).unwrap().0.is_empty(), "{text}");
         }
         let good = serde_json::to_value(Record { crash: crash(Program::Main, Outcome::Ended, 1, NOW), times: 3, told: true }).unwrap();
         std::fs::write(&file, serde_json::json!({ "v": 1, "records": [7, good] }).to_string()).unwrap();
-        assert_eq!(read(&file).0.len(), 1);
+        assert_eq!(read(&file).unwrap().0.len(), 1);
     }
 
     #[test]
@@ -432,7 +454,7 @@ mod tests {
     fn a_note_goes_once_the_records_are_written_and_counts_once() {
         let dir = folder("once");
         let (file, first) = (dir.join(notes::FOLDER).join(FILE), dir.join(notes::FOLDER).join("1-1-0.txt"));
-        let again = || notes::collect(&dir, None);
+        let again = || notes::collect(&dir);
         note(&dir, "1-1-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
         std::fs::create_dir(&file).unwrap();
         let mut kept = Kept::open(&dir, NOW);
@@ -452,7 +474,30 @@ mod tests {
         drop(held);
         kept.take(again(), NOW);
         assert!(kept.records.is_empty() && kept.taken.is_empty() && !first.exists());
-        assert!(Kept::open(&dir, NOW).taken.is_empty());
+        assert!(!file.exists() && Kept::open(&dir, NOW).taken.is_empty());
+        // Its name with another failure in it is another note.
+        note(&dir, "1-1-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        let stale = vec![("1-1-0.txt".to_string(), crash(Program::Main, Outcome::Ended, 2, NOW))];
+        std::fs::write(&file, serde_json::json!({ "v": 1, "records": [], "taken": stale }).to_string()).unwrap();
+        let kept = Kept::open(&dir, NOW);
+        assert!(kept.records.len() == 1 && kept.taken.is_empty() && !first.exists());
+        assert!(!std::fs::read_to_string(&file).unwrap().contains("1-1-0"));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_yet_loses_nothing() {
+        let dir = folder("unread");
+        let file = dir.join(notes::FOLDER).join(FILE);
+        note(&dir, "1-1-0.txt", &crash(Program::Files, Outcome::Ended, 1, NOW));
+        Kept::open(&dir, NOW);
+        note(&dir, "2-1-0.txt", &crash(Program::Main, Outcome::Ended, 2, NOW));
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 0).open(&file).unwrap();
+        let mut kept = Kept::open(&dir, NOW);
+        assert!(kept.unread && kept.records.is_empty() && !kept.save() && !kept.drop_if(|_| true));
+        drop(held);
+        kept.take(notes::collect(&dir), NOW);
+        assert!(kept.records.len() == 2 && kept.untold().is_some());
+        assert_eq!(Kept::open(&dir, NOW).records, kept.records);
     }
 
     #[test]

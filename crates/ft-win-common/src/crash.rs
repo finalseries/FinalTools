@@ -50,9 +50,19 @@ struct Notes {
     version: String,
     program: Program,
     windows: [u32; 4],
+    /// When this run began, in seconds since 1970.
+    since: u64,
     written: AtomicUsize,
     settle: Mutex<Sender<(PathBuf, Crash, Instant)>>,
     faults: Thread,
+}
+
+impl Notes {
+    /// Whether this run wrote the note. An earlier one may have had the same number.
+    fn wrote(&self, note: &Path) -> bool {
+        let mut parts = note.file_stem().and_then(|n| n.to_str()).unwrap_or_default().split('-').map(str::parse::<u64>);
+        matches!((parts.next(), parts.next()), (Some(Ok(at)), Some(Ok(process))) if at >= self.since && process == std::process::id().into())
+    }
 }
 
 static NOTES: OnceLock<Notes> = OnceLock::new();
@@ -126,6 +136,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
         version: version.to_string(),
         program,
         windows: windows_version(),
+        since: now(),
         written: AtomicUsize::new(0),
         settle: Mutex::new(settle),
         faults: faults.thread().clone(),
@@ -146,8 +157,7 @@ fn install_in(folder: PathBuf, version: &str, program: Program) {
 /// This program ends as it should, so whatever it noted of itself it has caught ([`SETTLES`] may not be over yet).
 pub fn ends_well() {
     let Some(notes) = NOTES.get().filter(|n| n.written.load(Ordering::Relaxed) > 0) else { return };
-    let own = format!("-{}-", std::process::id());
-    for path in found(&notes.folder, NOTE).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&own))) {
+    for path in found(&notes.folder, NOTE).filter(|p| notes.wrote(p)) {
         if let Some(crash) = read(&path) {
             went_on(&path, crash);
         }
@@ -212,20 +222,20 @@ fn read(path: &Path) -> Option<Crash> {
     small.then(|| std::fs::read_to_string(path).ok()).flatten().as_deref().and_then(Crash::decode)
 }
 
-/// The notes there are and what each file is called, oldest first. They stay until [`forget`]. `running` is the program that asks while it runs: a note that says it ended waits, for it is still
-/// here, and the note will say so in a moment.
-pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<(String, Crash)> {
-    let folder = data_dir.join(FOLDER);
-    if running.is_none() {
-        // Left by a program that ended while it wrote.
-        for part in found(&folder, PART).filter(|p| is_note(p).unwrap_or(false)) {
-            let _ = std::fs::remove_file(part);
-        }
+/// Removes what a program left that ended while it wrote. At the start only, when no other is at it.
+pub fn tidy(data_dir: &Path) {
+    for part in found(&data_dir.join(FOLDER), PART).filter(|p| is_note(p).unwrap_or(false)) {
+        let _ = std::fs::remove_file(part);
     }
-    let mut all: Vec<(String, Crash)> = found(&folder, NOTE)
+}
+
+/// The notes there are and what each file is called, oldest first. They stay until [`forget`]. One of this very run that
+/// says it ended waits: this program is still here, and the note will say so in a moment.
+pub fn collect(data_dir: &Path) -> Vec<(String, Crash)> {
+    let mut all: Vec<(String, Crash)> = found(&data_dir.join(FOLDER), NOTE)
         .filter_map(|p| {
             let crash = read(&p)?;
-            let waits = crash.outcome == Outcome::Ended && Some(crash.program) == running;
+            let waits = crash.outcome == Outcome::Ended && NOTES.get().is_some_and(|n| n.wrote(&p));
             let name = p.file_name()?.to_str()?.to_string();
             (!waits).then_some((name, crash))
         })
@@ -234,15 +244,21 @@ pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<(String, Crash)
     all
 }
 
-/// Removes the note of this name, which is kept elsewhere by now; false when it is still there.
-pub fn forget(data_dir: &Path, name: &str) -> bool {
+/// Removes this note, which is kept elsewhere by now, however it went since; false when it is still there. Another one
+/// that has its name by now stays.
+pub fn forget(data_dir: &Path, name: &str, crash: &Crash) -> bool {
     let path = data_dir.join(FOLDER).join(name);
     let plain = Path::new(name).file_name().is_some_and(|n| n == name);
-    !plain || !named(&path, NOTE) || match is_note(&path) {
-        Ok(true) => std::fs::remove_file(&path).is_ok(),
-        Ok(false) => true,
-        Err(e) => e.kind() == ErrorKind::NotFound,
+    if !plain || !named(&path, NOTE) {
+        return true;
     }
+    let gone = |e: std::io::Error| e.kind() == ErrorKind::NotFound;
+    match std::fs::File::open(&path) {
+        Err(e) => return gone(e),
+        Ok(_) if !read(&path).is_some_and(|there| there.is_note_of(crash)) => return true,
+        Ok(_) => {}
+    }
+    std::fs::remove_file(&path).map_or_else(gone, |()| true)
 }
 
 fn write(notes: &Notes, crash: &Crash) -> Option<PathBuf> {
@@ -297,12 +313,16 @@ fn went_on(path: &Path, crash: Crash) {
     });
 }
 
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 fn crash(notes: &Notes, fault: Fault, place: Place, calls: Vec<Place>) -> Crash {
     Crash {
         version: notes.version.clone(),
         program: notes.program,
         windows: notes.windows,
-        at: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
+        at: now(),
         outcome: Outcome::Ended,
         fault,
         place,

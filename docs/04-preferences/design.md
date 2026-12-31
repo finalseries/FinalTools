@@ -1477,11 +1477,12 @@ made two days before, was the look to follow. Every settings page is now cards o
   version in their command line (`--crash-notes`); started by anyone else, they note nothing.
 - **Ended or went on.** The panic hook runs before anybody knows whether the panic is caught, so its note says that the
   program ended, and is written again two seconds later if the program is still there. A clean end sets the notes of its own
-  run right at once. While the main program runs it leaves its own notes that say "ended" alone.
+  run right at once. While the main program runs it leaves the notes of its own run that say "ended" alone.
   清空日志 removes them all the same, and the thread that writes again brings none back.
   It opens the file that is there and never makes one, so this holds between programs too.
-- **A note goes once the records are written.** `records.json` also names the notes in it whose files could not be removed
-  yet (`taken`), so a note is neither lost nor counted twice, whatever fails in between.
+- **A note goes once the records are written.** `records.json` also holds the notes in it whose files could not be removed
+  yet (`taken`), so a note is neither lost nor counted twice, whatever fails in between. While the file is there and
+  cannot be read, nothing is written and no note is taken; the next look tries again.
 - **Only a file named as a note is** (`<seconds>-<process>-<number>`) that also begins as one is taken or removed;
   anything else in `crashes/` stays. `records.json` is held to the same limits as a note when it is read.
 - **An unhandled exception** is noted by a thread made at the start, since the failing one may hold any lock. The failing
