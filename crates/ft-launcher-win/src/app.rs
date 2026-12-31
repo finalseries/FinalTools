@@ -1232,7 +1232,10 @@ fn language_sync() -> bool {
     }
     let now = lang::current();
     log(&format!("language: {now:?}"));
-    with(|a| shot::launcher::language_changed(&mut a.session));
+    with(|a| {
+        shot::launcher::language_changed(&mut a.session);
+        a.plugins.set_language(now);
+    });
     shot::update_language(now);
     // Any event has the session follow; this one changes nothing else.
     dispatch(Event::PinLookChanged(look));

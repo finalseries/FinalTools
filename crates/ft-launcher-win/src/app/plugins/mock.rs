@@ -79,7 +79,7 @@ impl MockRuntime {
         use ft_plugin_core::manifest::{Answers, Typed};
         use ft_plugin_core::script::Scripts;
         let mut mock = MockRuntime::new();
-        mock.plugins[0].answers = Some(Answers { attached: Some(2_000), typed: Some(Typed::Latin), scripts: Scripts::named(["kana"]) });
+        mock.plugins[0].answers = Some(Answers { attached: Some(2_000), typed: Some(Typed::Latin), scripts: Scripts::named(["kana", "han"]) });
         mock
     }
 }
@@ -139,6 +139,7 @@ impl Running for Mock {
             "slow" => return Ok((Some(self.asks), Vec::new())),
             "offer" => Some(Answer { title: "翻译".into(), text: "按 Enter 才会发送".into(), offer: true, ..Answer::default() }),
             "食べる" => Some(Answer { title: "食べる".into(), text: "吃".into(), ..Answer::default() }),
+            "爱" => Some(Answer { title: "爱".into(), text: "love".into(), ..Answer::default() }),
             word if word.starts_with("love") => Some(Answer { title: word.into(), note: "/lʌv/".into(), text: "爱".into(), enter: "细看".into(), offer: false }),
             "20/3" => Some(Answer { title: "20/3".into(), text: "三分之二十".into(), ..Answer::default() }),
             _ => None,

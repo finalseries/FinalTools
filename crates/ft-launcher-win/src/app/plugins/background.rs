@@ -941,11 +941,15 @@ mod tests {
         assert!(!p.is_open() && !stop.is_gone(Duration::from_millis(200)), "it goes on");
         soon("it is done with the close", || !p.busy());
         p.set_dark(false);
+        p.set_language(Lang::En);
         open(&mut p, "echo");
         assert_eq!(echoed(&p), "record of 5: a key", "the same process, and its record");
         p.input("!where");
         p.settle();
         assert!(echoed(&p).ends_with("|false"), "told with no panel open: {}", echoed(&p));
+        p.input("!language");
+        p.settle();
+        assert_eq!(echoed(&p), "en|told en", "so with the language");
         assert_eq!(p.running().len(), 1);
         // Closed at work, it is not stopped, and the next panel has its turn after.
         p.input("!busy 300");
