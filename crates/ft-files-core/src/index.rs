@@ -1,6 +1,7 @@
 //! The index: the folders in a table, the names in blocks. Everything that changes it is quick; what takes longer,
 //! reading folders and packing blocks, is handed out as work and its result brought back.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -355,8 +356,10 @@ impl Index {
                 .contains(&&*to_text(name).to_lowercase())
     }
 
-    fn own_name(&self, id: u32) -> String {
-        to_text(self.text(self.dirs[id as usize].name))
+    fn own_name(&self, id: u32) -> Cow<'_, str> {
+        let name = self.text(self.dirs[id as usize].name);
+        // Only lone surrogates and escaped control characters need the index's decoder.
+        std::str::from_utf8(name).map(Cow::Borrowed).unwrap_or_else(|_| Cow::Owned(to_text(name)))
     }
 
     fn is_below(&self, id: u32) -> bool {
@@ -433,10 +436,10 @@ impl Index {
     fn own_zone(&self, id: u32) -> Option<Zone> {
         let d = self.dirs[id as usize];
         if d.parent == NONE {
-            self.rules.place(&to_text(self.text(d.name)))
+            self.rules.place(&self.own_name(id))
         } else {
             let parent = self.dirs[d.parent as usize].zone();
-            self.rules.child(parent, &to_text(self.text(d.name)), || self.shown_path(d.parent))
+            self.rules.child(parent, &self.own_name(id), || self.shown_path(d.parent))
         }
     }
 
@@ -1094,6 +1097,25 @@ fn split(kept: &[u8], room: usize) -> (usize, u32) {
 mod tests {
     use super::*;
     use crate::rules::{tests::choice, Range};
+
+    #[test]
+    fn exclusions_match_unicode_and_escaped_folder_names() {
+        let mut c = choice(Range::All);
+        let mut ix = Index::new(Rules::new(&c), Tier::Plain);
+        let roots = [Root { drive: 0, file: 1, path: "C:".encode_utf16().collect() }];
+        let root = ix.set_rules(Rules::new(&c), &roots).0[0];
+        let mut listing = Listing::default();
+        listing.push(true, &"CAFÉ".encode_utf16().collect::<Vec<_>>(), Some(2));
+        listing.push(true, &[0xD800, 65, 0xDC00], Some(3));
+        listing.push(true, &[1, 66, 31], Some(4));
+        ix.replace(root, (0, 1), &listing);
+        ix.settle();
+        assert_eq!(ix.folders(0).count(), 4);
+
+        c.excluded = vec![r"C:\café".into(), "C:\\\u{fffd}a\u{fffd}".into(), "C:\\\u{1}b\u{1f}".into()];
+        assert_eq!(ix.set_rules(Rules::new(&c), &roots).0, [root]);
+        assert_eq!(ix.folders(0).collect::<Vec<_>>(), [root]);
+    }
 
     #[test]
     fn narrowing_keeps_the_caches_but_drops_their_trees() {
