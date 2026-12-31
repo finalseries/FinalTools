@@ -84,11 +84,12 @@ the person no longer sees. A text submitted meanwhile is handed over as one that
 
 | Host to plug-in, new | |
 | --- | --- |
-| `hello { api, data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host, stays }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `rings`: it takes `esc` as an action's shortcut and draws the component of that name (`design.md`, section 4). `answers`: it asks the plug-in and shows what it says (below). `pastes`: it takes `paste` and draws a `text` of the style `display` (`design.md`); one from before it would end the plug-in for either. `host`: the number of the host's process, the only one the SDK lets come to the front with a `front`. `stays`: whether the plug-in is kept running, only for one with `may_stay`; absent from a host that keeps no such plug-in, and then the SDK sends neither `stay` nor `opened` |
+| `hello { api, data_dir, dark, language, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host, stays }` | First message. `data_dir` is a folder of the plug-in's own (section 6). `language`: what the interface is in, as a tag, `zh-CN` or `en` now (2026-12-31); absent from a host from before it. `gauges`: this host takes `gauges`; one from before it says nothing, and the SDK then sends none. `strip`: the same of `strip`. `blocks`: optional support for `strip.layout` (`design.md`, section 3), false when absent. `hosted`: the same of a tree that is a `window`, and of `front`. `stacks`: it shows a gauge's `others` and `halo`, and the `rest` of dials. `six`: it takes six gauges and three rings around an icon, not five and two. `settings`: it shows the plug-in's settings in 我的扩展 (below). `moving`: it plays a picture of the plug-in's own (below). `rings`: it takes `esc` as an action's shortcut and draws the component of that name (`design.md`, section 4). `answers`: it asks the plug-in and shows what it says (below). `pastes`: it takes `paste` and draws a `text` of the style `display` (`design.md`); one from before it would end the plug-in for either. `host`: the number of the host's process, the only one the SDK lets come to the front with a `front`. `stays`: whether the plug-in is kept running, only for one with `may_stay`; absent from a host that keeps no such plug-in, and then the SDK sends neither `stay` nor `opened` |
 | `strip { act }` | What the person did on the plug-in's strip (`design.md`, section 3) |
 | `shown` | The input window came up with the plug-in's gauges in it or its strip over it, after its first frame: the time to see whether they are still right. Told once however often it came up while the plug-in was at work |
 | `ask { ask, text, from }` | For one with `answers`: what it has to say to `text` (below). `from` is `attached`, `typed` or `keyword` |
 | `theme { dark }` | The person changed the theme |
+| `language { language }` | The person changed the language of the interface to this one. What is open and has texts of the plug-in's own, its panel or its settings, it sends again in it. For a language it has no texts in, a plug-in shows its English ones |
 | `preview { number, folder }` | For one with `previews`: show this file beside the results. The payload is its full path in UTF-16, low byte first, for a name need not be text. The file before is of no use any more, and one that was not handed over yet is dropped |
 | `preview_over` | Nothing is to be seen there any more: what plays is stopped and the file let go of. The window may be kept for the next |
 | `stays { on }` | For one with `may_stay`: whether it is kept running from now on. The person said so in 我的扩展, or this answers a `stay`; then it is how it is, which is as before where the choice could not be written down |
@@ -238,14 +239,26 @@ else is the panel's.
 | --- | --- |
 | After the plug-in's keyword (`keyword`) | Always, and only that plug-in |
 | Brought along: selected or copied before the input window came up (`attached`) | Up to `attached` characters, 2,000 at most |
-| Typed without a keyword (`typed`) | With `"typed": "latin"`: 3 to 48 ASCII letters, spaces, `-` and `'`, a letter first. With `"scripts": ["kana"]` (2026-12-31): a text written in one of the writing systems named there |
+| Typed without a keyword (`typed`) | With `"typed": "latin"`: 3 to 48 ASCII letters, spaces, `-` and `'`, a letter first. With `"scripts": ["kana", "han"]` (2026-12-31): a text written in one of the writing systems named there. Neither for the writing the interface itself is in (below) |
 
-`scripts` (`ft-plugin-core`'s `script`) has any of `kana`, `hangul`, `cyrillic`, `greek`, `hebrew`, `arabic`, `devanagari` and `thai`. The text is 2 to 48
-characters with a letter of one of them, and beside those nothing but Han, plain letters and digits, spaces, `-`, `'` and `・`, and the marks written on or after its own letters: 食べる, Tシャツ, ラーメン. So a sentence with its
-full stop, a file's name or an address is none. A name this host does not know is passed over. Han alone is not to be had: 手紙 may be Chinese, and a plug-in that
-could name it would be told most of what is typed in Chinese. One more system is one more line there. It is a field of its own beside
+`scripts` (`ft-plugin-core`'s `script`) has any of `kana`, `hangul`, `cyrillic`, `greek`, `hebrew`, `arabic`, `devanagari`, `thai` and `han`. The text is 2 to 48
+characters, or 1 with Han in it where that is named, with a letter of one of them, and beside those nothing but Han, plain letters and digits, spaces, `-`, `'` and `・`, and the marks written on or after its own letters: 食べる, Tシャツ, ラーメン. So a sentence with its
+full stop, a file's name or an address is none. A name this host does not know is passed over. One more system is one more line there. It is a field of its own beside
 `typed` because a FinalTools from before it passes over a field, but takes a `typed` it does not know as none: a plug-in with both is asked about
 English there as it always was.
+
+**What is typed in the writing of the interface's own language is a search, and nobody is asked about it** (2026-12-31). It is most of what the
+person types, and it is the names of their programs and files. A text in another writing is one they may not read:
+
+| The interface is in | Never asked about | Asked about, where the manifest names it |
+| --- | --- | --- |
+| Chinese | Han: 苹果树, and 東京 too | `latin`, `kana`, `hangul` and the others |
+| English | Latin letters: `love` | `han`, `kana`, `hangul` and the others |
+| Japanese | Kana and Han | `latin`, `hangul` and the others |
+| Korean | Hangul | `latin`, `han`, `kana` and the others |
+
+The last two are for when the interface has them: `script` says for each system which languages are written in it, and Latin letters are the own ones of a language
+that none names. This is for what is typed alone. After its keyword, and about what was brought along, a plug-in is asked in any writing.
 
 White space at either end does not count and is not handed over. A text longer than 2,000 characters is never asked about.
 
@@ -303,7 +316,7 @@ event being handled is passed over, since a thread may be late with one; it no l
 `open` was handed over is not for that panel either.
 
 **The SDK, `ft-plugin-guest`.** `Plugin` and `Host` keep their shape. `ft_plugin_guest::run::<Type>()` is the whole of `main`, in
-place of the WebAssembly exports. `Plugin` gains `started` (once, right after `ready`), `shown`, `theme` and `quit`, which do nothing unless written. A thread reads the input,
+place of the WebAssembly exports. `Plugin` gains `started` (once, right after `ready`), `shown`, `theme`, `language` and `quit`, which do nothing unless written. A thread reads the input,
 so a busy plug-in can ask `Host::quitting()`. `Host::remote()` gives a handle other threads may send through. What the plug-in
 prints goes nowhere instead of into the frames. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
 A message longer than a frame may be ends the process the same way, on any thread: nobody would answer it.
