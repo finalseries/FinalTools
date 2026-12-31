@@ -218,6 +218,9 @@ fn a_kind_shows_what_changed_last_first() {
         };
         for (n, name) in [r"docs\a\one.pdf", r"docs\b\two.PDF", r"docs\c\three.pdf", r"docs\pdf notes.txt"].iter().enumerate() {
             room.write(name);
+            if name.ends_with("two.PDF") {
+                fs::write(room.0.join(format!("{name}:beside")), "one").unwrap();
+            }
             set(name, years_ago + day * n as u32);
         }
         fs::create_dir(room.0.join(r"docs\pdf")).unwrap();
@@ -252,6 +255,10 @@ fn a_kind_shows_what_changed_last_first() {
         f.set_modified(years_ago).unwrap();
         drop(f);
         shows(&[&["old.pdf", "one.pdf", "3.pdf", "two.PDF"][..], &rest].concat());
+        // Written beside its content, which stays as it is.
+        std::thread::sleep(Duration::from_millis(1100));
+        fs::write(room.0.join(r"docs\b\two.PDF:beside"), "two").unwrap();
+        shows(&[&["two.PDF", "old.pdf", "one.pdf", "3.pdf"][..], &rest].concat());
         run.quit();
     }
 }

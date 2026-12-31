@@ -151,6 +151,9 @@ are never taken from the journal. A user without special rights can read it with
 - Second names of a file (hard links) and changed rights are followed too.
 - So is the content, for the dates: when a program that wrote a file closes it, the folder is read again if it has files
   with dates. Which file it was the journal does not say, as it leaves the names out, and asking would open the file.
+- A file with a second name in another folder shows its new date only in the folder it was written through. NTFS keeps a
+  date for each name and leaves the others as they are until the file is opened there, so reading those folders again
+  gives the old date, in Explorer too (tried on 2026-12-31).
 - A folder that changes all the time is read less and less often, at most every 30 seconds. A large one is slowed down
   sooner than a small one. One that changes now and then is read at once.
 - When the journal does not go back far enough, the whole drive is read again. The old names can be searched meanwhile.

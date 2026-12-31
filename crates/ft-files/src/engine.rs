@@ -962,6 +962,8 @@ impl Keeper {
                 if c.names {
                     changed.insert((d, c.over));
                 }
+                // Of a file that is in several folders, only the one it was written through has the new date to tell: the
+                // others say the old one, however often they are read, until somebody opens the file there.
                 if c.dates && !c.is_folder {
                     dates.insert(c.over);
                 }

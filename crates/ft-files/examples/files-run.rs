@@ -6,8 +6,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
+use ft_files_core::kinds;
 use ft_files_core::rules::Range;
 use ft_files_core::tier::Tier;
 use ft_files_core::wire::{receive, send, File, FromFiles, Settings, State, Status, ToFiles, VERSION};
@@ -93,9 +94,11 @@ impl Program {
 
 fn on_the_drive(f: &File) -> Option<u64> {
     use std::os::windows::fs::MetadataExt;
+    const TO_1970: u64 = 11_644_473_600;
     let seconds = |ticks| ticks / 10_000_000;
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).ok()?.as_secs() + TO_1970;
     let m = std::fs::symlink_metadata(format!(r"\\?\{}\{}", f.folder, f.name)).ok()?;
-    Some(seconds(m.creation_time()).max(seconds(m.last_write_time())))
+    kinds::changed(seconds(m.creation_time()), seconds(m.last_write_time()), now)
 }
 
 impl Drop for Program {
@@ -193,27 +196,32 @@ fn main() {
     };
     println!("a new file is found {}, a deleted one gone {}", most(&found), most(&gone));
 
+    let is = |h: &File, file: &Path| Path::new(&h.folder).join(&h.name) == file;
     // A folder of their own each, written in turn: each has to come before the others. They are in a secondary place, so
     // of a kind of which there are few.
-    let written: Vec<_> = (0..4)
-        .map(|n| {
-            let name = format!("qxvdate{}n{n}n.epub", std::process::id());
-            let file = live.join(format!("d{n}")).join(&name);
-            std::fs::create_dir(file.parent().unwrap()).unwrap();
-            std::fs::write(&file, "").unwrap();
-            while p.search(&name).0 != 1 {
-                std::thread::sleep(Duration::from_millis(20));
+    let mut written: Vec<PathBuf> = Vec::new();
+    for n in 0..4 {
+        let name = format!("qxvdate{}n{n}n.epub", std::process::id());
+        let file = live.join(format!("d{n}")).join(&name);
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "").unwrap();
+        let t = Instant::now();
+        while !p.answer(&name).1.iter().any(|h| is(h, &file)) {
+            if t.elapsed() > Duration::from_secs(20) {
+                println!("NOT FOUND within 20 s: file {n} of those that are written next");
+                break;
             }
-            (name, file)
-        })
-        .collect();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        written.push(file);
+    }
     let times: Vec<Option<f64>> = written
         .iter()
-        .map(|(name, file)| {
+        .map(|file| {
             std::thread::sleep(Duration::from_millis(1100));
             std::fs::write(file, "more").unwrap();
             let t = Instant::now();
-            while p.answer("epub").1.iter().find(|h| h.name.starts_with("qxvdate")).is_none_or(|h| h.name != *name) {
+            while !p.answer("epub").1.iter().find(|h| written.iter().any(|w| is(h, w))).is_some_and(|h| is(h, file)) {
                 if t.elapsed() > Duration::from_secs(20) {
                     return None;
                 }
