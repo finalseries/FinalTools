@@ -626,13 +626,17 @@ impl Plugins {
         if self.answers.kept_out || look.sum {
             return None;
         }
+        // When the session rules out a typed question, only text after a keyword can still be asked about.
+        let (_, rest) = split_word(plugins, text);
+        if !look.bare && rest.is_empty() {
+            return None;
+        }
         let found = self.found(look.text);
         if found.is_empty() {
             return look.bare.then(|| Wanted { from: AskFrom::Typed, text: text.to_string(), who: those(&|a| a.takes_typed(text, lang::current().tag())), recognized: false, sum: false });
         }
-        let rest = rest_of(plugins, look.text).trim().to_string();
         let who = found.iter().take(MAX_ROWS).filter_map(|m| plugins.get(m.index).filter(|p| asked_after(p, m))).map(|p| p.id.clone()).collect();
-        (!rest.is_empty()).then_some(Wanted { from: AskFrom::Keyword, text: rest, who, recognized: false, sum: false })
+        (!rest.is_empty()).then_some(Wanted { from: AskFrom::Keyword, text: rest.to_string(), who, recognized: false, sum: false })
     }
 
     /// What the person is about to paste in the box is marked as not to be passed on (02's REQ-210, REQ-211).
@@ -1402,6 +1406,25 @@ mod tests {
     }
 
     #[test]
+    fn when_the_session_has_a_match_only_what_follows_a_keyword_is_asked_about() {
+        let mut runtime = mock::MockRuntime::answering();
+        runtime.plugins[0].keywords.extend(["?".into(), "？".into(), "?img".into()]);
+        runtime.plugins[0].amounts.push("usd".into());
+        let p = Plugins::new(Box::new(runtime), quiet());
+        let wanted = |text| p.wanted(&Look { bare: false, ..look(text, None) });
+        for text in ["mock", " mock  ", "mock!love", "?IMG", "100usd"] {
+            assert!(wanted(text).is_none(), "{text}");
+        }
+        for text in ["mock\u{3000}love ", "mock\tlove", "?love", " ？love ", "?img love"] {
+            let w = wanted(text).unwrap();
+            assert_eq!((w.from, w.text.as_str()), (Keyword, "love"), "{text}");
+            assert_eq!(w.who, [mock::ID], "{text}");
+        }
+        assert_eq!(p.found("100usd")[0].on, MatchOn::Amount);
+        assert!(wanted("100 usd").unwrap().who.is_empty());
+    }
+
+    #[test]
     fn the_plug_ins_are_not_asked_about_what_is_not_for_them() {
         let mut p = answering();
         let asked = |p: &Plugins, look: Look| p.wanted(&look).filter(|w| !w.who.is_empty()).map(|w| (w.from, w.text));
@@ -1627,6 +1650,8 @@ mod tests {
         d.settle(60);
         d.answered();
         assert_eq!((titles(&d.p, "lovely"), d.selected()), (vec!["lovely|爱".to_string()], Some(0)));
+        d.types("love");
+        assert!(d.p.answers.question.is_none() && titles(&d.p, "love").is_empty());
     }
 
     /// The text chose the plug-in's row before the answer to the last one goes, and that row is selected still.
