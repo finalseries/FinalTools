@@ -87,6 +87,7 @@ use crate::sources::SourceDirs;
 
 /// The input window drawn by GPUI, and the two message loops of the thread.
 mod gui;
+mod crashes;
 mod hgui;
 mod files;
 mod notes;
@@ -659,6 +660,7 @@ pub fn run(opts: Options) -> i32 {
             return 4;
         }
     };
+    crashes::start(&opts.data_dir, opts.update.version);
     // PR B (decision 20): a downloaded update that waited through a session's end is installed before anything
     // else, once no other copy runs on this data folder; the installer starts the new version and this process ends.
     if update::pending_at_start(&opts.update, &opts.data_dir, opts.data_dir_given) {
@@ -984,6 +986,7 @@ pub fn run(opts: Options) -> i32 {
         a
     });
     drop(app);
+    crashes::end();
     flush_log(Duration::from_secs(2));
     0
 }
@@ -3179,6 +3182,10 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             shots::on_news();
             Some(LRESULT(0))
         }
+        crashes::WM_CRASH_TOLD => {
+            crashes::told();
+            Some(LRESULT(0))
+        }
         shot::WM_SHOT => {
             shot::on_reply();
             Some(LRESULT(0))
@@ -3198,6 +3205,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_ENDSESSION => {
             if wp.0 != 0 {
                 shot::session(true);
+                crashes::end();
                 files::end();
                 shots::end();
                 update::session_ending();

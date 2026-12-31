@@ -6,7 +6,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use ft_common::crash::{Crash, Fault, Outcome, Program};
-use ft_win_common::crash::{collect, install};
+use ft_win_common::crash::{collect, ends_well, install, install_as_told, tells, tells_line};
 
 const HOW: &str = "FT_CRASH_HOW";
 const WHERE: &str = "FT_CRASH_WHERE";
@@ -37,6 +37,12 @@ fn the_one_that_fails() {
             }
             std::thread::sleep(Duration::from_secs(5));
         }
+        // Before the note could settle.
+        "well after all" => {
+            let _ = std::panic::catch_unwind(|| panic!("{secret}"));
+            assert!(collect(Path::new(&dir), Some(Program::Main)).is_empty(), "it is still here");
+            ends_well();
+        }
         "ended" => {
             let _ = std::panic::catch_unwind(|| panic!("{secret}"));
             std::process::exit(3);
@@ -56,9 +62,9 @@ fn the_one_that_fails() {
 }
 
 fn one(dir: &Path) -> Crash {
-    let mut all = collect(dir);
+    let mut all = collect(dir, None);
     assert_eq!(all.len(), 1, "{all:?}");
-    assert!(collect(dir).is_empty(), "a note is taken once");
+    assert!(collect(dir, None).is_empty(), "a note is taken once");
     let c = all.remove(0);
     let text = c.encode();
     assert!(!text.contains("secret") && !text.contains('\\'), "{text}");
@@ -71,10 +77,45 @@ fn one(dir: &Path) -> Crash {
 fn a_failure_that_was_caught_went_on() {
     let dir = folder("caught");
     assert!(fails("caught", &dir));
-    let all = collect(&dir);
+    let all = collect(&dir, Some(Program::Main));
     assert_eq!(all.len(), 2, "each time it comes: {all:?}");
     assert!(all.iter().all(|c| c.outcome == Outcome::WentOn && c.fault == Fault::Panic), "{all:?}");
     assert!(all[0].encode().contains("crash_notes.rs:"));
+}
+
+#[test]
+fn a_program_that_ended_well_soon_after_went_on() {
+    let dir = folder("well-after");
+    assert!(fails("well after all", &dir));
+    assert_eq!(one(&dir).outcome, Outcome::WentOn);
+}
+
+/// A program that comes with this one: where to and which version stand in its command line. What it had before still
+/// runs, after the note.
+#[test]
+fn a_helper_notes_where_it_was_told() {
+    if let Ok(how) = std::env::var("FT_CRASH_HELPER") {
+        std::panic::set_hook(Box::new(|_| std::process::exit(7)));
+        install_as_told(Program::Files);
+        let quoted: Vec<String> = tells().iter().map(|w| format!(" \"{}\"", w.display())).collect();
+        assert!(quoted.len() == 3 && tells_line().display().to_string() == quoted.concat());
+        assert_eq!(how, "panic");
+        panic!("secret-原文");
+    }
+    let dir = folder("helper 名");
+    let me = std::env::current_exe().unwrap();
+    // The test program takes what follows `--` as names of tests, of which only the first is one.
+    let run = Command::new(me)
+        .args(["a_helper_notes_where_it_was_told", "--exact", "--nocapture", "--", "--crash-notes"])
+        .arg(dir.join("crashes"))
+        .arg("9.8.7")
+        .env("FT_CRASH_HELPER", "panic")
+        .output()
+        .unwrap();
+    assert_eq!(run.status.code(), Some(7), "{run:?}");
+    let all = collect(&dir, Some(Program::Main));
+    assert_eq!(all.len(), 1);
+    assert_eq!((all[0].program, all[0].outcome, all[0].version.as_str()), (Program::Files, Outcome::Ended, "9.8.7"));
 }
 
 #[test]
@@ -105,11 +146,11 @@ fn an_exception_of_windows_is_noted_with_its_code() {
 fn a_program_that_ended_well_leaves_nothing_and_a_stranger_is_cleared_away() {
     let dir = folder("well");
     assert!(fails("well", &dir));
-    assert!(collect(&dir).is_empty());
+    assert!(collect(&dir, None).is_empty());
     let notes = dir.join("crashes");
     std::fs::create_dir_all(&notes).unwrap();
     std::fs::write(notes.join("a.txt"), "hello").unwrap();
     std::fs::write(notes.join("b.txt"), vec![b'x'; 100_000]).unwrap();
-    assert!(collect(&dir).is_empty());
+    assert!(collect(&dir, None).is_empty());
     assert_eq!(std::fs::read_dir(&notes).unwrap().count(), 0);
 }

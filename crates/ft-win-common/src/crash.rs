@@ -5,7 +5,7 @@
 //! made for it at the start, since the failing one may hold any lock; the failing one waits for it, [`WAITS`] at most.
 
 use std::cell::Cell;
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -17,7 +17,7 @@ use ft_common::crash::{Crash, Fault, Outcome, Place, Program, FRAMES};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW, VS_FIXEDFILEINFO};
-use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS};
+use windows::Win32::System::Diagnostics::Debug::{RtlCaptureStackBackTrace, SetUnhandledExceptionFilter, EXCEPTION_POINTERS, LPTOP_LEVEL_EXCEPTION_FILTER};
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
@@ -30,6 +30,8 @@ const SETTLES: Duration = Duration::from_secs(2);
 const WAITS: Duration = Duration::from_secs(2);
 /// The most notes one run writes: a failure that comes again and again fills no disk.
 const MOST: usize = 100;
+/// Before the folder and the version in the command line of a program that notes for another.
+const TOLD: &str = "--crash-notes";
 /// More than this in a note is not read.
 const READS: u64 = 64 * 1024;
 
@@ -57,10 +59,42 @@ static ADDRESS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 static CALLS: [AtomicPtr<c_void>; FRAMES] = [const { AtomicPtr::new(std::ptr::null_mut()) }; FRAMES];
 static READY: AtomicBool = AtomicBool::new(false);
 static DONE: AtomicBool = AtomicBool::new(false);
+/// The filter that was there before ours.
+static BEFORE: OnceLock<LPTOP_LEVEL_EXCEPTION_FILTER> = OnceLock::new();
 
-/// Notes this program's failures from here on, under `data_dir`. The hook that was there before still runs, after
-/// ours. Without the threads nothing is noted: the program works as well without.
+/// Notes this program's failures from here on, under `data_dir`. The hook and the filter that were there before still
+/// run, after ours. Without the threads nothing is noted: the program works as well without.
 pub fn install(data_dir: &Path, version: &str, program: Program) {
+    install_in(data_dir.join(FOLDER), version, program);
+}
+
+/// What the command line of a program that comes with this one ends with, for [`install_as_told`] there; nothing while
+/// this one notes nothing.
+pub fn tells() -> Vec<OsString> {
+    NOTES.get().map_or_else(Vec::new, |n| vec![TOLD.into(), n.folder.clone().into(), n.version.clone().into()])
+}
+
+/// The same as a command line has it after what is there: a folder's name holds no quote, and this one does not end with
+/// a backslash.
+pub fn tells_line() -> OsString {
+    let mut line = OsString::new();
+    for word in tells() {
+        line.push(" \"");
+        line.push(word);
+        line.push("\"");
+    }
+    line
+}
+
+/// As the program that started this one said ([`tells`]); nothing is noted where it said nothing.
+pub fn install_as_told(program: Program) {
+    let mut words = std::env::args_os().skip_while(|w| w != TOLD).skip(1);
+    if let (Some(folder), Some(version)) = (words.next(), words.next()) {
+        install_in(folder.into(), &version.to_string_lossy(), program);
+    }
+}
+
+fn install_in(folder: PathBuf, version: &str, program: Program) {
     let Ok(faults) = std::thread::Builder::new().name("crash note".into()).spawn(|| {
         while !READY.load(Ordering::Acquire) {
             std::thread::park();
@@ -78,7 +112,7 @@ pub fn install(data_dir: &Path, version: &str, program: Program) {
         }
     });
     let notes = Notes {
-        folder: data_dir.join(FOLDER),
+        folder,
         version: version.to_string(),
         program,
         windows: windows_version(),
@@ -96,22 +130,42 @@ pub fn install(data_dir: &Path, version: &str, program: Program) {
         before(info);
     }));
     // SAFETY: the filter is a plain function that lives as long as the program.
-    unsafe { SetUnhandledExceptionFilter(Some(filter)) };
+    let _ = BEFORE.set(unsafe { SetUnhandledExceptionFilter(Some(filter)) });
+}
+
+/// This program ends as it should, so whatever it noted of itself it has caught ([`SETTLES`] may not be over yet).
+pub fn ends_well() {
+    let Some(notes) = NOTES.get().filter(|n| n.written.load(Ordering::Relaxed) > 0) else { return };
+    let own = format!("-{}-", std::process::id());
+    for path in found(&notes.folder).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().contains(&own))) {
+        if let Some(crash) = read(&path) {
+            went_on(&path, crash);
+        }
+    }
+}
+
+fn found(folder: &Path) -> impl Iterator<Item = PathBuf> {
+    let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+    entries.map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "txt"))
+}
+
+fn read(path: &Path) -> Option<Crash> {
+    let small = std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() <= READS);
+    small.then(|| std::fs::read_to_string(path).ok()).flatten().as_deref().and_then(Crash::decode)
 }
 
 /// Takes the notes there are, oldest first, and removes them. A note that cannot be removed is not taken: it would
-/// come again.
-pub fn collect(data_dir: &Path) -> Vec<Crash> {
-    let Ok(entries) = std::fs::read_dir(data_dir.join(FOLDER)) else { return Vec::new() };
-    let mut all: Vec<Crash> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+/// come again. `running` is the program that asks while it runs: a note that says it ended waits, for it is still
+/// here, and the note will say so in a moment.
+pub fn collect(data_dir: &Path, running: Option<Program>) -> Vec<Crash> {
+    let mut all: Vec<Crash> = found(&data_dir.join(FOLDER))
         .filter_map(|p| {
-            let small = std::fs::metadata(&p).is_ok_and(|m| m.is_file() && m.len() <= READS);
-            let text = small.then(|| std::fs::read_to_string(&p).ok()).flatten();
+            let crash = read(&p);
+            if crash.as_ref().is_some_and(|c| c.outcome == Outcome::Ended && Some(c.program) == running) {
+                return None;
+            }
             std::fs::remove_file(&p).ok()?;
-            Crash::decode(&text?)
+            crash
         })
         .collect();
     all.sort_by_key(|c| c.at);
@@ -125,14 +179,19 @@ fn write(notes: &Notes, crash: &Crash) -> Option<PathBuf> {
     }
     std::fs::create_dir_all(&notes.folder).ok()?;
     let path = notes.folder.join(format!("{}-{}-{n}.txt", crash.at, std::process::id()));
-    std::fs::write(&path, crash.encode()).ok()?;
-    Some(path)
+    put(&path, crash).then_some(path)
+}
+
+/// The note is there whole or not at all: another program may be reading.
+fn put(path: &Path, crash: &Crash) -> bool {
+    let whole = path.with_extension("part");
+    std::fs::write(&whole, crash.encode()).and_then(|()| std::fs::rename(&whole, path)).is_ok()
 }
 
 /// The program still runs. A note that was taken meanwhile stays taken.
 fn went_on(path: &Path, crash: Crash) {
     if path.exists() {
-        let _ = std::fs::write(path, Crash { outcome: Outcome::WentOn, ..crash }.encode());
+        put(path, &Crash { outcome: Outcome::WentOn, ..crash });
     }
 }
 
@@ -176,9 +235,13 @@ fn note_panic(at: Option<(&str, u32)>) {
 unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
     /// EXCEPTION_CONTINUE_SEARCH: the program ends as it would have.
     const ON: i32 = 0;
-    let Some(notes) = NOTES.get() else { return ON };
+    // SAFETY: Windows handed this filter out as the one before ours; it gets what ours got.
+    let on = || BEFORE.get().copied().flatten().map_or(ON, |before| unsafe { before(info) });
+    let Some(notes) = NOTES.get() else { return on() };
     if FAILING.swap(true, Ordering::AcqRel) {
-        return ON;
+        // Another thread failed first: its note is waited for here too, or this one would end the program before.
+        noted();
+        return on();
     }
     // SAFETY: Windows hands the filter its own record, valid while the filter runs.
     if let Some(record) = unsafe { info.as_ref().and_then(|i| i.ExceptionRecord.as_ref()) } {
@@ -193,11 +256,15 @@ unsafe extern "system" fn filter(info: *const EXCEPTION_POINTERS) -> i32 {
     }
     READY.store(true, Ordering::Release);
     notes.faults.unpark();
+    noted();
+    on()
+}
+
+fn noted() {
     let from = Instant::now();
     while !DONE.load(Ordering::Acquire) && from.elapsed() < WAITS {
         std::thread::sleep(Duration::from_millis(5));
     }
-    ON
 }
 
 fn note_fault() {

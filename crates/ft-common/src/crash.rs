@@ -176,7 +176,8 @@ impl Crash {
         Some(Crash { version: version.to_string(), program, windows, at, outcome, fault, place, calls })
     }
 
-    fn same(&self, other: &Crash) -> bool {
+    /// Whether both are kept as one record (REQ-455 ④).
+    pub fn same(&self, other: &Crash) -> bool {
         (&self.version, self.program, self.outcome, &self.place) == (&other.version, other.program, other.outcome, &other.place)
     }
 }

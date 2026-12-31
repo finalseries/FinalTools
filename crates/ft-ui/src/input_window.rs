@@ -5840,6 +5840,7 @@ mod tests {
             (footer::Renewal::Offer { verb: "更新并重启".into(), what: "0.14.0 + 2 个扩展".into(), restarts: true }, vec![InputEvent::RenewClicked(7)]),
             (footer::Renewal::Failed { says: "更新失败".into(), verb: Some("重试".into()), why: "下载失败".into() }, vec![InputEvent::RenewClicked(7)]),
             (footer::Renewal::Failed { says: "更新失败".into(), verb: None, why: "下载失败".into() }, vec![]),
+            (footer::Renewal::Tells { says: "上次意外退出了".into(), verb: "查看".into() }, vec![InputEvent::RenewClicked(7)]),
             (footer::Renewal::Under { says: "正在重启…".into(), part: None }, vec![]),
             (footer::Renewal::Under { says: "下载更新".into(), part: Some(0.4) }, vec![]),
             (footer::Renewal::Done { says: "已更新到 0.14.0".into(), at: 0.2 }, vec![]),

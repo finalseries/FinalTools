@@ -11,6 +11,7 @@ use ft_files_core::wire::{answer, receive, send, FromFiles, State, Status, ToFil
 fn main() {
     // A thread that is gone would leave the search half alive: FinalTools starts the program again.
     std::panic::set_hook(Box::new(|_| std::process::exit(3)));
+    ft_win_common::crash::install_as_told(ft_common::crash::Program::Files);
     if std::env::args_os().nth(1).is_some_and(|a| a == "look") {
         std::process::exit(ft_files::win::look().and_then(|c| send(&mut io::stdout(), &c)).is_err().into());
     }

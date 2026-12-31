@@ -272,6 +272,7 @@ pub(super) fn write_test_state() {
         out.push_str(&update::test_lines());
         out.push_str(&plugins::test_lines());
         out.push_str(&renew::test_line());
+        out.push_str(&crashes::test_line());
         out.push_str(&settings::plugins::test_lines());
         if let Some(phase) = picker::test_phase() {
             out.push_str(&format!("picker\t{phase}\n"));

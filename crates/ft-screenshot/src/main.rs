@@ -65,6 +65,8 @@ fn main() {
     let Some((mut input, mut output)) = platform::install() else {
         return;
     };
+    // Before what `platform` does then, which ends the program.
+    ft_win_common::crash::install_as_told(ft_common::crash::Program::Screenshot);
     // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-setprocessshutdownparameters
     if unsafe { SetProcessShutdownParameters(0x27f, 0) }.is_err() {
         return;

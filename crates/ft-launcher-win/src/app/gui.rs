@@ -124,6 +124,7 @@ impl InputHost for Host {
             let mut scene = input_scene(a, height_px, dpi);
             renew::draw(a, &mut scene);
             files::draw(a, &mut scene);
+            crashes::draw(a, &mut scene);
             scene
         };
         match with(drawn) {
@@ -389,6 +390,7 @@ pub(super) fn show() {
     SUMMON.with(|s| s.set(Some((n, message_time(), taken))));
     if !is_quiet() {
         renew::called();
+        crashes::called();
     }
     if let Some(i) = input() {
         i.comes_up();
@@ -1077,6 +1079,7 @@ fn on_event(event: InputEvent, at: u32) {
             }
         }
         InputEvent::FooterMenu => footer_menu(),
+        InputEvent::RenewClicked(crashes::ASKS) => crashes::pressed(),
         InputEvent::RenewClicked(asks) => renew::pressed(asks),
         InputEvent::Answered(which) => files::answered(which),
         // As Enter would, on what is selected now.
@@ -1306,7 +1309,7 @@ fn footer_menu() {
 }
 
 /// Where a new report about FinalTools is written, by anyone with a GitHub account.
-const FEEDBACK: &str = "https://github.com/finalseries/FinalTools/issues/new";
+pub(super) const FEEDBACK: &str = "https://github.com/finalseries/FinalTools/issues/new";
 
 /// 更新日志 and 发送反馈: a page of the project opens in the person's browser. The program sends nothing itself, and
 /// nothing of the person's is in the address. The input window goes once the page is open, so that the browser may come

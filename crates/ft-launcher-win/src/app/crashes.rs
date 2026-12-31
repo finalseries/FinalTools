@@ -1,0 +1,384 @@
+//! 崩溃记录 (04-preferences' REQ-455, REQ-456): the records in the data folder, the line in the input window after the
+//! program quit unexpectedly, and what the 关于 page does with them.
+//!
+//! The notes are written by the programs that fail (`ft_win_common::crash`). They are taken into the records at the start,
+//! and whenever somebody looks. The records are in one file beside the notes; one that cannot be written changes nothing
+//! else, and what is known then is known until this program ends.
+
+use std::cell::{Cell, RefCell};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ft_common::crash::{self, Outcome, Program, Record};
+use ft_common::lang::Text;
+use ft_ui::footer::Renewal;
+use ft_win_common::crash as notes;
+use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+
+use crate::centre::more::{CrashAct, CrashNow, CrashesNow, Went};
+
+use super::*;
+
+const FILE: &str = "records.json";
+const FORMAT: u32 = 1;
+/// More than this in the file is not read.
+const READS: u64 = 4 * 1024 * 1024;
+/// What a press on the line brings back (`Footer::asks`).
+pub(super) const ASKS: u64 = u64::MAX;
+/// The line was drawn: that it was told is kept.
+pub(super) const WM_CRASH_TOLD: u32 = WM_APP + 0x43;
+
+mod text {
+    use super::Text;
+
+    pub const QUIT: Text = Text::new("上次意外退出了", "FinalTools quit unexpectedly");
+    pub const VIEW: Text = Text::new("查看", "View");
+    pub const COPIED: Text = Text::new("已复制报告。", "Report copied.");
+    pub const COPY_FAILED: Text = Text::new("报告没能复制，请重试。", "The report couldn’t be copied. Try again.");
+    pub const OPENED: Text = Text::new("已在浏览器里打开。", "Opened in your browser.");
+    pub const OPEN_FAILED: Text = Text::new("无法打开浏览器，仍然可以复制报告。", "The browser couldn’t be opened. You can still copy the report.");
+    pub const NOT_DELETED: Text = Text::new("没能删除，请稍后重试。", "It couldn’t be deleted. Try again later.");
+}
+
+struct Kept {
+    folder: PathBuf,
+    records: Vec<Record>,
+}
+
+/// The line in the input window: it stands for one showing of the window.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Line {
+    None,
+    /// For the first frame that has room for it.
+    Waits,
+    Drawn,
+}
+
+thread_local! {
+    static KEPT: RefCell<Option<Kept>> = const { RefCell::new(None) };
+    static LINE: Cell<Line> = const { Cell::new(Line::None) };
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// This program's failures are noted from here on, and what the last run left is taken in. Once, when no other copy runs
+/// on this data folder.
+pub(super) fn start(data_dir: &Path, version: &str) {
+    let kept = Kept::open(data_dir, now());
+    notes::install(data_dir, version, Program::Main);
+    let quit = kept.untold();
+    log(&format!("crashes: {} record(s) kept{}", kept.records.len(), if quit { ", the last run quit unexpectedly" } else { "" }));
+    KEPT.with(|k| *k.borrow_mut() = Some(kept));
+}
+
+/// The program ends as it should.
+pub(super) fn end() {
+    notes::ends_well();
+}
+
+impl Kept {
+    fn open(data_dir: &Path, now: u64) -> Kept {
+        let mut kept = Kept { folder: data_dir.join(notes::FOLDER), records: Vec::new() };
+        kept.records = read(&kept.folder.join(FILE));
+        let before = kept.records.clone();
+        kept.take(notes::collect(data_dir, None), now);
+        if kept.records != before {
+            kept.save();
+        }
+        kept
+    }
+
+    fn take(&mut self, new: Vec<crash::Crash>, now: u64) {
+        crash::tidy(&mut self.records, now);
+        for c in new {
+            crash::take(&mut self.records, c, now);
+        }
+    }
+
+    fn save(&self) -> bool {
+        let file = self.folder.join(FILE);
+        let done = if self.records.is_empty() {
+            match std::fs::remove_file(&file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            let text = serde_json::json!({ "v": FORMAT, "records": self.records }).to_string();
+            std::fs::create_dir_all(&self.folder).and_then(|()| ft_win_common::files::write_replace(&file, &text))
+        };
+        if let Err(e) = &done {
+            log(&format!("crashes: the records could not be written ({:?})", e.kind()));
+        }
+        done.is_ok()
+    }
+
+    fn untold(&self) -> bool {
+        self.records.iter().any(|r| !r.told)
+    }
+
+    /// `gone` of the records go, unless the file cannot be written: then nothing changes.
+    fn drop_if(&mut self, gone: impl Fn(&Record) -> bool) -> bool {
+        let before = self.records.clone();
+        self.records.retain(|r| !gone(r));
+        let saved = self.save();
+        if !saved {
+            self.records = before;
+        }
+        saved
+    }
+}
+
+/// What cannot be read is none.
+fn read(file: &Path) -> Vec<Record> {
+    let small = std::fs::metadata(file).is_ok_and(|m| m.is_file() && m.len() <= READS);
+    let text = small.then(|| std::fs::read_to_string(file).ok()).flatten().unwrap_or_default();
+    let Ok(mut all) = serde_json::from_str::<serde_json::Value>(&text) else { return Vec::new() };
+    if all["v"] != FORMAT {
+        return Vec::new();
+    }
+    let records = all["records"].take();
+    records.as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect()
+}
+
+fn with_kept<R>(f: impl FnOnce(&mut Kept) -> R) -> Option<R> {
+    KEPT.with(|k| k.borrow_mut().as_mut().map(f))
+}
+
+/// What was noted since: failures this program went on after, and those of the programs that come with it.
+fn look() {
+    let _ = with_kept(|k| {
+        let Some(data_dir) = k.folder.parent() else { return };
+        let new = notes::collect(data_dir, Some(Program::Main));
+        let before = k.records.clone();
+        k.take(new, now());
+        if k.records != before {
+            k.save();
+        }
+    });
+}
+
+/// How many there are, for the 数据 page, and the space they take.
+pub(super) fn count() -> (usize, u64) {
+    look();
+    with_kept(|k| (k.records.len(), std::fs::metadata(k.folder.join(FILE)).map_or(0, |m| m.len()))).unwrap_or_default()
+}
+
+/// 清空日志 takes them too (REQ-432).
+pub(super) fn clear() -> bool {
+    look();
+    let cleared = with_kept(|k| k.drop_if(|_| true)).unwrap_or(true);
+    if cleared {
+        LINE.set(Line::None);
+    }
+    cleared
+}
+
+// ---- the line in the input window
+
+/// The person called the input window: the line shows in the first one after the program quit unexpectedly, and in no other.
+pub(super) fn called() {
+    if LINE.replace(Line::None) == Line::Drawn {
+        return;
+    }
+    let waits = with_kept(|k| {
+        // It may have run for so long that the record is too old by now.
+        crash::tidy(&mut k.records, now());
+        k.untold()
+    });
+    if waits != Some(true) {
+        return;
+    }
+    if with(|a| a.prefs.crash_notice).unwrap_or(false) {
+        LINE.set(Line::Waits);
+    } else {
+        // Switched on later, it says nothing of one that is over.
+        told();
+    }
+}
+
+/// The line's part of a frame.
+pub(super) fn draw(a: &App, scene: &mut ft_ui::input_window::Scene) {
+    let free = a.surface.shown() == Some(Mode::Launcher) && !a.plugins.is_open() && a.session.confirm().is_none();
+    if !free || LINE.get() == Line::None {
+        return;
+    }
+    if LINE.replace(Line::Drawn) == Line::Waits {
+        // SAFETY: posting a number to our own window.
+        let _ = unsafe { PostMessageW(Some(handles().hwnd), WM_CRASH_TOLD, WPARAM(0), LPARAM(0)) };
+    }
+    scene.footer.renewal = Some(Renewal::Tells { says: text::QUIT.to_string(), verb: text::VIEW.to_string() });
+    scene.footer.asks = ASKS;
+}
+
+/// Kept, so that no later window says it again.
+pub(super) fn told() {
+    let _ = with_kept(|k| {
+        k.records.iter_mut().for_each(|r| r.told = true);
+        k.save();
+    });
+}
+
+/// The line was pressed: the 关于 page opens, on the last such record.
+pub(super) fn pressed() {
+    LINE.set(Line::None);
+    open_settings_at(|h| settings::Entry::Notice { launcher: h }, Some(settings::PageId::About));
+    settings::show_crash();
+}
+
+// ---- the 关于 page
+
+pub(super) fn current() -> CrashesNow {
+    look();
+    let crashes = with_kept(|k| k.records.iter().map(|r| CrashNow { record: r.clone(), when: local(r.crash.at) }).collect());
+    CrashesNow { notice: with(|a| a.prefs.crash_notice).unwrap_or(true), crashes: crashes.unwrap_or_default() }
+}
+
+/// `record` is as the page shows it, so what is handed over is what the person read.
+pub(super) fn act(act: CrashAct, record: &Record) -> Went {
+    match act {
+        CrashAct::Copy => {
+            if pr9::copy(&record.report()) {
+                Ok(text::COPIED.to_string())
+            } else {
+                Err(text::COPY_FAILED.to_string())
+            }
+        }
+        CrashAct::Report => {
+            // The address holds the report, so the log does not name it.
+            let opened = with(|a| a.system.clone()).is_some_and(|s| s.open_address(&crash::address(&record.report())) == ActionOutcome::Done);
+            log(&format!("crashes: 报告 {}", if opened { "opened" } else { "failed" }));
+            if opened {
+                Ok(text::OPENED.to_string())
+            } else {
+                Err(text::OPEN_FAILED.to_string())
+            }
+        }
+        CrashAct::Delete => {
+            let gone = with_kept(|k| k.drop_if(|r| r.crash.same(&record.crash))).unwrap_or(false);
+            if gone && !with_kept(|k| k.records.iter().any(|r| r.crash.outcome == Outcome::Ended && r.crash.program == Program::Main)).unwrap_or(false) {
+                // The line would have nothing to open.
+                LINE.set(Line::None);
+            }
+            if gone {
+                Ok(String::new())
+            } else {
+                Err(text::NOT_DELETED.to_string())
+            }
+        }
+    }
+}
+
+/// Seconds since 1970 as the clock on the wall had it.
+fn local(at: u64) -> String {
+    /// From 1601 to 1970, in seconds.
+    const TO_1970: u64 = 11_644_473_600;
+    let ticks = at.saturating_add(TO_1970).saturating_mul(10_000_000);
+    let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+    let (mut world, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: all of them are this function's.
+    let done = unsafe { FileTimeToSystemTime(&file, &mut world).and_then(|()| SystemTimeToTzSpecificLocalTime(None, &world, &mut here)) };
+    if done.is_err() {
+        return String::new();
+    }
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", here.wYear, here.wMonth, here.wDay, here.wHour, here.wMinute)
+}
+
+/// Test builds only: `crash\t<told, waits or none>\t<records>`.
+#[cfg(feature = "desktop-tests")]
+pub(super) fn test_line() -> String {
+    let line = match LINE.get() {
+        Line::None => "none",
+        Line::Waits => "waits",
+        Line::Drawn => "drawn",
+    };
+    format!("crash\t{line}\t{}\n", with_kept(|k| k.records.len()).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_common::crash::{Crash, Fault, Place};
+
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("ft-crashes-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(notes::FOLDER)).unwrap();
+        dir
+    }
+
+    fn crash(program: Program, outcome: Outcome, line: u32, at: u64) -> Crash {
+        Crash { version: "0.19.0".into(), program, windows: [10, 0, 26100, 1], at, outcome, fault: Fault::Panic, place: Place::line("finaltools.exe", "app.rs", line), calls: vec![] }
+    }
+
+    fn note(dir: &Path, name: &str, c: &Crash) {
+        std::fs::write(dir.join(notes::FOLDER).join(name), c.encode()).unwrap();
+    }
+
+    const NOW: u64 = 1_900_000_000;
+
+    #[test]
+    fn a_quit_is_to_be_told_once_and_the_records_outlive_the_program() {
+        let dir = folder("told");
+        note(&dir, "1-1-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW - 10));
+        note(&dir, "2-1-0.txt", &crash(Program::Screenshot, Outcome::Ended, 2, NOW - 9));
+        let mut kept = Kept::open(&dir, NOW);
+        assert!(kept.untold() && kept.records.len() == 2);
+        // A start whose window never came up: the next one still has it to tell.
+        assert!(Kept::open(&dir, NOW).untold());
+        kept.records.iter_mut().for_each(|r| r.told = true);
+        assert!(kept.save());
+        let again = Kept::open(&dir, NOW);
+        assert!(!again.untold() && again.records == kept.records);
+        // Too old by the next start: no record, so nothing to tell of (K-476).
+        note(&dir, "3-1-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        assert!(Kept::open(&dir, NOW).untold());
+        let late = Kept::open(&dir, NOW + 31 * 24 * 60 * 60);
+        assert!(late.records.is_empty() && !late.untold());
+        assert!(!dir.join(notes::FOLDER).join(FILE).exists());
+    }
+
+    #[test]
+    fn what_others_noted_or_was_caught_has_no_line() {
+        let dir = folder("others");
+        note(&dir, "1-1-0.txt", &crash(Program::Main, Outcome::WentOn, 1, NOW));
+        note(&dir, "2-1-0.txt", &crash(Program::Files, Outcome::Ended, 2, NOW));
+        let kept = Kept::open(&dir, NOW);
+        assert!(kept.records.len() == 2 && !kept.untold());
+    }
+
+    #[test]
+    fn a_file_that_is_no_list_of_records_is_none_and_one_bad_record_takes_no_other_along() {
+        let dir = folder("bad");
+        let file = dir.join(notes::FOLDER).join(FILE);
+        for text in ["", "{", "[]", r#"{"v":2,"records":[]}"#, r#"{"v":1}"#, r#"{"v":1,"records":[1,{}]}"#] {
+            std::fs::write(&file, text).unwrap();
+            assert!(read(&file).is_empty(), "{text}");
+        }
+        let good = serde_json::to_value(Record { crash: crash(Program::Main, Outcome::Ended, 1, NOW), times: 3, told: true }).unwrap();
+        std::fs::write(&file, serde_json::json!({ "v": 1, "records": [7, good] }).to_string()).unwrap();
+        assert_eq!(read(&file).len(), 1);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_removed_from_the_file_stays() {
+        let dir = folder("locked");
+        note(&dir, "1-1-0.txt", &crash(Program::Main, Outcome::Ended, 1, NOW));
+        let mut kept = Kept::open(&dir, NOW);
+        // A folder in the file's place can be neither replaced nor removed as a file.
+        let file = dir.join(notes::FOLDER).join(FILE);
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!kept.drop_if(|_| true) && kept.records.len() == 1);
+        std::fs::remove_dir(&file).unwrap();
+        assert!(kept.drop_if(|_| true) && kept.records.is_empty());
+    }
+
+    #[test]
+    fn a_time_is_said_as_the_clock_had_it() {
+        let said = local(NOW);
+        assert!(said.len() == 16 && said.starts_with("2030-03-1"), "{said}");
+    }
+}

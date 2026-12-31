@@ -1930,6 +1930,13 @@ pub fn show_installed(id: &str) {
     }
 }
 
+/// 关于, if it is shown, has the last record of the program quitting unexpectedly open and in sight (REQ-456).
+pub fn show_crash() {
+    if shows(PageId::About) {
+        seek(more::open_crash());
+    }
+}
+
 /// 应用与动作, if it is shown, lists what has a hotkey (REQ-417).
 pub fn show_command_hotkeys() {
     if shows(PageId::Commands) {
