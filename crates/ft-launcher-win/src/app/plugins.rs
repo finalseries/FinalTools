@@ -983,8 +983,8 @@ pub struct Rows {
     pub shown: usize,
     /// How many the arrow keys reach.
     pub reach: usize,
-    /// They come after the session's first line, which is what a sum comes to (03's REQ-349).
-    pub under_sum: bool,
+    /// They come after this many of the session's lines, which are what a sum comes to (03's REQ-349).
+    pub under: usize,
 }
 
 impl Rows {
@@ -994,7 +994,7 @@ impl Rows {
 
     /// How many of the session's lines are drawn over them, where its first one in sight is `top`.
     pub fn over(self, top: usize) -> usize {
-        usize::from(self.under_sum && top == 0 && self.shown > 0)
+        if self.shown > 0 { self.under.saturating_sub(top) } else { 0 }
     }
 
     /// The row drawn on result line `line`, if one is.
@@ -2993,13 +2993,13 @@ impl Plugins {
         let found = self.matches(text).len();
         if !asks_for_all(text) {
             let shown = rows_shown(found, max_lines);
-            return Rows { top: 0, shown, reach: shown, under_sum: false };
+            return Rows { top: 0, shown, reach: shown, under: 0 };
         }
         let shown = found.min(max_lines.saturating_sub(1));
         if shown == 0 {
             return Rows::default();
         }
-        Rows { top: self.top.min(found - shown), shown, reach: found, under_sum: false }
+        Rows { top: self.top.min(found - shown), shown, reach: found, under: 0 }
     }
 
     /// An arrow key brought the selection to this row; it is one of the `shown` then.
@@ -5032,9 +5032,9 @@ mod panel_tests {
         let rows = |h: &Harness| h.p.rows("插件", 8);
         let first = |h: &Harness| h.p.key_of_row(rows(h).top, "插件").and_then(|k| id_of(&k).map(str::to_string));
         h.p.text_changed("插件");
-        assert_eq!(rows(&h), Rows { top: 0, shown: 7, reach: 12, under_sum: false });
+        assert_eq!(rows(&h), Rows { top: 0, shown: 7, reach: 12, under: 0 });
         assert_eq!(h.p.rows("插件", 1), Rows::default(), "no room beside the session's line");
-        assert_eq!(h.p.rows("kw", 8), Rows { top: 0, shown: MAX_ROWS, reach: MAX_ROWS, under_sum: false });
+        assert_eq!(h.p.rows("kw", 8), Rows { top: 0, shown: MAX_ROWS, reach: MAX_ROWS, under: 0 });
         for (to, top) in [(6, 0), (7, 1), (11, 5), (5, 5), (4, 4), (0, 0), (11, 5)] {
             h.p.move_to(Some(to), 7);
             assert_eq!(rows(&h).top, top, "row {to}");

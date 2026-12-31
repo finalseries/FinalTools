@@ -170,11 +170,46 @@ fn k28_the_result_is_first_and_selected() {
     h.assert_leads("144.64");
     assert_eq!(h.picks(), ["144.64", SEARCH, SAVE]);
     let v = h.s.view();
-    assert_eq!(v.lines, [Line::Action(0), Line::Action(1), Line::Action(2)]);
+    assert_eq!(v.lines, [Line::Action(0), Line::SumRest(1), Line::SumRest(2), Line::Action(1), Line::Action(2)]);
     assert_eq!(v.actions.iter().map(|a| a.section).collect::<Vec<_>>(), [Section::Sum, Section::WebSearch, Section::SaveNote]);
     // Every other text is as it was before there was a calculation.
     h.type_text("128");
     assert_eq!((h.picks(), h.s.view().first_is_settled), (vec![SEARCH.to_string(), SAVE.to_string()], false));
+}
+
+/// REQ-345: its three lines are one pick, on each of which it is pressed; in a result area of less than four lines it has one.
+#[test]
+fn it_has_three_lines_where_there_is_room() {
+    let work = |bottom| RectPx { left: 0, top: 0, right: 1920, bottom };
+    let mut seen = Vec::new();
+    for bottom in (100..=480).step_by(20) {
+        let screen = MonitorInfo { primary: true, bounds: work(bottom), work: work(bottom), dpi: Dpi(96) };
+        for attached in [false, true] {
+            let mut h = H::from(Session::with_actions(Settings::default(), UserData::default(), vec![screen], ActionSettings::default()), &[]);
+            if attached {
+                h.summon_with("12*34");
+            } else {
+                h.summon();
+                h.type_text("12*34");
+            }
+            let room = h.s.placement().expect("shown").max_lines as usize;
+            let v = h.s.view();
+            let picks = if room >= 4 { [0, 0, 0, 1, 2] } else { [0, 1, 2, 3, 4] };
+            assert_eq!((v.sum_lines(), v.lines.len()), if room >= 4 { (3, 5) } else { (1, 3) }, "{room} lines");
+            assert_eq!(((0..v.lines.len()).map(|l| v.pick_at_line(l)).collect::<Vec<_>>(), v.line_of_pick(0)), (picks[..v.lines.len()].iter().map(|p| Some(*p)).collect(), Some(0)), "{room} lines");
+            assert_eq!(h.picks(), ["408", SEARCH, SAVE]);
+            seen.push(room);
+            // To the last one and round to the first: what is selected is in sight, and the first with all of its lines.
+            for _ in 0..3 {
+                h.key(Key::Down);
+                let v = h.s.view();
+                let line = v.selected.and_then(|n| v.line_of_pick(n)).expect("a pick");
+                assert!(v.top <= line && line < v.top + room.max(1), "{room} lines");
+            }
+            assert_eq!((h.s.view().selected, h.s.view().top), (Some(0), 0));
+        }
+    }
+    assert!([1, 3, 4, 8].iter().all(|n| seen.contains(n)), "{seen:?}");
 }
 
 /// REQ-346, REQ-306: Enter and a click hide, give the focus back and run it.
@@ -198,7 +233,7 @@ fn it_is_above_the_names_that_match() {
         h.type_text("1+1");
         h.assert_leads("2");
         assert_eq!(h.picks(), ["2", "1+1.txt", SEARCH, SAVE]);
-        assert_eq!(h.s.view().lines[..2], [Line::Action(0), Line::Row(0)]);
+        assert_eq!(h.s.view().lines[..4], [Line::Action(0), Line::SumRest(1), Line::SumRest(2), Line::Row(0)]);
         h.key(Key::Down);
         let fx = h.key(Key::Enter);
         let ticket = fx.iter().find_map(|e| if let Effect::Launch { ticket, .. } = e { Some(*ticket) } else { None }).expect("the entry opens");
@@ -321,7 +356,7 @@ fn k35_switched_off_it_is_gone() {
     h.summon();
     h.type_text("1+1");
     h.assert_leads("2");
-    assert_eq!(h.s.view().lines, [Line::Action(0)], "and there is no line that says nothing matches");
+    assert_eq!(h.s.view().lines, [Line::Action(0), Line::SumRest(1), Line::SumRest(2)], "and there is no line that says nothing matches");
     h.ev(Event::ActionSettingsChanged(off(&[ContentKind::Calculate, ContentKind::WebSearch, ContentKind::SaveAsNote])));
     assert_eq!(h.s.view().lines, [Line::Status(Status::NoMatch { loading: false })]);
 }

@@ -118,6 +118,10 @@ pub enum Line {
     /// A screenshot, a recording (`film`) or a picture (15's REQ-1520): the picture as it is, not stretched, where another line
     /// has its icon. Until there is one, `glyph` stands in the same room.
     Shot { selected: bool, name: Marked, second: Marked, picture: Option<Picture>, glyph: char, film: bool },
+    /// What a sum comes to (03's REQ-345): the first line of its card that is in sight, `above` more of them scrolled away.
+    Sum { card: SumCard, above: usize },
+    /// A further line the card is drawn over.
+    SumRest,
     /// What the lines under it are about, on up to two rows.
     Explains(String),
     /// Pinned icons side by side (01's REQ-61, REQ-66), the first of them pinned pick `from`. The longest of these lines
@@ -183,8 +187,10 @@ mod cards;
 mod fresh;
 pub mod preview;
 mod question;
+mod sum;
 
 pub use question::{Question, LINES as QUESTION_LINES};
+pub use sum::SumCard;
 
 /// What the bar at the bottom, and the question over it when there is one, take of the window's height.
 pub fn foot(question: bool) -> f32 {
@@ -1327,7 +1333,8 @@ fn line(line: &Line, look: PinLook, marked: Option<&str>, t: &Theme, lights: boo
     };
     match line {
         Line::Pins { across, icons, first, last, .. } => pin_line(*across, icons, (*first, *last), look, marked, t, scale, width),
-        Line::PinName => base().into_any_element(),
+        // [`sum::draw`] draws the card.
+        Line::PinName | Line::Sum { .. } | Line::SumRest => base().into_any_element(),
         Line::Cells { columns, cells: all } => cells(*columns, all, t, lights, scale, width),
         Line::Header(text) => base()
             .flex()
@@ -1516,9 +1523,13 @@ impl Render for InputWindow {
         // The bar at the bottom hides what a window too low for its lines has under it, and so does the question over the bar.
         let foot = foot(scene.question.is_some());
         let bar_top = f32::from(client.height) - foot;
+        let sum_at = lines.iter().position(|l| matches!(l, Line::Sum { .. }));
+        let sum_rest: Vec<usize> = lines.iter().enumerate().filter(|(_, l)| **l == Line::SumRest).map(|(k, _)| k).collect();
         let line_at = Rc::new(move |p: gpui::Point<Pixels>| -> (Option<usize>, Option<usize>, Option<String>) {
             let frames = frames.borrow();
             let line = frames.iter().position(|b| b.contains(&p)).filter(|_| f32::from(p.y) < bar_top);
+            // All of a sum's card is one thing to press.
+            let line = line.map(|l| sum_at.filter(|_| sum_rest.contains(&l)).unwrap_or(l));
             let pick = line.and_then(|l| pin_rows.pick(l, pin_rows.cell(l, &frames[l], p)?));
             if let Some((l, columns, keys)) = line.and_then(|l| sides.iter().find(|s| s.0 == l)) {
                 let (x, y) = (f32::from(p.x - frames[*l].left()), f32::from(p.y - frames[*l].top()));
@@ -1547,6 +1558,22 @@ impl Render for InputWindow {
         let marked = drag.map(|d| d.to).or(over).and_then(|o| drawn.icon(o)).or(selected.filter(|_| self.shared.keyed.get()));
         let named = marked.or(selected);
         let mark = marked.map(|p| p.key.clone());
+        let fonts = window.text_system().clone();
+        let drawn_line = |l: &Line| {
+            let (card, above) = match l {
+                Line::Sum { card, above } => (card, *above),
+                _ => return line(l, scene.pin_look, mark.as_deref(), &t, lights, scale, width),
+            };
+            sum::draw(card, above, width, &t, lights, |part, size| {
+                let (says, weight) = match part {
+                    sum::Part::Sum => (&card.sum, FontWeight::NORMAL),
+                    sum::Part::Result => (&card.result, FontWeight::SEMIBOLD),
+                };
+                let font = gpui::Font { weight, ..gpui::font(UI_FONT) };
+                let run = TextRun { len: says.len(), font, color: t.text.into(), background_color: None, underline: None, strikethrough: None };
+                f32::from(fonts.shape_line(says.clone().into(), px(size), &[run], None).width()).ceil() + 1.0
+            })
+        };
         let focus = scene.pin_look == PinLook::Focus;
         // In that look it stands under the marked icon, on the free part of the line under the last of them.
         let under_icon = marked.filter(|_| focus).and_then(|p| {
@@ -1841,7 +1868,7 @@ impl Render for InputWindow {
                                 },
                                 |_, _, _, _| (),
                             );
-                            let drawn = div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(line(l, scene.pin_look, mark.as_deref(), &t, lights, scale, width)).child(frame.absolute().top_0().left_0().size_full());
+                            let drawn = div().relative().w_full().h(px(LINE_HEIGHT)).flex_none().child(drawn_line(l)).child(frame.absolute().top_0().left_0().size_full());
                             match answer_said(l) {
                                 Some((said, selected)) => drawn.id(("ft-answered", k)).role(Role::ListBoxOption).aria_label(said).aria_selected(selected).into_any_element(),
                                 None => drawn.into_any_element(),
@@ -5548,6 +5575,60 @@ mod tests {
         cx.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
         let (line, pin) = (Some(0), None);
         assert_eq!(*host.1.borrow(), [InputEvent::LeftDown { line, pin: pin.clone(), double: false }, InputEvent::LeftUp { line, pin: pin.clone() }, InputEvent::RightUp { line, pin }]);
+    }
+
+    /// 03's REQ-345: the card stands over its three lines and moves no other, the sum left of the result, each with what it is under
+    /// it; all the lines are one to press.
+    #[gpui::test]
+    fn a_sum_is_a_card_over_its_three_lines(cx: &mut TestAppContext) {
+        const PARTS: [&str; 6] = ["ft-sum", "ft-sum-text", "ft-sum-sign", "ft-sum-result", "ft-sum-left", "ft-sum-right"];
+        let card = |sum: &str, result: &str, rounded| SumCard { selected: true, sum: sum.into(), result: result.into(), rounded };
+        let last = || Line::Status("无".into());
+        let shown = |card, above: usize| std::iter::once(Line::Sum { card, above }).chain((above..2).map(|_| Line::SumRest)).chain([last()]).collect::<Vec<_>>();
+        let host = Rc::new(Shows(RefCell::new(Scene { lines: vec![last(), last(), last(), last()], ..Scene::default() }), RefCell::default()));
+        let (_shared, view, window) = window(cx, host.clone());
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(640.0), px(400.0)));
+        redraw(cx, &view, window);
+        let frames = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.frames.borrow().clone());
+        let before = frames(cx);
+        let digits = "9".repeat(40);
+        let long = "1+".repeat(127) + "1";
+        // In a window half as wide the longest result has more rows.
+        let grouped = format!("-9{}", ",999".repeat(13));
+        for (sum, result, width) in [("1200*1.5", "1,800", 640.0), (&long, "128", 640.0), ("20/3", &digits, 640.0), (&long, &digits, 640.0), (&long, &grouped, 320.0)] {
+            host.0.borrow_mut().lines = shown(card(sum, result, sum == "20/3"), 0);
+            gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(width), px(400.0)));
+            redraw(cx, &view, window);
+            assert!(frames(cx).iter().zip(&before).all(|(a, b)| (a.origin, a.size.height) == (b.origin, b.size.height)));
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let [whole, left, sign, right, says_left, says_right] = PARTS.map(|n| cx.debug_bounds(n).expect(n));
+            assert!(whole.top() > before[0].top() && whole.bottom() < before[2].bottom() && whole.bottom() > before[2].top(), "{whole:?}");
+            assert!(whole.left() < left.left() && left.right() <= sign.left() && sign.right() <= right.left() && right.right() < whole.right(), "{left:?} {sign:?} {right:?}");
+            assert!([left, sign, right].iter().all(|p| (p.center().y - whole.center().y).abs() < px(1.0)));
+            assert_eq!(right.size.height > px(44.0), width < 640.0, "more than one row: {right:?}");
+            for (says, text) in [(says_left, left), (says_right, right)] {
+                assert!(says.top() >= text.bottom() && says.bottom() < whole.bottom(), "{says:?} under {text:?}");
+            }
+            assert!(says_left.right() < sign.center().x && says_right.left() > sign.center().x);
+        }
+        gpui::VisualTestContext::from_window(window, cx).simulate_resize(size(px(640.0), px(400.0)));
+        // However many of its lines are scrolled away it is as high, and each line that is left presses the first of them.
+        for above in 0..3 {
+            host.0.borrow_mut().lines = shown(card("20/3", "6.67", true), above);
+            redraw(cx, &view, window);
+            let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+            let whole = cx.debug_bounds("ft-sum").expect("the card");
+            let line = |k: usize| px(k as f32 * LINE_HEIGHT);
+            assert_eq!((whole.top() - before[0].top() + line(above), whole.size.height), (px(6.0), px(108.0)), "{above}");
+            let seen = cx.debug_bounds("ft-sum-seen").expect("what is in sight of it");
+            assert_eq!((seen.top(), seen.bottom()), (before[0].top(), before[2 - above].bottom()), "{above}");
+            assert!(["ft-sum-left", "ft-sum-right"].iter().all(|n| cx.debug_bounds(n).is_some_and(|b| b.top() >= seen.top() && b.bottom() <= seen.bottom())), "{above}");
+            for (at, tells) in (0..4 - above).map(|k| (k, if k < 3 - above { 0 } else { k })) {
+                host.1.borrow_mut().clear();
+                cx.simulate_click(point(before[at].center().x, before[at].top() + px(4.0)), Modifiers::none());
+                assert!(host.1.borrow().contains(&InputEvent::LeftUp { line: Some(tells), pin: None }), "{above}, {at}: {:?}", host.1.borrow());
+            }
+        }
     }
 
     /// A screen reader is told an answer's texts in their order, and whether it is the selected one.

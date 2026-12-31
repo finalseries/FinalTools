@@ -1547,11 +1547,12 @@ mod tests {
         let mut d = Desktop::summoned(Some("20/3"));
         d.answered();
         let rows = crate::app::scene::rows_over(&d.s, &d.p, 8);
-        assert_eq!((rows.shown, rows.under_sum, d.selected(), d.s.view().selected), (1, true, None, Some(0)));
-        assert_eq!((rows.own_at(0, 0), rows.row_at(0, 0), rows.row_at(1, 0), rows.own_at(1, 0), rows.own_at(2, 0)), (Some(0), None, Some(0), None, Some(1)));
-        assert_eq!((rows.line_of_own(0, 0), rows.line_of(0, 0), rows.line_of_own(1, 0)), (0, 1, 2));
-        // The session's first line is out of sight.
-        assert_eq!((rows.row_at(0, 1), rows.own_at(1, 1), rows.line_of_own(1, 1)), (Some(0), Some(1), 1));
+        assert_eq!((rows.shown, rows.under, d.selected(), d.s.view().selected), (1, 3, None, Some(0)));
+        assert_eq!([0, 1, 2, 3, 4].map(|l| (rows.own_at(l, 0), rows.row_at(l, 0))), [(Some(0), None), (Some(1), None), (Some(2), None), (None, Some(0)), (Some(3), None)]);
+        assert_eq!((rows.line_of_own(0, 0), rows.line_of_own(2, 0), rows.line_of(0, 0), rows.line_of_own(3, 0)), (0, 2, 3, 4));
+        // Its first line is out of sight, then all of them.
+        assert_eq!([0, 1, 2, 3].map(|l| (rows.own_at(l, 1), rows.row_at(l, 1))), [(Some(1), None), (Some(2), None), (None, Some(0)), (Some(3), None)]);
+        assert_eq!((rows.row_at(0, 3), rows.own_at(1, 3), rows.line_of_own(3, 3)), (Some(0), Some(3), 1));
         d.frame();
         assert_eq!(d.enter(20), Enter::Session);
         d.p.set_selected(Some(0));
