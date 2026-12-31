@@ -112,7 +112,7 @@ impl Panel {
                 return true;
             }
         }
-        let actions = tree.actions();
+        let actions = tree.listed_actions();
         // Also while the menu is open, which shows these keys: it is done with then.
         let mut act = |of: &str, action: &ui::Action| {
             if action.enabled && !held {
@@ -122,14 +122,14 @@ impl Panel {
         };
         if key == "enter" && (m.control && !m.shift || in_box && !m.control) {
             // The first action, from anywhere with Ctrl. It is on the panel's bar whether the panel is scrolled or not.
-            if let Some((of, all)) = actions {
-                act(of, &all[0]);
+            if let Some((of, all)) = &actions {
+                act(of, all[0]);
                 return true;
             }
         }
         if m.control {
-            if let Some((of, all)) = actions {
-                let of_key = |a: &&ui::Action| ui::shortcut(&a.shortcut).is_some_and(|(shift, c)| shift == m.shift && key.chars().eq([c]));
+            if let Some((of, all)) = &actions {
+                let of_key = |a: &&&ui::Action| ui::shortcut(&a.shortcut).is_some_and(|(shift, c)| shift == m.shift && key.chars().eq([c]));
                 if let Some(action) = all.iter().find(of_key) {
                     act(of, action);
                     return true;
@@ -155,6 +155,9 @@ impl Panel {
                 let value = field.entity.read(cx).committed();
                 host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Submitted { id, value })));
             }
+            return true;
+        }
+        if !m.control && !m.shift && matches!(key, "space" | "backspace") && self.ring_key(&id, key, held, tree, host) {
             return true;
         }
         if m.control || !matches!(key, "enter" | "space") {
@@ -336,27 +339,29 @@ impl Panel {
         div().w_full().flex().flex_col().text_color(t.text).children(all.collect::<Vec<_>>()).into_any_element()
     }
 
-    /// The panel's actions, for the right end of the window's bar: the first one, and what opens the menu of all. None for a
-    /// panel without any.
+    /// The panel's actions, for the right end of the window's bar: the first one, what opens the menu of all, and the one that Esc
+    /// does. None for a panel without any.
     pub(crate) fn actions(&self, tree: &Rc<Tree>, host: &Rc<dyn InputHost>, t: &Theme, window: &Window, cx: &mut Context<InputWindow>) -> Option<AnyElement> {
-        let (id, actions) = tree.actions()?;
-        let first = actions.first()?;
+        let (listed, esc) = (tree.listed_actions(), tree.esc_action());
+        let id = listed.as_ref().map(|(id, _)| *id).or(esc.map(|(id, _)| id))?;
         let look = Look::of(t);
         let named = |name: &str| ElementId::Name(SharedString::from(format!("ft-plugin-{name}-{id}")));
-        let colour = match (first.enabled, first.danger) {
-            (false, _) => t.disabled,
-            (true, true) => t.warning,
-            (true, false) => t.text,
+        let part = |name: &str, action: &ui::Action, keys: &str| {
+            let colour = match (action.enabled, action.danger) {
+                (false, _) => t.disabled,
+                (true, true) => t.warning,
+                (true, false) => t.text,
+            };
+            let press = action.enabled.then(|| {
+                let (host, id, action) = (host.clone(), id.to_string(), action.id.clone());
+                move |_: &ClickEvent, _: &mut Window, _: &mut App| host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Acted { id: id.clone(), action: action.clone() })))
+            });
+            footer::part(named(name), &action.label, keys, colour.into(), t, press).child(recorder(self.drawn.clone(), tile_of(id, &action.id))).into_any_element()
         };
-        let press = first.enabled.then(|| {
-            let (host, id, action) = (host.clone(), id.to_string(), first.id.clone());
-            move |_: &ClickEvent, _: &mut Window, _: &mut App| host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Acted { id: id.clone(), action: action.clone() })))
-        });
         // A talk is asked from the box, over and over: there it says the key that does it there.
         let keys = if tree.chat().is_some() && self.box_focus.is_focused(window) { "Enter" } else { FIRST_KEYS };
-        let main = footer::part(named("action"), &first.label, keys, colour.into(), t, press).child(recorder(self.drawn.clone(), tile_of(id, &first.id)));
-        let mut out = vec![main.into_any_element()];
-        if actions.len() > 1 {
+        let mut out: Vec<AnyElement> = listed.iter().map(|(_, all)| part("action", all[0], keys)).collect();
+        if listed.is_some_and(|(_, all)| all.len() > 1) {
             let (of, all) = (id.to_string(), tree.clone());
             let open = cx.listener(move |this, _: &ClickEvent, window, cx| {
                 this.panel.open_menu(&of, &all, window, cx);
@@ -365,6 +370,12 @@ impl Panel {
             let more = footer::part(named("actions"), tr!("操作", "Actions"), "Ctrl+K", t.secondary.into(), t, Some(open)).flex_none();
             out.push(footer::between(t).into_any_element());
             out.push(more.child(recorder(self.drawn.clone(), format!("{id}/menu"))).into_any_element());
+        }
+        if let Some((_, action)) = esc {
+            if !out.is_empty() {
+                out.push(footer::between(t).into_any_element());
+            }
+            out.push(part("esc", action, "Esc"));
         }
         let menu = self.menu(id, Anchor::BottomRight, px(240.0), tree, host, &look, window, cx);
         // Over the bar, at the window's right side.

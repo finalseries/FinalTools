@@ -1056,7 +1056,7 @@ fn gives_way(call: &Call, waiting: &VecDeque<Call>) -> bool {
 /// changed is not handed on when it no longer fits.
 pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
     match event {
-        pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })),
+        pui::Event::Clicked { id } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) || tree.leads_back(id),
         pui::Event::Changed { id, value } | pui::Event::Submitted { id, value } => tree.takes_value(id, value),
         pui::Event::Switched { id, .. } => tree.switches(id),
         pui::Event::Acted { id, action } => tree.acts(id, action),
@@ -1065,6 +1065,7 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::Chosen { id, option } => tree.offers(id, option),
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),
         pui::Event::SpotClicked { id, spot } => tree.has_spot(id, spot),
+        pui::Event::SliceClicked { id, slice } => tree.has_slice(id, slice),
         pui::Event::RowClicked { list, row } => tree.small_dial(list, row) || list_row(tree, list, row).is_some(),
         pui::Event::RowButton { list, row, button } => tree.dial_has(list, row, button) || list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
@@ -2551,6 +2552,10 @@ impl Open {
         self.busy = 0;
         self.newest.clear();
         self.decoding.clear();
+        // Esc closes the panel again: what it would have done is off, for the key, the bar and the menu alike.
+        if let Some(tree) = self.tree.as_mut().filter(|t| t.esc_action().is_some()) {
+            esc_off(&mut Rc::make_mut(tree).root);
+        }
     }
 
     /// The tests' look at the books: within every limit, and the pictures counted at least as the pictures kept.
@@ -3377,6 +3382,14 @@ impl Plugins {
         Outcome::default()
     }
 
+    /// What Esc does in the open panel in place of closing it: the action that has the key. None where there is none that is enabled, while the
+    /// person is asked something in the panel's place, and once the plug-in stopped, which could do nothing.
+    pub fn on_esc(&self) -> Option<PanelEvent> {
+        let open = self.open.as_ref().filter(|o| o.asking.is_none() && o.calls.is_some())?;
+        let (id, action) = open.tree.as_ref()?.esc_action()?;
+        Some(PanelEvent::Component(pui::Event::Acted { id: id.into(), action: action.id.clone() }))
+    }
+
     /// The person closes the panel (Esc, Backspace on the empty box, the ×, Alt+F4): the session's generation ends at
     /// once (nothing queued for it is carried out), a plug-in at work is stopped at once, and an idle one is told
     /// `Close` and stopped if it is not done in [`CLOSE_GRACE`] (at once when the grace's thread cannot start). What the
@@ -3999,6 +4012,15 @@ fn names(tree: &Tree, picture: pui::Picture) -> bool {
     found
 }
 
+/// Turns off the action that Esc does, of the tree of a plug-in that stopped.
+fn esc_off(node: &mut Node) {
+    match &mut node.kind {
+        Kind::Column { children } | Kind::Row { children } => children.iter_mut().for_each(esc_off),
+        Kind::Actions { actions } => actions.iter_mut().filter(|a| a.shortcut == pui::ESC).for_each(|a| a.enabled = false),
+        _ => {}
+    }
+}
+
 /// Every picture the tree names: `picture` and `icon` components, galleries' tiles, and dials' and list rows' icons.
 fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     match &node.kind {
@@ -4314,6 +4336,21 @@ mod panel_tests {
         assert_eq!(matches(&plugins, "hl 100 usd")[0].on, MatchOn::Keyword);
         assert_eq!(matches(&plugins, "100 usd")[0].index, 1, "a keyword comes first");
         assert_eq!(matches(&plugins, "100 users"), matches(&plugins, "100"));
+    }
+
+    /// 03's REQ-338, K-34, K-37: over what a sum comes to stands no plug-in, though its first number is a keyword.
+    #[test]
+    fn no_plugin_stands_over_a_sum() {
+        let money = Plugin { amounts: vec!["usd".into()], ..plugin("fx", &["hl"]) };
+        let plugins = vec![plugin("puzzle", &["24"]), plugin("hash", &["md5"]), money];
+        let mut h = scripted_among(plugins, Box::new(|_, _| Ok(vec![])));
+        let (mut s, _) = super::super::tests::shown_session();
+        for (text, rows) in [("24", 1), ("24 * 3", 0), ("5", 1), ("5 - 3", 0), ("(100+20)*3 usd", 1), ("24 *", 1)] {
+            h.p.text_changed(text);
+            s.handle(3, ft_launcher_core::session::Event::TextChanged(text.into()));
+            assert_eq!(super::super::scene::rows_over(&s, &h.p, 8).shown, rows, "{text}");
+            assert_eq!(s.view().leads_with_sum(), rows == 0, "{text}");
+        }
     }
 
     /// The pin of a plug-in is its id's, on its row and back again; what else is pinned is nobody's.
@@ -4783,6 +4820,20 @@ mod panel_tests {
         assert_eq!(p.selected(false), None);
     }
 
+    /// A slice that went, or that is many things together now, is not pressed, and the middle only where it leads back.
+    #[test]
+    fn a_press_on_rings_fits_what_they_are_by_then() {
+        let rings = |rest, back| {
+            let slices = vec![pui::Slice { id: "a".into(), share: 1, rest, ..pui::Slice::default() }];
+            Tree { root: node("r", Kind::Rings(Box::new(pui::Rings { slices, back, ..pui::Rings::default() }))) }
+        };
+        let slice = |id: &str, slice: &str| pui::Event::SliceClicked { id: id.into(), slice: slice.into() };
+        let fits = |tree: Tree| [slice("r", "a"), slice("r", "b"), slice("x", "a"), pui::Event::Clicked { id: "r".into() }, pui::Event::Clicked { id: "a".into() }].map(|e| event_fits(&tree, &e));
+        assert_eq!(fits(rings(false, true)), [true, false, false, true, false]);
+        assert_eq!(fits(rings(true, false)), [false; 5]);
+        assert_eq!(fits(Tree { root: node("r", Kind::Divider) }), [false; 5]);
+    }
+
     /// Fix round 1, item 7: two events queued behind each other, the first of which changed the tree: the second is
     /// checked against the tree on screen and dropped when its button went, was disabled, its row or row button
     /// went, its field became something else, or its drop zone went (no file is handed over then).
@@ -5121,6 +5172,47 @@ mod panel_tests {
         assert!(!p.is_open());
         let took = threads_end(&p, Duration::from_secs(5));
         assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// Esc does the action that has it while that is enabled and the plug-in runs, and closes the panel otherwise.
+    #[test]
+    fn esc_does_the_action_that_has_it() {
+        let bar = |enabled| node("do", Kind::Actions { actions: vec![pui::Action { id: "out".into(), label: "x".into(), shortcut: pui::ESC.into(), enabled, danger: false }] });
+        let mut h = scripted(Box::new(move |m, _| match m {
+            Got::Event(pui::Event::Acted { .. }) => Ok(vec![ui(bar(false))]),
+            _ => Ok(vec![ui(bar(true))]),
+        }));
+        assert_eq!(h.p.on_esc(), None, "no panel");
+        assert!(h.p.open_row(0, "p").is_some());
+        assert_eq!(h.p.on_esc(), None, "no tree yet");
+        h.p.settle();
+        assert!(!super::super::scene::esc_closes(h.p.panel_scene().as_ref()));
+        let out = pui::Event::Acted { id: "do".into(), action: "out".into() };
+        let does = h.p.on_esc();
+        assert_eq!(does, Some(PanelEvent::Component(out.clone())));
+        h.p.panel_event(does.unwrap());
+        h.p.settle();
+        assert_eq!(h.seen.lock().unwrap().last(), Some(&Got::Event(out)));
+        assert_eq!((h.p.on_esc(), super::super::scene::esc_closes(h.p.panel_scene().as_ref())), (None, true), "outermost");
+    }
+
+    /// Once the plug-in stopped, Esc closes the panel and the bar says so: the action that had it is off with it.
+    #[test]
+    fn esc_closes_the_panel_of_a_plugin_that_stopped() {
+        let out = |enabled| node("do", Kind::Actions { actions: vec![pui::Action { id: "out".into(), label: "x".into(), shortcut: pui::ESC.into(), enabled, danger: false }] });
+        let all = move || node("all", Kind::Column { children: vec![node("d", Kind::Divider), out(true)] });
+        let mut h = scripted(Box::new(move |m, _| match m {
+            Got::Event(pui::Event::Acted { .. }) => Err(Fault::Exited),
+            _ => Ok(vec![ui(all())]),
+        }));
+        assert!(h.p.open_row(0, "p").is_some());
+        h.p.settle();
+        let does = h.p.on_esc().expect("it runs");
+        h.p.panel_event(does);
+        h.p.settle();
+        let scene = h.p.panel_scene().expect("what it showed stays");
+        assert!(scene.tree.find("do").is_some());
+        assert_eq!((h.p.on_esc(), scene.tree.esc_action(), super::super::scene::esc_closes(Some(&scene))), (None, None, true));
     }
 
     /// #61, Stop: an idle plug-in is told `Close`; one that does not finish its `Close` is stopped after the grace,

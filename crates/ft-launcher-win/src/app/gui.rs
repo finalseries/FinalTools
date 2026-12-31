@@ -820,7 +820,7 @@ fn plugin_step(step: impl FnOnce(&mut App) -> plugins::Outcome) {
     write_test_state();
 }
 
-/// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc and Backspace close it and
+/// A key the plug-ins take before the session (08-plugins): while a panel is open, Esc (unless an action has it) and Backspace close it and
 /// Enter is told to the plug-in and the arrows do nothing of the session's; while plug-in rows show, the arrows walk them with the picks as
 /// one column and Enter on a selected row opens it. `true` when the session is not to see the key.
 fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
@@ -844,8 +844,11 @@ fn plugin_key(key: ui::Key, held: bool, composing: bool, at: u32) -> bool {
     if open {
         match key {
             ui::Key::Escape | ui::Key::Backspace => {
-                if !held {
-                    leave_panel();
+                let does = if key == ui::Key::Escape { with(|a| a.plugins.on_esc()).flatten() } else { None };
+                match does {
+                    _ if held => {}
+                    Some(event) => plugin_step(|a| a.plugins.panel_event(event)),
+                    None => leave_panel(),
                 }
             }
             ui::Key::Enter | ui::Key::Ask => {

@@ -33,6 +33,7 @@ pub(crate) struct Link {
     settings: bool,
     moving: bool,
     previews: bool,
+    rings: bool,
     hosted: bool,
     /// Whether it is kept running: [`NOT_ASKED`], or 0 or 1.
     stays: AtomicU8,
@@ -108,6 +109,10 @@ impl Link {
         self.previews
     }
 
+    pub(crate) fn takes_rings(&self) -> bool {
+        self.rings
+    }
+
     pub(crate) fn takes_strip(&self) -> bool {
         self.strip
     }
@@ -179,9 +184,9 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, host: of_host, stays, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, previews, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| of.crashed(info)));
     let (tx, rx) = mpsc::channel();

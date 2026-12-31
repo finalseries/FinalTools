@@ -2,7 +2,7 @@
 //! contents, no hotkey, no tray, no data folder, no clipboard. A picture taken of the rectangle printed shows nothing
 //! else of the desktop.
 //!
-//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|pins|gauges|panel|form|menu|page|history|centre|manage|store|shown>
+//! `cargo run -p ft-launcher-win --example glass_gallery -- <input|pins|gauges|panel|form|menu|page|rings|history|centre|manage|store|shown>
 //! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
 //! `pins` is what the empty input box shows, pinned icons over the entries used last; `plain` or `focus` in another look of
 //! theirs than the tray. `gauges` is the empty input row with what plug-ins show at its end; `pictures=<folder>` gives their icons (`<n>.png`, from 0),
@@ -10,6 +10,8 @@
 //! than stripes: `crumble`, `dust`, `count` or `fuse`.
 //! `renewal` is the input window while an update goes in: the offer, how far it is, and what says that it is in, one after
 //! the other (`RENEWAL` tells when); `renewal=plugins` is the same for plug-ins alone.
+//! `rings` is a large panel with what fills a drive, as rings and as a list, `busy` while it is counted; `open` goes into a folder of it and
+//! back again and again, and `many` has as many slices as there may be; `chosen` marks one.
 //! `store` is the program's own pages of the plug-ins over a made-up store, to be clicked, 我的扩展 first; `small` gives them
 //! the smallest window, `pictures=<folder>` their pictures (`<id>.png`, `<id>-1.png`) and texts (`<id>.json`), and `shop`, `open=<plug-in>`,
 //! `choose=<plug-in>`, `press=<row>`, `shot=<n>`, `search=<text>`, `done=<plug-in>`, `failed=<plug-in>` or
@@ -24,7 +26,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use ft_plugin_core::protocol::{Glow, GlowLook, Level, Ring};
-use ft_plugin_core::ui::{Action, Kind, ListRow, Node, RowButton, TextStyle, Tile, TileState, Tree};
+use ft_plugin_core::ui::{Action, Kind, ListRow, Node, Rings, RowButton, Slice, TextStyle, Tile, TileState, Tree, ESC, HUES, MAX_SLICES, WHOLE};
 use ft_prefs_core::palette::{Look, Palette, Shade, System, SystemColours};
 use ft_prefs_core::prefs::{Accent, PinLook, Preset, ThemeMode};
 use ft_ui::gpui::{
@@ -573,6 +575,150 @@ fn panel() -> PanelScene {
             text: "一张图片读不出来，已跳过".into(),
             level: ft_plugin_core::protocol::Level::Warning,
         }),
+    }
+}
+
+/// A folder made up here: its name, how many GB it has by itself, and the folders in it.
+struct Folder(&'static str, f64, &'static [Folder]);
+
+impl Folder {
+    fn size(&self) -> f64 {
+        self.1 + self.2.iter().map(Folder::size).sum::<f64>()
+    }
+
+    fn within(&self) -> Vec<&Folder> {
+        let mut within: Vec<&Folder> = self.2.iter().collect();
+        within.sort_by(|a, b| b.size().total_cmp(&a.size()));
+        within
+    }
+}
+
+/// What of a folder is too small to be named is one slice, and so is what it has beside its folders.
+const LEAST_SHARE: f64 = 0.0025;
+
+#[rustfmt::skip]
+const DRIVE: Folder = Folder("系统盘 (C:)", 21.0, &[
+    Folder("用户", 2.1, &[
+        Folder("小林", 6.4, &[
+            Folder("Videos", 12.0, &[Folder("2026 旅行", 61.0, &[]), Folder("录屏", 38.0, &[]), Folder("剪辑素材", 27.0, &[]), Folder("Captures", 9.0, &[])]),
+            Folder("AppData", 1.0, &[Folder("Local", 14.0, &[Folder("Packages", 13.0, &[]), Folder("Docker", 31.0, &[]), Folder("Temp", 8.0, &[]), Folder("npm-cache", 5.0, &[]), Folder("Google", 6.0, &[])]), Folder("Roaming", 21.0, &[]), Folder("LocalLow", 5.0, &[])]),
+            Folder("dev", 3.0, &[Folder("node_modules", 34.0, &[]), Folder("target", 29.0, &[]), Folder("models", 18.0, &[]), Folder("vendor", 4.0, &[])]),
+            Folder("Documents", 7.0, &[Folder("微信文件", 22.0, &[]), Folder("论文", 6.0, &[]), Folder("扫描件", 4.0, &[])]),
+            Folder("Pictures", 5.0, &[Folder("相机", 19.0, &[]), Folder("壁纸", 3.0, &[]), Folder("截图", 4.0, &[])]),
+            Folder("Downloads", 18.0, &[Folder("安装包", 11.0, &[]), Folder("字体", 3.0, &[])]),
+            Folder(".cargo", 2.0, &[Folder("registry", 8.0, &[]), Folder("bin", 1.0, &[])]),
+            Folder("OneDrive", 9.0, &[]),
+        ]),
+        Folder("公用", 3.0, &[Folder("公用视频", 5.0, &[])]),
+        Folder("工作", 4.0, &[Folder("设计稿", 17.0, &[]), Folder("合同", 5.0, &[])]),
+    ]),
+    Folder("Games", 1.0, &[
+        Folder("Steam", 4.0, &[Folder("steamapps", 3.0, &[Folder("common", 88.0, &[]), Folder("workshop", 14.0, &[]), Folder("shadercache", 7.0, &[])])]),
+        Folder("Epic", 6.0, &[Folder("Launcher", 3.0, &[]), Folder("Library", 21.0, &[])]),
+        Folder("GOG", 3.0, &[Folder("Witcher 3", 26.0, &[Folder("content", 9.0, &[])]), Folder("Stardew Valley", 2.0, &[])]),
+    ]),
+    Folder("Windows", 6.0, &[
+        Folder("WinSxS", 12.0, &[]),
+        Folder("System32", 9.0, &[Folder("DriverStore", 7.0, &[]), Folder("config", 2.4, &[])]),
+        Folder("Installer", 8.0, &[]),
+        Folder("SoftwareDistribution", 1.0, &[Folder("Download", 5.0, &[])]),
+        Folder("assembly", 4.0, &[]),
+    ]),
+    Folder("Program Files", 2.0, &[
+        Folder("Adobe", 3.0, &[Folder("Premiere Pro", 9.0, &[]), Folder("Photoshop", 6.0, &[]), Folder("After Effects", 7.0, &[])]),
+        Folder("JetBrains", 8.0, &[]),
+        Folder("Blender", 4.0, &[Folder("datafiles", 3.0, &[])]),
+        Folder("Microsoft Office", 5.0, &[]),
+        Folder("NVIDIA", 4.0, &[]),
+        Folder("WindowsApps", 11.0, &[]),
+    ]),
+    Folder("Program Files (x86)", 5.0, &[Folder("Microsoft Visual Studio", 3.0, &[Folder("2022", 13.0, &[]), Folder("Shared", 4.0, &[])]), Folder("Windows Kits", 9.0, &[]), Folder("Tencent", 4.0, &[])]),
+    Folder("ProgramData", 4.0, &[Folder("Package Cache", 9.0, &[]), Folder("Docker", 9.0, &[]), Folder("chocolatey", 4.0, &[]), Folder("Microsoft", 6.0, &[Folder("Windows Defender", 3.0, &[])])]),
+    Folder("Recovery", 14.0, &[]),
+    Folder("pagefile.sys", 19.0, &[]),
+]);
+
+fn gigabytes(size: f64) -> String {
+    if size >= 100.0 { format!("{size:.0} GB") } else { format!("{size:.1} GB") }
+}
+
+/// The slices of what is in `folder`, whose own slice is at `within`.
+fn slices(folder: &Folder, path: &str, within: Option<u32>, (whole, hue, deep): (f64, Option<u8>, usize), out: &mut Vec<Slice>) {
+    let share = |size: f64| (size / whole * f64::from(WHOLE)) as u32;
+    let mut small = folder.1;
+    for (k, f) in folder.within().into_iter().enumerate() {
+        if f.size() / whole < LEAST_SHARE {
+            small += f.size();
+            continue;
+        }
+        let (id, hue) = (format!("{path}-{k}"), hue.unwrap_or(k as u8 % HUES));
+        out.push(Slice { id: id.clone(), within, share: share(f.size()), label: f.0.into(), value: gigabytes(f.size()), hue, rest: false });
+        if deep > 1 {
+            slices(f, &id, Some(out.len() as u32 - 1), (whole, Some(hue), deep - 1), out);
+        }
+    }
+    if !folder.2.is_empty() && small / whole >= LEAST_SHARE {
+        out.push(Slice { id: format!("{path}-rest"), within, share: share(small), label: "其他文件".into(), value: gigabytes(small), hue: 0, rest: true });
+    }
+}
+
+/// What fills a made-up drive, or the first folder of it.
+fn drive(opened: bool, busy: bool, many: bool, chosen: bool) -> PanelScene {
+    let first = DRIVE.within()[0];
+    let (folder, path) = if opened { (first, "d-0") } else { (&DRIVE, "d") };
+    let mut all = Vec::new();
+    slices(folder, path, None, (folder.size(), None, 4), &mut all);
+    if many {
+        // Four rings of as many each.
+        let ring = MAX_SLICES / 4;
+        let of = |i: usize| Slice { id: format!("m{}", if opened { i / ring * ring + (i + ring / 3) % ring } else { i }), within: i.checked_sub(ring).map(|w| w as u32), share: WHOLE / ring as u32, label: format!("node_modules {i}"), value: "1.2 GB".into(), hue: (i % ring / 19) as u8 % HUES, rest: i % 7 == 6 };
+        all = (0..4 * ring).map(of).collect();
+    }
+    let row = |s: &Slice| ListRow { id: s.id.clone(), icon: None, title: s.label.clone(), subtitle: format!("{:.0}%", f64::from(s.share) / f64::from(WHOLE) * 100.0), right: s.value.clone(), buttons: Vec::new() };
+    let rows = all.iter().filter(|s| s.within.is_none()).map(row).collect();
+    let second = all.iter().filter(|s| s.within.is_none() && !s.rest).nth(1).map_or(String::new(), |s| s.id.clone());
+    let rings = Rings { title: folder.0.into(), value: gigabytes(folder.size()), note: if opened { "118,204 个文件" } else { "共 1.86 TB" }.into(), slices: all, back: opened, busy, list: "folders".into(), chosen: if chosen { second } else { String::new() } };
+    let node = |id: &str, kind| Node { id: id.into(), kind };
+    let mut beside = vec![node("rings", Kind::Rings(Box::new(rings)))];
+    if opened {
+        let up = Action { id: "up".into(), label: "上一级".into(), shortcut: ESC.into(), enabled: true, danger: false };
+        beside.push(node("actions", Kind::Actions { actions: vec![up] }));
+    }
+    let children = vec![node("folders", Kind::List { rows }), node("beside", Kind::Column { children: beside })];
+    PanelScene {
+        tree: Rc::new(Tree { root: node("root", Kind::Row { children }) }),
+        pictures: Vec::new(),
+        notice: None,
+        room: Some(LARGE.1 - input::INPUT_HEIGHT - footer::HEIGHT),
+        least: 0.0,
+    }
+}
+
+/// The drive, gone into and back every two seconds.
+struct Drive {
+    input: Input,
+    since: std::time::Instant,
+    busy: bool,
+    many: bool,
+    chosen: bool,
+    goes: bool,
+}
+
+impl input::InputHost for Drive {
+    fn scene(&self, a: i32, b: i32, c: f32) -> input::Scene {
+        let opened = self.goes && self.since.elapsed().as_secs() / 2 % 2 == 1;
+        let panel = if self.goes { Some(drive(opened, self.busy, self.many, self.chosen)) } else { self.input.panel.clone() };
+        input::Scene { panel, ..self.input.scene(a, b, c) }
+    }
+
+    fn event(&self, _: input::InputEvent) {}
+
+    fn clipboard_offers_files(&self) -> bool {
+        false
+    }
+
+    fn logo(&self, side_px: u32) -> Option<Picture> {
+        self.input.logo(side_px)
     }
 }
 
@@ -1621,6 +1767,24 @@ fn main() {
                     show(h.hwnd(), 640.0, 440.0, &palette);
                 },
             ),
+            "rings" => {
+                let has = |name: &str| args.iter().any(|a| a == name);
+                let input = Input { lines: false, panel: Some(drive(false, has("busy"), has("many"), has("chosen"))), chip: "磁盘空间".into(), icon: None };
+                input::open(cx, Rc::new(Drive { input, since: std::time::Instant::now(), busy: has("busy"), many: has("many"), chosen: has("chosen"), goes: has("open") }), move |h| {
+                    let h = h.expect("the window");
+                    h.set_rounded(true);
+                    // The launcher's window is all client area; this one keeps a sizing frame free.
+                    show(h.hwnd(), LARGE.0 + 15.0, LARGE.1 + 8.0, &palette);
+                    TICKED.with(|w| *w.borrow_mut() = Some(h));
+                });
+                if has("open") {
+                    cx.spawn(async move |cx| loop {
+                        cx.background_executor().timer(Duration::from_millis(100)).await;
+                        cx.update(|_| TICKED.with(|w| w.borrow().iter().for_each(|h| h.refresh())));
+                    })
+                    .detach();
+                }
+            }
             "form" | "menu" | "page" => input::open(
                 cx,
                 Rc::new(Input {

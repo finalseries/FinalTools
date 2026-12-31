@@ -19,6 +19,7 @@ mod session_rules;
 mod settings_action;
 mod shots;
 mod start_rule;
+mod sums;
 mod tools;
 mod units;
 mod vectors;

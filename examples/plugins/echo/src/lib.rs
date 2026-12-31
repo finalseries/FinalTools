@@ -30,6 +30,7 @@
 //! takes one off it (`!gauges` takes it away); `!strip <title>` shows a strip over the input window with all there can be on
 //! it and the picture `strip.png` in its folder, whose second line says what the person did there last (`!strip` takes it away);
 //! `!moving` shows one with a picture of its own that moves, until a `!strip`;
+//! `!rings` shows rings with a list of what is in them ([`rings`]), as while they are counted with `!rings busy`, until a `!rings off`;
 //! `!settings <n>` makes `n` pages of settings, as a thread would;
 //! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
 //! also where nothing is typed, and the one in `on-start.txt` when the process starts. `!stay on` and `!stay off` ask to be kept running or not, and
@@ -46,6 +47,7 @@
 
 mod blocks;
 mod comet;
+mod rings;
 mod settings;
 #[cfg(windows)]
 pub mod window;
@@ -99,6 +101,8 @@ pub struct Echo {
     loud: u16,
     player: Option<blocks::Player>,
     settings: Option<settings::Settings>,
+    /// `!rings`.
+    rings: Option<rings::Rings>,
     /// `!window`: its handle.
     window: Option<u64>,
     /// The one a file is shown in.
@@ -236,6 +240,7 @@ impl Plugin for Echo {
                     }
                 }
             }
+            ToPlugin::Event { event } if self.rings.as_mut().is_some_and(|r| r.event(&event)) => {}
             ToPlugin::Event { event } => match event {
                 Event::Dropped { files, .. } => {
                     for f in files {
@@ -524,6 +529,14 @@ impl Echo {
                     host.send(&FromPlugin::Picture { picture: PictureId(i) }, &bytes);
                 }
             }
+            // A host from before them shows a line in their place, and would not know what was pressed.
+            "rings" if !host.takes_rings() => self.typed = "no rings here; nothing sent".into(),
+            "rings" => {
+                self.rings = (arg != "off").then(|| self.rings.take().unwrap_or_default());
+                if let Some(rings) = &mut self.rings {
+                    rings.busy = arg == "busy";
+                }
+            }
             "reveal" => {
                 let (file, n) = file_and_count(arg);
                 for _ in 0..n {
@@ -675,6 +688,12 @@ impl Echo {
             Node { id: "typed".into(), kind: Kind::Text { text: if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() }, style: TextStyle::Hint } },
             Node { id: "drop".into(), kind: Kind::DropZone { label: "把文件拖到这里".into(), accept: vec![], multiple: true, slim: false } },
         ];
+        if let Some(rings) = &self.rings {
+            // In place of the drop zone, or it is a long way down.
+            children.pop();
+            children.push(rings.node());
+            children.extend(rings.out());
+        }
         if let Some(app) = self.app {
             children.push(Node { id: "app".into(), kind: Kind::Text { text: format!("app: {app:?}"), style: TextStyle::Hint } });
             children.push(Node { id: "connect".into(), kind: Kind::Button { label: "接入".into(), enabled: app != AppState::Ready, strong: false } });

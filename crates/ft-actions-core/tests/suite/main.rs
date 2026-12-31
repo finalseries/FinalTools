@@ -9,5 +9,6 @@ mod registry;
 mod search;
 mod settings_action;
 mod settings_file;
+mod sum;
 mod terminal;
 mod tools;

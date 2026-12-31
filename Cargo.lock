@@ -875,6 +875,9 @@ name = "ft-actions-core"
 version = "0.0.0"
 dependencies = [
  "ft-common",
+ "num-bigint",
+ "num-rational",
+ "num-traits",
  "serde",
  "serde_json",
 ]
