@@ -1126,6 +1126,7 @@ dependencies = [
 name = "ft-win-common"
 version = "0.0.0"
 dependencies = [
+ "ft-common",
  "windows 0.101.0",
 ]
 
