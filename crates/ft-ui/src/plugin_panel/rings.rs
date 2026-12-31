@@ -92,7 +92,7 @@ fn around(node: &Node) -> Option<f32> {
         Kind::Column { children } => {
             let within = children.iter().find_map(around)?;
             let sizes = super::Sizes { rows: LIST_ROWS, rings: 0.0 };
-            let others = super::in_place(children).filter(|c| around(c).is_none()).map(|c| height_with(c, sizes) + super::GAP);
+            let others = super::in_place(children).filter(|c| around(c).is_none()).map(|c| height_with(c, sizes, super::parts::ROOM) + super::GAP);
             Some(within + others.sum::<f32>())
         }
         _ => None,

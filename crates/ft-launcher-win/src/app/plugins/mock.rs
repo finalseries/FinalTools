@@ -11,11 +11,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::manifest::Plugin;
-use ft_plugin_core::protocol::{FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, SaveOutcome, WriteOutcome};
+use ft_plugin_core::process::AskFrom;
+use ft_plugin_core::protocol::{Answer, FileId, FileOutcome, HttpOutcome, Level, PictureId, RequestId, SaveOutcome, WriteOutcome};
 use ft_plugin_core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_core::version::Version;
 use ft_plugin_core::API;
-use ft_plugin_host::{Action, Dropped};
+use ft_plugin_host::{Action, Dropped, Record};
 
 use super::{Fault, Opener, Running, Runtime, Start, Stop};
 
@@ -31,7 +32,7 @@ const BUSY_FOR: Duration = Duration::from_secs(60);
 const TIMEOUT_AFTER: Duration = Duration::from_millis(300);
 
 pub struct MockRuntime {
-    plugins: Vec<Plugin>,
+    pub(super) plugins: Vec<Plugin>,
 }
 
 impl Default for MockRuntime {
@@ -60,6 +61,7 @@ impl MockRuntime {
             gauges: false,
             strip: false,
             settings: false,
+            answers: None,
             hosted: false,
             icon: None,
             app: None,
@@ -68,6 +70,15 @@ impl MockRuntime {
             removal: None,
         };
         MockRuntime { plugins: vec![plugin] }
+    }
+
+    /// One that also answers in the result list ([`Mock::ask`]).
+    #[cfg(test)]
+    pub fn answering() -> MockRuntime {
+        use ft_plugin_core::manifest::{Answers, Typed};
+        let mut mock = MockRuntime::new();
+        mock.plugins[0].answers = Some(Answers { attached: Some(2_000), typed: Some(Typed::Latin) });
+        mock
     }
 }
 
@@ -94,6 +105,9 @@ impl Runtime for MockRuntime {
 #[derive(Default)]
 struct Mock {
     stop: Stop,
+    asks: u32,
+    /// The answer the panel was opened from.
+    answer: Option<u32>,
     input: String,
     files: BTreeMap<FileId, Dropped>,
     next_file: u32,
@@ -109,6 +123,26 @@ struct Mock {
 }
 
 impl Running for Mock {
+    fn open(&mut self, answer: Option<u32>, _record: Option<Record>) -> Result<Vec<Action>, Fault> {
+        (self.answer, self.input) = (answer, String::new());
+        Ok(vec![Action::Ui(self.tree())])
+    }
+
+    /// Words beginning with `love` mean something, as does the sum `20/3`, `offer` is something it can do, over `crash` it goes, and to `slow` it never
+    /// says anything.
+    fn ask(&mut self, text: &str, _from: AskFrom) -> Result<(Option<u32>, Vec<Action>), Fault> {
+        self.asks += 1;
+        let answer = match text.split_whitespace().next().unwrap_or_default() {
+            "crash" => return Err(Fault::Exited),
+            "slow" => return Ok((Some(self.asks), Vec::new())),
+            "offer" => Some(Answer { title: "翻译".into(), text: "按 Enter 才会发送".into(), offer: true, ..Answer::default() }),
+            word if word.starts_with("love") => Some(Answer { title: word.into(), note: "/lʌv/".into(), text: "爱".into(), enter: "细看".into(), offer: false }),
+            "20/3" => Some(Answer { title: "20/3".into(), text: "三分之二十".into(), ..Answer::default() }),
+            _ => None,
+        };
+        Ok((Some(self.asks), vec![Action::Answer { ask: self.asks, answer }]))
+    }
+
     fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault> {
         self.input = text.to_string();
         Ok(vec![Action::Ui(self.tree())])
@@ -266,7 +300,7 @@ impl Mock {
         let progress = if self.files.is_empty() { None } else { Some((self.files.len() as f32 / 4.0).min(1.0)) };
         let mut children = vec![
             node("title", Kind::Text { text: "回声插件（测试）".into(), style: TextStyle::Title }),
-            node("input", Kind::Text { text: format!("输入：{}", self.input), style: TextStyle::Hint }),
+            node("input", Kind::Text { text: format!("输入：{}{}", self.input, self.answer.map(|n| format!("（答案 {n}）")).unwrap_or_default()), style: TextStyle::Hint }),
             node(
                 "bar",
                 Kind::Row {

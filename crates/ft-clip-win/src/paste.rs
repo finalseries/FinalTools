@@ -140,6 +140,12 @@ pub fn strokes(held: &[u16], paste: bool) -> Vec<Stroke> {
 /// from now when not known); then injects [`strokes`]. `origin` is a window handle; `None` when there is none
 /// (REQ-287). A copy-only take's keys (the neutral key, REQ-284) go as soon as the origin is in front.
 pub fn deliver(origin: Option<isize>, paste: bool, written: Option<Instant>) -> Delivered {
+    deliver_while(origin, paste, written, &|| true)
+}
+
+/// The same for as long as it is `wanted`, asked until right before the keys. Not wanted any more, nothing is sent
+/// ([`Delivered::NoOrigin`]).
+pub fn deliver_while(origin: Option<isize>, paste: bool, written: Option<Instant>, wanted: &dyn Fn() -> bool) -> Delivered {
     let Some(origin) = origin.map(|h| HWND(h as *mut _)) else { return Delivered::NoOrigin };
     let start = Instant::now();
     let written = written.unwrap_or(start);
@@ -147,7 +153,7 @@ pub fn deliver(origin: Option<isize>, paste: bool, written: Option<Instant>) -> 
     let moment = loop {
         // SAFETY: plain queries on a window handle that may be stale; each tolerates one.
         let (alive, front) = unsafe { (IsWindow(Some(origin)).as_bool() && IsWindowVisible(origin).as_bool(), GetForegroundWindow() == origin) };
-        if !alive || (!front && start.elapsed() >= FOREGROUND_WAIT) {
+        if !alive || !wanted() || (!front && start.elapsed() >= FOREGROUND_WAIT) {
             return Delivered::NoOrigin;
         }
         let moment = if !paste {
@@ -183,6 +189,9 @@ pub fn deliver(origin: Option<isize>, paste: bool, written: Option<Instant>) -> 
     let before = crate::diag::on().then(crate::diag::foreground_state);
     let sent_at = crate::diag::now();
     let sent_mono = crate::diag::mono();
+    if !wanted() {
+        return Delivered::NoOrigin;
+    }
     let inserted = send(&all);
     crate::diag::line(|| {
         format!(

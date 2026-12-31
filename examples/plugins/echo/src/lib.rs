@@ -17,6 +17,9 @@
 //! `!save <text> ;` keeps the text as the record (the next `Open` shows it), `!save-large ;` one byte too many, and
 //! `!forget ;` forgets it.
 //!
+//! In the result list it answers `answer <text>`, and to `offer <text>` it says that it can do something. The panel opened from there has
+//! the text at its largest, and a button that puts it where the person was.
+//!
 //! With an `app` in its manifest it shows how the service stands and a button that asks for it to be connected, and
 //! `!tool <NAME> <JSON object> ;` calls a tool of it. With an `account` there it shows how the person's account stands, with
 //! a button that opens the sign-in and one that asks for a pass, as `!pass [ms]` does unasked, that
@@ -47,7 +50,8 @@ mod settings;
 pub mod window;
 
 use ft_plugin_guest::core::manifest::{is_tool, plugin_url};
-use ft_plugin_guest::core::protocol::{object, AccountState, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, GaugeOther, Glow, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
+use ft_plugin_guest::core::process::AskFrom;
+use ft_plugin_guest::core::protocol::{object, AccountState, Answer, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, GaugeOther, Glow, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::strip::{self, Act, Amount, Choice, Icon, Item, ItemButton, Progress, Strip, STEPS};
 use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
@@ -73,6 +77,8 @@ pub struct Echo {
     keeps: bool,
     files: Vec<Entry>,
     next_request: u32,
+    /// The panel was opened from an answer.
+    answered: bool,
     /// `!grow` keeps its memory here.
     grown: Vec<Vec<u8>>,
     /// Whether a `!picture` was sent, so the tree shows it.
@@ -121,6 +127,15 @@ impl Plugin for Echo {
             self.gauge = Some(64);
             self.show_gauge(host);
         }
+    }
+
+    fn ask(&mut self, ask: u32, text: &str, _from: AskFrom, host: &mut Host) {
+        let answer = match text.split_once(' ') {
+            Some(("answer", text)) => Some(Answer { title: text.into(), note: "/ˈekoʊ/".into(), text: "示例答案".into(), enter: "细看".into(), offer: false }),
+            Some(("offer", text)) => Some(Answer { title: "示例提议".into(), text: text.into(), offer: true, ..Answer::default() }),
+            _ => None,
+        };
+        host.answer(ask, answer);
     }
 
     fn shown(&mut self, host: &mut Host) {
@@ -190,7 +205,8 @@ impl Plugin for Echo {
             }
         }
         match message {
-            ToPlugin::Open { record, app, account, .. } => {
+            ToPlugin::Open { record, app, account, answer, .. } => {
+                self.answered = answer.is_some() && host.takes_paste();
                 self.app = app;
                 self.account = account;
                 self.last = Last(Some(host.data_dir().to_path_buf()).filter(|d| !d.as_os_str().is_empty()));
@@ -236,6 +252,7 @@ impl Plugin for Echo {
                         self.typed = if self.takes_keys() { "typed".into() } else { String::new() };
                     }
                 }
+                Event::Clicked { id } if id == "paste" => host.paste(&self.typed),
                 Event::Clicked { id } if id == "connect" => host.connect(),
                 Event::Clicked { id } if id == "sign-in" => host.sign_in(),
                 Event::Clicked { id } if id == "pass" => {
@@ -630,9 +647,12 @@ impl Echo {
             // There is something to go back from while something is typed.
             return Tree { root: Node { id: "window".into(), kind: Kind::Window { window, height: 240, back: !self.typed.is_empty(), keys: self.takes_keys() } } };
         }
+        // From an answer the panel is about the text alone.
+        let answered = self.answered && !self.typed.is_empty();
+        let said = if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() };
         let mut children = vec![
             Node { id: "title".into(), kind: Kind::Text { text: "Echo".into(), style: TextStyle::Title } },
-            Node { id: "typed".into(), kind: Kind::Text { text: if self.typed.is_empty() { "在关键字后面输入文字，这里会原样显示。".into() } else { self.typed.clone() }, style: TextStyle::Hint } },
+            Node { id: "typed".into(), kind: Kind::Text { text: said, style: if answered { TextStyle::Display } else { TextStyle::Hint } } },
             Node { id: "drop".into(), kind: Kind::DropZone { label: "把文件拖到这里".into(), accept: vec![], multiple: true, slim: false } },
         ];
         if let Some(rings) = &self.rings {
@@ -640,6 +660,9 @@ impl Echo {
             children.pop();
             children.push(rings.node());
             children.extend(rings.out());
+        }
+        if answered {
+            children.push(Node { id: "paste".into(), kind: Kind::Button { label: "贴回".into(), enabled: true, strong: true } });
         }
         if let Some(app) = self.app {
             children.push(Node { id: "app".into(), kind: Kind::Text { text: format!("app: {app:?}"), style: TextStyle::Hint } });
@@ -720,7 +743,7 @@ mod tests {
     fn nothing_is_saved_with_a_host_that_keeps_no_records() {
         for (record, sends) in [(None, false), (Some(RecordOutcome::Empty), true)] {
             let mut echo = Echo::default();
-            deliver(&mut echo, ToPlugin::Open { api: 2, record, app: None, account: None }, &[]);
+            deliver(&mut echo, ToPlugin::Open { api: 2, record, app: None, account: None, answer: None }, &[]);
             sent();
             for line in ["!save x ;", "!forget ;", "!save-large ;"] {
                 deliver(&mut echo, ToPlugin::Input { text: line.into() }, &[]);
@@ -732,7 +755,7 @@ mod tests {
     #[test]
     fn open_shows_the_panel_and_a_drop_asks_to_read_each_file() {
         let mut echo = Echo::default();
-        deliver(&mut echo, ToPlugin::Open { api: 2, record: None, app: None, account: None }, &[]);
+        deliver(&mut echo, ToPlugin::Open { api: 2, record: None, app: None, account: None, answer: None }, &[]);
         let out = sent();
         assert_eq!(out.len(), 1);
         assert!(ui(&out).find("drop").is_some());

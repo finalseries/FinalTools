@@ -10,6 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
+use ft_plugin_core::process::AskFrom;
 use ft_plugin_core::settings::Value;
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::Event;
@@ -207,10 +208,10 @@ impl Native {
 
 impl Running for Native {
     /// One that is open, as a plug-in with windows of its own is until it ends, is told that it closed first.
-    fn open(&mut self, record: Option<Record>) -> Result<Vec<Action>, Fault> {
+    fn open(&mut self, answer: Option<u32>, record: Option<Record>) -> Result<Vec<Action>, Fault> {
         self.may_come_forward();
         self.host.close();
-        self.host.open(record);
+        self.host.open_from(answer, record);
         self.more()
     }
     fn leave(&mut self) -> Result<Vec<Action>, Fault> {
@@ -220,6 +221,10 @@ impl Running for Native {
     fn input(&mut self, text: &str) -> Result<Vec<Action>, Fault> {
         self.host.input(text);
         self.more()
+    }
+    fn ask(&mut self, text: &str, from: AskFrom) -> Result<(Option<u32>, Vec<Action>), Fault> {
+        let ask = self.host.ask(text, from);
+        Ok((ask, self.more()?))
     }
     fn event(&mut self, event: Event) -> Result<Vec<Action>, Fault> {
         self.may_come_forward();

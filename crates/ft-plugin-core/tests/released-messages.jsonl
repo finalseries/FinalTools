@@ -1,0 +1,16 @@
+{"to_process":{"type":"hello","api":2,"data_dir":"C:\\x","dark":true}}
+{"to_process":{"type":"hello","api":2,"data_dir":"C:\\x","dark":true,"gauges":true,"strip":true,"blocks":true,"hosted":true,"stacks":true,"six":true,"settings":true,"moving":true,"host":7,"stays":false}}
+{"to_process":{"type":"hello","api":2,"data_dir":"C:\\x","dark":true,"gauges":true,"strip":true,"blocks":true,"hosted":true,"stacks":true,"six":true,"settings":true,"moving":true,"answers":true,"pastes":true,"host":7}}
+{"to_process":{"type":"ask","ask":1,"text":"x","from":"attached"}}
+{"to_process":{"type":"ask","ask":2,"text":"x","from":"typed"}}
+{"to_process":{"type":"ask","ask":3,"text":"x","from":"keyword"}}
+{"to_plugin":{"type":"open","api":2}}
+{"to_plugin":{"type":"open","api":2,"record":{"kind":"empty"},"app":{"kind":"ready"},"account":{"kind":"ask"}}}
+{"to_plugin":{"type":"open","api":2,"answer":3}}
+{"from_plugin":{"type":"answer","ask":1}}
+{"from_plugin":{"type":"answer","ask":1,"answer":{"title":"x"}}}
+{"from_plugin":{"type":"answer","ask":1,"answer":{"title":"x","note":"y","text":"z","enter":"v","offer":true}}}
+{"from_plugin":{"type":"paste"}}
+{"manifest":{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe"}}
+{"manifest":{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe","answers":{}}}
+{"manifest":{"api":2,"id":"a","name":"A","version":"1.0.0","author":"B","keywords":["a"],"entry":"a.exe","answers":{"attached":2000,"typed":"latin"}}}

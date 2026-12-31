@@ -31,10 +31,12 @@ use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
+use ft_clip_core::capture::{CAN_INCLUDE_IN_HISTORY, EXCLUDE_FROM_MONITOR, VIEWER_IGNORE};
 use ft_clip_core::content::Content;
 use ft_clip_core::settings::ClipSettings;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard};
+use windows::core::HSTRING;
+use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::io::{attempt_at, capture_for_tap, READ_DEADLINE_MS};
@@ -372,6 +374,15 @@ pub fn clipboard_number() -> u32 {
 pub fn offers_files() -> bool {
     // SAFETY: a plain query.
     unsafe { IsClipboardFormatAvailable(HDROP) }.is_ok()
+}
+
+/// Whether the clipboard holds something with one of the marks a password manager sets (02's REQ-210, REQ-211). The value of
+/// the last is not read, as that takes opening the clipboard. A plain query.
+pub fn is_marked() -> bool {
+    [EXCLUDE_FROM_MONITOR, VIEWER_IGNORE, CAN_INCLUDE_IN_HISTORY].into_iter().any(|name| {
+        // SAFETY: the name outlives the call; the format it gives is only asked about. No format is 0, where it fails.
+        unsafe { IsClipboardFormatAvailable(RegisterClipboardFormatW(&HSTRING::from(name))) }.is_ok()
+    })
 }
 
 /// The paths of the file list a paste key asked for (03's REQ-328), read on the calling thread through 02's

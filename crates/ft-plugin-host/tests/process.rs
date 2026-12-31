@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{self, FileOutcome, WriteOutcome};
-use ft_plugin_core::process::ToProcess;
+use ft_plugin_core::process::{AskFrom, ToProcess};
 use ft_plugin_core::settings::{Kind as Row, Page, Value};
 use ft_plugin_core::ui::{self, Event, Kind};
 use ft_plugin_core::wire;
@@ -203,8 +203,8 @@ fn a_plug_in_told_to_quit_lets_go_of_what_it_holds_though_the_pipe_closes() {
         let folder = Folder::new(&format!("quit-{n}"));
         let mut child = Command::new(echo()).current_dir(&folder.0).stdin(Stdio::piped()).stdout(Stdio::null()).spawn().unwrap();
         let mut frames = Vec::new();
-        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, rings: true, host: 0, stays: None };
-        let open = protocol::ToPlugin::Open { api: ft_plugin_core::API, record: None, app: None, account: None };
+        let hello = ToProcess::Hello { api: ft_plugin_core::API, data_dir: folder.0.to_str().unwrap().into(), dark: false, gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, rings: true, answers: true, pastes: true, host: 0, stays: None };
+        let open = protocol::ToPlugin::Open { api: ft_plugin_core::API, record: None, app: None, account: None, answer: None };
         for frame in [wire::encode(&hello, &[]), wire::encode(&open, &[]), wire::encode(&ToProcess::Quit, &[])] {
             frames.extend_from_slice(&u32::try_from(frame.len()).unwrap().to_le_bytes());
             frames.extend_from_slice(&frame);
@@ -265,6 +265,34 @@ fn the_settings_are_set_with_no_panel_and_beside_one() {
     assert!(kept.contains("rings=true\n") && kept.contains("days=7\n"), "{kept}");
     run.host.quit();
     assert_eq!(run.ended(), End::Quit);
+}
+
+/// A plug-in that has nothing to say says so, and the process it was asked in is the one its panel opens in.
+#[test]
+fn a_question_needs_no_panel_and_a_panel_opens_from_its_answer() {
+    let mut run = Run::of(echo(), "asked", Limits::default());
+    let ask = run.host.ask("love", AskFrom::Keyword).unwrap();
+    assert_eq!(run.done(), [Action::Answer { ask, answer: None }]);
+    run.host.open_from(Some(ask), Some(Record::Empty));
+    assert!(matches!(&run.done()[..], [Action::Ui(_)]));
+    run.type_in("love");
+    assert_eq!(run.shown(), "love");
+}
+
+/// The example answers, shows what it was asked about at its largest, and a press gives that to the window before.
+#[test]
+fn an_answer_opens_the_panel_and_a_press_pastes_what_it_is_about() {
+    let mut run = Run::of(echo(), "answers", Limits::default());
+    let offer = run.host.ask(" offer this ", AskFrom::Attached).unwrap();
+    assert!(matches!(&run.done()[..], [Action::Answer { ask, answer: Some(a) }] if *ask == offer && a.offer && a.text == "this"));
+    let ask = run.host.ask("answer love", AskFrom::Typed).unwrap();
+    assert!(matches!(&run.done()[..], [Action::Answer { ask: n, answer: Some(a) }] if *n == ask && !a.offer && a.title == "love"));
+    run.host.open_from(Some(ask), Some(Record::Empty));
+    run.done();
+    run.type_in("love");
+    assert!(matches!(run.host.tree().and_then(|t| t.find("typed")).map(|n| &n.kind), Some(Kind::Text { text, style: ui::TextStyle::Display }) if text == "love"));
+    run.host.event(Event::Clicked { id: "paste".into() });
+    assert!(run.done().contains(&Action::Paste { text: "love".into() }));
 }
 
 #[test]

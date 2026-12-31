@@ -28,13 +28,14 @@ pub enum Seen {
 /// `TooLate` when `go` said no before the clipboard was ever refused to it; `ClipboardBusy` when the window, the
 /// block, an open or the emptying failed, the clipboard unchanged; `ClipboardEmptied` when setting the text failed
 /// after the clipboard was emptied, which leaves it empty (SAFE-305's exception).
-pub fn write_text(text: &str, go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> Outcome {
+///
+/// With `Done` comes the clipboard's number for this write, or `None` when something else is there already.
+pub fn write_text(text: &str, go: &dyn Fn() -> bool, seen: &dyn Fn(Seen)) -> (Outcome, Option<u32>) {
     let bytes: Vec<u8> = text.encode_utf16().chain(std::iter::once(0)).flat_map(u16::to_le_bytes).collect();
-    write(CF_UNICODETEXT.0 as u32, &bytes, go, seen).0
+    write(CF_UNICODETEXT.0 as u32, &bytes, go, seen)
 }
 
-/// [`write_text`] for a picture: a packed bitmap, its header first (`CF_DIB`). With `Done` comes the clipboard's number for
-/// this write, or `None` when something else is there already.
+/// [`write_text`] for a picture: a packed bitmap, its header first (`CF_DIB`).
 pub fn write_bitmap(dib: &[u8], go: &dyn Fn() -> bool) -> (Outcome, Option<u32>) {
     write(CF_DIB.0 as u32, dib, go, &|_| ())
 }
