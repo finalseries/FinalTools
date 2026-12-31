@@ -423,7 +423,7 @@ user clicks another window. The session offers:
   dialog), 清空使用历史.
 - The item menu of a row (right-click on the row, or the Apps key or Shift+F10 on the highlighted row, or Ctrl+K): 打开所在位置
   (not for a protocol entry), 以管理员身份运行 (executable targets only), 固定 or 取消固定, 添加别名…, one 移除别名「…」 per alias, 从最近区移除 in the recent area, and 移除条目 on
-  user items only. A plug-in's row and its pin have 固定 or 取消固定 alone.
+  user items only. A plug-in's row and its pin have 固定 or 取消固定 alone; in the recent area it has 从最近区移除 too.
 - 添加别名… opens a small prompt owned by the launcher window with one input line; Enter confirms, Esc cancels.
 - The window does not hide while its own menu, dialog or prompt is open, and still hides on a click in another
   application (S-05). Nothing here adds a result row that is not a matching entry (REQ-40), and nothing reads a

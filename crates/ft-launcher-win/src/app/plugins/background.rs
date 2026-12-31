@@ -1320,7 +1320,9 @@ mod tests {
         until(&mut p, |p| p.running().is_empty());
         assert!(p.take_said().is_empty() && stop.exit_code() == Some(0));
         soon("nothing is left", || !p.busy());
-        for (first, then, said) in [("exit 0", None, None), ("exit 3", None, Some(NOT_STARTED)), ("tick 0", Some("exit 3"), Some(EXITED))] {
+        // Those that opened are the recent ones (REQ-92): not one that could not start.
+        assert_eq!(p.take_opened(), [pin_key("echo"), pin_key("echo"), pin_key("echo")]);
+        for (first, then, said, opened) in [("exit 0", None, None, 1), ("exit 3", None, Some(NOT_STARTED), 0), ("tick 0", Some("exit 3"), Some(EXITED), 1)] {
             command(first);
             assert!(p.open_row(0, "echo").is_some());
             if let Some(then) = then {
@@ -1330,6 +1332,7 @@ mod tests {
             }
             until(&mut p, |p| p.running().is_empty());
             assert_eq!(p.take_said(), Vec::from_iter(said.map(|s| format!("echo 插件：{s}"))), "{first} {then:?}");
+            assert_eq!(p.take_opened().len(), opened, "{first} {then:?}");
         }
         command("tick 0");
         assert!(p.open_row(0, "echo").is_some());
@@ -1638,7 +1641,9 @@ mod tests {
         p.open_own("echo", false);
         p.set_own("echo", "rings", Value::On(true));
         seen(&mut p, is_on);
+        assert!(p.take_opened().is_empty(), "to look at its settings is not to open it");
         open(&mut p, "echo hello");
+        assert_eq!(p.take_opened(), [pin_key("echo")]);
         assert!(echoed(&p) == "hello" && !p.runs_for_own("echo"), "it has a panel too");
         p.close();
         p.set_own("echo", "days", Value::Chosen("7".into()));

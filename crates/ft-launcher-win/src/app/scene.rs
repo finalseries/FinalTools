@@ -293,6 +293,16 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                 Section::Sum | Section::Pinned | Section::Results | Section::Recognized | Section::Notes | Section::WebSearch | Section::SaveNote | Section::Front,
             ) => SceneLine::Header(String::new()),
             Line::Status(s) => SceneLine::Status(status_text(*s)),
+            // 08-plugins: a recent one, with its own icon as among the pins.
+            Line::Extension(j) if plugins::id_of(&v.extensions[*j].extension.key).is_some() => {
+                let row = &v.extensions[*j];
+                let (name, second) = (Marked::plain(&*row.extension.display), Some(Marked::plain(tr!("扩展", "Extension"))));
+                let pinned = pinned(row.section, &row.extension.key);
+                match a.plugins.pin_face(&row.extension.key) {
+                    Some(Face::Tile(icon)) => SceneLine::Row { selected, name, second, flag: None, icon: Some(icon), pinned },
+                    _ => SceneLine::Action { selected, name, second, glyph: row.extension.glyph, pinned },
+                }
+            }
             Line::Extension(j) => {
                 let row = &v.extensions[*j];
                 let mut name = Marked::plain(&*row.extension.display);

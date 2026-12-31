@@ -203,7 +203,8 @@ pub(super) fn write_test_state() {
                 }
                 Line::Extension(j) => {
                     let row = &v.extensions[*j];
-                    out.push_str(&trf!("action\t{:?}\t{}\t{}\t截图与贴图\n", "action\t{:?}\t{}\t{}\tScreenshots & Pins\n", row.section, row.extension.display, row.extension.key.as_str()));
+                    let second = if plugins::id_of(&row.extension.key).is_some() { tr!("扩展", "Extension") } else { tr!("截图与贴图", "Screenshots & Pins") };
+                    out.push_str(&format!("action\t{:?}\t{}\t{}\t{second}\n", row.section, row.extension.display, row.extension.key.as_str()));
                 }
                 Line::Note(j) => out.push_str(&format!("note\tNotes\t{}\t{}\n", v.notes[*j].name, v.notes[*j].text)),
                 // Which file it is a test sees by its place: names stay out of every file the program writes.

@@ -1581,6 +1581,8 @@ enum Back {
     Said { run: u64, text: String },
     /// Process `run` is over ([`background`]): it was told to end, or for this.
     Over { run: u64, fault: Option<Fault> },
+    /// Plug-in `id` answered that it is open, as the person asked: its panel, or it with windows of its own.
+    Opened { id: String },
     /// The person turned running in the background on or off in process `run`'s own window, the `asked`th time.
     Stay { run: u64, on: bool, asked: u64 },
     /// The wait before process `run`'s plug-in is started again is over.
@@ -1826,13 +1828,14 @@ impl PluginLoop {
             });
             let app = self.service();
             let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, stays: self.status.may_stay.then(|| self.status.stays.load(Ordering::Acquire)), before: std::mem::take(&mut self.before) };
-            return match opener(start) {
-                Ok((running, actions)) => {
-                    self.running = Some(running);
-                    self.came(1, Ok(actions))
-                }
-                Err(fault) => self.came(1, Err(fault)),
-            };
+            let started = opener(start).map(|(running, actions)| {
+                self.running = Some(running);
+                actions
+            });
+            if self.gen != 0 {
+                self.came_open(started.is_ok());
+            }
+            return self.came(1, started);
         }
         if !self.may_look() && !self.may_hand_on() {
             use mpsc::{RecvTimeoutError, TryRecvError};
@@ -1880,6 +1883,7 @@ impl PluginLoop {
             n += 1;
         }
         let closing = matches!(call, Call::Close);
+        let opens = matches!(call, Call::Open { .. });
         let own_closes = matches!(call, Call::OwnClose);
         // Of no panel's calls, which the window counts.
         let n = if matches!(call, Call::Ask { .. }) { 0 } else { n };
@@ -2002,6 +2006,9 @@ impl PluginLoop {
             Call::Look | Call::Taken | Call::Heard => Ok(Vec::new()),
         };
         drop(taken);
+        if opens {
+            self.came_open(result.is_ok());
+        }
         let turn = self.came(n, result);
         // Its last window may have gone just as these did: then nothing keeps it. One with a panel is the window's to end.
         let idle = self.status.alone && !self.status.stays() && !self.status.windows.load(Ordering::Acquire);
@@ -2075,6 +2082,15 @@ impl PluginLoop {
     fn may_look(&self) -> bool {
         let due = || self.running.as_ref().and_then(|r| r.due()).is_some_and(|at| at <= Instant::now());
         self.may_take() && (self.look || due())
+    }
+
+    /// The person had it opened, and it answered, or not. One with windows of its own may be done and over by then: that is
+    /// no failure when it says that all is well. The window hears of it before what the plug-in shows.
+    fn came_open(&self, answered: bool) {
+        let opened = answered || self.status.alone && self.stop.exit_code() == Some(0);
+        if opened && self.back.send(Back::Opened { id: self.id.to_string() }).is_ok() {
+            (self.wake)();
+        }
     }
 
     /// What the plug-in did, `calls` more of the window's calls handed to it: told to the window, those calls with it
@@ -2796,6 +2812,8 @@ pub struct Plugins {
     answers: answers::Desk,
     /// What the open plug-in gave for the window the person came from, until that is seen to.
     pasting: Option<String>,
+    /// Those that opened since [`Plugins::take_opened`].
+    opened: Vec<String>,
     /// The settings of a plug-in's own that 我的扩展 shows.
     own: Option<own::Own>,
     /// They are over, or started again: the pages do not know yet.
@@ -2883,6 +2901,7 @@ impl Plugins {
             background: background::Background::default(),
             answers: answers::Desk::default(),
             pasting: None,
+            opened: Vec::new(),
             own: None,
             own_news: false,
             preview: preview::Preview::default(),
@@ -3778,6 +3797,12 @@ impl Plugins {
         any.then_some(outcome)
     }
 
+    /// What the plug-ins that opened since the last time are pinned and recent by, in their order. One that could not be
+    /// started is none of them, nor one that runs for its settings, its answers or in the background.
+    pub fn take_opened(&mut self) -> Vec<EntryKey> {
+        self.opened.drain(..).map(|id| pin_key(&id)).collect()
+    }
+
     fn take(&mut self, back: Back) -> Outcome {
         match back {
             Back::Io(done) => self.take_io(done),
@@ -3792,6 +3817,10 @@ impl Plugins {
             }
             Back::Said { run, text } => {
                 self.said(run, &text);
+                Outcome::default()
+            }
+            Back::Opened { id } => {
+                self.opened.push(id);
                 Outcome::default()
             }
             Back::Over { run, fault } => {
