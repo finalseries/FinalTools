@@ -18,7 +18,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::{Thread, ThreadId};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -100,8 +100,6 @@ impl Says {
 struct Noted {
     number: u64,
     path: PathBuf,
-    /// That the program went on after it was said.
-    said: Arc<AtomicBool>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -136,15 +134,10 @@ impl Notes {
     }
 
     fn went_on(&self, noted: &Noted) {
-        // Two threads may say it at once, which says no more than once.
-        if noted.said.load(Ordering::Relaxed) {
-            return;
-        }
         // One beyond the most is none to keep. Only one that stays has to be told of, or the file would grow and grow.
         if noted.number < MOST || !removed(&noted.path) {
             self.say(format_args!("{}", noted.number));
         }
-        noted.said.store(true, Ordering::Relaxed);
     }
 }
 
@@ -607,7 +600,7 @@ pub fn forget(data_dir: &Path, name: &str) -> bool {
 fn write(notes: &Notes, crash: &Crash, mains: bool, number: u64) -> Option<Noted> {
     std::fs::create_dir_all(&notes.folder).ok()?;
     let path = notes.folder.join(format!("{}-{}-{number}.{NOTE}", notes.run, u8::from(mains)));
-    (notes.begins() && put(&path, crash).is_ok()).then_some(Noted { number, path, said: Arc::default() })
+    (notes.begins() && put(&path, crash).is_ok()).then_some(Noted { number, path })
 }
 
 /// The note is there whole or not at all: another program may be reading. A file that is there already stays as it is.
@@ -674,9 +667,6 @@ fn note_panic(at: Option<(&str, u32)>) {
     let _ = OPEN.try_with(|o| {
         let mut open = o.borrow_mut();
         open.mains = mains;
-        if !mains {
-            open.all.retain(|(_, n)| n.as_ref().is_some_and(|n| !n.said.load(Ordering::Relaxed)));
-        }
         open.all.push((number, noted));
     });
 }

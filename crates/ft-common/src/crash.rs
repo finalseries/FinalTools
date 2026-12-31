@@ -234,8 +234,9 @@ pub fn take(records: &mut Vec<Record>, new: Crash, turn: (u64, u64), now: u64) {
         }
         record.times = records.remove(at).times.saturating_add(1);
     }
-    // Before those of the same second.
-    records.insert(0, record);
+    // Where it stands is told now, once and for all: a clock that was set back comes to every time again.
+    let at = records.iter().position(|r| rank(&record, now) >= rank(r, now)).unwrap_or(records.len());
+    records.insert(at, record);
     tidy(records, now);
 }
 
@@ -268,10 +269,9 @@ fn rank(r: &Record, now: u64) -> (bool, u64, (u64, u64)) {
     (r.crash.at <= now, r.crash.at, r.turn)
 }
 
-/// Drops what is too old or too many.
+/// Drops what is too old or too many. They stand as [`take`] put them.
 pub fn tidy(records: &mut Vec<Record>, now: u64) {
     records.retain(|r| !too_old(&r.crash, now));
-    records.sort_by_key(|r| std::cmp::Reverse(rank(r, now)));
     records.truncate(KEPT);
 }
 
@@ -637,6 +637,11 @@ mod tests {
         }
         take(&mut all, crash(99, 500), 500);
         assert_eq!((all.len(), all[0].crash.at, all[0].told, all[KEPT - 1].crash.at), (KEPT, 500, false, 1001), "a new one has its place then too");
+        // The clock comes to that time again, which changes nothing about which was first.
+        for i in 0..19 {
+            take(&mut all, crash(200 + i, 1100 + u64::from(i)), 2000);
+        }
+        assert!(all.len() == KEPT && all[KEPT - 1].crash.same(&crash(99, 500)));
         let mut all = Vec::new();
         for i in 0..21 {
             take(&mut all, crash(i, 500), 500);
