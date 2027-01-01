@@ -122,8 +122,9 @@ impl DiscardConfirm {
                     WS_VISIBLE | WS_CHILD | style,
                     px(x),
                     px(y),
-                    px(w),
-                    px(hgt),
+                    // So that the right side is where it is asked for.
+                    px(x + w) - px(x),
+                    px(y + hgt) - px(y),
                     Some(h),
                     Some(HMENU(id as *mut _)),
                     Some(instance),
