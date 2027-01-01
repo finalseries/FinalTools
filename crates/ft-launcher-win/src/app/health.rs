@@ -8,19 +8,18 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_common::health::{self, Course, Did, Job, Kept, Moment, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
+use ft_common::health::{self, Course, Did, Event, Job, Kept, Moment, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
 use ft_common::lang::{self, Lang};
 use ft_files_core::wire::State as Index;
 use ft_ui::picture::Picture;
 use ft_win_common::usage::{self, Reading};
 
-use super::plugins::watch::{each_of, made_of, now, sample, sum_of, written, Each, Facts, News, Of, Seen, Standing, SAID};
+use super::plugins::watch::{each_of, made_of, now, sample, sum_of, words_in, Each, Facts, News, Of, Seen, Standing, SAID};
 use super::*;
 use crate::centre::running::{Acted, PartNow, Place, RunningAct, RunningHooks, RunningNow, Used};
 use crate::files::{Health, Why};
@@ -34,8 +33,6 @@ const READS: u64 = 4 * 1024 * 1024;
 const MAIN: u64 = 50 * MB;
 /// What a look into a program's memory found waits in [`FOUND`].
 pub(super) const WM_HEALTH: u32 = WM_APP + 0x44;
-/// The most of a plug-in's own error text that is shown.
-const SAID_MOST: u64 = 16 * 1024;
 
 mod text {
     use ft_common::health::{bytes, Job};
@@ -319,14 +316,14 @@ impl Hub {
         }
     }
 
-    fn note(&mut self, record: Record, again: bool) {
+    fn note(&mut self, record: Record) {
         log(&format!("health: a record about {}", match &record.part {
             Part::Main => "the main program",
             Part::Screenshot => "the screenshot program",
             Part::Files => "the file search",
             Part::Plugin(id) => id,
         }));
-        self.kept.take(record, again, now());
+        self.kept.take(record, now());
         self.save();
     }
 
@@ -351,24 +348,30 @@ impl Hub {
             processes: Vec::new(),
             course: Vec::new(),
             wrote: None,
+            event: Event::new(),
             moment: Moment::now(),
         }
     }
 
     fn take(&mut self, f: Facts) {
         let of = &f.of;
-        if f.trouble.is_end() {
+        // One that was looked into for longer may be older.
+        if f.trouble.is_end() && !self.ended.iter().any(|e| e.id == of.id && e.at > f.at) {
             self.ended.retain(|e| e.id != of.id);
             self.ended.push(Ended { id: of.id.clone(), trouble: f.trouble, at: f.at, when: f.when });
         }
         if self.is_over(f.at) {
             return;
         }
+        // The record says what the most was, this time included.
+        if f.highest > 0 {
+            self.dirty |= self.kept.rested(&of.id, &of.version, f.highest);
+        }
         // What happened around it until then, and not what did before this was heard of.
         let around = self.around.until(f.at);
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
-        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote: f.wrote, at: f.when, moment: f.at.into(), ..record };
-        self.note(record, f.again);
+        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote: f.wrote, event: f.event, at: f.when, moment: f.at.into(), ..record };
+        self.note(record);
     }
 
     /// Where plug-in `id` writes its own text as it fails.
@@ -534,7 +537,7 @@ fn look_into(part: Part, trouble: Trouble, each: Each) {
     });
     if thread.is_err() {
         log("health: a program could not be looked into");
-        on(|h| h.note(plain, true));
+        on(|h| h.note(plain));
     }
 }
 
@@ -543,7 +546,7 @@ pub(super) fn arrived() {
     for f in std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner)) {
         on(|h| {
             if !h.is_over(f.at) {
-                h.note(f.record, true);
+                h.note(f.record);
             }
         });
     }
@@ -618,7 +621,7 @@ fn files_judge(each: Each, claimed: u64, limit: u64) -> State {
 // ---- the page
 
 fn used(r: Reading) -> Used {
-    Used { memory: r.used, cpu: r.cpu, began: r.began }
+    Used { memory: r.used, cpu: Some(r.cpu), began: r.began }
 }
 
 /// A process's row: its name as it may be shown here, and what it has in memory.
@@ -721,7 +724,7 @@ fn plugins_now() -> Vec<PartNow> {
                 let (state, mut why) = plugin_state(&seen, limit);
                 why.extend(recent.map(|(t, when)| text::went(&t.short(), &health::ago(at, when))));
                 let claimed = r.map(|r| r.claimed);
-                PartNow { state, why, runs: true, used: r.map(|r| Used { cpu: cpu.unwrap_or(r.cpu), ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
+                PartNow { state, why, runs: true, used: r.map(|r| Used { cpu, ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
             }
             Standing::Failed { trouble, at: when, waits } => {
                 let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });
@@ -763,13 +766,7 @@ fn current() -> RunningNow {
 fn said(record: &Record) -> Option<String> {
     let Part::Plugin(id) = &record.part else { return None };
     let wrote = record.wrote?;
-    // Nobody writes to it while it is read, or it is not read.
-    let file = std::fs::File::options().read(true).share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0).open(on(|h| h.said_in(id))?).ok()?;
-    if written(file.metadata()) != Some(wrote) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(SAID_MOST).read_to_end(&mut bytes).ok()?;
+    let (_, bytes) = words_in(&on(|h| h.said_in(id))?).ok().filter(|(now, _)| *now == wrote)?;
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
     let text: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
@@ -883,7 +880,7 @@ mod tests {
     fn facts(id: &str, trouble: Trouble) -> Facts {
         let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
-        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), wrote: None }
+        Facts { of: Arc::new(of), trouble, event: Event::new(), highest: 0, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), wrote: None }
     }
 
     const QUIT: Trouble = Trouble::Quit { code: Some(7), ran: 60, row: 1, sent: false };
@@ -899,6 +896,8 @@ mod tests {
         hub.take(facts("echo", Trouble::Hung { job: None, ms: 10_000 }));
         assert!(hub.recent("echo").is_some() && hub.recent("other").is_none());
         let again = folder.hub();
+        // Which one it was in this run says nothing to the next.
+        hub.kept.records.iter_mut().for_each(|r| r.event = Event::default());
         assert_eq!(again.kept, hub.kept);
         assert_eq!(again.kept.records.iter().map(|r| r.times).collect::<Vec<_>>().iter().sum::<u32>(), 3);
         let text = again.kept.records[0].text(now());
@@ -995,6 +994,23 @@ mod tests {
         HUB.with(|h| h.borrow_mut().take());
     }
 
+    /// One that ended before another and is heard of after it is counted, and the page tells of the later one. What a plug-in had at
+    /// most is known to the record about it.
+    #[test]
+    fn one_heard_of_late_is_not_the_last() {
+        let folder = Folder::new("late");
+        let mut hub = folder.hub();
+        let early = facts("echo", QUIT);
+        std::thread::sleep(Duration::from_millis(2));
+        hub.take(facts("echo", Trouble::Hung { job: None, ms: 10_000 }));
+        hub.take(early);
+        assert!(hub.kept.records.len() == 2 && matches!(hub.recent("echo"), Some((Trouble::Hung { .. }, _))));
+        hub.kept.rested("echo", "0.9.0", 5 * MB);
+        hub.take(Facts { highest: 30 * MB, ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) });
+        let highs: Vec<u64> = hub.kept.records[0].highs.iter().map(|h| h.claimed / MB).collect();
+        assert_eq!(highs, [5, 30]);
+    }
+
     /// REQ-465 ④: what a plug-in wrote as it failed is offered with the record of that failure, not with a later one.
     #[test]
     fn its_own_words_belong_to_the_failure_they_were_written_at() {
@@ -1028,8 +1044,19 @@ mod tests {
             drop(file);
             assert_eq!(said(&failed(None)), None, "{ahead}");
         }
-        assert_eq!(said(&failed(Some("again"))).as_deref(), Some("again"));
+        let again = failed(Some("again"));
+        assert_eq!(said(&again).as_deref(), Some("again"));
         assert_eq!(said(&first), None, "another text");
+        // Another one of the same moment, as far as that is told.
+        let then = std::fs::metadata(of.join(SAID)).unwrap().modified().unwrap();
+        std::fs::write(of.join(SAID), "later").unwrap();
+        std::fs::File::options().write(true).open(of.join(SAID)).unwrap().set_modified(then).unwrap();
+        assert_eq!(said(&again), None);
+        // What was there as it started could not be read: whose the text is, is not known.
+        let writes = std::fs::File::options().append(true).open(of.join(SAID)).unwrap();
+        let words = super::super::plugins::watch::Words::before(&of);
+        drop(writes);
+        assert!(words.wrote().is_none());
         HUB.with(|h| h.borrow_mut().take());
     }
 

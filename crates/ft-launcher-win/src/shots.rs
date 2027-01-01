@@ -5,6 +5,7 @@
 
 mod clips;
 mod disk;
+pub(crate) use disk::Sha256;
 mod keep;
 mod look;
 mod reader;

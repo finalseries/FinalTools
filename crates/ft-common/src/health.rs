@@ -5,6 +5,7 @@
 //! made when somebody looks ([`Record::text`]), so that it says how long ago things were then.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -291,6 +292,25 @@ impl PartialEq for Moment {
 
 impl Eq for Moment {}
 
+/// A trouble of its own, in this run of the program; the default is one of before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Event(u64);
+
+impl Event {
+    /// Another than any so far.
+    pub fn new() -> Event {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        Event(LAST.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+}
+
+/// By what a text is known again: when it was written, in nanoseconds since 1970, and the digest of what of it is shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wrote {
+    pub at: u64,
+    pub sum: [u8; 32],
+}
+
 /// One thing that happened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
@@ -542,10 +562,12 @@ pub struct Record {
     pub first: Option<Made>,
     pub processes: Vec<Process>,
     pub course: Vec<Step>,
-    /// When the plug-in wrote a text of its own about this failure, in nanoseconds since 1970, by which that text is known again.
-    /// It is not told.
+    /// The plug-in wrote a text of its own about this failure, which is known again by this. It is not told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub wrote: Option<u64>,
+    pub wrote: Option<Wrote>,
+    /// Which trouble it is, in this run of the program: what is told of one a second time is no second one.
+    #[serde(skip)]
+    pub event: Event,
     /// What the program did not see happen itself, since it started, is from before all it did see, whatever the clock was set to.
     #[serde(skip)]
     pub moment: Moment,
@@ -738,9 +760,9 @@ impl Kept {
         self
     }
 
-    /// Takes `new` in. One that is kept already becomes what this one says, and counts one more unless it is only the latest of
-    /// what it was about (`again` is false). One from before the one that is kept, which took longer to be looked into, only counts.
-    pub fn take(&mut self, mut new: Record, again: bool, now: u64) {
+    /// Takes `new` in. One that is kept already becomes what this one says, and counts one more unless it is about
+    /// the same event. One from before the one that is kept, which took longer to be looked into, only counts.
+    pub fn take(&mut self, mut new: Record, now: u64) {
         (new.times, new.alike) = (1, 1);
         new.processes.truncate(PROCESSES);
         let cut = new.course.len().saturating_sub(STEPS);
@@ -749,7 +771,7 @@ impl Kept {
         self.tidy(now);
         if let Some(at) = self.records.iter().position(|r| r.same(&new)) {
             let old = self.records.remove(at);
-            let one = u32::from(again);
+            let one = u32::from(new.event != old.event);
             new.times = old.times.saturating_add(one);
             let is_alike = new.is_alike(&old);
             new.alike = if is_alike { old.alike.saturating_add(one) } else { 1 };
@@ -835,6 +857,7 @@ mod tests {
             processes: Vec::new(),
             course: Vec::new(),
             wrote: None,
+            event: Event::new(),
             moment: moment(at),
         }
     }
@@ -927,48 +950,56 @@ mod tests {
     #[test]
     fn records_of_one_kind_are_one_and_the_latest_counts() {
         let mut kept = Kept::default();
-        kept.take(record(quit(101), 10), true, 10);
-        kept.take(record(quit(101), 20), true, 20);
+        kept.take(record(quit(101), 10), 10);
+        kept.take(record(quit(101), 20), 20);
         assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].alike, kept.records[0].at), (1, 2, 2, 20));
         assert_eq!(kept.records[0].clue().as_deref(), Some("最近 2 次的退出代码都一样"));
         // The same once more, only newer: nothing is counted.
-        kept.take(record(quit(101), 21), false, 21);
+        kept.take(Record { event: kept.records[0].event, ..record(quit(101), 21) }, 21);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at), (2, 2, 21));
         // One that happened before, and was looked into for longer, is counted and takes nobody's place.
-        kept.take(Record { app: "late".into(), ..record(quit(101), 15) }, true, 22);
+        kept.take(Record { app: "late".into(), ..record(quit(101), 15) }, 22);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at, kept.records[0].app.as_str()), (3, 2, 21, "0.22.0"));
         // One that was otherwise may have been between those.
         let mut between = kept.clone();
-        between.take(record(quit(5), 15), true, 22);
+        between.take(record(quit(5), 15), 22);
         assert_eq!((between.records[0].times, between.records[0].alike, between.records[0].at), (4, 1, 21));
         // The clock was set back since: what this run of the program saw later is later.
         let mut back = kept.clone();
-        back.take(Record { moment: moment(23), ..record(quit(9), 4) }, true, 4);
+        back.take(Record { moment: moment(23), ..record(quit(9), 4) }, 4);
         assert_eq!((back.records[0].trouble, back.records[0].at, back.records[0].times), (quit(9), 4, 4));
         // So it is once they come from the file, which has no more than the clock's time.
-        back.take(Record { at: 2, moment: moment(24), ..record(Trouble::Hung { job: None, ms: 1 }, 2) }, true, 4);
-        back.take(Record { at: 3, version: "1.1.0".into(), moment: moment(25), ..record(quit(9), 3) }, true, 4);
+        back.take(Record { at: 2, moment: moment(24), ..record(Trouble::Hung { job: None, ms: 1 }, 2) }, 4);
+        back.take(Record { at: 3, version: "1.1.0".into(), moment: moment(25), ..record(quit(9), 3) }, 4);
         back.records.iter_mut().for_each(|r| r.moment = Moment::default());
         let mut back = back.checked(4);
         assert_eq!(back.records.iter().map(|r| r.at).collect::<Vec<_>>(), [3, 2, 4]);
-        back.take(Record { at: 1, version: "1.2.0".into(), ..record(quit(9), 1) }, true, 4);
+        back.take(Record { at: 1, version: "1.2.0".into(), ..record(quit(9), 1) }, 4);
         assert_eq!(back.records.iter().map(|r| r.at).collect::<Vec<_>>(), [1, 3, 2, 4]);
-        kept.take(record(quit(5), 30), true, 30);
+        kept.take(record(quit(5), 30), 30);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].clue()), (4, 1, None));
-        kept.take(record(Trouble::Hung { job: Some(Job::Input), ms: 10_000 }, 40), true, 40);
-        kept.take(Record { version: "1.1.0".into(), ..record(quit(5), 50) }, true, 50);
-        kept.take(Record { part: Part::Main, ..record(quit(5), 60) }, true, 60);
+        kept.take(record(Trouble::Hung { job: Some(Job::Input), ms: 10_000 }, 40), 40);
+        kept.take(Record { version: "1.1.0".into(), ..record(quit(5), 50) }, 50);
+        kept.take(Record { part: Part::Main, ..record(quit(5), 60) }, 60);
         assert_eq!(kept.records.iter().map(|r| r.at).collect::<Vec<_>>(), [60, 50, 40, 30]);
         for n in 0..30 {
-            kept.take(Record { version: format!("2.{n}.0"), ..record(quit(5), 100 + n) }, true, 100 + n);
+            kept.take(Record { version: format!("2.{n}.0"), ..record(quit(5), 100 + n) }, 100 + n);
         }
         assert_eq!((kept.records.len(), kept.records[KEPT - 1].at), (KEPT, 110));
         assert!(!kept.tidy(110 + KEPT_SECS) && kept.tidy(111 + KEPT_SECS));
         assert_eq!(kept.records.len(), KEPT - 1);
+        // What is told of one that is still looked into comes before that, and it is one all the same.
+        let mut kept = Kept::default();
+        let first = record(Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: 5 }, 10);
+        kept.take(Record { at: 11, moment: moment(11), ..first.clone() }, 11);
+        kept.take(first.clone(), 12);
+        assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].at), (1, 1, 11));
+        kept.take(Record { event: Event::new(), moment: moment(13), ..first }, 13);
+        assert_eq!(kept.records[0].times, 2);
         // One that is too old to be there is not counted on.
         let mut kept = Kept::default();
-        kept.take(record(quit(101), 10), true, 10);
-        kept.take(record(quit(101), 11 + KEPT_SECS), true, 11 + KEPT_SECS);
+        kept.take(record(quit(101), 10), 10);
+        kept.take(record(quit(101), 11 + KEPT_SECS), 11 + KEPT_SECS);
         assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].alike), (1, 1, 1));
     }
 

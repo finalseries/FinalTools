@@ -268,11 +268,12 @@ fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
         let Some(next) = (region.BaseAddress as usize).checked_add(size).filter(|next| *next > at) else { break };
         at = next;
     }
-    let mut sizes: Vec<u64> = blocks.into_iter().map(|(_, bytes)| bytes).collect();
+    let (mut sizes, mut small) = (Vec::new(), 0);
+    for (_, bytes) in blocks {
+        if bytes >= LARGE { sizes.push(bytes) } else { small += bytes }
+    }
+    let large: u64 = sizes.iter().sum();
     sizes.sort_unstable_by(|a, b| b.cmp(a));
-    let large: u64 = sizes.iter().take_while(|s| **s >= LARGE).sum();
-    let small = sizes.iter().sum::<u64>() - large;
-    sizes.retain(|s| *s >= LARGE);
     sizes.truncate(LARGEST);
     let mut handles = 0;
     // SAFETY: the handle is owned throughout the call, which writes one number.

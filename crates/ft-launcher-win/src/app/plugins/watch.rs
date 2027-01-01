@@ -4,16 +4,19 @@
 //! Nothing here has a clock of its own. One that rests is judged when its rest ends, when the input window comes up and while the
 //! page shows, which is enough to say how it was: what it has at rest stays what it is until it does something.
 
-use std::fs::Metadata;
+use std::io::{ErrorKind, Read};
+use std::os::windows::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ft_common::health::{self, Clue, Course, Did, Growth, Job, Judged, Made, Name, Over, Rest, State, Step, Trouble, MB};
+use ft_common::health::{self, Clue, Course, Did, Event, Growth, Job, Judged, Made, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
 use ft_plugin_core::manifest::Plugin;
 use ft_win_common::usage::{self, Anatomy, Reading};
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use super::background::{Resident, State as Stage};
 use super::*;
+use crate::shots::Sha256;
 
 pub(in crate::app) fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
@@ -70,8 +73,9 @@ struct Inner {
     /// Since when its memory and its share of the processor are more than twice what they should be.
     memory: Option<u64>,
     processor: Option<u64>,
-    /// Of this rest, what was told already.
+    /// Of this rest, what was told already, and as which events.
     told: (bool, bool),
+    events: (Event, Event),
     course: Course,
     growth: Growth,
     /// What it was made of when it had just started.
@@ -91,8 +95,10 @@ impl std::fmt::Debug for Inner {
 pub(in crate::app) struct Facts {
     pub of: Arc<Of>,
     pub trouble: Trouble,
-    /// It is not what was told before, seen once more.
-    pub again: bool,
+    /// Another than what was told before, or the same seen once more.
+    pub event: Event,
+    /// The most it had at rest until then, where that was not told yet.
+    pub highest: u64,
     pub clue: Option<Clue>,
     pub made: Option<Made>,
     pub first: Option<Made>,
@@ -102,7 +108,7 @@ pub(in crate::app) struct Facts {
     pub at: Instant,
     pub when: u64,
     /// When it wrote a text of its own as it failed ([`written`]), if it did.
-    pub wrote: Option<u64>,
+    pub wrote: Option<Wrote>,
 }
 
 /// What the page shows of a process that runs.
@@ -120,24 +126,38 @@ pub(in crate::app) struct Seen {
 /// The error text of a plug-in's own, written by its development kit in the folder it works in.
 pub(in crate::app) const SAID: &str = "crash.txt";
 
-/// When a file with these properties was written last.
-pub(in crate::app) fn written(file: std::io::Result<Metadata>) -> Option<u64> {
-    Some(file.ok()?.modified().ok()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64))
+/// The most of it that is read.
+const SAID_MOST: u64 = 16 * 1024;
+
+/// What `file` says, and by what that is known again. Nobody writes to it while it is read, or it is not read.
+pub(in crate::app) fn words_in(file: &Path) -> std::io::Result<(Wrote, Vec<u8>)> {
+    let file = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ.0).open(file)?;
+    let at = file.metadata()?.modified()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let (mut bytes, mut sum) = (Vec::new(), Sha256::new()?);
+    file.take(SAID_MOST).read_to_end(&mut bytes)?;
+    sum.add(&bytes)?;
+    Ok((Wrote { at, sum: sum.finish()? }, bytes))
 }
 
-/// The text a plug-in may write as it fails, and when that was written before it was started: what is there unchanged is an earlier
-/// one's, whatever the clock was set to.
-pub(in crate::app) struct Words(PathBuf, Option<u64>);
+/// The text a plug-in may write as it fails, and what was there before it was started, if that is known: what is there unchanged is
+/// an earlier one's, whatever the clock was set to.
+pub(in crate::app) struct Words(PathBuf, Option<Option<Wrote>>);
 
 impl Words {
     pub fn before(folder: &Path) -> Words {
         let file = folder.join(SAID);
-        let then = written(std::fs::metadata(&file));
+        let then = match words_in(&file) {
+            Ok((wrote, _)) => Some(Some(wrote)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        };
         Words(file, then)
     }
 
-    pub fn wrote(&self) -> Option<u64> {
-        written(std::fs::metadata(&self.0)).filter(|now| Some(*now) != self.1)
+    pub fn wrote(&self) -> Option<Wrote> {
+        let before = self.1?;
+        let (now, _) = words_in(&self.0).ok()?;
+        before.is_none_or(|b| b.at != now.at).then_some(now)
     }
 }
 
@@ -231,7 +251,7 @@ impl Watch {
 
     /// It is about to be handed `call`: what it rested until now is over, and what came of that, if it is worth a record.
     pub(super) fn takes(&self, call: &Call) -> Vec<Facts> {
-        let found = looked_into(self.judge(Instant::now()));
+        let found = looked_into(self.judge());
         let mut i = self.inner();
         i.stirs();
         i.doing = Some((job_of(call), Instant::now()));
@@ -310,18 +330,17 @@ impl Watch {
 
     /// Judges it, if it rests long enough. What is newly wrong comes back for a record, as it is at this moment; its memory is still
     /// to be looked into ([`looked_into`]).
-    pub(super) fn judge(&self, at: Instant) -> Vec<Facts> {
+    pub(super) fn judge(&self) -> Vec<Facts> {
         let mut i = self.inner();
         let i = &mut *i;
         if i.rests && i.rest.is_none() {
             i.lies_down();
         }
-        let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(at)) else { return Vec::new() };
-        // Reading takes a moment too, in which it may have worked.
-        let reads = Instant::now();
-        let now_is = sample(&i.stop.members()).zip(i.stop.cpu());
-        let at = at + reads.elapsed();
-        let judged = now_is.and_then(|((each, all), cpu)| Some((each, rest.judge(at, all.claimed, cpu, self.of.limit())?)));
+        let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(Instant::now())) else { return Vec::new() };
+        // Its time of the processor is of this moment; the rest takes longer to read.
+        let (cpu, at) = (i.stop.cpu(), Instant::now());
+        let now_is = cpu.zip(sample(&i.stop.members()));
+        let judged = now_is.and_then(|(cpu, (each, all))| Some((each, rest.judge(at, all.claimed, cpu, self.of.limit())?)));
         let (each, judged) = judged.unzip();
         // What it was before says nothing of now.
         (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
@@ -333,11 +352,18 @@ impl Watch {
         let bad = (i.memory.is_some(), i.processor.is_some());
         let new = (bad.0 && !i.told.0, bad.1 && !i.told.1);
         i.told = bad;
+        if new.0 {
+            i.events.0 = Event::new();
+        }
+        if new.1 {
+            i.events.1 = Event::new();
+        }
         self.found(i, i.troubles(new, self.of.limit()))
     }
 
     fn found(&self, i: &Inner, troubles: Vec<Trouble>) -> Vec<Facts> {
-        troubles.into_iter().map(|t| Facts { processes: i.each.clone(), ..self.facts(i, t) }).collect()
+        let event = |t: &Trouble| if matches!(t, Trouble::Memory { .. }) { i.events.0 } else { i.events.1 };
+        troubles.into_iter().map(|t| Facts { processes: i.each.clone(), event: event(&t), ..self.facts(i, t) }).collect()
     }
 
     /// What it did is forgotten, and what stayed each time.
@@ -348,13 +374,13 @@ impl Watch {
 
     /// What is wrong with it just now, whether or not that was told (REQ-464 ①, before it is restarted).
     fn unwell(&self) -> Vec<Facts> {
-        let mut found = self.judge(Instant::now());
+        let mut found = self.judge();
         let told = {
             let i = self.inner();
             self.found(&i, i.troubles((i.memory.is_some(), i.processor.is_some()), self.of.limit()))
         };
         let more = told.into_iter().filter(|f| !found.iter().any(|n| n.trouble.same(&f.trouble))).collect::<Vec<_>>();
-        found.extend(more.into_iter().map(|f| Facts { again: false, ..f }));
+        found.extend(more);
         looked_into(found)
     }
 
@@ -382,7 +408,7 @@ impl Watch {
     fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), wrote: None }
+        Facts { of: self.of.clone(), trouble, event: Event::new(), highest: i.highest, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), wrote: None }
     }
 
     /// The most it had at rest since this was asked last.
@@ -514,11 +540,10 @@ impl Plugins {
 
     /// Judges those that rest. A record looks into the memory of one, which is done beside the window.
     pub(in crate::app) fn judge(&mut self) {
-        let now = Instant::now();
         let mut rested = Vec::new();
         let mut found = Vec::new();
         for (watch, _) in self.watches() {
-            let new = watch.judge(now);
+            let new = watch.judge();
             if !new.is_empty() {
                 found.push(new);
             }
@@ -607,7 +632,7 @@ impl Plugins {
     /// next one.
     pub(super) fn let_go_of(&mut self, status: &Status) {
         let (watch, of) = (&status.watch, &status.watch.of);
-        let found = watch.judge(Instant::now());
+        let found = watch.judge();
         self.news.extend(found.into_iter().map(|f| News::Trouble(Box::new(f))));
         self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most)));
         let mut course = watch.inner().course.clone();
@@ -733,7 +758,7 @@ mod tests {
         assert!(p.take_news().iter().all(|n| !matches!(n, News::Trouble(_))));
         // Before it is started again what it was is written once more, as the same.
         p.note_unwell("echo");
-        assert!(matches!(&troubles(&mut p)[..], [f] if !f.again));
+        assert!(matches!(&troubles(&mut p)[..], [more] if more.event == f.event && more.highest >= 25 * MB));
         let _ = p.end_plugin("echo");
         assert!(p.standing().is_empty(), "the person ended it: that is no failure");
         assert!(p.start_kept("echo"));
@@ -752,7 +777,7 @@ mod tests {
             assert!(p.open_row(0, "echo !exit 7").is_some());
             until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
             let told = troubles(&mut p);
-            assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Quit { code: Some(7), sent: false, row: 1, .. }) && f.again), "{row} {told:?}");
+            assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Quit { code: Some(7), sent: false, row: 1, .. })), "{row} {told:?}");
             // What the process before did is in it too.
             let quit = told[0].course.with(&Course::default()).iter().filter(|s| s.did == Did::Quit).count();
             assert_eq!(quit, row, "{told:?}");

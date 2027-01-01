@@ -31,7 +31,8 @@ const PAUSE: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Used {
     pub memory: u64,
-    pub cpu: Duration,
+    /// None where it could not be read.
+    pub cpu: Option<Duration>,
     /// When that was: one that was started again has another.
     pub began: u64,
 }
@@ -499,7 +500,7 @@ impl Live {
             let over = at.saturating_duration_since(before.at).as_secs_f64() * f64::from(now.processors.max(1));
             // One that was started again has none of its own before.
             let used = p.used.filter(|u| u.began == was.began)?;
-            let spent = used.cpu.checked_sub(was.cpu)?.as_secs_f64();
+            let spent = used.cpu?.checked_sub(was.cpu?)?.as_secs_f64();
             (over > 0.0).then(|| (spent / over).min(1.0))
         });
         let shares = shares.collect();
@@ -522,11 +523,12 @@ impl Live {
         } else {
             self.between.push(sample.clone());
         }
-        self.between.retain(|s| at.saturating_duration_since(s.at) <= MINUTE);
         self.latest = Some(sample);
         while self.samples.len() > SAMPLES || self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) > MINUTE) {
-            self.samples.pop_front();
+            // There are only so many bars, and a minute may have more.
+            self.between.extend(self.samples.pop_front());
         }
+        self.between.retain(|s| at.saturating_duration_since(s.at) <= MINUTE);
         if !self.samples.iter().any(|s| Some(s.at) == self.chosen) {
             self.chosen = None;
         }
@@ -1058,7 +1060,7 @@ mod tests {
 
     fn part(part: Part, mb: u64, cpu_ms: u64, state: State) -> PartNow {
         let name = key(&part);
-        PartNow { ends: matches!(part, Part::Plugin(_)), part, name, state, used: Some(Used { memory: mb * MB, cpu: Duration::from_millis(cpu_ms), began: 1 }), claimed: Some(mb * MB), ..PartNow::default() }
+        PartNow { ends: matches!(part, Part::Plugin(_)), part, name, state, used: Some(Used { memory: mb * MB, cpu: Some(Duration::from_millis(cpu_ms)), began: 1 }), claimed: Some(mb * MB), ..PartNow::default() }
     }
 
     fn record(id: &str, at: u64) -> Record {
@@ -1080,6 +1082,7 @@ mod tests {
             processes: Vec::new(),
             course: Vec::new(),
             wrote: None,
+            event: Default::default(),
             moment: Default::default(),
         }
     }
@@ -1190,6 +1193,11 @@ mod tests {
             take(now(2, 900, 3), ms);
         }
         assert_eq!((usage().total.as_str(), usage().bars.len()), ("正在读取", 2));
+        // One that could not be read is no time of the processor.
+        let mut unread = now(2, 0, 3);
+        unread.parts[0].used = unread.parts[0].used.map(|u| Used { cpu: None, ..u });
+        take(unread, 3350);
+        assert_eq!(usage().total, "正在读取");
         take(now(2, 900, 3), 4000);
         take(now(2, 1100, 3), 6000);
         assert_eq!((usage().total.as_str(), usage().bars.len()), ("10.0%", 4));
@@ -1203,6 +1211,21 @@ mod tests {
         assert!(idle());
         event(&Event::Choose(ids::MINUTE, 1));
         assert!(!idle());
+        leave();
+    }
+
+    /// A minute may have more readings than there are bars: the most is of the whole of it, and of no more.
+    #[test]
+    fn the_most_is_of_the_whole_minute() {
+        let now = |mb| RunningNow { parts: vec![part(plugin("echo"), mb, 0, State::Well)], ..RunningNow::default() };
+        begun(now(50));
+        let start = with_live(|l| l.samples[0].at).unwrap();
+        for n in 1..=31 {
+            with_live(|l| l.take(now(5), start + Duration::from_millis(1_900 * n)));
+        }
+        assert_eq!((usage().bars.len(), usage().peak.as_str()), (SAMPLES, "最近 1 分钟，最高 50 MB"));
+        with_live(|l| l.take(now(5), start + Duration::from_millis(60_500)));
+        assert_eq!(usage().peak, "最近 1 分钟，最高 5 MB");
         leave();
     }
 
