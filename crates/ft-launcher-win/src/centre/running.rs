@@ -380,6 +380,14 @@ pub struct Ask {
     picture: Option<Picture>,
     /// It is started again after.
     again: bool,
+    /// When the process it is asked about began, where that could be read.
+    began: Option<u64>,
+}
+
+impl Ask {
+    fn new(p: PartNow, id: &str, again: bool) -> Ask {
+        Ask { id: id.into(), name: p.name, picture: p.picture, again, began: p.used.map(|u| u.began) }
+    }
 }
 
 /// What everything used at one moment.
@@ -837,9 +845,9 @@ impl Live {
 
     fn part_items(&mut self, items: &mut Vec<Item>) {
         let Some(View::Part(kept)) = self.views.last() else { return };
-        let here = self.find(&kept.part).cloned();
+        let here = self.find(&kept.part);
         let is_plugin = matches!(kept.part, Part::Plugin(_));
-        let p = here.clone().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, claimed: None, place: kept.place.clone().map(|p| Place { claimed: None, ..p }), processes: Vec::new(), runs: false, ends: false, asks: false, ..PartNow::clone(kept) });
+        let p = here.cloned().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, claimed: None, place: kept.place.clone().map(|p| Place { claimed: None, ..p }), processes: Vec::new(), runs: false, ends: false, asks: false, ..PartNow::clone(kept) });
         let mut buttons: Vec<Button> = Vec::new();
         if is_plugin && here.is_some() {
             buttons.push(kit::button(ids::RESTART, text::restart()));
@@ -956,6 +964,14 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
         match event {
             Event::Click(ids::DO) => {
                 let Some(ask) = with_live(|l| l.ask.take()).flatten() else { return (true, None) };
+                look();
+                // Another process by now, which nobody was asked about yet.
+                let other = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).filter(|p| ask.began.zip(p.used).is_some_and(|(began, now)| began != now.began)).cloned()).flatten();
+                if let Some(p) = other {
+                    with_live(|l| l.ask = Some(Ask::new(p, &ask.id, ask.again)));
+                    super::focus_on(ids::CANCEL);
+                    return (true, None);
+                }
                 return (true, ends(hooks, ask.id, ask.again));
             }
             Event::Click(ids::CANCEL) | Event::Escape(SHEET) => {
@@ -982,7 +998,8 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
         Event::Select(ids::LIST, row) => {
             with_live(|l| {
                 let Some(part) = l.rows.get(*row) else { return };
-                let Some(p) = l.moment().and_then(|s| s.parts.iter().find(|p| p.part == *part)).cloned() else { return };
+                // As it is now, or as it was then where it is over.
+                let Some(p) = l.find(part).or_else(|| l.moment()?.parts.iter().find(|p| p.part == *part)).cloned() else { return };
                 l.go(View::Part(Box::new(p)));
             });
         }
@@ -1051,7 +1068,7 @@ fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
     let Part::Plugin(id) = part else { return None };
     let p = with_live(|l| l.find(part).cloned()).flatten()?;
     if p.asks {
-        with_live(|l| l.ask = Some(Ask { id: id.clone(), name: p.name, picture: p.picture, again }));
+        with_live(|l| l.ask = Some(Ask::new(p, id, again)));
         super::focus_on(ids::CANCEL);
         return None;
     }
@@ -1342,6 +1359,11 @@ mod tests {
             assert!(drawn().sheet.is_none() && acts().is_empty());
             event(&Event::Click(ids::END));
         }
+        // It was started again meanwhile: that one was not asked about.
+        let other = |began| NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| p.used = p.used.map(|u| Used { began, ..u })));
+        other(2);
+        event(&Event::Click(ids::DO));
+        assert!(drawn().sheet.is_some() && acts().is_empty());
         event(&Event::Click(ids::DO));
         assert_eq!(acts(), [RunningAct::End("echo".into())]);
         NOW.with(|n| *n.borrow_mut() = now(false));

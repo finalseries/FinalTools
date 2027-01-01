@@ -544,6 +544,8 @@ impl Process {
 pub struct High {
     pub version: String,
     pub claimed: u64,
+    #[serde(skip)]
+    pub moment: Moment,
 }
 
 /// One 异常记录.
@@ -810,32 +812,19 @@ impl Kept {
         self.records.len() != before
     }
 
-    /// Plug-in `id`, in this version, had `claimed` at rest; whether that is the most so far. Another version than the last one puts
-    /// that in the place of the one before.
-    pub fn rested(&mut self, id: &str, version: &str, claimed: u64) -> bool {
+    /// Plug-in `id`, in this version, had `claimed` at rest at `at`; whether that changes anything. Of the versions the two that were
+    /// seen last are kept, in the order they were, whatever is heard of first.
+    pub fn rested(&mut self, id: &str, version: &str, claimed: u64, at: Moment) -> bool {
         let all = self.highs.entry(id.to_string()).or_default();
-        if all.last().is_none_or(|h| h.version != version) {
-            // Gone back to the one before: what that had still counts.
-            let same = all.iter().position(|h| h.version == version).map(|at| all.remove(at));
-            all.push(same.unwrap_or(High { version: version.to_string(), claimed }));
-            if all.len() > 2 {
-                all.remove(0);
-            }
-            if let Some(h) = all.last_mut() {
-                h.claimed = h.claimed.max(claimed);
-            }
-            return true;
+        let before = all.clone();
+        match all.iter_mut().find(|h| h.version == version) {
+            Some(h) => (h.claimed, h.moment) = (h.claimed.max(claimed), Moment(h.moment.0.max(at.0))),
+            None => all.push(High { version: version.to_string(), claimed, moment: at }),
         }
-        let Some(h) = all.last_mut().filter(|h| claimed > h.claimed) else { return false };
-        h.claimed = claimed;
-        true
-    }
-
-    /// The same of what was so before what was said last: it changes only what is kept of that version, if anything is.
-    pub fn rested_before(&mut self, id: &str, version: &str, claimed: u64) -> bool {
-        let Some(h) = self.highs.get_mut(id).and_then(|all| all.iter_mut().find(|h| h.version == version && claimed > h.claimed)) else { return false };
-        h.claimed = claimed;
-        true
+        // Those from the file stay as they stood there, before all that were seen since.
+        all.sort_by_key(|h| h.moment.0);
+        all.drain(..all.len().saturating_sub(2));
+        *all != before
     }
 
     /// Of plug-in `id` the version before and this `version`, in that order; nothing while one of them is not known.
@@ -1040,19 +1029,25 @@ mod tests {
     #[test]
     fn the_most_at_rest_is_kept_of_this_version_and_the_one_before() {
         let mut kept = Kept::default();
-        assert!(kept.rested("echo", "1.0.0", 5 * MB) && !kept.rested("echo", "1.0.0", 3 * MB) && !kept.rested("echo", "1.0.0", 5 * MB));
+        assert!(kept.rested("echo", "1.0.0", 5 * MB, moment(1)) && !kept.rested("echo", "1.0.0", 3 * MB, moment(1)) && !kept.rested("echo", "1.0.0", 5 * MB, moment(1)));
         assert_eq!(kept.both("echo", "1.0.0"), []);
-        assert!(kept.rested("echo", "2.0.0", 30 * MB));
-        let high = |v: &str, mb: u64| High { version: v.into(), claimed: mb * MB };
+        assert!(kept.rested("echo", "2.0.0", 30 * MB, moment(2)));
+        let high = |v: &str, mb: u64| High { version: v.into(), claimed: mb * MB, moment: Moment::default() };
         assert_eq!(kept.both("echo", "2.0.0"), [high("1.0.0", 5), high("2.0.0", 30)]);
         assert_eq!(kept.both("echo", "3.0.0"), [], "nothing is known of this one yet");
-        assert!(kept.rested("echo", "1.0.0", 2 * MB), "gone back");
+        assert!(kept.rested("echo", "1.0.0", 2 * MB, moment(3)), "gone back");
         assert_eq!(kept.both("echo", "1.0.0"), [high("2.0.0", 30), high("1.0.0", 5)]);
-        assert!(kept.rested("echo", "3.0.0", 7 * MB));
+        assert!(kept.rested("echo", "3.0.0", 7 * MB, moment(5)));
         assert_eq!(kept.both("echo", "3.0.0"), [high("1.0.0", 5), high("3.0.0", 7)]);
-        // What was so before puts no version in another's place.
-        assert!(kept.rested_before("echo", "1.0.0", 6 * MB) && !kept.rested_before("echo", "1.0.0", 4 * MB) && !kept.rested_before("echo", "2.0.0", 90 * MB));
+        // What is heard of late stands where it was: 2.5.0 was between those, and 2.0.0 is not kept any more.
+        assert!(kept.rested("echo", "1.0.0", 6 * MB, moment(3)) && !kept.rested("echo", "2.0.0", 90 * MB, moment(2)));
         assert_eq!(kept.both("echo", "3.0.0"), [high("1.0.0", 6), high("3.0.0", 7)]);
+        assert!(kept.rested("echo", "2.5.0", 9 * MB, moment(4)));
+        assert_eq!(kept.both("echo", "3.0.0"), [high("2.5.0", 9), high("3.0.0", 7)]);
+        // So do those of the file, before any seen since.
+        kept.highs.values_mut().flatten().for_each(|h| h.moment = Moment::default());
+        assert!(kept.rested("echo", "2.5.0", MB, moment(6)));
+        assert_eq!(kept.both("echo", "2.5.0"), [high("3.0.0", 7), high("2.5.0", 9)]);
         assert_eq!(kept.both("other", "1.0.0"), []);
         assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12 MB，0.7.0 最高 86 MB");
     }
@@ -1063,7 +1058,7 @@ mod tests {
         let made = Made { large: 80 * MB, small: 4 * MB, code: MB, other: MB, largest: vec![5 * MB, 4 * MB], threads: 4, handles: 308, objects: 2 };
         let r = Record {
             clue: Some(Clue::Grows { what: Over::Panel, times: 16, each: 47 * MB / 10 }),
-            highs: vec![High { version: "0.9.0".into(), claimed: 5 * MB }, High { version: "1.0.0".into(), claimed: 86 * MB }],
+            highs: vec![High { version: "0.9.0".into(), claimed: 5 * MB, moment: Moment::default() }, High { version: "1.0.0".into(), claimed: 86 * MB, moment: Moment::default() }],
             first: Some(Made { large: 5 * MB, threads: 3, ..made.clone() }),
             made: Some(made),
             processes: vec![Process::new("ECHO.exe", Some("echo.exe"), 86 * MB, 71 * MB), Process::new("secret-文件.exe", Some("echo.exe"), MB, MB)],
@@ -1100,7 +1095,7 @@ mod tests {
 
     #[test]
     fn what_this_program_never_wrote_is_not_read() {
-        let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1 }])]), ..Kept::default() };
+        let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default() }])]), ..Kept::default() };
         assert_eq!(good.clone().checked(5), good);
         let text = |r: Record| Kept { records: vec![r], ..Kept::default() }.checked(5).records.len();
         assert_eq!(text(Record { name: Name { zh: "a\n【问题】".into(), en: "a".into() }, ..record(quit(1), 5) }), 0);
@@ -1115,8 +1110,8 @@ mod tests {
         for t in [Trouble::Quit { code: None, ran: u64::MAX, row: 1, sent: false }, Trouble::Quit { code: None, ran: u64::MAX, row: 1, sent: true }, Trouble::Processor { share: 1, over: u64::MAX, since: 0 }] {
             assert!(record(t, 0).text(0).contains("小时"), "{t:?}");
         }
-        let mut kept = Kept { highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: u64::MAX }])]), ..Kept::default() };
-        assert!(!kept.rested("echo", "1.0.0", MB));
+        let mut kept = Kept { highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: u64::MAX, moment: Moment::default() }])]), ..Kept::default() };
+        assert!(!kept.rested("echo", "1.0.0", MB, Moment::now()));
         assert_eq!([0, 7, 801].map(percent), ["0.0%", "0.7%", "80.1%"]);
         assert_eq!([0, 5, 60, 7200, 90_000].map(|s| ago(100_000, 100_000 - s)), ["刚刚", "5 秒前", "1 分钟前", "2 小时前", "1 天前"]);
         assert_eq!(ago(5, 9), "刚刚", "the clock was set back");

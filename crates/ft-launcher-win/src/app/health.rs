@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use ft_common::health::{self, Course, Did, Event, Job, Kept, Moment, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
 use ft_common::lang::{self, Lang};
 use ft_files_core::wire::State as Index;
+use ft_plugin_core::manifest::is_id;
 use ft_ui::picture::Picture;
 use ft_win_common::usage::{self, Member, Reading};
 
@@ -182,8 +183,6 @@ struct Hub {
     /// The same of single records, and of what a plug-in that was removed had at rest.
     deleted: Vec<((Part, String, Trouble), Instant)>,
     removed: HashMap<String, Instant>,
-    /// When what each plug-in had at rest was so, of the last that was told.
-    rested: HashMap<String, Instant>,
 }
 
 thread_local! {
@@ -198,8 +197,8 @@ struct Found {
 }
 
 static FOUND: Mutex<Vec<Found>> = Mutex::new(Vec::new());
-/// The last look under way, which ends with this. Each waits for the one before it: what was found first is told first.
-static LOOKS: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
+/// The looks under way, each of which ends with its own. What one found is put in by its moment, whichever ends first.
+static LOOKS: Mutex<Vec<mpsc::Receiver<()>>> = Mutex::new(Vec::new());
 /// How long the program's end waits for them, which take some tens of milliseconds.
 const LOOKS_WAIT: Duration = Duration::from_millis(500);
 /// The screenshot program is at something that takes memory for a while.
@@ -238,9 +237,9 @@ pub(super) fn start(data_dir: &Path, version: &str) {
 pub(super) fn end() {
     let until = Instant::now() + LOOKS_WAIT;
     take_all(with(|a| a.plugins.last_news(LOOKS_WAIT)).unwrap_or_default());
-    if let Some(last) = LOOKS.lock().unwrap_or_else(PoisonError::into_inner).take() {
+    for look in std::mem::take(&mut *LOOKS.lock().unwrap_or_else(PoisonError::into_inner)) {
         // Nothing is ever sent: it ends with the look.
-        let _ = last.recv_timeout(until.saturating_duration_since(Instant::now()));
+        let _ = look.recv_timeout(until.saturating_duration_since(Instant::now()));
     }
     arrived();
     on(|h| {
@@ -254,7 +253,10 @@ impl Hub {
         let file = data_dir.join(FOLDER).join(FILE);
         let (kept, unread, dirty) = match read(&file) {
             Ok(held) => {
-                let kept = held.clone().checked(at);
+                let mut kept = held.clone().checked(at);
+                // An id names a folder.
+                kept.records.retain(|r| !matches!(&r.part, Part::Plugin(id) if !is_id(id)));
+                kept.highs.retain(|id, _| is_id(id));
                 let dirty = kept != held;
                 (kept, false, dirty)
             }
@@ -282,7 +284,6 @@ impl Hub {
             cleared: None,
             deleted: Vec::new(),
             removed: HashMap::new(),
-            rested: HashMap::new(),
         }
     }
 
@@ -329,13 +330,7 @@ impl Hub {
         if self.is_over(at) || self.was_removed(&of.id, at) {
             return;
         }
-        let last = self.rested.entry(of.id.clone()).or_insert(at);
-        self.dirty |= if at < *last {
-            self.kept.rested_before(&of.id, &of.version, most)
-        } else {
-            *last = at;
-            self.kept.rested(&of.id, &of.version, most)
-        };
+        self.dirty |= self.kept.rested(&of.id, &of.version, most, at.into());
     }
 
     /// Whether plug-in `id` was removed after `at`.
@@ -571,12 +566,8 @@ fn look_into(part: Part, trouble: Trouble, each: Each) {
     let Some(record) = record else { return };
     let plain = record.clone();
     let (looks, looked) = mpsc::channel::<()>();
-    let before = LOOKS.lock().unwrap_or_else(PoisonError::into_inner).replace(looked);
     let thread = std::thread::Builder::new().name("health-look".into()).spawn(move || {
         let found = Found { record: Record { made: made_of(&each), ..record }, at };
-        if let Some(before) = before {
-            let _ = before.recv();
-        }
         FOUND.lock().unwrap_or_else(PoisonError::into_inner).push(found);
         post_to(hwnd, WM_HEALTH);
         drop(looks);
@@ -584,7 +575,11 @@ fn look_into(part: Part, trouble: Trouble, each: Each) {
     if thread.is_err() {
         log("health: a program could not be looked into");
         on(|h| h.note(plain));
+        return;
     }
+    let mut all = LOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+    all.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
+    all.push(looked);
 }
 
 /// [`WM_HEALTH`]
@@ -947,6 +942,20 @@ mod tests {
         assert!(!text.contains(&*folder.0.to_string_lossy()));
     }
 
+    /// A record names no folder but a plug-in's own, whatever was written into the file.
+    #[test]
+    fn a_record_leads_nowhere_else() {
+        let folder = Folder::new("elsewhere");
+        let mut hub = folder.hub();
+        for id in ["echo", "..", "../echo", "C:/echo", "//there/echo", "a.b", ""] {
+            hub.kept.records.push(hub.record(Part::Plugin(id.into()), Name::default(), "1.0.0".into(), QUIT));
+            hub.kept.rested(id, "1.0.0", MB, Moment::now());
+        }
+        hub.save();
+        let again = folder.hub();
+        assert!(again.dirty && again.kept.records.len() == 1 && again.kept.highs.keys().eq(["echo"]));
+    }
+
     /// A file that is damaged is as none; one of a later version stays as it is.
     #[test]
     fn a_file_of_a_later_version_is_not_written_over() {
@@ -984,7 +993,7 @@ mod tests {
         let folder = Folder::new("clear");
         let mut hub = folder.hub();
         hub.take(facts("echo", QUIT));
-        hub.kept.rested("echo", "1.0.0", 5 * MB);
+        hub.kept.rested("echo", "1.0.0", 5 * MB, Moment::now());
         hub.save();
         HUB.with(|h| *h.borrow_mut() = Some(hub));
         removed("echo");
@@ -1047,7 +1056,7 @@ mod tests {
         hub.take(facts("echo", Trouble::Hung { job: None, ms: 10_000 }));
         hub.take(early);
         assert!(hub.kept.records.len() == 2 && matches!(hub.recent("echo"), Some((Trouble::Hung { .. }, _))));
-        hub.kept.rested("echo", "0.9.0", 5 * MB);
+        hub.kept.rested("echo", "0.9.0", 5 * MB, Moment::now());
         hub.take(Facts { highest: 30 * MB, ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) });
         let highs: Vec<u64> = hub.kept.records[0].highs.iter().map(|h| h.claimed / MB).collect();
         assert_eq!(highs, [5, 30]);
@@ -1090,7 +1099,7 @@ mod tests {
                 std::fs::write(of.join(SAID), text).unwrap();
             }
             on(|h| {
-                h.take(Facts { wrote: words.wrote(nanos()), ..facts("echo", QUIT) });
+                h.take(Facts { wrote: words.wrote(nanos(), 101), ..facts("echo", QUIT) });
                 h.kept.records[0].clone()
             })
             .unwrap()
@@ -1120,7 +1129,12 @@ mod tests {
         let writes = std::fs::File::options().append(true).open(of.join(SAID)).unwrap();
         let words = super::super::plugins::watch::Words::before(&of);
         drop(writes);
-        assert!(words.wrote(nanos()).is_none());
+        assert!(words.wrote(nanos(), 101).is_none());
+        // One that went on after it, or ended otherwise, did not end for that.
+        let words = super::super::plugins::watch::Words::before(&folder.0);
+        std::fs::write(folder.0.join(SAID), "once").unwrap();
+        assert!(words.wrote(nanos(), 101).is_some() && words.wrote(nanos(), 7).is_none());
+        assert!(words.wrote(nanos() + 10_000_000_000, 101).is_none());
         HUB.with(|h| h.borrow_mut().take());
     }
 

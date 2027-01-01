@@ -128,6 +128,8 @@ pub(in crate::app) const SAID: &str = "crash.txt";
 
 /// It is written right before the program ends: what is older is about something else, after which the program went on.
 const SAID_WITHIN: Duration = Duration::from_secs(3);
+/// What a program ends with after it wrote one: a panic, one that could not be handed on, and a message nobody takes.
+const SAID_CODES: [u32; 3] = [101, 0xC000_0409, 1];
 /// The most of it that is read.
 const SAID_MOST: u64 = 16 * 1024;
 
@@ -156,11 +158,12 @@ impl Words {
         Words(file, then)
     }
 
-    /// What was written of the failure that ended the program at `over`.
-    pub fn wrote(&self, over: u64) -> Option<Wrote> {
+    /// What was written of the failure that ended the program at `over`, with this code.
+    pub fn wrote(&self, over: u64, code: u32) -> Option<Wrote> {
         let before = self.1?;
         let (now, _) = words_in(&self.0).ok()?;
-        (before != Some(now) && Duration::from_nanos(over.abs_diff(now.at)) <= SAID_WITHIN).then_some(now)
+        let is_last = SAID_CODES.contains(&code) && Duration::from_nanos(over.abs_diff(now.at)) <= SAID_WITHIN;
+        (is_last && before != Some(now)).then_some(now)
     }
 }
 
@@ -404,8 +407,10 @@ impl Watch {
             i.course.push(Step::new(now(), None, Did::Quit, None));
         }
         // One that was ended by the host wrote nothing about that.
-        let itself = matches!(trouble, Trouble::Quit { sent: false, .. } | Trouble::NotStarted { code: Some(_), .. });
-        let wrote = i.stop.ended_at().filter(|_| itself).zip(i.words.as_ref()).and_then(|(over, words)| words.wrote(over));
+        let wrote = match trouble {
+            Trouble::Quit { code: Some(code), sent: false, .. } | Trouble::NotStarted { code: Some(code), .. } => i.stop.ended_at().zip(i.words.as_ref()).and_then(|(over, words)| words.wrote(over, code)),
+            _ => None,
+        };
         Some(Facts { wrote, ..self.facts(&i, trouble) })
     }
 
@@ -780,17 +785,14 @@ mod tests {
     fn one_that_ended_by_itself_is_told_of_each_time() {
         let (data, mut p) = begun("watch-ends", "");
         for row in 1..=2 {
-            // It wrote a text of its own: the first time long before it ended, and went on then.
-            let said = crate::app::plugins::folder_of(&data, "echo").join(SAID);
-            std::fs::write(&said, "once").unwrap();
-            if row == 1 {
-                std::fs::File::options().write(true).open(&said).unwrap().set_modified(SystemTime::now() - Duration::from_secs(20)).unwrap();
-            }
-            assert!(p.open_row(0, "echo !exit 7").is_some());
+            // It wrote a text of its own, the first time about something it went on after.
+            std::fs::write(crate::app::plugins::folder_of(&data, "echo").join(SAID), "once").unwrap();
+            let (does, ends) = if row == 1 { ("echo !exit 7", 7) } else { ("echo !trap", 101) };
+            assert!(p.open_row(0, does).is_some());
             until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
             let told = troubles(&mut p);
             assert_eq!(told[0].wrote.is_some(), row == 2);
-            assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Quit { code: Some(7), sent: false, row: 1, .. })), "{row} {told:?}");
+            assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Quit { code: Some(code), sent: false, row: 1, .. } if code == ends)), "{row} {told:?}");
             // What the process before did is in it too.
             let quit = told[0].course.with(&Course::default()).iter().filter(|s| s.did == Did::Quit).count();
             assert_eq!(quit, row, "{told:?}");
