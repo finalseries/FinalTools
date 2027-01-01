@@ -186,8 +186,9 @@ impl Told {
     }
 
     /// 重新錄製 goes for good with the first change of the screens (SC-REQ-1144).
-    /// The lock screen can have others.
-    fn look_at_screens(&mut self) {
+    /// The lock screen can have others. It counts while this is hidden or waits
+    /// to be seen as well, and then nobody polls it.
+    pub fn look_at_screens(&mut self) {
         if let Some((layout, _)) = &self.again {
             if capture::input_desktop() && snapshot().is_ok_and(|now| now != *layout) {
                 self.again = None;
@@ -344,14 +345,14 @@ impl Told {
 
     /// `choices` is what is chosen by now, also while this was hidden. It changes
     /// only with a press in the panel.
-    pub fn poll(&mut self, tick: bool, choices: &mut Choices) -> Next {
+    pub fn poll(&mut self, choices: &mut Choices) -> Next {
         self.choices = *choices;
-        let next = self.go_on(tick);
+        let next = self.go_on();
         *choices = self.choices;
         next
     }
 
-    fn go_on(&mut self, tick: bool) -> Next {
+    fn go_on(&mut self) -> Next {
         for (on, heard) in mouse::take() {
             let Some(strip) = self.strip.as_mut().filter(|_| on == On::Bar) else {
                 continue;
@@ -364,9 +365,6 @@ impl Told {
                     }
                 }
             }
-        }
-        if tick {
-            self.look_at_screens();
         }
         if !self.finish() {
             return Next::Over;

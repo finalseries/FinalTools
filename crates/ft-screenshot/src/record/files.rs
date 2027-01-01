@@ -3,8 +3,13 @@ use ft_screenshot::output::{failure, Error};
 use ft_shot_core::{notice::SaveError, output::LocalTime, record::Left, settings::valid_folder};
 use std::{
     borrow::Cow,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -194,6 +199,7 @@ pub struct State {
 }
 
 impl State {
+    #[cfg(test)]
     pub fn of(file: &Path) -> std::io::Result<Self> {
         open_for(file, FILE_READ_ATTRIBUTES, ANYONE).and_then(|file| Self::of_open(&file))
     }
@@ -220,6 +226,22 @@ impl State {
             ],
         })
     }
+}
+
+/// A path to this very file without a link or a drive letter in it. Nobody can
+/// make it lead to another one as long as the file is open and is not shared for
+/// a deletion, for no folder above an open file can be renamed or replaced.
+// https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
+pub fn way_to(file: &File) -> Option<PathBuf> {
+    let mut path = vec![0; 1 << 15];
+    // SAFETY: an open file and a place for the path.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut path, VOLUME_NAME_NT)
+    };
+    let path = path.get(..len as usize).filter(|path| !path.is_empty())?;
+    let mut way = OsString::from(r"\\?\GLOBALROOT");
+    way.push(OsString::from_wide(path));
+    Some(way.into())
 }
 
 /// Removes this very file if it is still called so and is as it was. False if it

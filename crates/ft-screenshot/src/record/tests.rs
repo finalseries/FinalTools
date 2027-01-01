@@ -189,7 +189,11 @@ fn film(job: &Job, tenths: u64) {
 
 fn saved(job: &Job) -> (PathBuf, Ended) {
     match wait(job, |view| view.stage.over()).stage {
-        Stage::Saved { file, ended, .. } => (file, ended),
+        Stage::Saved { file, state, ended } => {
+            // It is known which one it is, for a GIF of it.
+            assert!(state.is_some() && state == files::State::of(&file).ok());
+            (file, ended)
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -680,7 +684,7 @@ fn a_film_that_never_ended_can_be_played_and_is_told_once() {
     let copy = folder.0.join("錄屏 20261228-101113（未完成，錄製中）.mp4");
     fs::copy(&path, &copy).unwrap();
     writer.abandon();
-    fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
     fs::write(folder.0.join("錄屏 20261228-101113（整理中）.tmp"), "x").unwrap();
     fs::write(folder.0.join("mine.mp4"), "x").unwrap();
     let told = files::left(folder.0.to_str().unwrap());
@@ -707,13 +711,13 @@ fn putting_in_order_can_be_stopped() {
             .write(&picture, n * SECOND / 30, SECOND / 30)
             .unwrap();
     }
-    writer.finish().unwrap();
+    writer.finish().1.unwrap();
     assert_eq!(
-        put_in_order(&from, &to, &[], || true),
-        Err(Error::Cancelled)
+        put_in_order(&from, &to, &[], || true).err(),
+        Some(Error::Cancelled)
     );
     assert_eq!(folder.names(), ["a.mp4"]);
-    put_in_order(&from, &to, &[], || false).unwrap();
+    drop(put_in_order(&from, &to, &[], || false).unwrap());
     assert_eq!(pictures(&to).unwrap().len(), 30);
     length(&from);
 }
@@ -1380,7 +1384,7 @@ fn a_film_in_order_has_the_times_that_were_recorded() {
         let sound = vec![9; HEARD as usize / 30 * 4];
         writer.hear(&sound, n * each, each).unwrap();
     }
-    writer.finish().unwrap();
+    writer.finish().1.unwrap();
     let begins = |file: &Path| -> Vec<u64> {
         let all = pictures(file).unwrap();
         let end = all.last().map(|last| last.0 + last.1);

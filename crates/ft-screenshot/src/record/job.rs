@@ -17,7 +17,8 @@ use ft_shot_core::{
     wire::{FromHelper, Taken},
 };
 use std::{
-    path::{Path, PathBuf},
+    fs::File,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -423,7 +424,6 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     };
     let Some((ended, since)) = ended.zip(since) else {
         writer.abandon();
-        files::remove(&path);
         return Stage::Nothing;
     };
     shared.show(|view| view.stage = Stage::Saving);
@@ -444,10 +444,11 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     for ear in &plan.ears {
         ear.want(false);
     }
-    let closed = writer.finish();
+    // Until it has its name, nothing else can have its place.
+    let (film, closed) = writer.finish();
     let failed = last.and(closed).err();
     if let Some(e) = failed.filter(|_| times.is_empty()) {
-        files::remove(&path);
+        files::delete(&film);
         let reason = SaveError::from(e);
         return Stage::Failed(Notice::RecordFolder { reason });
     }
@@ -457,12 +458,12 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let leaving = || shared.leaving.load(Ordering::Acquire);
     let calm = matches!(ended, Ended::Finished | Ended::Displays | Ended::Capture);
     let file = (whole && calm && !leaving())
-        .then(|| in_order(plan, &name, &path, &times, leaving))
+        .then(|| in_order(plan, &name, &film, &times, leaving))
         .flatten()
-        .or_else(|| files::give_name(&path, &plan.folder, name.finished()));
+        .or_else(|| files::give_name_to(&film, &plan.folder, name.finished()));
     // It keeps the name of an unfinished one if there is no other.
     let (file, state) = file.unwrap_or_else(|| {
-        let state = files::State::of(&path).ok();
+        let state = files::State::of_open(&film).ok();
         (path, state)
     });
     Stage::Saved { file, state, ended }
@@ -497,23 +498,24 @@ fn a_film_that_could_not_be_closed_is_not_told_as_saved() {
 fn in_order(
     plan: &Plan,
     name: &FilmName,
-    path: &Path,
+    film: &File,
     times: &[u64],
     leaving: impl Fn() -> bool,
 ) -> Option<files::Named> {
-    let size = std::fs::metadata(path).ok()?.len();
+    let path = files::way_to(film)?;
+    let size = film.metadata().ok()?.len();
     if files::free(&plan.folder)? < size + LEAST_FREE {
         return None;
     }
     for leaf in name.scratch().take(files::NAMES) {
         let copy = plan.folder.join(leaf);
-        match encode::put_in_order(path, &copy, times, &leaving) {
+        match encode::put_in_order(&path, &copy, times, &leaving) {
             Err(Error::Exists) => continue,
             Err(_) => return None,
-            Ok(()) => {
-                let file = files::give_name(&copy, &plan.folder, name.finished());
+            Ok(made) => {
+                let file = files::give_name_to(&made, &plan.folder, name.finished());
                 // One of the two goes, never both.
-                files::remove(if file.is_some() { path } else { &copy });
+                files::delete(if file.is_some() { film } else { &made });
                 return file;
             }
         }

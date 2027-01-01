@@ -49,7 +49,7 @@ fn film_of(folder: &Folder, pictures: u32, hardware: bool) -> gif::Film {
         nv12(&pixels, width, height, &mut coded);
         writer.write(&coded, u64::from(n) * each, each).unwrap();
     }
-    writer.finish().unwrap();
+    writer.finish().1.unwrap();
     gif::Film {
         state: files::State::of(&file).ok(),
         file,
@@ -412,7 +412,7 @@ fn press(told: &mut Told, button: Button) -> Next {
     for m in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
         unsafe { SendMessageW(window, m, Some(WPARAM(1)), Some(at)) };
     }
-    told.poll(false, &mut told.choices())
+    told.poll(&mut told.choices())
 }
 
 fn end_of(film: gif::Film, choices: Choices, layout: Layout) -> Saved {
@@ -445,7 +445,7 @@ fn until_made(told: &mut Told) {
     while told.making() {
         assert!(now() < until);
         sleep(Duration::from_millis(5));
-        assert_eq!(told.poll(false, &mut told.choices()), Next::Stay);
+        assert_eq!(told.poll(&mut told.choices()), Next::Stay);
     }
 }
 
@@ -495,7 +495,7 @@ fn the_notice_makes_one_gif_after_the_other() {
     let until = now() + 20 * SECOND;
     while next == Next::Stay && now() < until {
         sleep(Duration::from_millis(5));
-        next = told.poll(false, &mut told.choices());
+        next = told.poll(&mut told.choices());
     }
     assert_eq!(next, Next::Over);
     assert_eq!(folder.names().len(), 2);
@@ -517,6 +517,16 @@ fn the_notice_makes_one_gif_after_the_other() {
         told.again.as_mut().unwrap().0 = Layout::new(vec![AWAY]).unwrap();
         assert_eq!(press(&mut told, Button::Again), Next::Stay);
         assert!(told_slot(&told, Button::Again).is_none());
+        // They did while it was hidden, and are as they were when it is back.
+        let mut told = end_of(film.clone(), mp4, here.clone())
+            .tell(|_| ())
+            .unwrap();
+        told.hide();
+        told.look_at_screens();
+        assert!(told.again.is_some());
+        told.again.as_mut().unwrap().0 = Layout::new(vec![AWAY]).unwrap();
+        told.look_at_screens();
+        assert!(told.again.is_none());
         // Other screens than when it ended.
         let other = Layout::new(vec![AWAY]).unwrap();
         let told = end_of(film, mp4, other).tell(|_| ()).unwrap();
@@ -548,7 +558,7 @@ fn only_the_film_goes_for_its_gif() {
     assert_eq!(folder.names().len(), 2);
     // Chosen in between, while this was hidden.
     let mut chosen = Choices::default();
-    told.poll(false, &mut chosen);
+    told.poll(&mut chosen);
     assert_eq!((told.choices(), chosen), Default::default());
     assert!(told_slot(&told, Button::Gif).is_some());
     drop(held);
@@ -597,6 +607,84 @@ fn a_file_gets_its_name_by_itself() {
     assert!(files::delete(&file));
     drop(file);
     assert_eq!(folder.names().len(), 2);
+}
+
+/// SC-SAFE-01: from its first byte to its last name, nothing else can have the
+/// place of a recording.
+#[test]
+fn a_recording_keeps_its_place_until_it_has_its_name() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("place");
+    let at = |leaf: &str| folder.0.join(leaf);
+    let kept = || {
+        assert!(fs::rename(at("a.mp4"), at("b.mp4")).is_err());
+        assert!(fs::remove_file(at("a.mp4")).is_err());
+        // Others can read it.
+        assert!(File::open(at("a.mp4")).is_ok());
+    };
+    let grey = vec![100; (SIZE.0 * SIZE.1 * 3 / 2) as usize];
+    for done in [true, false] {
+        let writer = Writer::create(&at("a.mp4"), SMALL, hardware).unwrap();
+        writer.write(&grey, 0, SECOND / 30).unwrap();
+        kept();
+        if !done {
+            writer.abandon();
+            break;
+        }
+        let (film, closed) = writer.finish();
+        closed.unwrap();
+        kept();
+        let names = std::iter::once("c.mp4".to_owned());
+        let (name, state) = files::give_name_to(&film, &folder.0, names).unwrap();
+        drop(film);
+        assert_eq!((&name, state), (&at("c.mp4"), files::State::of(&name).ok()));
+        assert_eq!(pictures(&name).unwrap().len(), 1);
+    }
+    assert_eq!(folder.names(), ["c.mp4"]);
+}
+
+/// SC-SAFE-01: a link above the film can lead elsewhere while its GIF is made.
+#[test]
+fn a_film_is_read_and_deleted_where_it_was_found() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("link");
+    let at = |leaf: &str| folder.0.join(leaf);
+    let lead = |to: &str| {
+        let mut link = std::process::Command::new("cmd");
+        link.args(["/d", "/c", "mklink", "/J"]);
+        let made = link.arg(at("link")).arg(at(to)).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+    };
+    for real in ["one", "two"] {
+        fs::create_dir(at(real)).unwrap();
+    }
+    lead("one");
+    let mut film = film_of(&folder, 10, hardware);
+    let leaf = files::leaf(&film.file);
+    fs::copy(&film.file, at("two").join(&leaf)).unwrap();
+    fs::rename(&film.file, at("one").join(&leaf)).unwrap();
+    film.file = at("link").join(&leaf);
+    film.state = files::State::of(&film.file).ok();
+    let own = film.state.unwrap();
+    let job = gif::Job::start(plan(&film, Choices::default(), false)).unwrap();
+    assert!(wait_for(&job).unwrap().file.is_file());
+
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&film.file)
+        .unwrap();
+    let way = files::way_to(&held).unwrap();
+    fs::remove_dir(at("link")).unwrap();
+    lead("two");
+    assert_ne!(files::State::of(&film.file).unwrap().number, own.number);
+    assert_eq!(files::State::of(&way).unwrap(), own);
+    assert_eq!(pictures(&way).unwrap().len(), 10);
+    assert!(fs::rename(at("one"), at("three")).is_err());
+    drop(held);
+    assert!(files::remove_own(&way, own));
+    assert!(!at("one").join(&leaf).exists() && at("two").join(&leaf).is_file());
+    fs::remove_dir(at("link")).unwrap();
 }
 
 /// SC-REQ-1146: the notice after a crash has no choices of its own.

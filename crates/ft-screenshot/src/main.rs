@@ -388,6 +388,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             || (msg.hwnd == control && msg.message == WM_TIMER && msg.wParam.0 == TICK_TIMER)
             || time.saturating_sub(last_tick) >= 250;
         let mut notify = |notice| report(FromHelper::Notice(notice));
+        if tick {
+            let notices = told.iter_mut().chain(&mut untold);
+            notices.for_each(record::Told::look_at_screens);
+        }
         let mut ended = false;
         if let Some(active) = &capture {
             active
@@ -483,7 +487,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             }
         } else if let Some(shown) = &mut told {
             let before = choices;
-            let next = shown.poll(tick, &mut choices);
+            let next = shown.poll(&mut choices);
             if choices != before {
                 report(FromHelper::Choices(choices));
             }

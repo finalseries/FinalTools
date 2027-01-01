@@ -205,13 +205,16 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
         return Err(Unmade::Read);
     }
     let folder = film.parent().ok_or(Unmade::Write)?;
+    // A folder above it can be a link that leads elsewhere by the time the film
+    // is read or deleted.
+    let way = files::way_to(&source).ok_or(Unmade::Read)?;
     enough(folder)?;
     // Nobody else can write to it, and it is named and deleted through this, so
     // no other file can take its place.
     let gif = create(film, folder)?;
     let written = gif.try_clone().map_err(|e| failure(&e));
     let given = written.and_then(|file| {
-        make(plan, folder, file, shared)?;
+        make(plan, &way, folder, file, shared)?;
         #[cfg(test)]
         shared.wait_for_cancel();
         // Right before each name that is tried, for a disk can be slow. The one
@@ -231,7 +234,7 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
     Ok(Made {
         file,
         bytes: shared.bytes.load(Ordering::Relaxed),
-        film_stays: plan.instead && !files::remove_own(film, own),
+        film_stays: plan.instead && !files::remove_own(&way, own),
     })
 }
 
@@ -311,14 +314,20 @@ enum Read {
     End(u64),
 }
 
-fn make(plan: &Arc<Plan>, folder: &Path, file: File, shared: &Arc<Shared>) -> Result<(), Unmade> {
+fn make(
+    plan: &Arc<Plan>,
+    from: &Path,
+    folder: &Path,
+    file: File,
+    shared: &Arc<Shared>,
+) -> Result<(), Unmade> {
     let (to, pictures) = sync_channel(AHEAD);
     let (back, empty) = channel();
-    let (film, mine) = (plan.clone(), shared.clone());
+    let (film, from, mine) = (plan.clone(), from.to_owned(), shared.clone());
     let reading = Builder::new().name("shot-gif-read".into()).spawn(move || {
         let com = Com::new();
         match com.is_there() {
-            true => read(&film, &to, &empty, &mine),
+            true => read(&film, &from, &to, &empty, &mine),
             false => Err(Unmade::Read),
         }
     });
@@ -334,12 +343,13 @@ fn make(plan: &Arc<Plan>, folder: &Path, file: File, shared: &Arc<Shared>) -> Re
 
 fn read(
     plan: &Plan,
+    from: &Path,
     to: &SyncSender<Read>,
     empty: &Receiver<Vec<Pixel>>,
     shared: &Shared,
 ) -> Result<(), Unmade> {
     let unread = |_: encode::Error| Unmade::Read;
-    let film = Pictures::open(&plan.film.file).map_err(unread)?;
+    let film = Pictures::open(from).map_err(unread)?;
     let sides = |(width, height): (u32, u32)| (width as usize, height as usize);
     let size = film.size();
     let mut scale = Scale::new(sides(size), sides(plan.choices.size.of(size)));

@@ -766,7 +766,7 @@ fn a_film_shows_one_of_its_pictures_and_no_icon() {
     for n in 0..30 {
         writer.write(&nv12, n * SECOND / 30, SECOND / 30).unwrap();
     }
-    writer.finish().unwrap();
+    writer.finish().1.unwrap();
     for (within, size) in [((96, 96), (96, 72)), ((1000, 1000), (320, 240))] {
         let thumb = system::Windows.thumb(&file(&path), within.0, within.1);
         let thumb = thumb.unwrap();

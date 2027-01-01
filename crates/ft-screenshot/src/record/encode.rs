@@ -16,7 +16,8 @@ use ft_shot_core::{
 use std::{
     cell::Cell,
     ffi::c_void,
-    os::windows::ffi::OsStrExt,
+    fs::File,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -28,6 +29,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Media::MediaFoundation::*,
+        Storage::FileSystem::{DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
         System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     },
 };
@@ -219,15 +221,18 @@ fn wide(path: &Path) -> Vec<u16> {
 /// Takes the name, unless there is a file already. The writer then opens the
 /// empty file again, for it can not be handed a file that is open: with a byte
 /// stream it takes every picture and fails at the end.
-fn take(path: &Path) -> Result<()> {
+///
+/// As long as the file that this gives is open, nobody else can rename or delete
+/// it, so the name leads to it and to no other one. It gets its last name, or is
+/// deleted, through this.
+fn take(path: &Path) -> Result<File> {
     let new = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .access_mode(GENERIC_READ.0 | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .open(path);
-    match new {
-        Ok(_) => Ok(()),
-        Err(e) => Err(windows::core::Error::from(e).into()),
-    }
+    new.map_err(|e| windows::core::Error::from(e).into())
 }
 
 /// Into a file of this name, which is lost.
@@ -254,6 +259,7 @@ pub struct Writer {
     calls: &'static Calls,
     writer: IMFSinkWriter,
     path: PathBuf,
+    held: File,
     film: Film,
     pictures: u32,
     /// None in a film without sound.
@@ -263,7 +269,7 @@ pub struct Writer {
 impl Writer {
     pub fn create(path: &Path, film: Film, hardware: bool) -> Result<Self> {
         let calls = library()?;
-        take(path)?;
+        let held = take(path)?;
         let start = || -> Result<(IMFSinkWriter, u32, Option<u32>)> {
             let writer = sink(calls, path, &MFTranscodeContainerType_FMPEG4, hardware)?;
             // SAFETY: calls on objects of our own.
@@ -292,13 +298,14 @@ impl Writer {
                 calls,
                 writer,
                 path: path.to_owned(),
+                held,
                 film,
                 pictures,
                 sound,
             }),
             Err(e) => {
                 // It is new and has nothing in it.
-                let _ = std::fs::remove_file(path);
+                files::delete(&held);
                 Err(e)
             }
         }
@@ -341,14 +348,19 @@ impl Writer {
         file.map_or(0, |file| file.len())
     }
 
-    /// The file is closed after this, also if it fails.
-    pub fn finish(self) -> Result<()> {
+    /// The file, which nobody writes to after this, also if it fails.
+    pub fn finish(self) -> (File, Result<()>) {
         // SAFETY: the last call on an object of our own.
-        Ok(unsafe { self.writer.Finalize() }?)
+        let done = unsafe { self.writer.Finalize() };
+        (self.held, done.map_err(Error::from))
     }
 
-    /// Without what the encoder still has. The file is closed after this.
-    pub fn abandon(self) {}
+    /// There is no file after this.
+    pub fn abandon(self) {
+        let Self { writer, held, .. } = self;
+        drop(writer);
+        files::delete(&held);
+    }
 }
 
 /// Makes a film of one picture and its sound among the temporary files. Whether the encoder
@@ -367,7 +379,7 @@ pub fn probe(film: Film) -> std::result::Result<bool, Refusal> {
                 let silence = vec![0; (HEARD / 30 * FRAME) as usize];
                 writer.hear(&silence, 0, SECOND / 30)?;
             }
-            writer.finish()
+            writer.finish().1
         });
         files::remove(&path);
         done
@@ -495,18 +507,27 @@ pub fn put_in_order(
     to: &Path,
     times: &[u64],
     cancelled: impl Fn() -> bool,
-) -> Result<()> {
-    if !times.is_empty() && copy_with(from, to, times, &cancelled)? {
-        return Ok(());
+) -> Result<File> {
+    let timed = match times {
+        [] => None,
+        times => copy_with(from, to, times, &cancelled)?,
+    };
+    match timed {
+        Some(made) => Ok(made),
+        None => copy_with(from, to, &[], &cancelled)?.ok_or(Error::Other),
     }
-    copy_with(from, to, &[], &cancelled).map(|_| ())
 }
 
-/// Whether the times fit. If not, there is no new file either.
-fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool) -> Result<bool> {
+/// None if the times do not fit. Then there is no new file either.
+fn copy_with(
+    from: &Path,
+    to: &Path,
+    times: &[u64],
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<File>> {
     let reader = Reader::open(from)?;
     let calls = library()?;
-    take(to)?;
+    let held = take(to)?;
     let copy = || -> Result<bool> {
         // SAFETY: calls on objects of our own.
         unsafe {
@@ -574,10 +595,10 @@ fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool
         }
     };
     let done = copy();
-    if !matches!(done, Ok(true)) {
-        let _ = std::fs::remove_file(to);
+    if done != Ok(true) {
+        files::delete(&held);
     }
-    done
+    Ok(done?.then_some(held))
 }
 
 /// The pictures of a film as they are to be seen, each one after the other. Use it
