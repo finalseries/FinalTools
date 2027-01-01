@@ -92,7 +92,10 @@ fn kept(payload: &(dyn Any + Send), place: Option<&Location>) -> Option<(String,
 /// one, as one that was caught may be thrown on after another: where that was is said as what it is, and only where it said the same.
 fn text_of(last: Option<&(String, String)>, payload: &(dyn Any + Send)) -> String {
     let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
-    match last.filter(|(words, _)| words == said) {
+    let last = last.filter(|(words, _)| words == said);
+    // More is not written.
+    let said = &said[..said.floor_char_boundary(CRASH_TEXT)];
+    match last {
         Some((_, place)) => format!("panicked; the last panic of this thread said the same, at {place}:\n{said}"),
         None => format!("panicked:\n{said}"),
     }
@@ -421,6 +424,7 @@ mod tests {
         }
         assert_eq!(text_of(last.as_ref(), &"another"), "panicked:\nanother");
         assert_eq!(text_of(last.as_ref(), &7), "panicked with something that is no text");
+        assert!(text_of(None, &"x".repeat(2 * CRASH_TEXT)).len() < CRASH_TEXT + 20);
         // However much was said in one that was caught, nothing of it stays.
         let here = Some(Location::caller());
         assert!(kept(&"x".repeat(CRASH_TEXT), here).is_some_and(|(said, place)| said.len() == CRASH_TEXT && place.contains("process.rs")));

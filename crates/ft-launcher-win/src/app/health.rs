@@ -417,6 +417,11 @@ impl Hub {
     }
 
     fn take(&mut self, f: Facts) {
+        // What was found while all was being cleared knows of what was before, which is in no record any more.
+        let f = match self.cleared {
+            Some(then) if f.since.is_none_or(|since| since < then) => Facts { course: f.course.since(then), highest: f.highest.since(then), clue: None, ..f },
+            _ => f,
+        };
         let of = &f.of;
         // One that was looked into for longer may be older.
         if f.trouble.is_end() && !self.was_removed(&of.id, f.at) && !self.ended.iter().any(|e| e.id == of.id && e.at > f.at) {
@@ -427,8 +432,8 @@ impl Hub {
             return;
         }
         // The record says what the most was, this time included.
-        if f.highest > 0 {
-            self.rested(of, f.highest, f.at);
+        if let Some((most, _)) = f.highest.get() {
+            self.rested(of, most, f.at);
         }
         // What happened around it until then, and not what did before this was heard of.
         let around = self.around.until(f.at);
@@ -891,10 +896,9 @@ pub(super) fn count() -> (usize, u64) {
     .unwrap_or_default()
 }
 
-/// 清空日志 takes them too (REQ-432), with what the plug-ins had at rest (REQ-466).
-pub(super) fn clear() -> bool {
-    // Of after that is also what happens while the file is deleted.
-    let then = Instant::now();
+/// 清空日志 takes them too (REQ-432), with what the plug-ins had at rest (REQ-466): what was until `then`, a [`Moment::border`], and not
+/// what happens while the files are deleted.
+pub(super) fn clear(then: Instant) -> bool {
     let is_gone = on(|h| {
         match std::fs::remove_file(&h.file) {
             Err(e) if e.kind() != ErrorKind::NotFound => return false,
@@ -928,6 +932,7 @@ pub(super) fn removed(id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_common::health::{Clue, Most};
     use ft_plugin_core::process::last_word;
     use std::sync::Arc;
 
@@ -960,7 +965,17 @@ mod tests {
     fn facts(id: &str, trouble: Trouble) -> Facts {
         let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
-        Facts { of: Arc::new(of), trouble, event: Event::new(), highest: 0, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), wrote: None }
+        Facts { of: Arc::new(of), trouble, event: Event::new(), highest: Most::default(), clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), since: Some(Instant::now()), at: Instant::now(), when: now(), wrote: None }
+    }
+
+    fn most(claimed: u64) -> Most {
+        let mut most = Most::default();
+        most.read(claimed, Instant::now());
+        most
+    }
+
+    fn clear() -> bool {
+        super::clear(Moment::border())
     }
 
     fn ended(hub: &mut Hub, id: &str) -> Option<Trouble> {
@@ -1107,6 +1122,21 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         on(|h| h.take(facts("echo", QUIT)));
         assert_eq!(count().0, 1);
+        // One that was found while the files were being deleted tells only of what was after the button.
+        let (mut course, mut highest) = (Course::default(), most(90 * MB));
+        course.push(Step::new(now(), None, Did::PanelOpened, None));
+        let then = Moment::border();
+        std::thread::sleep(Duration::from_millis(2));
+        course.push(Step::new(now(), None, Did::PanelClosed, None));
+        highest.read(20 * MB, Instant::now());
+        let found = Facts { course, highest, since: None, clue: Some(Clue::Grows { what: health::Over::Panel, times: 3, each: 5 * MB }), ..facts("echo", QUIT) };
+        assert!(super::clear(then));
+        on(|h| {
+            h.take(found);
+            let [r] = &h.kept.records[..] else { panic!("{:?}", h.kept) };
+            assert!(r.course.iter().map(|s| s.did).eq([Did::PanelClosed]) && r.clue.is_none());
+            assert_eq!(h.kept.highs["echo"][0].claimed, 20 * MB);
+        });
         HUB.with(|h| h.borrow_mut().take());
     }
 
@@ -1197,11 +1227,11 @@ mod tests {
         hub.take(early);
         assert!(hub.kept.records.len() == 2 && matches!(ended(&mut hub, "echo"), Some(Trouble::Hung { .. })));
         hub.kept.rested("echo", "0.9.0", 5 * MB, Moment::now());
-        hub.take(Facts { highest: 30 * MB, ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) });
+        hub.take(Facts { highest: most(30 * MB), ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) });
         let highs: Vec<u64> = hub.kept.records[0].highs.iter().map(|h| h.claimed / MB).collect();
         assert_eq!(highs, [5, 30]);
         // What it came to only after that is no part of it.
-        let before = Facts { highest: 30 * MB, ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) };
+        let before = Facts { highest: most(30 * MB), ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) };
         std::thread::sleep(Duration::from_millis(2));
         hub.rested(&before.of, 80 * MB, Instant::now());
         hub.take(before);
@@ -1225,12 +1255,12 @@ mod tests {
         assert_eq!(bare.kept.records.len(), 1);
         hub.take(late);
         assert_eq!(hub.kept.records.len(), 2);
-        let late = Facts { highest: 40 * MB, ..facts("echo", QUIT) };
+        let late = Facts { highest: most(40 * MB), ..facts("echo", QUIT) };
         HUB.with(|h| *h.borrow_mut() = Some(hub));
         removed("echo");
         on(|h| h.take(late));
         on(|h| assert!(h.kept.highs.is_empty() && h.kept.records.len() == 3 && ended(h, "echo").is_none()));
-        on(|h| h.take(Facts { highest: 40 * MB, ..facts("echo", QUIT) }));
+        on(|h| h.take(Facts { highest: most(40 * MB), ..facts("echo", QUIT) }));
         on(|h| assert_eq!(h.kept.highs["echo"][0].claimed, 40 * MB));
         HUB.with(|h| h.borrow_mut().take());
     }

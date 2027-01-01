@@ -294,6 +294,11 @@ impl Moment {
         Moment(Some(Instant::now()), *turn)
     }
 
+    /// Now, which parts what was done until then from what is done later ([`Course::since`]): no step is of both.
+    pub fn border() -> Instant {
+        Moment::around().0.unwrap_or_else(Instant::now)
+    }
+
     /// It is known, and not after `then`.
     pub fn is_until(self, then: Instant) -> bool {
         self.0.is_some_and(|at| at <= then)
@@ -416,6 +421,30 @@ impl Course {
     /// Whether that was the last thing that happened.
     pub fn ends_with(&self, did: Did) -> bool {
         self.0.last().is_some_and(|s| s.did == did)
+    }
+}
+
+/// The most something had: of each reading that none after it reached, so that what was read until a moment can be left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Most(Vec<(u64, Instant)>);
+
+impl Most {
+    pub fn read(&mut self, claimed: u64, at: Instant) {
+        self.0.truncate(self.0.iter().rposition(|(c, _)| *c > claimed).map_or(0, |i| i + 1));
+        self.0.push((claimed, at));
+        if self.0.len() > HELD {
+            self.0.remove(1);
+        }
+    }
+
+    /// What was read after `then`.
+    pub fn since(&self, then: Instant) -> Most {
+        Most(self.0.iter().filter(|(_, at)| *at > then).copied().collect())
+    }
+
+    /// The most, and when it was read last.
+    pub fn get(&self) -> Option<(u64, Instant)> {
+        Some((self.0.first()?.0, self.0.last()?.1))
     }
 }
 
@@ -1072,6 +1101,18 @@ mod tests {
         other.push(Step { moment: Moment(moment(1).0, 1), ..step(1, Did::Summoned, 0) });
         let both = often.with(&other);
         assert!(often.0.len() == HELD && matches!(both[..], [Step { did: Did::Done { times: 1, .. }, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times, .. }, .. }] if times as usize == HELD + 8), "{both:?}");
+        // A border is between those too, however full it is.
+        let mut often = Course::default();
+        for at in 1..HELD as u64 {
+            often.push(step(at, if at % 2 == 0 { Did::PanelOpened } else { Did::PanelClosed }, 1));
+        }
+        let now = |ms| Step::new(1, None, Did::Done { job: Job::Input, times: 1, ms }, None);
+        often.push(now(900));
+        let then = Moment::border();
+        std::thread::sleep(Duration::from_millis(1));
+        often.push(now(1));
+        often.push(now(2));
+        assert!(matches!(often.since(then).with(&Course::default())[..], [Step { did: Did::Done { times: 2, ms: 2, .. }, .. }]), "{often:?}");
         let turns = [Moment::now(), Moment::around(), Moment::now()].map(|m| m.1);
         assert!(turns[0] < turns[1] && turns[1] <= turns[2], "{turns:?}");
         let mut other = Course::default();
@@ -1080,6 +1121,22 @@ mod tests {
         let both = course.with(&other);
         assert_eq!((both.len(), both.iter().filter(|s| s.did == Did::Woke).count()), (STEPS, 1));
         assert!(both.is_sorted_by_key(|s| s.at) && both.iter().all(|s| s.did != Did::Summoned));
+    }
+
+    #[test]
+    fn the_most_is_that_of_what_was_read_since() {
+        let (start, at) = (Instant::now(), Duration::from_secs);
+        let mut most = Most::default();
+        assert_eq!(most.get(), None);
+        for (n, claimed) in [(1, 5), (2, 18), (3, 12), (4, 7), (5, 9)] {
+            most.read(claimed, start + at(n));
+        }
+        assert_eq!(most.get(), Some((18, start + at(5))));
+        assert_eq!([1, 2, 3, 5].map(|n| most.since(start + at(n)).get().map(|(c, _)| c)), [Some(18), Some(12), Some(9), None]);
+        for n in 0..2 * HELD as u64 {
+            most.read(3 * HELD as u64 - n, start + at(9 + n));
+        }
+        assert!(most.0.len() == HELD && most.get().is_some_and(|(c, _)| c == 3 * HELD as u64));
     }
 
     #[test]

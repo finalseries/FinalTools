@@ -725,9 +725,11 @@ fn clear(what: Clearing) -> Went {
                 return cancelled;
             }
             let Some(dir) = data_dir() else { return Err(text::LOG_FAILED.to_string()) };
+            // What happens from here on is not of what was to be cleared.
+            let then = ft_common::health::Moment::border();
             // What was waiting reaches the file first, so the clear takes it too.
             crate::util::flush_log(std::time::Duration::from_secs(1));
-            let crashes = super::crashes::clear() & super::health::clear();
+            let crashes = super::crashes::clear() & super::health::clear(then);
             match clear_log(&dir) {
                 Ok(()) if !crashes => Err(text::LOG_FAILED.to_string()),
                 Ok(()) => {

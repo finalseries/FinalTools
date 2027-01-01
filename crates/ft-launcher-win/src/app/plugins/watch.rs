@@ -9,7 +9,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ft_common::health::{self, Clue, Course, Did, Event, Growth, Job, Judged, Made, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
+use ft_common::health::{self, Clue, Course, Did, Event, Growth, Job, Judged, Made, Most, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
 use ft_plugin_core::manifest::Plugin;
 use ft_plugin_core::process::last_word;
 use ft_win_common::usage::{self, Anatomy, Member, Reading};
@@ -66,7 +66,7 @@ struct Inner {
     over: bool,
     /// When it failed, if it did, also by the clock, and what this program had then: the window may hear of it much later.
     failed: Option<(Instant, u64, Option<u64>)>,
-    /// When what it did was forgotten last ([`Watch::forget`]): a failure of before is none of its steps, however late it is heard of.
+    /// When what it did was forgotten last ([`Watch::forget`]), or this was made: a failure of before is none of its steps, however late it is heard of.
     forgotten: Option<Instant>,
     /// So much later it is for how long it rested.
     #[cfg(test)]
@@ -94,7 +94,7 @@ struct Inner {
     /// What it was made of when it had just started.
     first: Option<Made>,
     /// The most it had at rest, until somebody took it, and when it was read last.
-    highest: Option<(u64, Instant)>,
+    highest: Most,
 }
 
 impl std::fmt::Debug for Inner {
@@ -111,12 +111,14 @@ pub(in crate::app) struct Facts {
     /// Another than what was told before, or the same seen once more.
     pub event: Event,
     /// The most it had at rest until then, where that was not told yet.
-    pub highest: u64,
+    pub highest: Most,
     pub clue: Option<Clue>,
     pub made: Option<Made>,
     pub first: Option<Made>,
     pub processes: Each,
     pub course: Course,
+    /// When what it did was forgotten last, or its watch began: all of this is of after that.
+    pub since: Option<Instant>,
     /// When this was found, also in seconds since 1970.
     pub at: Instant,
     pub when: u64,
@@ -246,7 +248,7 @@ impl Watch {
     pub(super) fn new(plugin: &Plugin, before: Option<(String, Course)>) -> Watch {
         static LAST: AtomicU64 = AtomicU64::new(0);
         let of = Of::plugin(plugin);
-        let mut inner = Inner::default();
+        let mut inner = Inner { forgotten: Some(Instant::now()), ..Inner::default() };
         if let Some((version, course)) = before {
             inner.course = course;
             if version != of.version {
@@ -380,7 +382,7 @@ impl Watch {
         // What it was before says nothing of now.
         (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
         let Some(judged) = judged else { return (false, false) };
-        i.highest = Some((i.highest.map_or(0, |(most, _)| most).max(judged.claimed), at));
+        i.highest.read(judged.claimed, at);
         let then = now();
         i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
         i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(judged.over.as_secs())));
@@ -405,7 +407,7 @@ impl Watch {
     /// What it did until `then` is forgotten, and what stayed each time.
     fn forget(&self, then: Instant) {
         let mut i = self.inner();
-        (i.course, i.growth, i.highest) = (i.course.since(then), Growth::default(), i.highest.filter(|(_, at)| *at > then));
+        (i.course, i.growth, i.highest) = (i.course.since(then), Growth::default(), i.highest.since(then));
         i.forgotten = Some(then);
     }
 
@@ -451,12 +453,12 @@ impl Watch {
     fn facts(&self, i: &Inner, trouble: Trouble, event: Event) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, event, highest: i.highest.map_or(0, |(most, _)| most), clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), wrote: None }
+        Facts { of: self.of.clone(), trouble, event, highest: i.highest.clone(), clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), since: i.forgotten, at: Instant::now(), when: now(), wrote: None }
     }
 
     /// The most it had at rest since this was asked last.
     fn take_highest(&self) -> Option<(u64, Instant)> {
-        self.inner().highest.take()
+        std::mem::take(&mut self.inner().highest).get()
     }
 
     fn seen(&self) -> Seen {
@@ -912,19 +914,22 @@ mod tests {
         let then = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
         // What is done after that is, though it was there before this was asked for.
-        let most = Some((99 * MB, Instant::now()));
-        watch(&p).inner().highest = most;
+        let at = Instant::now();
+        // That was its most until then, and is not any more.
+        watch(&p).inner().highest = Most::default();
+        watch(&p).inner().highest.read(99 * MB, then);
+        watch(&p).inner().highest.read(9 * MB, at);
         watch(&p).inner().course.push(Step::new(now(), None, Did::Updated, None));
         p.forget_done(then);
-        assert_eq!(watch(&p).inner().highest, most);
+        assert_eq!(watch(&p).inner().highest.get(), Some((9 * MB, at)));
         assert!(watch(&p).inner().course.with(&Course::default()).iter().map(|s| s.did).eq([Did::Updated]));
         p.forget_done(Instant::now());
-        assert_eq!(watch(&p).inner().highest, None);
+        assert_eq!(watch(&p).inner().highest.get(), None);
         assert!(watch(&p).inner().course.with(&Course::default()).is_empty());
         assert!(p.take_news().iter().all(|n| !matches!(n, News::Trouble(_))));
         // Before it is started again what it was is written once more, as the same.
         p.note_unwell("echo");
-        assert!(matches!(&troubles(&mut p)[..], [more] if more.event == f.event && more.highest >= 25 * MB));
+        assert!(matches!(&troubles(&mut p)[..], [more] if more.event == f.event && more.highest.get().is_some_and(|(most, _)| most >= 25 * MB)));
         let _ = p.end_plugin("echo");
         assert!(p.standing().is_empty(), "the person ended it: that is no failure");
         assert!(p.start_kept("echo"));
