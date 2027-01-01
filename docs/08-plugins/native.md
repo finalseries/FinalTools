@@ -321,8 +321,8 @@ place of the WebAssembly exports. `Plugin` gains `started` (once, right after `r
 so a busy plug-in can ask `Host::quitting()`. `Host::remote()` gives a handle other threads may send through. What the plug-in
 prints goes nowhere instead of into the frames. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
 One that comes out of the plug-in's own functions ends the process, with 101 as its number, whatever is around `run`.
-Its words come with the place where it was, if every panic with the same words so far was at that one: one may be caught, and thrown on
-later, and nothing tells which of several it is. After very many different ones no new one has a place.
+Its words come with the only place where a panic with the same words was seen so far, said as that, caught or not: one may be thrown on
+later, or with no panic of its own. Where they were seen at several places none is told, nor for new words after very many different ones.
 Where the process ends with it, the last line says so, with the number of the process: the host offers the text with the record of that end and of no other. A panic the plug-in
 goes on after, on another thread or caught, leaves another last line, and nothing is written over the text the process ends with, nor does another number take the place of its own.
 A message longer than a frame may be ends the process the same way, on any thread: nobody would answer it.

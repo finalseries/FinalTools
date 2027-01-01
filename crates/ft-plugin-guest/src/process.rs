@@ -123,14 +123,15 @@ impl Panics {
         self.known.drain(..self.known.len() - keep);
     }
 
-    /// The error text of the panic with `payload`, which the process ends with. Its place is told where there is but one that it can be.
+    /// The error text of the panic with `payload`, which the process ends with. Where there is but one place at which these words were
+    /// said, that is told, as what it is: it may be of one that was caught, as one thrown on with no panic of its own has no place.
     fn text_of(&self, payload: &(dyn Any + Send)) -> String {
         let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
         let place = self.known.iter().find(|(words, _)| words == said).and_then(|(_, place)| place.as_ref());
         // More is not written.
         let said = &said[..said.floor_char_boundary(CRASH_TEXT)];
         match place {
-            Some(place) => format!("panicked (seen with these words at no other place than {place}):\n{said}"),
+            Some(place) => format!("panicked (the only place seen with these words, caught or not: {place}):\n{said}"),
             None => format!("panicked:\n{said}"),
         }
     }
@@ -297,7 +298,11 @@ pub fn run<P: Plugin>() -> ! {
     std::panic::set_hook(Box::new(move |info| {
         let why = info.to_string();
         // Nothing is left to come after it where a panic aborts.
-        of.crash.write(&why, cfg!(panic = "abort").then_some(ABORTED));
+        let code = of.crash.write(&why, cfg!(panic = "abort").then_some(ABORTED));
+        // Another thread ends the process already, and the text is of that.
+        if let Some(code) = code.filter(|code| cfg!(panic = "abort") && *code != ABORTED) {
+            exit(code);
+        }
         PANICS.lock().unwrap_or_else(PoisonError::into_inner).add(info.payload(), info.location());
     }));
     // Only a panic that nobody caught comes back from there, and the process ends with it.
@@ -442,7 +447,7 @@ mod tests {
         assert!(written().starts_with(&end) && !written().ends_with(&end));
         assert_eq!(crash.write("why", Some(101)), Some(101));
         crash.write("another thread's", None);
-        assert_eq!(crash.write("another end", Some(1)), Some(101), "it ends as the text says");
+        assert_eq!([1, ABORTED].map(|code| crash.write("another end", Some(code))), [Some(101); 2], "it ends as the text says");
         assert_eq!(written(), format!("why\n{end}"));
         std::fs::remove_file(&file).unwrap();
     }
@@ -457,13 +462,13 @@ mod tests {
         panics.add(&"another", Some(there));
         panics.add(&"timeout", Some(here));
         for said in [Box::new("timeout") as Box<dyn Any + Send>, Box::new(String::from("timeout"))] {
-            assert_eq!(panics.text_of(&*said), format!("panicked (seen with these words at no other place than {here}):\ntimeout"));
+            assert_eq!(panics.text_of(&*said), format!("panicked (the only place seen with these words, caught or not: {here}):\ntimeout"));
         }
         // The first is thrown on after one that said the same elsewhere.
         panics.add(&"timeout", Some(there));
         panics.add(&"timeout", Some(there));
         assert_eq!(panics.text_of(&"timeout"), "panicked:\ntimeout", "it is one of two");
-        assert!(panics.text_of(&"another").contains(&format!("than {there}):")));
+        assert!(panics.text_of(&"another").contains(&format!("caught or not: {there}):")));
         assert_eq!(panics.text_of(&"never heard of"), "panicked:\nnever heard of");
         assert_eq!(panics.text_of(&7), "panicked with something that is no text");
         assert!(panics.text_of(&"x".repeat(2 * CRASH_TEXT)).len() < CRASH_TEXT + 20);

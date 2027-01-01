@@ -954,6 +954,7 @@ impl Record {
         named(&self.name)
             && plain(&self.version)
             && plain(&self.app)
+            && (1..=self.times).contains(&self.alike)
             && self.highs.len() <= 2
             && self.highs.iter().all(|h| plain(&h.version))
             && self.processes.len() <= PROCESSES
@@ -1108,8 +1109,9 @@ impl Kept {
         }
         self.counted.retain(Event::is_held);
         let one = u32::from(self.counted.insert(new.event.clone()));
-        let kept = [&mut self.records, &mut self.over].into_iter().find_map(|all| Some(all.remove(all.iter().position(|r| r.same(&new))?)));
-        if let Some(mut old) = kept {
+        let mut over = false;
+        let kept = [(&mut self.records, false), (&mut self.over, true)].into_iter().find_map(|(all, over)| Some((all.remove(all.iter().position(|r| r.same(&new))?), over)));
+        if let Some((mut old, was_over)) = kept {
             let mut ways = std::mem::take(&mut old.ways);
             if ways.0.is_empty() {
                 ways.add(old.moment, old.trouble, old.alike, &old.event);
@@ -1121,13 +1123,19 @@ impl Kept {
             }
             let (times, alike) = (old.times.saturating_add(one), ways.alike());
             // The same told of again, and without what was found in its memory then.
+            // One that had to go for newer ones comes back for what is newer yet, also where there is room by now.
+            over = was_over && new.moment.0 <= old.moment.0;
             let says_less = new.event == old.event && new.moment.0 == old.moment.0 && new.made.is_none() && old.made.is_some();
             if says_less || new.moment.0 < old.moment.0 {
                 new = old;
             }
             (new.times, new.alike, new.ways) = (times, alike, ways);
         }
-        self.records.insert(0, new);
+        if over {
+            self.over.push(new);
+        } else {
+            self.records.insert(0, new);
+        }
         self.tidy(now);
     }
 
@@ -1543,6 +1551,24 @@ mod tests {
             assert_eq!((kept.records[1].times, kept.records[1].alike, kept.over.len()), (2, 2, 1), "{late}");
             assert!(kept.tidy(23 + KEPT_SECS) && kept.over.is_empty(), "nor is that kept for longer");
         }
+        // Nothing but a newer one brings it back, also where another was deleted.
+        for after in [false, true] {
+            let mut kept = Kept::default();
+            let all: Vec<Record> = (1..=21).map(|n| Record { version: format!("1.{n}.0"), ..record(quit(101), n) }).collect();
+            all.iter().for_each(|r| kept.take(r.clone(), 22));
+            let delete = |kept: &mut Kept| drop(kept.records.remove(0));
+            if !after {
+                delete(&mut kept);
+            }
+            kept.take(all[0].clone(), 22);
+            kept.take(Record { event: Event::new(), at: 0, moment: moment(0), ..all[0].clone() }, 22);
+            if after {
+                delete(&mut kept);
+            }
+            assert_eq!((kept.records.len(), kept.over.len(), kept.over[0].times, kept.over[0].at), (KEPT - 1, 1, 2, 1), "{after}");
+            kept.take(Record { event: Event::new(), at: 22, moment: moment(22), ..all[0].clone() }, 22);
+            assert_eq!((kept.records.len(), kept.records[0].times, kept.over.len()), (KEPT, 3, 0), "{after}");
+        }
         // One that is too old to be there is not counted on.
         let mut kept = Kept::default();
         kept.take(record(quit(101), 10), 10);
@@ -1746,6 +1772,8 @@ mod tests {
             assert_eq!(text(Record { version: format!("1{end}"), ..record(quit(1), 5) }), 0);
         }
         assert_eq!(text(Record { version: "1".repeat(65), ..record(quit(1), 5) }), 0);
+        // It was not so more often in a row than it was at all.
+        assert_eq!([(1, 2), (2, 2), (2, 0), (0, 0)].map(|(times, alike)| text(Record { times, alike, ..record(quit(1), 5) })), [0, 1, 0, 0]);
         // Of several that are one and the same only the first is taken, so that it can be deleted.
         let twice = Kept { records: vec![Record { times: 3, ..record(quit(1), 5) }, record(quit(2), 4), record(Trouble::NoFolder, 3)], ..Kept::default() }.checked(5, |_| None);
         assert_eq!(twice.records.iter().map(|r| (r.times, r.at)).collect::<Vec<_>>(), [(3, 5), (1, 3)]);
