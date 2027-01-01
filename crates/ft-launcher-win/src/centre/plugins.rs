@@ -797,7 +797,7 @@ fn look_at(id: String) {
 }
 
 /// Where the way back from a plug-in's page leads, when that is the store or another plug-in's page.
-pub(super) fn leads_back(store: bool) -> Option<String> {
+pub fn leads_back(store: bool) -> Option<String> {
     with_live(|l| match l.trail.last() {
         Some((id, _)) => Some(l.entries.iter().find(|e| e.id == *id).map_or(id.as_str(), Entry::shown_name).to_string()),
         None if !store => None,
@@ -1510,7 +1510,7 @@ fn store_drawn(l: &Live) -> Drawn {
     let shown = |id: &str| parts.iter().flat_map(|p| &p.entries).any(|e| e.id == id);
     items.extend(now.getting.iter().filter(|g| !g.waits && !shown(&g.id)).map(|g| kit::note(&g.line)));
     items.extend(now.outcomes.iter().filter(|o| !l.seen.contains(o) && !o.plugin.as_deref().is_some_and(shown)).map(|o| line(&(o.text.clone(), !o.ok))));
-    items.extend(updates(l).map(Item::Banner));
+    items.extend(updates(l).into_iter().flat_map(|b| [Item::Banner(b), Item::Gap]));
     let searching = is_searching(l);
     let some = parts.iter().any(|p| !p.entries.is_empty());
     let shelves = parts.iter().map(|p| Shelf {
