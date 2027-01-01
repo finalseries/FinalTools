@@ -402,8 +402,8 @@ fn a_plug_in_that_ends_on_its_own_or_panics_is_noticed() {
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
     assert!(crash.contains("asked to trap") && !crash.contains("slip") && crash.ends_with(&ends), "{crash}");
 
-    // Of several it caught, the one it ends with, and every place where one said the same.
-    for (which, placed) in [("first", 1), ("alike", 2)] {
+    // Of several it caught, the one it ends with, and where that was, unless two said the same.
+    for (which, placed) in [("first", 1), ("alike", 0)] {
         let mut run = Run::open(which, Limits::default());
         let ends = last_word(run.host.pid());
         run.host.input(&format!("!trap {which}"));

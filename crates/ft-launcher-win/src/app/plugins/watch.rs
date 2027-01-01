@@ -721,17 +721,23 @@ impl Plugins {
     pub(in crate::app) fn last_news(&mut self, limit: Duration) -> Vec<News> {
         let until = Instant::now() + limit;
         let shared = self.looks.clone();
-        let (looks, untold) = {
-            let mut looks = shared.lock().unwrap_or_else(PoisonError::into_inner);
-            let untold: Vec<Facts> = self.watches().flat_map(|(watch, _)| watch.untold()).collect();
-            (std::mem::take(&mut *looks), untold)
-        };
-        self.tell(untold);
-        for (look, plain) in looks {
-            // Nothing is ever sent: it ends with the look. Should that end yet, it tells of the same event.
-            if look.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
-                self.tell(plain);
+        loop {
+            let (looks, untold) = {
+                let mut looks = shared.lock().unwrap_or_else(PoisonError::into_inner);
+                let untold: Vec<Facts> = self.watches().flat_map(|(watch, _)| watch.untold()).collect();
+                (std::mem::take(&mut *looks), untold)
+            };
+            self.tell(untold);
+            if looks.is_empty() {
+                break;
             }
+            for (look, plain) in looks {
+                // Nothing is ever sent: it ends with the look. Should that end yet, it tells of the same event.
+                if look.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    self.tell(plain);
+                }
+            }
+            // Another may have begun meanwhile.
         }
         // The rest stays as it came.
         for back in self.results.try_iter().collect::<Vec<_>>() {
@@ -1152,6 +1158,17 @@ mod tests {
         let told = p.last_news(Duration::from_secs(20));
         assert!(told.iter().any(|n| matches!(n, News::Trouble(f) if matches!(f.trouble, Trouble::Memory { .. }))), "{told:?}");
         thread.join().unwrap();
+        // So is one that begins while another is waited for.
+        let (first, looks) = (begins(&mut p.looks.lock().unwrap(), Vec::new()), p.looks.clone());
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            let look = begins(&mut looks.lock().unwrap(), plain.into_iter().filter_map(|n| if let News::Trouble(f) = n { Some(*f) } else { None }).collect());
+            drop(first);
+            look
+        });
+        let told = p.last_news(Duration::from_millis(500));
+        assert!(told.iter().any(|n| matches!(n, News::Trouble(f) if f.event == event && f.made.is_none())), "{told:?}");
+        drop(thread.join().unwrap());
         drop(p);
         gone(&data);
     }

@@ -60,66 +60,77 @@ pub(crate) struct Link {
 #[derive(Debug)]
 struct Crash {
     file: PathBuf,
-    /// Held while a text is written: one thread's is never mixed with another's. Whether what the process ends with was written: nothing
-    /// takes its place.
-    over: Mutex<bool>,
+    /// Held while a text is written: one thread's is never mixed with another's. The number the process ends with, once what it ends with
+    /// was written: nothing takes the place of either.
+    over: Mutex<Option<i32>>,
 }
 
+/// That of a process which aborts.
+const ABORTED: i32 = 0xC000_0409_u32 as i32;
+
 impl Crash {
-    /// Where the process `ends` with this, the text says so, and is written whole with that: what another thread wrote meanwhile is never
-    /// taken for it.
-    fn write(&self, why: &str, ends: bool) {
-        let end = if ends { last_word(std::process::id()) } else { WENT_ON.to_string() };
+    /// Where the process `ends` with this, and with that number, the text says so, and is written whole with that: what another thread
+    /// wrote meanwhile is never taken for it. The number it ends with comes back: that of the first text which said so.
+    fn write(&self, why: &str, ends: Option<i32>) -> Option<i32> {
+        let end = if ends.is_some() { last_word(std::process::id()) } else { WENT_ON.to_string() };
         let mut over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
-        if !*over {
+        if over.is_none() {
             *over = ends;
             let _ = std::fs::write(&self.file, format!("{}\n{end}", &why[..why.floor_char_boundary(CRASH_TEXT)]));
         }
+        *over
+    }
+
+    /// The process ends with this, unless it does with another thread's already.
+    fn end(&self, why: &str, code: i32) -> ! {
+        let code = self.write(why, Some(code)).unwrap_or(code);
+        exit(code)
     }
 }
 
-/// The panics of the process so far, on any thread: what each said, and where those that said it were. What the process ends with comes
-/// with its words alone: one may have been caught before, or thrown on with words that another said.
-static PANICS: Mutex<Panics> = Mutex::new(Panics(Vec::new()));
+/// The panics of the process so far, on any thread: what each said, and where, if all that said it were at one place. What the process
+/// ends with comes with its words alone: where several said them nothing tells which of those it is.
+static PANICS: Mutex<Panics> = Mutex::new(Panics { known: Vec::new(), forgot: false });
 
-struct Panics(Vec<(String, Vec<String>)>);
+struct Panics {
+    known: Vec<(String, Option<String>)>,
+    /// Some are not known any more: one with new words may not be the first with them.
+    forgot: bool,
+}
 
 impl Panics {
     /// The process may catch each and go on for long: all of them together are no longer than this, and those of long ago are forgotten.
     const MOST: usize = 4 * CRASH_TEXT;
     /// About what one takes besides its words.
     const EACH: usize = 128;
-    /// So many places are told, the last ones.
-    const PLACES: usize = 4;
 
     fn add(&mut self, payload: &(dyn Any + Send), place: Option<&Location>) {
         let Some(said) = said_by(payload) else { return };
-        let Some(place) = place.map(Location::to_string) else { return };
+        let place = place.map(Location::to_string);
         // More of it is not written, and is not worth the room.
         if said.len() > CRASH_TEXT {
             return;
         }
-        let known = self.0.iter().position(|(words, _)| words == said).map(|i| self.0.remove(i));
-        let (words, mut places) = known.unwrap_or_else(|| (said.to_string(), Vec::new()));
-        places.retain(|p| *p != place);
-        places.push(place);
-        places.drain(..places.len().saturating_sub(Self::PLACES));
-        self.0.push((words, places));
+        let known = self.known.iter().position(|(words, _)| words == said).map(|i| self.known.remove(i));
+        self.known.push(match known {
+            Some((words, before)) => (words, before.filter(|before| Some(before) == place.as_ref())),
+            None => (said.to_string(), place.filter(|_| !self.forgot)),
+        });
         // The newest stays, which the process may end with.
         let mut room = Self::MOST;
-        let keep = self.0.iter().rev().take_while(|(words, _)| room.checked_sub(words.len() + Self::EACH).is_some_and(|left| (room = left, true).1)).count();
-        self.0.drain(..self.0.len() - keep);
+        let keep = self.known.iter().rev().take_while(|(words, _)| room.checked_sub(words.len() + Self::EACH).is_some_and(|left| (room = left, true).1)).count();
+        self.forgot |= keep < self.known.len();
+        self.known.drain(..self.known.len() - keep);
     }
 
-    /// The error text of the panic with `payload`, which the process ends with. Nothing tells which of those that said the same it is, or
-    /// whether it is any: all of them are told, as what they are.
+    /// The error text of the panic with `payload`, which the process ends with. Its place is told where there is but one that it can be.
     fn text_of(&self, payload: &(dyn Any + Send)) -> String {
         let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
-        let places = self.0.iter().find(|(words, _)| words == said).map(|(_, places)| places.join(", "));
+        let place = self.known.iter().find(|(words, _)| words == said).and_then(|(_, place)| place.as_ref());
         // More is not written.
         let said = &said[..said.floor_char_boundary(CRASH_TEXT)];
-        match places {
-            Some(places) => format!("panicked (seen so far with these words, caught or not, at {places}):\n{said}"),
+        match place {
+            Some(place) => format!("panicked (seen with these words at no other place than {place}):\n{said}"),
             None => format!("panicked:\n{said}"),
         }
     }
@@ -150,8 +161,7 @@ impl Link {
     pub(crate) fn send(&self, message: &[u8], payload: &[u8]) {
         let sent = send_frame(&self.out, message, payload);
         if let Err(e) = sent.or_else(|e| if self.quitting() { Ok(()) } else { Err(e) }) {
-            self.crash.write(&e.to_string(), true);
-            exit(1);
+            self.crash.end(&e.to_string(), 1);
         }
     }
 
@@ -287,16 +297,15 @@ pub fn run<P: Plugin>() -> ! {
     std::panic::set_hook(Box::new(move |info| {
         let why = info.to_string();
         // Nothing is left to come after it where a panic aborts.
-        of.crash.write(&why, cfg!(panic = "abort"));
+        of.crash.write(&why, cfg!(panic = "abort").then_some(ABORTED));
         PANICS.lock().unwrap_or_else(PoisonError::into_inner).add(info.payload(), info.location());
     }));
     // Only a panic that nobody caught comes back from there, and the process ends with it.
     let Err(payload) = catch_unwind(AssertUnwindSafe(|| works::<P>(&link, input, quitting)));
     let why = PANICS.lock().unwrap_or_else(PoisonError::into_inner).text_of(&*payload);
-    link.crash.write(&why, true);
     // As the text says: whatever is around this, or on another thread, does not go on with it. The number is that of any program that
     // panics.
-    exit(101)
+    link.crash.end(&why, 101)
 }
 
 /// Hands the plug-in what the host says until it is over, which ends the process.
@@ -429,45 +438,48 @@ mod tests {
         let file = std::env::temp_dir().join(format!("ft-guest-crash-{}.txt", std::process::id()));
         let (crash, end) = (Crash { file: file.clone(), over: Mutex::default() }, last_word(std::process::id()));
         let written = || std::fs::read_to_string(&file).unwrap();
-        crash.write(&end, false);
+        assert_eq!(crash.write(&end, None), None);
         assert!(written().starts_with(&end) && !written().ends_with(&end));
-        crash.write("why", true);
-        crash.write("another thread's", false);
-        crash.write("another end", true);
+        assert_eq!(crash.write("why", Some(101)), Some(101));
+        crash.write("another thread's", None);
+        assert_eq!(crash.write("another end", Some(1)), Some(101), "it ends as the text says");
         assert_eq!(written(), format!("why\n{end}"));
         std::fs::remove_file(&file).unwrap();
     }
 
-    /// Every place where a panic said this is told, as what it is: one may be caught, and thrown on after another.
+    /// The place is that of this panic, or is not told: one may be caught, and thrown on after another.
     #[test]
     fn the_text_is_of_the_panic_the_process_ended_with() {
         let (here, there) = (Location::caller(), Location::caller());
-        let mut panics = Panics(Vec::new());
+        let new = || Panics { known: Vec::new(), forgot: false };
+        let mut panics = new();
         panics.add(&"timeout", Some(here));
         panics.add(&"another", Some(there));
         panics.add(&"timeout", Some(here));
         for said in [Box::new("timeout") as Box<dyn Any + Send>, Box::new(String::from("timeout"))] {
-            assert_eq!(panics.text_of(&*said), format!("panicked (seen so far with these words, caught or not, at {here}):\ntimeout"));
+            assert_eq!(panics.text_of(&*said), format!("panicked (seen with these words at no other place than {here}):\ntimeout"));
         }
         // The first is thrown on after one that said the same elsewhere.
         panics.add(&"timeout", Some(there));
         panics.add(&"timeout", Some(there));
-        assert!(panics.text_of(&"timeout").contains(&format!("at {here}, {there}):")));
-        assert!(panics.text_of(&"another").contains(&format!("at {there}):")));
+        assert_eq!(panics.text_of(&"timeout"), "panicked:\ntimeout", "it is one of two");
+        assert!(panics.text_of(&"another").contains(&format!("than {there}):")));
         assert_eq!(panics.text_of(&"never heard of"), "panicked:\nnever heard of");
         assert_eq!(panics.text_of(&7), "panicked with something that is no text");
         assert!(panics.text_of(&"x".repeat(2 * CRASH_TEXT)).len() < CRASH_TEXT + 20);
         // However many are caught, no more of them stays.
-        for n in 0..10_000 {
+        let mut panics = new();
+        for n in 0..300 {
             panics.add(&format!("{n}"), Some(here));
         }
+        assert!(!panics.forgot && panics.text_of(&"299").contains(&here.to_string()));
+        for n in 0..10_000 {
+            panics.add(&format!("{n}"), Some(there));
+        }
         panics.add(&"x".repeat(CRASH_TEXT), Some(here));
-        assert!(panics.0.len() < 1_000 && panics.0.iter().map(|(words, _)| words.len()).sum::<usize>() < Panics::MOST);
-        assert!(panics.text_of(&"9999").contains(&format!("at {here}):")) && panics.text_of(&"0").starts_with("panicked:"));
-        // Nor more places, of which the last stay.
-        let places = [Location::caller(), Location::caller(), Location::caller(), Location::caller(), Location::caller()];
-        places.iter().for_each(|place| panics.add(&"often", Some(place)));
-        let told = panics.text_of(&"often");
-        assert!(!told.contains(&places[0].to_string()) && places[1..].iter().all(|place| told.contains(&place.to_string())), "{told}");
+        assert!(panics.known.len() < 1_000 && panics.known.iter().map(|(words, _)| words.len()).sum::<usize>() < Panics::MOST);
+        // Whether the first with these words was there nobody knows by now.
+        panics.add(&"0", Some(there));
+        assert!(["0", "9999"].iter().all(|said| panics.text_of(said) == format!("panicked:\n{said}")));
     }
 }

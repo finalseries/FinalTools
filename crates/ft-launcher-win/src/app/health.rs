@@ -449,30 +449,27 @@ impl Hub {
 
     /// Deletes `record`, as the person saw it `then`: what happens while the file is written is of after that.
     fn delete(&mut self, record: &Record, then: Instant) -> Acted {
-        let Some(at) = self.kept.records.iter().position(|r| r.same(record)) else {
-            // Newer ones took its place while it was looked at, or it is deleted already.
-            if let Some(at) = self.kept.over.iter().position(|r| r.same(record)) {
-                let was = self.kept.over.remove(at);
-                self.was_deleted(was, then);
-            }
-            return Acted::Done;
+        let is_it = |r: &Record| r.same(record);
+        // Newer ones may have taken its place while it was looked at.
+        let over = !self.kept.records.iter().any(is_it);
+        let all = if over { &mut self.kept.over } else { &mut self.kept.records };
+        let Some(at) = all.iter().position(is_it) else {
+            // It is deleted already, or too old: also in the file, if that is as it should be.
+            return if self.dirty && !self.save() { Acted::Failed } else { Acted::Done };
         };
-        if self.kept.records[at] != *record {
-            return Acted::Newer;
+        if all[at] != *record {
+            return Acted::Newer(Box::new(all[at].clone()));
         }
-        let was = self.kept.records.remove(at);
-        if !self.save() {
-            self.kept.records.insert(at, was);
+        let was = all.remove(at);
+        if (!over || self.dirty) && !self.save() {
+            let all = if over { &mut self.kept.over } else { &mut self.kept.records };
+            all.insert(at, was);
             return Acted::Failed;
         }
-        self.was_deleted(was, then);
-        Acted::Done
-    }
-
-    /// Nothing of `was` until `then` comes back.
-    fn was_deleted(&mut self, was: Record, then: Instant) {
+        // Nothing of it until then comes back.
         self.deleted.retain(|((part, version, trouble), _)| (part, version) != (&was.part, &was.version) || !trouble.same(&was.trouble));
         self.deleted.push(((was.part, was.version, was.trouble), then));
+        Acted::Done
     }
 
     /// Where plug-in `id` writes its own text as it fails.
@@ -1271,11 +1268,24 @@ mod tests {
         // Nor does what is heard of after it bring back what was deleted, or what one that was removed had.
         let late = facts("echo", QUIT);
         let seen = hub.kept.records.iter().find(|r| matches!(r.trouble, Trouble::Quit { .. })).unwrap().clone();
-        assert!(hub.delete(&Record { times: 9, ..seen.clone() }, Instant::now()) == Acted::Newer && hub.kept.records.len() == 3);
+        assert!(hub.delete(&Record { times: 9, ..seen.clone() }, Instant::now()) == Acted::Newer(Box::new(seen.clone())) && hub.kept.records.len() == 3);
         assert!(hub.delete(&seen, Instant::now()) == Acted::Done && hub.delete(&seen, Instant::now()) == Acted::Done);
-        // Nor is one that had to go for newer ones while it was looked at counted on.
-        hub.kept.over.push(Record { version: "0.1.0".into(), ..seen.clone() });
-        assert!(hub.delete(&Record { version: "0.1.0".into(), ..seen }, Instant::now()) == Acted::Done && hub.kept.over.is_empty());
+        // Nor is one that had to go for newer ones while it was looked at counted on. What nobody saw of it stays.
+        let gone = Record { version: "0.1.0".into(), ..seen };
+        hub.kept.over.push(Record { times: 2, ..gone.clone() });
+        let Acted::Newer(gone) = hub.delete(&gone, Instant::now()) else { panic!("{:?}", hub.kept.over) };
+        assert!(gone.times == 2 && hub.delete(&gone, Instant::now()) == Acted::Done && hub.kept.over.is_empty());
+        // It may be in the file yet, where that could not be written as it went.
+        hub.kept.records.push(*gone.clone());
+        assert!(hub.save());
+        hub.kept.over.extend(hub.kept.records.pop());
+        let (file, text) = (hub.file.clone(), std::fs::read_to_string(&hub.file).unwrap());
+        assert!(text.contains("0.1.0"));
+        hub.file = folder.0.clone();
+        assert!(!hub.save() && hub.delete(&gone, Instant::now()) == Acted::Failed && hub.kept.over.len() == 1);
+        hub.file = file;
+        assert!(hub.delete(&gone, Instant::now()) == Acted::Done && hub.kept.over.is_empty());
+        assert!(!std::fs::read_to_string(&hub.file).unwrap().contains("0.1.0"));
         // With the last of all that is kept the file goes.
         let other = Folder::new("bare");
         let mut bare = other.hub();

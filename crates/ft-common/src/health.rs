@@ -816,9 +816,10 @@ pub struct Record {
 }
 
 /// How it happened each time, in this run of the program, in that order: one may be heard of late. Each with how often it was so in a
-/// row, which is more than once only for what the file had. It makes no two records different.
+/// row, which is more than once only for what the file had, and the number of its event, by which one that is told of again is known:
+/// the event itself would be held by this. It makes no two records different.
 #[derive(Clone, Debug, Default)]
-pub struct Ways(Vec<(Moment, Trouble, u32)>);
+pub struct Ways(Vec<(Moment, Trouble, u32, u64)>);
 
 impl PartialEq for Ways {
     fn eq(&self, _: &Ways) -> bool {
@@ -829,9 +830,20 @@ impl PartialEq for Ways {
 impl Eq for Ways {}
 
 impl Ways {
-    fn add(&mut self, at: Moment, trouble: Trouble, times: u32) {
+    /// That of `event` is told of again, as of `at`: it is where the later of both is, and no more than it was.
+    fn again(&mut self, at: Moment, trouble: Trouble, event: &Event) {
+        let Some(i) = self.0.iter().position(|(when, .., e)| *e == event.0 && when.0 < at.0) else { return };
+        let (when, was, times, _) = self.0.remove(i);
+        // Those that were put together with it stay where they were.
+        if times > 1 {
+            self.0.insert(i, (when, was, times - 1, 0));
+        }
+        self.add(at, trouble, 1, event);
+    }
+
+    fn add(&mut self, at: Moment, trouble: Trouble, times: u32, event: &Event) {
         let all = &mut self.0;
-        all.insert(all.partition_point(|(when, ..)| when.0 <= at.0), (at, trouble, times));
+        all.insert(all.partition_point(|(when, ..)| when.0 <= at.0), (at, trouble, times, event.0));
         // Nothing comes between two that are both settled: what was alike stays counted.
         let newest = all[all.len() - 1].0;
         let settled = all.iter().take_while(|(when, ..)| is_settled(*when, newest)).count().saturating_sub(1);
@@ -846,8 +858,8 @@ impl Ways {
     /// How often in a row it was as it was last.
     fn alike(&self) -> u32 {
         let mut before = self.0.iter().rev();
-        let Some((_, last, times)) = before.next() else { return 1 };
-        before.take_while(|(_, trouble, _)| trouble.is_alike(last)).fold(*times, |all, (.., times)| all.saturating_add(*times))
+        let Some((_, last, times, _)) = before.next() else { return 1 };
+        before.take_while(|(_, trouble, ..)| trouble.is_alike(last)).fold(*times, |all, (_, _, times, _)| all.saturating_add(*times))
     }
 }
 
@@ -1073,7 +1085,7 @@ impl Kept {
             r.processes = r.processes.iter().map(|p| p.checked(&r.part, program.as_deref())).collect();
         }
         // Each version is there once, or nobody could tell which of them counts.
-        self.highs.retain(|id, all| all.len() <= 2 && !matches!(&all[..], [a, b] if a.version == b.version) && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(breaks)));
+        self.highs.retain(|id, all| (all.len() == 1 || matches!(&all[..], [a, b] if a.version != b.version)) && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(breaks)));
         while self.highs.len() > PLUGINS {
             self.highs.pop_last();
         }
@@ -1085,7 +1097,7 @@ impl Kept {
     /// the same event. One from before the one that is kept, which took longer to be looked into, only counts.
     pub fn take(&mut self, mut new: Record, now: u64) {
         (new.times, new.alike, new.ways) = (1, 1, Ways::default());
-        new.ways.add(new.moment, new.trouble, 1);
+        new.ways.add(new.moment, new.trouble, 1, &new.event);
         new.processes.truncate(PROCESSES);
         let cut = new.course.len().saturating_sub(STEPS);
         new.course.drain(..cut);
@@ -1100,10 +1112,12 @@ impl Kept {
         if let Some(mut old) = kept {
             let mut ways = std::mem::take(&mut old.ways);
             if ways.0.is_empty() {
-                ways.add(old.moment, old.trouble, old.alike);
+                ways.add(old.moment, old.trouble, old.alike, &old.event);
             }
             if one > 0 {
-                ways.add(new.moment, new.trouble, 1);
+                ways.add(new.moment, new.trouble, 1, &new.event);
+            } else {
+                ways.again(new.moment, new.trouble, &new.event);
             }
             let (times, alike) = (old.times.saturating_add(one), ways.alike());
             // The same told of again, and without what was found in its memory then.
@@ -1460,6 +1474,15 @@ mod tests {
             }
             assert!(kept.records[0].alike == 110 && kept.records[0].ways.0.len() <= 2, "{:?}", kept.records[0].ways);
         }
+        // One that is told of again is where the later of both is, whichever is heard of first.
+        for order in [[0, 1, 2, 3], [1, 0, 2, 3], [2, 1, 3, 0], [0, 2, 3, 1]] {
+            let once = record(quit(101), 10);
+            let all = [once.clone(), Record { at: 21, moment: moment(21), ..once }, record(quit(5), 15), record(quit(5), 16)];
+            let mut kept = Kept::default();
+            order.iter().for_each(|i| kept.take(all[*i].clone(), 30));
+            let [r] = &kept.records[..] else { panic!("{kept:?}") };
+            assert_eq!((r.times, r.alike, r.at), (3, 1, 21), "{order:?}");
+        }
         // The clock was set back since: what this run of the program saw later is later.
         let mut back = kept.clone();
         back.take(Record { moment: moment(23), ..record(quit(9), 4) }, 4);
@@ -1699,6 +1722,8 @@ mod tests {
         assert_eq!([2, 3].map(|n| text(Record { highs: highs(n), ..record(quit(1), 5) })), [1, 0]);
         let twice = Kept { highs: BTreeMap::from([("echo".to_string(), highs(2)), ("other".to_string(), highs(1))]), ..Kept::default() };
         assert!(twice.checked(5, |_| None).highs.keys().eq(["other"]), "nobody knows which of them it is");
+        let mut none = Kept { highs: (0..PLUGINS).map(|n| (format!("p{n}"), Vec::new())).collect(), ..Kept::default() }.checked(5, |_| None);
+        assert!(none.highs.is_empty() && none.rested("echo", "1.0.0", MB, moment(1)), "they take no place");
         let many = Kept { highs: (0..2 * PLUGINS).map(|n| (format!("p{n}"), highs(1))).collect(), ..Kept::default() };
         let mut many = many.checked(5, |_| None);
         assert_eq!(many.highs.len(), PLUGINS);

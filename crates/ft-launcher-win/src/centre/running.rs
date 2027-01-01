@@ -124,12 +124,12 @@ pub enum RunningAct {
 }
 
 /// What came of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Acted {
     Done,
     Failed,
-    /// What was to be deleted is not any more what the person saw.
-    Newer,
+    /// What was to be deleted is not any more what the person saw, but this.
+    Newer(Box<Record>),
     /// It runs only while the input window has it up: that is where it is started.
     Opens,
 }
@@ -1047,8 +1047,8 @@ fn record_items(s: &Shown, items: &mut Vec<Item>) {
     items.push(kit::warn(if s.copied == Some(false) {
         text::not_copied()
     } else {
-        match s.stuck {
-            Some(Acted::Newer) => text::newer(),
+        match &s.stuck {
+            Some(Acted::Newer(_)) => text::newer(),
             Some(_) => text::not_deleted(),
             None => "",
         }
@@ -1124,10 +1124,9 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
                 Acted::Done => {
                     step_back();
                 }
-                Acted::Newer => {
-                    let newer = with_live(|l| l.records.iter().find(|r| r.same(&record)).cloned()).flatten();
-                    let newer = newer.map(|r| opened(hooks, r));
-                    shown(|s| *s = Shown { stuck: Some(acted), ..newer.unwrap_or_else(|| s.clone()) });
+                Acted::Newer(ref newer) => {
+                    let newer = opened(hooks, *newer.clone());
+                    shown(|s| *s = Shown { stuck: Some(acted), ..newer });
                 }
                 _ => shown(|s| (s.copied, s.stuck) = (None, Some(acted))),
             }
@@ -1215,7 +1214,7 @@ mod tests {
         static NOW: RefCell<RunningNow> = RefCell::new(RunningNow::default());
         static ACTS: RefCell<Vec<RunningAct>> = const { RefCell::new(Vec::new()) };
         static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        static ANSWER: Cell<Acted> = const { Cell::new(Acted::Done) };
+        static ANSWER: RefCell<Acted> = const { RefCell::new(Acted::Done) };
     }
 
     fn plugin(id: &str) -> Part {
@@ -1258,7 +1257,7 @@ mod tests {
             current: || NOW.with(|n| n.borrow().clone()),
             act: |a| {
                 ACTS.with(|x| x.borrow_mut().push(a));
-                ANSWER.with(|x| x.get())
+                ANSWER.with_borrow(Acted::clone)
             },
             windows: |_| {},
             said: |r| (r.part == plugin("echo")).then(|| "secret-原文".to_string()),
@@ -1619,11 +1618,11 @@ mod tests {
         // From the list of what is unhealthy too; one that runs only with its panel opens in the input window.
         assert!(step_back() && !step_back());
         drawn();
-        ANSWER.with(|a| a.set(Acted::Opens));
+        ANSWER.set(Acted::Opens);
         let (_, way) = event(&Event::Click(ids::UNWELL));
         assert_eq!(way, Some(Way::Open("echo".into())));
         // That it could not be started is said, though nothing is unhealthy any more.
-        ANSWER.with(|a| a.set(Acted::Failed));
+        ANSWER.set(Acted::Failed);
         NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| p.state = State::Well));
         ends(HOOKS.with(|h| h.get()).unwrap(), "echo".into(), true);
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::not_started())));
@@ -1633,7 +1632,7 @@ mod tests {
         assert!(other.0.iter().any(|i| matches!(i, Item::Text { text, .. } if text == other.1)));
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::not_ended())));
         acts();
-        ANSWER.with(|a| a.set(Acted::Done));
+        ANSWER.set(Acted::Done);
         leave();
     }
 
@@ -1675,11 +1674,12 @@ mod tests {
         // One that is another by now is shown as it is, and is there still.
         event(&Event::Click(ids::RECORD + 1));
         NOW.with(|n| n.borrow_mut().records.iter_mut().for_each(|r| r.times = 7));
-        ANSWER.with(|a| a.set(Acted::Newer));
+        let newer = NOW.with(|n| n.borrow().records[1].clone());
+        ANSWER.set(Acted::Newer(Box::new(newer)));
         event(&Event::Click(ids::DELETE));
         assert!(says().contains("一共 7 次"), "{}", says());
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::newer())));
-        ANSWER.with(|a| a.set(Acted::Done));
+        ANSWER.set(Acted::Done);
         leave();
     }
 
