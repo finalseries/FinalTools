@@ -1361,6 +1361,7 @@ mod store {
                     background: made.id == "roon",
                     icon: None,
                     app: None,
+                    en: None,
                     page,
                     package: PackageFile {
                         url: format!("{RELEASES}/download/t/{}.zip", made.id),

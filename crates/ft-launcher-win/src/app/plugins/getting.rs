@@ -30,7 +30,7 @@ impl Live {
 
     /// Those asked for, as the pages show them.
     pub(super) fn getting_now(&self) -> impl Iterator<Item = GettingNow> + '_ {
-        self.getting.iter().map(|g| GettingNow { id: g.entry.id.clone(), line: if g.begun { text::downloading(&g.entry.name) } else { text::waiting(&g.entry.name) }, waits: !g.begun })
+        self.getting.iter().map(|g| GettingNow { id: g.entry.id.clone(), line: if g.begun { text::downloading(g.entry.shown_name()) } else { text::waiting(g.entry.shown_name()) }, waits: !g.begun })
     }
 }
 
@@ -105,7 +105,7 @@ pub(super) fn came(id: &str, result: Result<Box<Package>, String>) {
         _ if stopped => Some(text::DOWNLOAD_STOPPED.to_string()),
         Ok(package) => match named() {
             Ok(()) => {
-                install_package(&package, &entry.name);
+                install_package(&package, entry.shown_name());
                 None
             }
             Err(why) => Some(why.to_string()),

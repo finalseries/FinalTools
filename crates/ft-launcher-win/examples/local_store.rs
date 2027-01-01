@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ft_plugin_core::manifest::{self, Manifest};
+use ft_plugin_core::manifest::{self, English, Manifest};
 use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
 use ft_plugin_store::zip;
 use ft_update_core::hex;
@@ -116,6 +116,7 @@ fn shell(n: usize, program: &[u8], releases: &str) -> (EntryFile, (String, Vec<u
         account: None,
         close_first: false,
         removal: None,
+        en: Some(English { name: format!("Shell {of}").trim_end().into(), description: "An empty plug-in for walks: a manifest, and a program that doesn’t answer.".into(), removal: None }),
     };
     let text = manifest::encode(&m);
     let package = zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.exe", program), ("LICENSE", b"MIT OR Apache-2.0")], true);
@@ -133,7 +134,8 @@ fn shell(n: usize, program: &[u8], releases: &str) -> (EntryFile, (String, Vec<u
         background: m.background,
         icon: None,
         app: None,
-        page: Default::default(),
+        en: m.en.clone(),
+        page: serde_json::json!({ "summary": "只有清单和一个空程序", "features": ["看商店页面"], "changes": ["第一版"], "en": { "summary": "A manifest and an empty program", "features": ["See the store page"], "changes": ["First version"] } }),
         package: PackageFile { url: format!("{releases}{path}"), size: package.len() as u64, sha256: hex::encode(&sha256(&package).expect("a hash")) },
     };
     (entry, (format!("/r{path}"), package))

@@ -69,6 +69,7 @@ impl MockRuntime {
             account: None,
             close_first: false,
             removal: None,
+            en: None,
         };
         MockRuntime { plugins: vec![plugin] }
     }

@@ -212,7 +212,7 @@ impl Plugins {
 
     /// The name of the plug-in that is given the files, if it is not 文件预览.
     pub fn other_previewer(&self) -> Option<String> {
-        self.shows_files().map(|i| &self.runtime.plugins()[i]).filter(|p| p.id != ID).map(|p| p.name.clone())
+        self.shows_files().map(|i| &self.runtime.plugins()[i]).filter(|p| p.id != ID).map(|p| super::name_of(p).to_string())
     }
 
     /// Whether there is a plug-in for the preview. Of those that may not run only 文件预览 is offered: its name is on the button. One that is only allowed to run on the 我的扩展 page counts as none.

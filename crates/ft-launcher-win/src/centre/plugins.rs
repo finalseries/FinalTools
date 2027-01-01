@@ -26,6 +26,7 @@
 
 use ft_common::lang::Text;
 use ft_common::tr;
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -573,7 +574,7 @@ fn settle() {
         if l.ask.as_ref().is_some_and(|a| !stands(a)) {
             l.ask = None;
         }
-        let shots = shown_entry(l).and_then(|e| e.page.as_ref()).map_or(0, |p| p.shots.len());
+        let shots = shown_entry(l).and_then(Entry::shown_page).map_or(0, |p| p.shots.len());
         l.large = l.large.filter(|at| *at < shots);
         // The installed plug-in shown is one that is there: with the one chosen gone, the first.
         if !l.chosen.as_ref().is_some_and(|id| is_here(&l.now, id)) {
@@ -815,8 +816,8 @@ fn reinstall_entry<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a Entry> {
 }
 
 /// The one line about a plug-in.
-pub(super) fn summary(e: &Entry) -> &str {
-    e.page.as_ref().map_or(&e.description, |p| &p.summary)
+pub(super) fn summary(e: &Entry) -> String {
+    e.shown_page().map_or_else(|| e.shown_description().to_string(), |p| p.summary.clone())
 }
 
 /// The picture of plug-in `id`: the store's, else its own.
@@ -925,7 +926,7 @@ pub fn fold(app: Option<&PluginsNow>, text: &str, folded: bool) -> Option<Fold> 
 }
 
 fn broken_name(b: &BrokenNow) -> &str {
-    b.entry.as_ref().map_or(&b.id, |e| &e.name)
+    b.entry.as_ref().map_or(&b.id, Entry::shown_name)
 }
 
 /// The keywords of the installed plug-in chosen as the field shows them.
@@ -1067,7 +1068,7 @@ fn page_event(event: &Event) -> bool {
         Event::Click(ids::RETRY) => fetch_index(),
         Event::Choose(ids::SHOTS | SHEET, at) => {
             with_live(|l| {
-                let there = shown_entry(l).and_then(|e| e.page.as_ref()).is_some_and(|p| *at < p.shots.len());
+                let there = shown_entry(l).and_then(Entry::shown_page).is_some_and(|p| *at < p.shots.len());
                 l.large = there.then_some(*at);
             });
         }
@@ -1329,7 +1330,7 @@ fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
     let (line, tone) = said_of(l, e).unwrap_or_else(|| match standing {
         Standing::NeedsNewerHost | Standing::NotUpdated => (cannot(standing).to_string(), Tone::Warning),
         Standing::Broken => (broken_of(now, &e.id).map(why).unwrap_or_default(), Tone::Warning),
-        _ => (summary(e).to_string(), Tone::Secondary),
+        _ => (summary(e), Tone::Secondary),
     });
     let end = if let Some(g) = now.getting(&e.id) {
         Some(Act { label: underway(g).into(), sign: (!g.waits).then_some(Sign::Busy), ..Act::default() })
@@ -1338,7 +1339,7 @@ fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
     } else {
         installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true, sign: None })
     };
-    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.name.clone(), line, tone, end }
+    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end }
 }
 
 /// In place of the word on the button of one that is on its way.
@@ -1390,8 +1391,8 @@ fn page_items(l: &Live) -> Vec<Item> {
     if installed.is_some() {
         note.push_str(&format!(" · {}", text::INSTALLED_MARK));
     }
-    let page = e.page.clone().unwrap_or_default();
-    out.push(Item::Hero(Hero { picture: icon(&l.now, &l.entries, &e.id), icon: None, name: e.name.clone(), line: summary(e).to_string(), note, tags: broken.map(|b| broken_mark(b).to_string()).into_iter().collect(), buttons, switch: None, large: true }));
+    let page = e.shown_page().map(Cow::into_owned).unwrap_or_default();
+    out.push(Item::Hero(Hero { picture: icon(&l.now, &l.entries, &e.id), icon: None, name: e.shown_name().to_string(), line: summary(e), note, tags: broken.map(|b| broken_mark(b).to_string()).into_iter().collect(), buttons, switch: None, large: true }));
     out.extend(said_of(l, e).map(|(text, tone)| Item::Text { text, tone }));
     out.extend(broken.map(|b| kit::warn(&why(b))));
     if !cannot(&standing).is_empty() {
@@ -1410,7 +1411,7 @@ fn page_items(l: &Live) -> Vec<Item> {
     }
     let mut blocks = Vec::new();
     if page.features.is_empty() {
-        blocks.push(Block { title: text::DOES.into(), lines: vec![e.description.clone()], ..Block::default() });
+        blocks.push(Block { title: text::DOES.into(), lines: vec![e.shown_description().to_string()], ..Block::default() });
     } else {
         blocks.push(Block { title: text::DOES.into(), lines: page.features, ..Block::default() });
     }
@@ -1444,7 +1445,8 @@ fn shot(now: &PluginsNow, s: &ft_plugin_store::page::Shot) -> Shot {
 
 /// The screenshot made large.
 fn large(l: &Live) -> Option<Sheet> {
-    let shots = &shown_entry(l)?.page.as_ref()?.shots;
+    let page = shown_entry(l)?.shown_page()?;
+    let shots = &page.shots;
     let at = l.large?;
     Some(Sheet::Look { shot: shot(&l.now, shots.get(at)?), at, of: shots.len() })
 }
@@ -1461,18 +1463,18 @@ fn asks(l: &Live) -> Option<Sheet> {
     };
     let mut texts = Vec::new();
     if starts_to_stay(&l.now, e) {
-        texts.push(kit::warn(&text::starts_to_stay(&e.name, &e.version)));
+        texts.push(kit::warn(&text::starts_to_stay(e.shown_name(), &e.version)));
     } else if e.background {
         texts.push(kit::text(text::BACKGROUND.s()));
     }
     if asks_for_more(&l.now, e) {
-        texts.push(kit::warn(&text::asks_for_more(&e.name, &e.version)));
+        texts.push(kit::warn(&text::asks_for_more(e.shown_name(), &e.version)));
     }
     texts.extend([kit::text(text::TRUST.s()), kit::note(text::SOURCE.s())]);
     Some(Sheet::Ask {
         icon: None,
         picture: icon(&l.now, &l.entries, id),
-        title: text::ask(label, &e.name),
+        title: text::ask(label, e.shown_name()),
         note: format!("{version} · {} · {}", text::size(e.size), e.author),
         texts,
         buttons: vec![kit::button(ids::CLOSE, text::CANCEL.s()), kit::strong_if(ids::INSTALL, label, can_get(&l.now, id))],
@@ -1603,10 +1605,10 @@ fn installed_items(l: &Live, p: &InstalledNow, own: Vec<Item>, items: &mut Vec<I
     let free = is_free(now, &p.id);
     let version = p.update.as_ref().map_or_else(|| p.version.to_string(), |e| text::from_to(&p.version, &e.version));
     // The store's line is about the version it lists, and not about a plug-in made here under the same id.
-    let about = l.entries.iter().find(|e| e.id == p.id && e.version == p.version && !p.hand_made).map_or(p.description.as_str(), summary);
+    let about = l.entries.iter().find(|e| e.id == p.id && e.version == p.version && !p.hand_made).map_or_else(|| p.description.clone(), summary);
     let head = head(l, &p.id, &p.name, format!("{version} · {}", p.author), if p.background || p.stays() { vec![text::BACKGROUND_TAG.into()] } else { Vec::new() });
     let opens = p.opens().then(|| kit::strong_if(ids::OPEN, text::OPEN.s(), true)).map(|b| Button { strong: p.update.is_none(), ..b });
-    items.push(Item::Hero(Hero { line: about.into(), switch: p.enabled.map(|on| (ids::ENABLE, text::ENABLE.to_string(), on, free)), buttons: opens.into_iter().collect(), ..head }));
+    items.push(Item::Hero(Hero { line: about, switch: p.enabled.map(|on| (ids::ENABLE, text::ENABLE.to_string(), on, free)), buttons: opens.into_iter().collect(), ..head }));
     if p.hand_made {
         items.push(kit::note(text::HAND_MADE.s()));
     }
@@ -1760,6 +1762,7 @@ pub(crate) mod tests {
             background,
             icon: None,
             app: None,
+            en: None,
             page,
             package: ft_plugin_store::index::PackageFile { url: format!("{}/download/t/{id}.zip", ft_plugin_store::RELEASES), size: 10, sha256: "ab".repeat(32) },
         };

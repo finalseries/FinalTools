@@ -138,7 +138,7 @@ impl Together {
 
     /// Those whose turn is still to come, as the pages show them.
     pub(super) fn waiting(&self) -> impl Iterator<Item = GettingNow> + '_ {
-        self.left.iter().map(|e| GettingNow { id: e.id.clone(), line: text::waiting(&e.name), waits: true })
+        self.left.iter().map(|e| GettingNow { id: e.id.clone(), line: text::waiting(e.shown_name()), waits: true })
     }
 
     /// 允许连接扩展商店 was turned off, or the program ends.
@@ -213,14 +213,14 @@ pub(super) fn start(only: Option<&[(String, Version)]>) {
         let left = VecDeque::from(left);
         let (loaded, broken) = installed_now(l);
         let waiting = loaded.into_iter().filter_map(|p| p.update).chain(broken.into_iter().filter(|b| b.outdated).filter_map(|b| b.entry).filter(Entry::runnable));
-        let apart: Vec<String> = waiting.filter(|e| !all.contains(e) && !l.is_getting(&e.id)).map(|e| e.name).collect();
+        let apart: Vec<String> = waiting.filter(|e| !all.contains(e) && !l.is_getting(&e.id)).map(|e| e.shown_name().to_string()).collect();
         if left.is_empty() {
             // The page showed one, whose folder has gone or changed since.
             return l.say(ft_common::lang::sentences([text::CHANGED_MEANWHILE.s(), &text::updated_all(&[], &[], &apart)]));
         }
         // Named by the button, and gone or changed since: said at the end, as with one that goes later.
         let gone = only.unwrap_or_default().iter().filter(|(id, v)| !left.iter().any(|e| e.id == *id && e.version == *v));
-        let name = |id: &str| l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).map_or_else(|| id.to_string(), |e| e.name.clone());
+        let name = |id: &str| l.index.as_ref().and_then(|i| i.plugins.iter().find(|e| e.id == id)).map_or_else(|| id.to_string(), |e| e.shown_name().to_string());
         let failed = gone.map(|(id, _)| (name(id), text::CHANGED_MEANWHILE.into())).collect();
         l.unsaid(None);
         renew::ring_gone();
@@ -261,8 +261,8 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
         let step = l.came_of(&e.id).cloned();
         l.outcomes.retain(|o| Some(o) != step.as_ref());
         match step {
-            Some(o) if o.ok => l.together.done.push((e.name, e.version)),
-            o => l.together.failed.push((e.name, o.map(|o| o.text).unwrap_or_default())),
+            Some(o) if o.ok => l.together.done.push((e.shown_name().to_string(), e.version)),
+            o => l.together.failed.push((e.shown_name().to_string(), o.map(|o| o.text).unwrap_or_default())),
         }
     }
     while let Some(e) = l.together.left.pop_front() {
@@ -275,7 +275,7 @@ fn next(l: &mut Live) -> Option<(String, Version)> {
             l.together.now = Some(e);
             return Some(step);
         };
-        l.together.failed.push((e.name, why.into()));
+        l.together.failed.push((e.shown_name().to_string(), why.into()));
     }
     let mut all = std::mem::take(&mut l.together);
     // Packages may still be on their way for those that were passed over: nobody waits for them now.

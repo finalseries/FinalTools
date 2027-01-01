@@ -30,8 +30,8 @@ changes. Not under `releases/latest`: every plug-in has a release of its own, so
 
 `index.json` is UTF-8, at most 1 MiB, at most 500 plug-ins: `{ "v": 1, "generated": <Unix seconds>, "plugins": [ … ] }`.
 Each plug-in: `{ "id", "name", "version": "MAJOR.MINOR.PATCH", "author", "description"?, "api", "keywords": [1..8],
-"panel"?, "background"?, "icon"?, "page"?, "package": { "url", "size", "sha256" } }`.
-The id, name, version, author, description and keywords follow `plugin.json`'s rules exactly:
+"panel"?, "background"?, "icon"?, "en"?, "page"?, "package": { "url", "size", "sha256" } }`.
+The id, name, version, author, description, keywords and `en` follow `plugin.json`'s rules exactly:
 `index::decode` runs `ft_plugin_core::manifest::check` over them (with a stand-in entry name), so there is one rule
 set. The id is unique in the index. `api` is the plug-in's host API, per entry, so an older FinalTools can tell which
 entries it may install once the API moves: an entry for a later API is listed with 需要更新 FinalTools 才能安装此插件
@@ -52,6 +52,9 @@ page names the icon with its size and hash.
 lines, each line at most 100; `released` is `YYYY-MM-DD`. `icon` is `{ "url", "size", "sha256" }` and each of up to 5 `shots` the
 same with a `title` of at most 24 characters: a `.png` by the asset rule, an icon at most 1 MiB, a screenshot at most 2 MiB. The
 page is only read: it decides nothing about what is installed or run. So one that breaks a rule is left out, and its plug-in is listed without it.
+`en` (2027-01-01) has the page in English for an interface that is not in Chinese: `{ "summary", "features"?, "changes"?, "needs"?, "network"?,
+"running"?, "cost"?, "note"?, "shots"? }`, with up to 80 characters for the summary, 200 for a line and 48 for the title of a screenshot, since
+English takes about twice the letters on the same room. Without `shots` of its own it shows the page's; one without `en` is shown as it is.
 FinalTools 0.8.1 and earlier ignore the field. The plug-in repository's `ft-store` writes pages with a copy of this very file.
 
 `index.json.sig` is one base64 line (standard alphabet, padded, at most 1 KiB, one line feed after it allowed and no
@@ -92,7 +95,7 @@ entries, 64 MiB per entry, 96 MiB together, and a deflated entry over 100 times 
 Inside: `plugin.json` (checked as the host checks it), the `.exe` it names (`package::is_program`: `MZ`, then the header
 of a 64-bit program for the Windows desktop or console, not a DLL and not a driver, so a mistake in packing is told at install), the `.png` it names if any,
 and anything else at the root (a DLL, a licence, a readme). The manifest must say what the index entry said,
-field by field: id, version, api, name, author, description, keywords, `panel` and `background` (`package::matches`). The
+field by field: id, version, api, name, author, description, keywords, `panel`, `background` and `en` (`package::matches`). The
 store page showed the entry before 安装 was pressed, so a package that says otherwise (that it runs all the time, say) is
 refused with the field named, however good its hash.
 

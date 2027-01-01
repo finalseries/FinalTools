@@ -150,7 +150,7 @@ pub(super) fn close_to_update(l: &Live, id: &str, name: &str) -> String {
 }
 
 fn name_of(found: &Found) -> String {
-    found.plugin.as_ref().map_or_else(|_| found.id.clone(), |p| p.name.clone())
+    found.plugin.as_ref().map_or_else(|_| found.id.clone(), |p| super::name_of(p).to_string())
 }
 
 /// Has the plug-in asked on a thread of its own. False when it cannot be: it does not load, or it may not run.

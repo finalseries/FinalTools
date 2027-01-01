@@ -48,6 +48,7 @@ One per plug-in, beside its program, in the plug-in's folder under the data fold
 | `version` | string | `MAJOR.MINOR.PATCH`, as `Cargo.toml` writes it; the store orders versions by it |
 | `author` | string | As `name` |
 | `description` | string, optional | Up to 512 characters, same rules; empty when absent |
+| `en` | object, optional | `{ name, description?, removal? }` (2027-01-01): the same texts in English, each by the rule of the one it stands for, and one for each that is there, no more and no fewer. Shown wherever the interface is not in Chinese; the plug-in is found by both names in either language. Without it the texts above are shown in every language. A host from before the field ignores it |
 | `keywords` | array of strings | 1 to 8 distinct entries of 1 to 32 characters without white space or control characters; any script. Typed in the input window to summon the plug-in; a person can change them on the installed page |
 | `amounts` | array of strings, optional | Up to 256 distinct units, each as a keyword is written but without digits. A number beside one of them summons the plug-in with no keyword, and it is given the whole line (below) |
 | `entry` | string | A plain file name ending in `.exe`: ASCII letters, digits, `.`, `_`, `-`, not starting with `.`, no separator, not a device name, at most 128 bytes. Started from the plug-in's folder and nowhere else |

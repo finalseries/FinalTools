@@ -60,7 +60,7 @@
 //! package whose size and SHA-256 are the index's and whose manifest says what the index said. Anything else is
 //! refused with a line on the page and nothing on disk.
 
-use ft_common::lang::{sentences, Lang, Text};
+use ft_common::lang::{self, sentences, Lang, Text};
 use ft_common::{tr, trf};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -96,6 +96,7 @@ use crate::centre::plugins::{BrokenNow, GettingNow, IndexNow, InstalledNow, Last
 use crate::composio::Apps;
 use crate::util::log;
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize};
@@ -882,7 +883,13 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
         for kw in p.keywords.iter().filter(|_| phrase.is_none()) {
             consider(MatchOn::Keyword, kw, &first, true);
         }
-        consider(MatchOn::Name, &p.name, whole.as_ref().unwrap_or(&first), rest.is_empty());
+        // Its name in the other language finds it as well, and is not the one that is shown.
+        let shown = name_of(p);
+        let other = Some(&p.name).filter(|name| *name != shown).or_else(|| p.en.as_ref().map(|en| &en.name).filter(|name| *name != shown));
+        consider(MatchOn::Name, shown, whole.as_ref().unwrap_or(&first), rest.is_empty());
+        if let Some(other) = other {
+            consider(MatchOn::Alias, other, whole.as_ref().unwrap_or(&first), rest.is_empty());
+        }
         consider(MatchOn::Alias, &p.id, &first, true);
         if infer_first || whole.is_some() {
             if let Some(q) = &whole {
@@ -909,6 +916,11 @@ pub fn matches(plugins: &[Plugin], text: &str) -> Vec<Match> {
     }
     found.sort_by_key(|(rank, m)| (*rank, m.index));
     found.into_iter().map(|(_, m)| m).collect()
+}
+
+/// The name of a plug-in in the language in use.
+pub(super) fn name_of(p: &Plugin) -> &str {
+    p.name_in(lang::current().tag())
 }
 
 /// Whether the text is a name of 我的扩展, as it is written or in full pinyin: the rows are all the plug-ins then.
@@ -3138,7 +3150,7 @@ impl Plugins {
     /// The plug-ins as the session pins them, less those withheld.
     pub fn pinnable(&self) -> Vec<Extension> {
         let there = self.runtime.plugins().iter().filter(|p| !self.is_withheld(&p.id));
-        there.map(|p| Extension { key: pin_key(&p.id), display: p.name.clone().into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] }).collect()
+        there.map(|p| Extension { key: pin_key(&p.id), display: name_of(p).to_string().into(), aliases: &[], glyph: PLUGIN_GLYPH, leads: &[] }).collect()
     }
 
     /// The same, and the places a first install keeps: that of each plug-in which is not here yet, a press on it installing
@@ -3189,7 +3201,7 @@ impl Plugins {
         let top = self.top.min(found.len().saturating_sub(rows));
         for (j, m) in found.into_iter().enumerate().skip(top).take(rows) {
             let Some(p) = self.runtime.plugins().get(m.index) else { continue };
-            let (id, name) = (p.id.clone(), p.name.clone());
+            let (id, name) = (p.id.clone(), name_of(p).to_string());
             if let Some(line) = self.answer_line(&m, text, selected == Some(j), m.on != MatchOn::Answer && pinned.contains(&pin_key(&id))) {
                 out.push(line);
                 continue;
@@ -3455,7 +3467,7 @@ impl Plugins {
 
     /// The person's answer to the question; the passes that waited for it are got, or not.
     fn answer(&mut self, yes: bool) {
-        let Some(plugin) = self.open_plugin().map(|p| (p.id.clone(), p.name.clone())) else { return };
+        let Some(plugin) = self.open_plugin().map(|p| (p.id.clone(), name_of(p).to_string())) else { return };
         let Some(open) = self.open.as_mut() else { return };
         let (gen, run) = (open.gen, open.run);
         let Some(asking) = open.asking.take() else { return };
@@ -3493,7 +3505,7 @@ impl Plugins {
     /// worked out without knowing how a text wraps ([`plugin_panel::wanted_height`]), and the answers are to be in sight.
     fn question(&self) -> Option<Tree> {
         self.open.as_ref()?.asking.as_ref()?;
-        let plugin = in_width(&self.open_plugin()?.name, 24);
+        let plugin = in_width(name_of(self.open_plugin()?), 24);
         let account = in_width(&settings::account_name().unwrap_or_default(), 40);
         let text = |id: &str, text: String, style| Node { id: id.into(), kind: Kind::Text { text, style } };
         let button = |id: &str, label: &str, strong| Node { id: id.into(), kind: Kind::Button { label: label.into(), enabled: true, strong } };
@@ -4335,6 +4347,7 @@ mod panel_tests {
             account: None,
             close_first: false,
             removal: None,
+            en: None,
         }
     }
 
@@ -4510,6 +4523,21 @@ mod panel_tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         t.elapsed()
+    }
+
+    #[test]
+    fn a_plugin_goes_by_its_name_in_the_language_in_use_and_is_found_by_either() {
+        let en = ft_plugin_core::manifest::English { name: "Volume".into(), description: "Turns it down.".into(), removal: None };
+        let plugins = [Plugin { name: "音量".into(), description: "调小一点。".into(), en: Some(en), ..plugin("sound", &["vol-x"]) }, plugin("conv", &["convert"])];
+        for (language, shown, other) in [(Lang::Zh, "音量", "volume"), (Lang::En, "Volume", "音量")] {
+            lang::with(language, || {
+                assert_eq!(name_of(&plugins[0]), shown);
+                let on = |text: &str| matches(&plugins, text).iter().map(|m| (m.index, m.on)).collect::<Vec<_>>();
+                assert_eq!(on(shown), [(0, MatchOn::Name)], "{shown}");
+                assert_eq!(on(other), [(0, MatchOn::Alias)], "{other}");
+            });
+        }
+        assert_eq!(lang::with(Lang::En, || name_of(&plugins[1]).to_string()), plugins[1].name, "one without English keeps the name it has");
     }
 
     #[test]
@@ -8850,7 +8878,7 @@ impl StorePictures {
     /// screenshot. What the index no longer names is let go.
     fn missing(&mut self, index: &StoreIndex) -> VecDeque<(Image, bool)> {
         let Some(of) = &self.looking else { return VecDeque::new() };
-        let page = |e: &Entry| e.page.clone().unwrap_or_default();
+        let page = |e: &Entry| e.shown_page().map(Cow::into_owned).unwrap_or_default();
         let shown = index.plugins.iter().find(|e| Some(&e.id) == of.as_ref()).map(page).unwrap_or_default();
         let own = shown.icon.into_iter().map(|i| (i, false)).chain(shown.shots.into_iter().map(|s| (s.image, true)));
         let mut all: VecDeque<(Image, bool)> = VecDeque::new();
@@ -8860,7 +8888,8 @@ impl StorePictures {
             }
         }
         let pages = || index.plugins.iter().filter_map(|e| e.page.as_ref());
-        self.have.retain(|sha256, _| pages().any(|p| p.icon.iter().chain(p.shots.iter().map(|s| &s.image)).any(|i| i.sha256 == *sha256)));
+        let shots = |p: &'_ ft_plugin_store::page::Page, sha256: &str| p.shots.iter().chain(p.en.iter().flat_map(|en| &en.shots)).any(|s| s.image.sha256 == sha256);
+        self.have.retain(|sha256, _| pages().any(|p| p.icon.as_ref().is_some_and(|i| i.sha256 == *sha256) || shots(p, sha256)));
         all.retain(|(i, _)| !self.have.contains_key(&i.sha256));
         all
     }
@@ -9063,7 +9092,7 @@ impl Live {
 
     /// What the installed plug-in `id` is called.
     fn name_of(&self, id: &str) -> String {
-        self.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map_or_else(|| id.to_string(), |p| p.name.clone())
+        self.found.iter().find(|f| f.id == id).and_then(|f| f.plugin.as_ref().ok()).map_or_else(|| id.to_string(), |p| name_of(p).to_string())
     }
 
     /// The last step's own words.
@@ -9881,7 +9910,7 @@ fn start_install(id: &str, version: Version) {
             }
         };
         let releases = l.releases.clone()?;
-        l.job = Some(Job::Install { id: entry.id.clone(), name: entry.name.clone() });
+        l.job = Some(Job::Install { id: entry.id.clone(), name: entry.shown_name().to_string() });
         l.unsaid(Some(id));
         let ahead = l.together.ahead(&entry);
         Some((entry, ahead, releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), new_stop(l), l.hwnd))
@@ -10085,10 +10114,10 @@ fn installed_now(l: &Live) -> (Vec<InstalledNow>, Vec<BrokenNow>) {
                 let s = l.record.settings(&f.id);
                 loaded.push(InstalledNow {
                     id: p.id.clone(),
-                    name: p.name.clone(),
+                    name: name_of(p).to_string(),
                     version: p.version,
                     author: p.author.clone(),
-                    description: p.description.clone(),
+                    description: p.description_in(lang::current().tag()).to_string(),
                     keywords: s.keywords.clone().unwrap_or_else(|| p.keywords.clone()),
                     custom_keywords: s.keywords.is_some(),
                     enabled: l.disabled.as_ref().map(|d| {
@@ -10453,6 +10482,7 @@ mod tests {
             account: None,
             close_first: false,
             removal: None,
+            en: None,
         }
     }
 
@@ -10477,6 +10507,7 @@ mod tests {
             background: m.background,
             icon: None,
             app: m.app.clone(),
+            en: m.en.clone(),
             page: Default::default(),
             package: index::PackageFile { url: format!("{R}/download/echo-v{}/echo.zip", m.version), size: bytes.len() as u64, sha256: ft_update_core::hex::encode(&ft_update_win::crypto::sha256(bytes).unwrap()) },
         }

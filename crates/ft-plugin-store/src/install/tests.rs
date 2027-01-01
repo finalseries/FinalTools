@@ -642,7 +642,7 @@ fn the_scan_finds_removal_messages_even_when_the_manifest_is_refused() {
     let read = |text: &str| {
         fs.write(&dir.join(manifest::FILE), text.as_bytes()).unwrap();
         let found = scan(&fs, &plugins()).unwrap().remove(0);
-        assert_eq!(found.removal, manifest::removal_in(text), "{text}");
+        assert_eq!(found.removal, manifest::removal_in(text, "zh-CN"), "{text}");
         found
     };
     let mut m = package::tests::manifest();
