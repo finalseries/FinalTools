@@ -12,6 +12,8 @@ use crate::session::Section;
 pub enum ShotItem {
     Open,
     CopyPicture,
+    /// The file of a recording itself.
+    CopyFile,
     Pin,
     OpenLocation,
     CopyPath,
@@ -24,15 +26,17 @@ pub fn menu(hit: &Hit, pins: bool) -> Vec<ShotItem> {
         Place::File(p) => Some(p),
         Place::Clip(_) => None,
     };
+    // A path that is no text would be another one when copied.
+    let written = path.is_some_and(|p| String::from_utf16(p).is_ok());
     let offered = |i: &ShotItem| match i {
         ShotItem::Open => false,
         ShotItem::CopyPicture => picture,
+        ShotItem::CopyFile => !picture && written,
         ShotItem::Pin => picture && pins,
         ShotItem::OpenLocation => path.is_some(),
-        // A path that is no text would be another one when copied.
-        ShotItem::CopyPath => path.is_some_and(|p| String::from_utf16(p).is_ok()),
+        ShotItem::CopyPath => written,
     };
-    [ShotItem::CopyPicture, ShotItem::Pin, ShotItem::OpenLocation, ShotItem::CopyPath].into_iter().filter(offered).collect()
+    [ShotItem::CopyPicture, ShotItem::CopyFile, ShotItem::Pin, ShotItem::OpenLocation, ShotItem::CopyPath].into_iter().filter(offered).collect()
 }
 
 /// The two parts of the results, each with its own 显示更多 (REQ-1517).

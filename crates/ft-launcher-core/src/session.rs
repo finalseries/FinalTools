@@ -2134,7 +2134,7 @@ impl Session {
         self.next_ticket += 1;
         self.running.insert(ticket, Running { ran: Ran::Shot { place: place.clone(), item }, query: None });
         // A copy opens no window: the one in front before gets the focus back.
-        self.hide(now, matches!(item, ShotItem::CopyPicture | ShotItem::CopyPath), out);
+        self.hide(now, matches!(item, ShotItem::CopyPicture | ShotItem::CopyFile | ShotItem::CopyPath), out);
         out.push(Effect::UseShot { ticket, place, item });
     }
 
