@@ -730,7 +730,7 @@ impl Plugins {
 impl Resident {
     /// What process it was stopped over is written down.
     pub(super) fn went_wrong(&mut self, facts: Option<&Facts>) {
-        self.trouble = facts.map(|f| (f.trouble, now()));
+        self.trouble = facts.map(|f| (f.trouble, f.when));
     }
 }
 
@@ -940,7 +940,7 @@ mod tests {
     /// A failure is of the moment it was noticed at, however late the window hears of it.
     #[test]
     fn a_failure_is_of_its_own_moment() {
-        let (data, p) = begun("watch-late", "");
+        let (data, mut p) = begun("watch-late", "");
         let w = watch(&p);
         w.inner().doing = Some((Job::Input, Instant::now()));
         w.fails();
@@ -951,6 +951,9 @@ mod tests {
         assert!(f.course.until(f.at).ends_with(Did::Quit));
         assert!(matches!(w.is_over(Did::Quit), Some(News::Did(_, step)) if step.moment.is_until(f.at) && step.claimed.is_some()));
         assert!(w.is_over(Did::Ended).is_none());
+        // The page says the same of it as its record.
+        p.background.list[0].went_wrong(Some(&Facts { when: 5, ..f }));
+        assert_eq!(p.background.list[0].trouble.map(|(_, when)| when), Some(5));
         drop(p);
         gone(&data);
     }

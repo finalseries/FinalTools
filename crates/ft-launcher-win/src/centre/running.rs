@@ -188,6 +188,10 @@ mod text {
         tr!("一切正常", "Everything is fine")
     }
 
+    pub fn none_found() -> &'static str {
+        tr!("还没有发现问题", "No problem found so far")
+    }
+
     pub fn unwell(n: usize) -> String {
         trf!("有 {n} 项不健康", "{n} unhealthy")
     }
@@ -739,10 +743,12 @@ fn verdict(parts: &[PartNow]) -> Verdict {
     let count = |state| parts.iter().filter(|p| p.state == state).count();
     let (bad, high, none) = (count(State::Unwell), count(State::High), count(State::Unjudged));
     let (level, title, mut note) = match (bad, high) {
-        (0, 0) => (Level::Info, text::well().to_string(), String::new()),
-        (0, _) => (Level::Warning, text::high(high), String::new()),
-        (_, 0) => (Level::Error, text::unwell(bad), String::new()),
-        _ => (Level::Error, text::unwell(bad), text::high_too(high)),
+        // Nobody said of any that it is well.
+        (0, 0) if count(State::Well) == 0 => (None, text::none_found().to_string(), String::new()),
+        (0, 0) => (Some(Level::Info), text::well().to_string(), String::new()),
+        (0, _) => (Some(Level::Warning), text::high(high), String::new()),
+        (_, 0) => (Some(Level::Error), text::unwell(bad), String::new()),
+        _ => (Some(Level::Error), text::unwell(bad), text::high_too(high)),
     };
     // The screenshot program is never judged by itself.
     let none = none - parts.iter().filter(|p| p.part == Part::Screenshot && p.state == State::Unjudged).count();
@@ -752,7 +758,7 @@ fn verdict(parts: &[PartNow]) -> Verdict {
         }
         note.push_str(&text::unjudged(none));
     }
-    Verdict { level: Some(level), title, note }
+    Verdict { level, title, note }
 }
 
 impl Live {
@@ -1213,6 +1219,8 @@ mod tests {
             let v = verdict(&states.iter().map(|s| part(plugin("x"), 1, 0, *s)).collect::<Vec<_>>());
             (v.level, v.title, v.note)
         };
+        assert_eq!(of(&[State::Unjudged, State::Unjudged]), (None, "还没有发现问题".into(), "有 2 项现在不判断，原因写在各自的行里。".into()));
+        assert_eq!(of(&[State::Unjudged, State::Well]).1, "一切正常");
         assert_eq!(of(&[State::Well]), (Some(Level::Info), "一切正常".into(), String::new()));
         assert_eq!(of(&[State::High, State::Well]), (Some(Level::Warning), "有 1 项偏高".into(), String::new()));
         assert_eq!(of(&[State::High, State::Unwell, State::Unjudged]), (Some(Level::Error), "有 1 项不健康".into(), "另有 1 项偏高。有 1 项现在不判断，原因写在各自的行里。".into()));
