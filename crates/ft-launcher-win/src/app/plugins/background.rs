@@ -13,7 +13,7 @@ use crate::centre::plugins::OwnPage;
 /// How long after each crash in a row a plug-in is started again. After one more it is left until the person starts it.
 const RESTART_AFTER: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(10), Duration::from_secs(60)];
 /// One that ran this long before a crash starts the count anew.
-pub(super) const RAN_WELL: Duration = Duration::from_secs(10 * 60);
+const RAN_WELL: Duration = Duration::from_secs(10 * 60);
 /// It crashed once more than that.
 pub const LEFT_STOPPED: Text = Text::new("多次意外退出，已停止运行。再次打开它会重新启动", "It quit unexpectedly several times and was stopped. Open it to start it again");
 
@@ -32,11 +32,13 @@ pub(super) struct Background {
     /// The notices of plug-ins with no panel to show them in, for the notice window.
     said: Vec<String>,
     waits: [Duration; 3],
+    /// [`RAN_WELL`]
+    pub(super) ran_well: Duration,
 }
 
 impl Default for Background {
     fn default() -> Background {
-        Background { list: Vec::new(), runs: 0, read: false, over: false, asks: Vec::new(), scan: 0, said: Vec::new(), waits: RESTART_AFTER }
+        Background { list: Vec::new(), runs: 0, read: false, over: false, asks: Vec::new(), scan: 0, said: Vec::new(), waits: RESTART_AFTER, ran_well: RAN_WELL }
     }
 }
 
@@ -675,7 +677,7 @@ impl Plugins {
             _ => EXITED,
         });
         // That counts as the first again.
-        if why.is_some() && status.watch.ran_since(since) >= RAN_WELL {
+        if why.is_some() && status.watch.ran_since(since) >= self.background.ran_well {
             r.crashes = 0;
         }
         let facts = why.as_ref().and_then(|f| status.watch.ended(f, r.crashes as u32 + 1));
@@ -1027,9 +1029,7 @@ mod tests {
         // As if it had run for long before it crashed.
         p.close();
         p.background.list[0].crashes = 3;
-        if let State::Runs { since, .. } = &mut p.background.list[0].state {
-            *since = Instant::now().checked_sub(RAN_WELL).expect("the machine has run for ten minutes");
-        }
+        assert_eq!(std::mem::take(&mut p.background.ran_well), RAN_WELL);
         p.take_news();
         until(&mut p, |p| p.background.runs == 6);
         assert_eq!(p.background.list[0].crashes, 1);

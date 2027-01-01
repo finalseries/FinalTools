@@ -408,6 +408,11 @@ impl Course {
         Course(self.0.iter().filter(|s| s.moment.0.is_none_or(|at| at <= then)).cloned().collect())
     }
 
+    /// What happened after `then`.
+    pub fn since(&self, then: Instant) -> Course {
+        Course(self.0.iter().filter(|s| s.moment.0.is_some_and(|at| at > then)).cloned().collect())
+    }
+
     /// Whether that was the last thing that happened.
     pub fn ends_with(&self, did: Did) -> bool {
         self.0.last().is_some_and(|s| s.did == did)

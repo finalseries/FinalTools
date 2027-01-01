@@ -601,7 +601,7 @@ fn newly(since: &mut Option<u64>, bad: bool) -> Option<u64> {
 
 /// Looks into the memory of these processes, by which the trouble was found, beside the window, for a record.
 fn look_into(part: Part, trouble: Trouble, each: Each) {
-    let (hwnd, at) = (handles().hwnd.0 as isize, Instant::now());
+    let (hwnd, at, when) = (handles().hwnd.0 as isize, Instant::now(), now());
     // What the plug-ins did before is part of it, and nothing that happens from here on.
     take_news();
     let record = on(|h| {
@@ -610,7 +610,7 @@ fn look_into(part: Part, trouble: Trouble, each: Each) {
             _ => (both(text::main), &h.main),
         };
         let course = course.until(at).with(&Course::default());
-        Record { course, processes: processes(each.clone(), None), ..h.record(part, name, h.version.clone(), trouble) }
+        Record { course, processes: processes(each.clone(), None), at: when, moment: at.into(), ..h.record(part, name, h.version.clone(), trouble) }
     });
     let Some(record) = record else { return };
     let plain = Found { record: record.clone(), at };
@@ -893,22 +893,25 @@ pub(super) fn count() -> (usize, u64) {
 
 /// 清空日志 takes them too (REQ-432), with what the plug-ins had at rest (REQ-466).
 pub(super) fn clear() -> bool {
-    // What was found already goes with the rest, and what is being looked into is not written down when it comes.
-    take_news();
-    // What happens while the file is deleted is of after that.
+    // Of after that is also what happens while the file is deleted.
     let then = Instant::now();
-    with(|a| a.plugins.forget_done());
-    on(|h| {
+    let is_gone = on(|h| {
         match std::fs::remove_file(&h.file) {
             Err(e) if e.kind() != ErrorKind::NotFound => return false,
             _ => {}
         }
         (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some(then));
-        (h.main, h.around, h.search) = Default::default();
+        (h.main, h.around, h.search) = (h.main.since(then), h.around.since(then), h.search.since(then));
         h.deleted.clear();
         true
-    })
-    .unwrap_or(true)
+    });
+    if is_gone == Some(false) {
+        return false;
+    }
+    with(|a| a.plugins.forget_done(then));
+    // What was found already, or is being looked into, is not written down when it comes; only what is of after that.
+    take_news();
+    true
 }
 
 /// Plug-in `id` was removed: what it had at rest is forgotten; its records stay (REQ-464 ④).
@@ -1085,6 +1088,17 @@ mod tests {
         assert!(now_kept.highs.is_empty() && now_kept.records.len() == 1);
         assert!(count().0 == 1 && count().1 > 0);
         let before = facts("echo", QUIT);
+        // Where the file cannot be deleted all stays as it was.
+        let (file, steps) = on(|h| (h.file.clone(), h.main.with(&Course::default()))).unwrap();
+        let (bytes, counted) = (std::fs::read(&file).unwrap(), count());
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        assert!(!clear());
+        std::fs::remove_dir(&file).unwrap();
+        std::fs::write(&file, &bytes).unwrap();
+        assert!(count() == counted && on(|h| h.main.with(&Course::default())) == Some(steps));
+        // What was found and not taken in yet goes too.
+        PENDING.set(vec![News::Trouble(Box::new(before.clone()))]);
         assert!(clear() && clear(), "twice is fine");
         assert_eq!((count(), folder.hub().kept), ((0, 0), Kept::default()));
         // What was being looked into then does not come back; what happens after is written again.

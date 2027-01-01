@@ -68,6 +68,9 @@ struct Inner {
     failed: Option<(Instant, u64, Option<u64>)>,
     /// When what it did was forgotten last ([`Watch::forget`]): a failure of before is none of its steps, however late it is heard of.
     forgotten: Option<Instant>,
+    /// So much later it is for how long it rested.
+    #[cfg(test)]
+    ahead: Duration,
     /// It got as far as having nothing to do once.
     settled: bool,
     doing: Option<(Job, Instant)>,
@@ -364,11 +367,15 @@ impl Watch {
         if i.rests && i.rest.is_none() {
             i.lies_down();
         }
-        let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(Instant::now())) else { return (false, false) };
+        let clock = i.clock();
+        if !i.rest.as_ref().is_some_and(|r| r.is_long(clock)) {
+            return (false, false);
+        }
         // Its time of the processor is of this moment; the rest takes longer to read.
-        let (cpu, at) = (i.stop.cpu(), Instant::now());
+        let (cpu, at, clock) = (i.stop.cpu(), Instant::now(), i.clock());
+        let Some(rest) = i.rest.as_mut() else { return (false, false) };
         let now_is = cpu.zip(sample(&i.stop.members()));
-        let judged = now_is.and_then(|(cpu, (each, all))| Some((each, rest.judge(at, all.claimed, cpu, self.of.limit())?)));
+        let judged = now_is.and_then(|(cpu, (each, all))| Some((each, rest.judge(clock, all.claimed, cpu, self.of.limit())?)));
         let (each, judged) = judged.unzip();
         // What it was before says nothing of now.
         (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
@@ -395,11 +402,11 @@ impl Watch {
         i.troubles(which, self.of.limit()).into_iter().map(|t| Facts { processes: i.each.clone(), ..self.facts(i, t, event(&t).clone()) }).collect()
     }
 
-    /// What it did is forgotten, and what stayed each time.
-    fn forget(&self) {
+    /// What it did until `then` is forgotten, and what stayed each time.
+    fn forget(&self, then: Instant) {
         let mut i = self.inner();
-        (i.course, i.growth, i.highest) = Default::default();
-        i.forgotten = Some(Instant::now());
+        (i.course, i.growth, i.highest) = (i.course.since(then), Growth::default(), i.highest.filter(|(_, at)| *at > then));
+        i.forgotten = Some(then);
     }
 
     /// What is wrong with it just now, whether or not that was told (REQ-464 ①, before it is restarted).
@@ -467,8 +474,7 @@ impl Watch {
     #[cfg(test)]
     pub(super) fn rested_for(&self, long: Duration) {
         let mut i = self.inner();
-        let cpu = i.stop.cpu().unwrap_or_default();
-        i.rest = i.rest.map(|_| Rest::new(Instant::now().checked_sub(long).unwrap(), cpu));
+        i.ahead += long;
     }
 }
 
@@ -512,6 +518,14 @@ impl Inner {
         true
     }
 
+    /// What it is for how long it rested.
+    fn clock(&self) -> Instant {
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = now + self.ahead;
+        now
+    }
+
     /// It failed before what it did was forgotten.
     fn failed_before(&self) -> bool {
         self.failed.zip(self.forgotten).is_some_and(|((at, ..), forgotten)| at <= forgotten)
@@ -527,7 +541,8 @@ impl Inner {
 
     /// It rests from now on, if its time of the processor can be read; that is tried again otherwise.
     fn lies_down(&mut self) {
-        self.rest = self.stop.cpu().map(|cpu| Rest::new(Instant::now(), cpu));
+        let clock = self.clock();
+        self.rest = self.stop.cpu().map(|cpu| Rest::new(clock, cpu));
         self.unread = self.rest.is_none();
     }
 
@@ -627,10 +642,10 @@ impl Plugins {
         news
     }
 
-    /// What the plug-ins did until now is in no record after this.
-    pub(in crate::app) fn forget_done(&mut self) {
-        self.courses.clear();
-        self.watches().for_each(|(watch, _)| watch.forget());
+    /// What the plug-ins did until `then` is in no record after this.
+    pub(in crate::app) fn forget_done(&mut self, then: Instant) {
+        self.courses.values_mut().for_each(|(_, course)| *course = course.since(then));
+        self.watches().for_each(|(watch, _)| watch.forget(then));
     }
 
     /// The most each had at rest, where that was not told yet.
@@ -894,8 +909,16 @@ mod tests {
         // Seen again, it is no other.
         assert_eq!(later(&mut p), State::Unwell);
         // What was done until 清空日志 is in none after it, also not as more of the same.
-        watch(&p).inner().highest = Some((99 * MB, Instant::now()));
-        p.forget_done();
+        let then = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        // What is done after that is, though it was there before this was asked for.
+        let most = Some((99 * MB, Instant::now()));
+        watch(&p).inner().highest = most;
+        watch(&p).inner().course.push(Step::new(now(), None, Did::Updated, None));
+        p.forget_done(then);
+        assert_eq!(watch(&p).inner().highest, most);
+        assert!(watch(&p).inner().course.with(&Course::default()).iter().map(|s| s.did).eq([Did::Updated]));
+        p.forget_done(Instant::now());
         assert_eq!(watch(&p).inner().highest, None);
         assert!(watch(&p).inner().course.with(&Course::default()).is_empty());
         assert!(p.take_news().iter().all(|n| !matches!(n, News::Trouble(_))));
@@ -1065,11 +1088,10 @@ mod tests {
         // It had not run for long enough by then to count anew, though it has by now.
         let r = &mut p.background.list[0];
         r.crashes = 1;
-        if let Stage::Runs { since, .. } = &mut r.state {
-            *since = (at + Duration::from_millis(20)).checked_sub(background::RAN_WELL).expect("the machine has run for ten minutes");
-            assert!(since.elapsed() > background::RAN_WELL);
-        }
-        let run = r.run;
+        let Stage::Runs { since, .. } = &r.state else { panic!("it runs") };
+        let (since, run) = (*since, r.run);
+        p.background.ran_well = at.duration_since(since) + Duration::from_millis(20);
+        assert!(since.elapsed() > p.background.ran_well);
         p.news.clear();
         p.over(run, Some(Fault::Time));
         assert_eq!(p.background.list[0].crashes, 2);
@@ -1082,7 +1104,7 @@ mod tests {
     fn a_failure_of_before_is_forgotten_with_the_rest() {
         let (data, mut p) = begun("watch-before", "");
         watch(&p).fails();
-        p.forget_done();
+        p.forget_done(Instant::now());
         let run = p.background.list[0].run;
         p.over(run, Some(Fault::Time));
         assert!(p.courses["echo"].1.with(&Course::default()).is_empty());

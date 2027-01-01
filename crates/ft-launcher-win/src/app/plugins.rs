@@ -10087,9 +10087,6 @@ fn start_install(id: &str, version: Version) {
     });
 }
 
-/// The plug-in taken out: its folder renamed away first (the commit: a rename that fails changes nothing and says
-/// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
-/// ([`install::remove_recorded`]); and what was kept for it ([`kept`]).
 /// Whether plug-in `id` is from the store: only such a one is called by its name where another is told of (REQ-465 ③).
 pub(super) fn is_listed(id: &str) -> bool {
     with_live(|l| l.record_known && l.found.iter().any(|f| f.id == id && f.from_store(&l.record))).unwrap_or(false)
@@ -10105,6 +10102,9 @@ pub(super) fn installed_ids() -> Vec<String> {
     with_live(|l| l.found.iter().filter_map(|f| f.plugin.as_ref().ok()).map(|p| p.id.clone()).collect()).unwrap_or_default()
 }
 
+/// The plug-in taken out: its folder renamed away first (the commit: a rename that fails changes nothing and says
+/// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
+/// ([`install::remove_recorded`]); and what was kept for it ([`kept`]).
 fn remove(id: &str) {
     if with_live(|l| l.job.is_none() && !l.is_getting(id)).unwrap_or(false) && !withdraw(id) {
         log(&format!("plugins: {id} not removed: its process is still there"));

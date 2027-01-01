@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -78,8 +78,15 @@ impl Crash {
     }
 }
 
-/// The last panic of the thread [`run`] is on, which alone ends the process with one: what it said, and where it was.
+/// The last panic of the thread [`run`] is on, which alone ends the process with one: what it said, and where it was. None where it said
+/// more than is written anyway: it may have been caught, and the process goes on with this.
 static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+/// What of a panic is [`LAST`].
+fn kept(payload: &(dyn Any + Send), place: Option<&Location>) -> Option<(String, String)> {
+    let said = said_by(payload).filter(|said| said.len() <= CRASH_TEXT)?;
+    Some((said.to_string(), place?.to_string()))
+}
 
 /// The error text of the panic with `payload`, which the process ends with. Nothing tells whether the `last` of that thread is that very
 /// one, as one that was caught may be thrown on after another: where that was is said as what it is, and only where it said the same.
@@ -255,8 +262,7 @@ pub fn run<P: Plugin>() -> ! {
         // Nothing is left to come after it where a panic aborts.
         of.crash.write(&why, cfg!(panic = "abort"));
         if std::thread::current().id() == here {
-            let last = said_by(info.payload()).zip(info.location()).map(|(said, place)| (said.to_string(), place.to_string()));
-            *LAST.lock().unwrap_or_else(PoisonError::into_inner) = last;
+            *LAST.lock().unwrap_or_else(PoisonError::into_inner) = kept(info.payload(), info.location());
         }
     }));
     // Only a panic that nobody caught comes back from there, and the process ends with it.
@@ -415,5 +421,9 @@ mod tests {
         }
         assert_eq!(text_of(last.as_ref(), &"another"), "panicked:\nanother");
         assert_eq!(text_of(last.as_ref(), &7), "panicked with something that is no text");
+        // However much was said in one that was caught, nothing of it stays.
+        let here = Some(Location::caller());
+        assert!(kept(&"x".repeat(CRASH_TEXT), here).is_some_and(|(said, place)| said.len() == CRASH_TEXT && place.contains("process.rs")));
+        assert!(kept(&"x".repeat(CRASH_TEXT + 1), here).is_none() && kept(&7, here).is_none());
     }
 }
