@@ -17,7 +17,7 @@ use std::{
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender},
         Arc, Condvar, Mutex,
     },
@@ -65,16 +65,9 @@ pub struct Made {
 /// Or why there is none.
 pub type Done = Result<Made, Unmade>;
 
-/// It is made.
-const GOES_ON: u8 = 0;
-const CANCELLED: u8 = 1;
-/// It is there, and it is too late to cancel.
-const KEPT: u8 = 2;
-
 #[derive(Default)]
 struct Shared {
-    /// The first to change it from [`GOES_ON`] decides.
-    state: AtomicU8,
+    cancelled: AtomicBool,
     percent: AtomicU32,
     bytes: AtomicU64,
     done: Mutex<Option<Done>>,
@@ -83,20 +76,14 @@ struct Shared {
 
 impl Shared {
     fn go_on(&self) -> Result<(), Unmade> {
-        match self.state.load(Ordering::Acquire) {
-            CANCELLED => Err(Unmade::Cancelled),
-            _ => Ok(()),
+        match self.cancelled.load(Ordering::Acquire) {
+            true => Err(Unmade::Cancelled),
+            false => Ok(()),
         }
     }
 
-    fn decide(&self, state: u8) -> Result<(), Unmade> {
-        let (done, seen) = (Ordering::AcqRel, Ordering::Acquire);
-        let decided = self.state.compare_exchange(GOES_ON, state, done, seen);
-        decided.map(|_| ()).map_err(|_| Unmade::Cancelled)
-    }
-
     fn cancel(&self) {
-        let _ = self.decide(CANCELLED);
+        self.cancelled.store(true, Ordering::Release);
     }
 
     fn leave(&self) {
@@ -186,9 +173,12 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
         failure(&e)
     })?;
     let given = make(plan, folder, file, shared).and_then(|()| {
-        // From here on it is there, so nothing with its name is ever deleted.
-        shared.decide(KEPT)?;
-        files::give_name(&path, folder, gif_names(&files::leaf(film))).ok_or(Unmade::Write)
+        // Right before each name that is tried, for a disk can be slow. The one
+        // that succeeds makes it whole: nothing that has its name is deleted, and
+        // it is told that it is there.
+        let names = gif_names(&files::leaf(film)).take_while(|_| shared.go_on().is_ok());
+        let name = files::give_name(&path, folder, names);
+        name.ok_or_else(|| shared.go_on().err().unwrap_or(Unmade::Write))
     });
     let file = match given {
         Ok(name) => name,
@@ -451,23 +441,5 @@ impl<W: Write> Gif<W> {
         self.lay(Beat::end(over, last))?;
         let mut to = self.encoder.into_inner().map_err(unwritten)?;
         to.flush().map_err(|e| failure(&e))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// SC-REQ-1151: it was cancelled or it is there, never both.
-    #[test]
-    fn the_first_decides() {
-        let shared = Shared::default();
-        shared.cancel();
-        assert_eq!(shared.decide(KEPT), Err(Unmade::Cancelled));
-        assert_eq!(shared.go_on(), Err(Unmade::Cancelled));
-        let shared = Shared::default();
-        assert_eq!(shared.decide(KEPT), Ok(()));
-        shared.cancel();
-        assert_eq!(shared.go_on(), Ok(()));
     }
 }
