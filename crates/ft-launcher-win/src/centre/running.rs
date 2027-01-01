@@ -336,6 +336,11 @@ mod text {
         tr!("它有窗口开着、正在工作，或者要由你自己关闭。现在结束，还没有做完或保存的会丢掉。", "It has a window open, is at work, or is for you to close yourself. What is not finished or saved will be lost.")
     }
 
+    /// It was asked about the one before, and this one has nothing to lose.
+    pub fn ask_anew() -> &'static str {
+        tr!("它刚才已经重新启动过，所以再问一次：还要继续吗？", "It was started again in the meantime, so you are asked once more: go on?")
+    }
+
     pub fn no_records() -> &'static str {
         tr!("没有异常记录。", "No problem reports.")
     }
@@ -372,6 +377,10 @@ mod text {
         tr!("刚才又有新的情况，记录已经更新。请看过再删除。", "Something new happened just now, and the report was updated. Look at it before deleting it.")
     }
 
+    pub fn not_done(again: bool) -> &'static str {
+        if again { not_started() } else { not_ended() }
+    }
+
     pub fn not_started() -> &'static str {
         tr!("没有启动成功。", "It could not be started.")
     }
@@ -389,8 +398,9 @@ pub struct Ask {
     picture: Option<Picture>,
     /// It is started again after.
     again: bool,
-    /// The process it is asked about ([`PartNow::process`]).
+    /// The process it is asked about ([`PartNow::process`]), and whether something of that could be lost.
     process: Option<u64>,
+    asks: bool,
 }
 
 impl Ask {
@@ -400,7 +410,7 @@ impl Ask {
     }
 
     fn new(p: PartNow, id: &str, again: bool) -> Ask {
-        Ask { id: id.into(), name: p.name, picture: p.picture, again, process: p.process }
+        Ask { id: id.into(), name: p.name, picture: p.picture, again, process: p.process, asks: p.asks }
     }
 }
 
@@ -461,7 +471,8 @@ struct Live {
     views: Vec<View>,
     comes: Comes,
     ask: Option<Ask>,
-    said: String,
+    /// That could not be done: to start it again (`true`), or to end it.
+    failed: Option<bool>,
     /// Each with a colour of its own, in the order they were first seen.
     seen: Vec<Part>,
     /// What the rows of the last picture stand for.
@@ -567,6 +578,12 @@ impl Live {
                 PartNow::clone_from(shown, p);
             }
         }
+        if let Some(ask) = &mut self.ask {
+            let asked = Part::Plugin(ask.id.clone());
+            if let Some(p) = now.parts.iter().find(|p| p.part == asked) {
+                ask.name.clone_from(&p.name);
+            }
+        }
         for p in &now.parts {
             if !self.seen.contains(&p.part) {
                 self.seen.push(p.part.clone());
@@ -617,13 +634,13 @@ impl Live {
 
     fn go(&mut self, view: View) {
         self.views.push(view);
-        (self.comes, self.chosen, self.said) = (Comes::Right, None, String::new());
+        (self.comes, self.chosen, self.failed) = (Comes::Right, None, None);
     }
 
     fn back(&mut self) -> bool {
         let went = self.views.pop().is_some();
         if went {
-            (self.comes, self.chosen, self.said) = (Comes::Left, None, String::new());
+            (self.comes, self.chosen, self.failed) = (Comes::Left, None, None);
         }
         went
     }
@@ -745,7 +762,7 @@ fn asks(a: &Ask) -> Sheet {
         icon: None,
         title: text::ask(a, &a.name),
         note: String::new(),
-        texts: vec![kit::text(text::ask_note())],
+        texts: vec![kit::text(if a.asks { text::ask_note() } else { text::ask_anew() })],
         buttons: vec![kit::button(ids::CANCEL, text::cancel()), kit::strong_if(ids::DO, if a.again { text::restart() } else { text::end() }, true)],
     }
 }
@@ -785,9 +802,7 @@ impl Live {
             items.push(Item::Group(kit::group("", rows)));
         }
         // What could not be started again may be none of them.
-        if !self.said.is_empty() {
-            items.push(kit::warn(&self.said));
-        }
+        items.extend(self.failed.map(|again| kit::warn(text::not_done(again))));
         let unwell = unwell.into_iter().map(|p| p.part.clone()).collect();
         items.push(Item::Usage(Box::new(self.usage(None))));
         let Some(moment) = self.moment() else { return };
@@ -899,7 +914,7 @@ impl Live {
         }
         items.push(Item::Hero(Hero { picture: p.picture.clone(), icon: icon(&p.part), name: p.name.clone(), line: p.version.clone(), buttons, ..Hero::default() }));
         items.push(Item::Verdict(Verdict { level: level(p.state), title: p.state.name().into(), note: p.why.join("\n") }));
-        items.push(kit::warn(&self.said));
+        items.extend(self.failed.map(|again| kit::warn(text::not_done(again))));
         if let Some(place) = &p.place {
             items.push(Item::Zones(Zones {
                 // Three times the limit is the end of it.
@@ -1125,8 +1140,7 @@ fn agreed(hooks: RunningHooks, ask: Ask) -> Option<Way> {
 
 fn ends(hooks: RunningHooks, id: String, again: bool) -> Option<Way> {
     let acted = (hooks.act)(if again { RunningAct::Restart(id.clone()) } else { RunningAct::End(id.clone()) });
-    let failed = if again { text::not_started() } else { text::not_ended() };
-    with_live(|l| l.said = if acted == Acted::Failed { failed.into() } else { String::new() });
+    with_live(|l| l.failed = (acted == Acted::Failed).then_some(again));
     look();
     (acted == Acted::Opens).then_some(Way::Open(id))
 }
@@ -1433,6 +1447,17 @@ mod tests {
             event(&Event::Click(ids::DO));
             assert!(drawn().sheet.is_some() && acts().is_empty(), "{process}, also where nothing of it can be read");
         }
+        // One that is idle has nothing to lose, and nobody says that it has.
+        let note = || match drawn().sheet {
+            Some(Sheet::Ask { texts, .. }) => texts,
+            _ => panic!("it is asked"),
+        };
+        let says = |what: &str| matches!(&note()[..], [Item::Text { text, .. }] if text == what);
+        assert!(says(text::ask_note()));
+        NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| (p.process, p.asks, p.name) = (Some(5), false, "another".into())));
+        event(&Event::Click(ids::DO));
+        assert!(says(text::ask_anew()) && acts().is_empty());
+        assert!(matches!(drawn().sheet, Some(Sheet::Ask { ref title, .. }) if title.contains("another")));
         event(&Event::Click(ids::DO));
         assert_eq!(acts(), [RunningAct::End("echo".into())]);
         // It was over by itself before the answer came: nothing is ended, and nothing started.
@@ -1467,6 +1492,9 @@ mod tests {
         ends(HOOKS.with(|h| h.get()).unwrap(), "echo".into(), true);
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::not_started())));
         ends(HOOKS.with(|h| h.get()).unwrap(), "echo".into(), false);
+        // In whatever language the window is by now.
+        let other = ft_common::lang::with(ft_common::lang::Lang::En, || (drawn().items, text::not_ended()));
+        assert!(other.0.iter().any(|i| matches!(i, Item::Text { text, .. } if text == other.1)));
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::not_ended())));
         acts();
         ANSWER.with(|a| a.set(Acted::Done));

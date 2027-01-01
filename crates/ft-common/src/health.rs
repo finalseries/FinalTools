@@ -351,6 +351,17 @@ impl Step {
     fn order(&self) -> (Option<Instant>, u64) {
         (self.moment.0, self.at)
     }
+
+    /// Takes the one right `before` this in, where both are the same thing done: they are one step, and what it had is that of the
+    /// last. Whether they are.
+    fn joins(&mut self, before: &Step) -> bool {
+        let (Did::Done { job, times, ms }, Did::Done { job: same, times: n, ms: x }) = (&mut self.did, before.did) else { return false };
+        if *job != same || self.who != before.who {
+            return false;
+        }
+        (*times, *ms) = (times.saturating_add(n), (*ms).max(x));
+        true
+    }
 }
 
 /// The last [`STEPS`] things that happened, the oldest first.
@@ -358,12 +369,16 @@ impl Step {
 pub struct Course(Vec<Step>);
 
 impl Course {
-    /// Adds `step`. Things of one kind done one after the other are one step.
-    /// Takes `step` in where it belongs: one may be heard of late. Where there are too many the first of all goes.
+    /// Takes `step` in where it belongs: one may be heard of late. Where there are too many the first two that are the same thing done
+    /// become one; only where there are none the first of all goes.
     pub fn push(&mut self, step: Step) {
         self.0.insert(self.0.partition_point(|s| s.order() <= step.order()), step);
         if self.0.len() > HELD {
-            self.0.remove(0);
+            let joined = (1..self.0.len()).find(|i| {
+                let (before, rest) = self.0.split_at_mut(*i);
+                rest[0].joins(&before[i - 1])
+            });
+            self.0.remove(joined.map_or(0, |i| i - 1));
         }
     }
 
@@ -395,12 +410,8 @@ fn breaks(c: char) -> bool {
 fn in_a_row(all: impl IntoIterator<Item = Step>) -> Vec<Step> {
     let mut out: Vec<Step> = Vec::new();
     for mut step in all {
-        match (out.last_mut(), step.did) {
-            (Some(Step { who, did: Did::Done { job: before, times: n, ms: x }, .. }), Did::Done { job, times: m, ms: y }) if *before == job && *who == step.who => {
-                step.did = Did::Done { job, times: n.saturating_add(m), ms: y.max(*x) };
-                out.pop();
-            }
-            _ => {}
+        if out.last().is_some_and(|before| step.joins(before)) {
+            out.pop();
         }
         out.push(step);
     }
@@ -1008,20 +1019,23 @@ mod tests {
             order.iter().for_each(|i| late.push(step(steps[*i].0, steps[*i].1, steps[*i].0)));
             assert_eq!(all(&late), [step(1, done, 1), step(2, Did::PanelClosed, 2), step(4, Did::Done { job: Job::Input, times: 2, ms: 5 }, 4)]);
         }
-        // However often it is, it takes no more room, and stays on its side of what comes from another course.
+        // However often it is, it takes no more room, all of it is told with what was before, and it stays on its side of what comes
+        // from another course.
         let mut often = Course::default();
-        for at in 1..10 * HELD as u64 {
+        often.push(step(0, Did::Started, 1));
+        often.push(step(1, Did::Done { job: Job::Input, times: 1, ms: 900 }, 1));
+        for at in 2..10 * HELD as u64 {
             often.push(step(at, done, at));
         }
         assert_eq!(often.0.len(), HELD);
         let last = 10 * HELD as u64 - 1;
-        // What is heard of too late takes nothing of that away.
+        // What is heard of late takes nothing of that away.
         often.push(step(0, Did::Woke, 1));
-        assert!(matches!(all(&often)[..], [Step { did: Did::Done { times, .. }, at, .. }] if times as usize == HELD && at == last));
+        assert!(matches!(all(&often)[..], [Step { did: Did::Started, .. }, Step { did: Did::Woke, .. }, Step { did: Did::Done { times, ms: 900, .. }, at, .. }] if u64::from(times) == last && at == last), "{:?}", all(&often));
         let mut other = Course::default();
         other.push(step(last - 50, Did::Summoned, 0));
         let both = often.with(&other);
-        assert!(matches!(both[..], [Step { did: Did::Done { .. }, claimed: Some(_), at: before, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times: 50, .. }, .. }] if before == last - 50), "{both:?}");
+        assert!(matches!(both[2..], [Step { did: Did::Done { .. }, claimed: Some(_), at: before, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times: 50, .. }, .. }] if before == last - 50), "{both:?}");
         let mut other = Course::default();
         other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
         other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });

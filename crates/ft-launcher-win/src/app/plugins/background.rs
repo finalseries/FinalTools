@@ -60,7 +60,7 @@ pub(super) struct Resident {
     /// Of its installation then.
     mark: Option<String>,
     /// Which of its processes this is.
-    run: u64,
+    pub(super) run: u64,
     /// It is kept in the background; otherwise it has windows of its own, or was kept until the person turned that off.
     kept: bool,
     /// What it was told last of that, for one the person may have kept.
@@ -674,6 +674,10 @@ impl Plugins {
             Fault::Time => TIMED_OUT,
             _ => EXITED,
         });
+        // That counts as the first again.
+        if why.is_some() && since.elapsed() >= RAN_WELL {
+            r.crashes = 0;
+        }
         let facts = why.as_ref().and_then(|f| status.watch.ended(f, r.crashes as u32 + 1));
         r.went_wrong(facts.as_ref());
         let mut wait = None;
@@ -685,9 +689,6 @@ impl Plugins {
             r.chosen = false;
             // One the person may have kept is not started again by itself: they do, or FinalTools' next start.
             if !r.plugin.may_stay {
-                if since.elapsed() >= RAN_WELL {
-                    r.crashes = 0;
-                }
                 wait = self.background.waits.get(r.crashes).copied();
                 match wait {
                     Some(_) => (r.state, r.crashes) = (State::Waits, r.crashes + 1),
@@ -734,11 +735,16 @@ impl Plugins {
         if self.background.over {
             return;
         }
-        let r = self.background.list.remove(at);
+        let mut r = self.background.list.remove(at);
         if let Some(index) = self.runtime.plugins().iter().position(|p| p.id == r.plugin.id) {
-            log(&format!("plugin {}: started again after {} crash(es) in a row", r.plugin.id, r.crashes));
-            self.start_background(index, 0, &Arc::default(), r.crashes, For::Itself);
-            self.own_again(&r.plugin.id);
+            let id = r.plugin.id.clone();
+            log(&format!("plugin {id}: started again after {} crash(es) in a row", r.crashes));
+            if self.start_background(index, 0, &Arc::default(), r.crashes, For::Itself).is_none() {
+                // Nothing tries again by itself. What it stopped over is still so.
+                r.state = State::Down;
+                self.background.list.insert(at, r);
+            }
+            self.own_again(&id);
         }
     }
 
@@ -1024,8 +1030,18 @@ mod tests {
         if let State::Runs { since, .. } = &mut p.background.list[0].state {
             *since = Instant::now().checked_sub(RAN_WELL).expect("the machine has run for ten minutes");
         }
+        p.take_news();
         until(&mut p, |p| p.background.runs == 6);
         assert_eq!(p.background.list[0].crashes, 1);
+        // Its record says the same.
+        let rows: Vec<u32> = p.take_news().into_iter().filter_map(|n| match n {
+            News::Trouble(f) => match f.trouble {
+                health::Trouble::Quit { row, .. } | health::Trouble::NotStarted { row, .. } => Some(row),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        assert_eq!(rows.first(), Some(&1));
         drop(p);
         gone(&data);
     }

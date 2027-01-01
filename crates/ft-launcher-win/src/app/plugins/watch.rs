@@ -304,7 +304,10 @@ impl Watch {
             // What is found is told once: nobody is to believe that nothing was before the look into it is among these.
             let mut looks = looks.lock().unwrap_or_else(PoisonError::into_inner);
             let found = self.judge();
-            (!found.is_empty()).then(|| (found, begins(&mut looks)))
+            (!found.is_empty()).then(|| {
+                let look = begins(&mut looks, found.clone());
+                (found, look)
+            })
         };
         let found = found.map(|(found, look)| (looked_into(found), look));
         let mut i = self.inner();
@@ -542,13 +545,14 @@ fn looked_into(found: Vec<Facts>) -> Vec<Facts> {
     found.into_iter().map(|f| Facts { made: made.clone(), ..f }).collect()
 }
 
-/// The looks into plug-ins' memory under way: each ends once what it found is told, as its sender goes.
-pub(super) type Looks = Mutex<Vec<mpsc::Receiver<()>>>;
+/// The looks into plug-ins' memory under way: each ends once what it found is told, as its sender goes. With what is told of one that
+/// does not end in time.
+pub(super) type Looks = Mutex<Vec<(mpsc::Receiver<()>, Vec<Facts>)>>;
 
-fn begins(looks: &mut Vec<mpsc::Receiver<()>>) -> mpsc::Sender<()> {
+fn begins(looks: &mut Vec<(mpsc::Receiver<()>, Vec<Facts>)>, plain: Vec<Facts>) -> mpsc::Sender<()> {
     let (look, ends) = mpsc::channel();
-    looks.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
-    looks.push(ends);
+    looks.retain(|(l, _)| l.try_recv() == Err(mpsc::TryRecvError::Empty));
+    looks.push((ends, plain));
     look
 }
 
@@ -616,13 +620,15 @@ impl Plugins {
         self.watches().for_each(|(watch, _)| watch.forget());
     }
 
-    /// The same as the program ends: what is being looked into is waited for, up to `limit`.
+    /// The same as the program ends: what is being looked into is waited for, up to `limit`, and told as it is where that takes longer.
     pub(in crate::app) fn last_news(&mut self, limit: Duration) -> Vec<News> {
         let until = Instant::now() + limit;
         let looks = std::mem::take(&mut *self.looks.lock().unwrap_or_else(PoisonError::into_inner));
-        for look in looks {
-            // Nothing is ever sent: it ends with the look.
-            let _ = look.recv_timeout(until.saturating_duration_since(Instant::now()));
+        for (look, plain) in looks {
+            // Nothing is ever sent: it ends with the look. Should that end yet, it tells of the same event.
+            if look.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
+                self.tell(plain);
+            }
         }
         // The rest stays as it came.
         for back in self.results.try_iter().collect::<Vec<_>>() {
@@ -657,7 +663,7 @@ impl Plugins {
             return;
         }
         let (back, wake) = (self.results_to.clone(), self.wake.clone());
-        let look = begins(&mut looks);
+        let look = begins(&mut looks, found.iter().flatten().cloned().collect());
         drop(looks);
         // They are told once: where nobody can look into them they are told as they are.
         let found = Arc::new(Mutex::new(found));
@@ -909,6 +915,11 @@ mod tests {
             assert!(!p.start_kept("echo"));
             let stands = p.standing();
             assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: true, .. }, .. }]), "{stands:?}");
+            // Nor when its wait is over, after which nothing tries again.
+            let run = p.background.list[0].run;
+            p.start_again(run);
+            let stands = p.standing();
+            assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: false, .. }, .. }]), "{stands:?}");
             p.runner = runner;
             assert!(p.start_kept("echo"));
             rests(&mut p);
@@ -991,6 +1002,12 @@ mod tests {
         watch(&p).rested_for(LONG);
         let (found, look) = watch(&p).takes(&Call::Shown, false, false, &p.looks).expect("it has too much");
         assert!(found[0].made.is_some() && watch(&p).judge().is_empty(), "it is told once");
+        // Where that takes too long it is told without what is found.
+        let event = found[0].event.clone();
+        let plain = p.last_news(Duration::from_millis(20));
+        assert!(plain.iter().any(|n| matches!(n, News::Trouble(f) if f.event == event && f.made.is_none())), "{plain:?}");
+        drop(look);
+        let look = begins(&mut p.looks.lock().unwrap(), found.clone());
         let back = p.results_to.clone();
         let thread = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));

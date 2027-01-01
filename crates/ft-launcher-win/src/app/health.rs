@@ -198,9 +198,20 @@ struct Found {
     at: Instant,
 }
 
+impl Found {
+    fn note(self) {
+        on(|h| {
+            if !h.is_over(self.at) {
+                h.note(self.record);
+            }
+        });
+    }
+}
+
 static FOUND: Mutex<Vec<Found>> = Mutex::new(Vec::new());
-/// The looks under way, each of which ends with its own. What one found is put in by its moment, whichever ends first.
-static LOOKS: Mutex<Vec<mpsc::Receiver<()>>> = Mutex::new(Vec::new());
+/// The looks under way, each of which ends with its own, and the record without what it finds. What one found is put in by its moment,
+/// whichever ends first.
+static LOOKS: Mutex<Vec<(mpsc::Receiver<()>, Found)>> = Mutex::new(Vec::new());
 /// How long the program's end waits for them, which take some tens of milliseconds.
 const LOOKS_WAIT: Duration = Duration::from_millis(500);
 /// The screenshot program is at something that takes memory for a while.
@@ -237,11 +248,19 @@ pub(super) fn start(data_dir: &Path, version: &str) {
 
 /// The program ends, its plug-ins still known: what is being looked into is waited for, and what is not in the file yet is written.
 pub(super) fn end() {
-    let until = Instant::now() + LOOKS_WAIT;
-    take_all(with(|a| a.plugins.last_news(LOOKS_WAIT)).unwrap_or_default());
-    for look in std::mem::take(&mut *LOOKS.lock().unwrap_or_else(PoisonError::into_inner)) {
-        // Nothing is ever sent: it ends with the look.
-        let _ = look.recv_timeout(until.saturating_duration_since(Instant::now()));
+    ends(LOOKS_WAIT);
+}
+
+fn ends(limit: Duration) {
+    let until = Instant::now() + limit;
+    take_all(with(|a| a.plugins.last_news(limit)).unwrap_or_default());
+    for (look, plain) in std::mem::take(&mut *LOOKS.lock().unwrap_or_else(PoisonError::into_inner)) {
+        // Nothing is ever sent: it ends with the look. One that takes longer is written down without: should it end yet, it is the same
+        // event.
+        if look.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
+            log("health: a look was not over in time");
+            plain.note();
+        }
     }
     arrived();
     on(|h| {
@@ -593,7 +612,7 @@ fn look_into(part: Part, trouble: Trouble, each: Each) {
         Record { course, processes: processes(each.clone(), None), ..h.record(part, name, h.version.clone(), trouble) }
     });
     let Some(record) = record else { return };
-    let plain = record.clone();
+    let plain = Found { record: record.clone(), at };
     let (looks, looked) = mpsc::channel::<()>();
     let thread = std::thread::Builder::new().name("health-look".into()).spawn(move || {
         let found = Found { record: Record { made: made_of(&each), ..record }, at };
@@ -603,22 +622,18 @@ fn look_into(part: Part, trouble: Trouble, each: Each) {
     });
     if thread.is_err() {
         log("health: a program could not be looked into");
-        on(|h| h.note(plain));
+        plain.note();
         return;
     }
     let mut all = LOOKS.lock().unwrap_or_else(PoisonError::into_inner);
-    all.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
-    all.push(looked);
+    all.retain(|(look, _)| look.try_recv() == Err(mpsc::TryRecvError::Empty));
+    all.push((looked, plain));
 }
 
 /// [`WM_HEALTH`]
 pub(super) fn arrived() {
     for f in std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner)) {
-        on(|h| {
-            if !h.is_over(f.at) {
-                h.note(f.record);
-            }
-        });
+        f.note();
     }
 }
 
@@ -1094,6 +1109,17 @@ mod tests {
         let [r] = &kept.records[..] else { panic!("{kept:?}") };
         assert!(r.part == Part::Main && r.trouble == trouble && r.made.is_some() && r.processes.len() == 1, "{r:?}");
         assert_eq!(r.course.iter().map(|s| s.did).collect::<Vec<_>>(), [Did::Woke, Did::PanelClosed]);
+        // One that is not over in time is written down without what it would have found, and counts once.
+        let (looks, looked) = mpsc::channel::<()>();
+        let plain = Record { event: Event::new(), moment: Moment::now(), ..r.clone() };
+        let found = || Found { record: plain.clone(), at: Instant::now() };
+        LOOKS.lock().unwrap().push((looked, Found { record: Record { made: None, ..plain.clone() }, at: Instant::now() }));
+        ends(Duration::from_millis(20));
+        let times = || folder.hub().kept.records.iter().map(|r| (r.times, r.made.is_some())).collect::<Vec<_>>();
+        assert_eq!(times(), [(2, false)]);
+        drop(looks);
+        found().note();
+        assert_eq!(times(), [(2, true)]);
         // A plug-in's is of its moment too, though it is heard of later.
         std::thread::sleep(Duration::from_millis(2));
         let found = Facts { when: now() - 9, ..facts("echo", QUIT) };
