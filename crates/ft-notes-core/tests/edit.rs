@@ -250,6 +250,20 @@ fn req_1112_moving_lines() {
 }
 
 #[test]
+fn req_1112_moving_identical_lines_keeps_their_order_and_backward_selection() {
+    let mut e = editor(&["a", "|a", "a^", "a", "a"]);
+    e.move_down();
+    assert_eq!(numbers(&e), [1, 4, 2, 3, 5]);
+    assert_eq!(show(&e), ["a", "a", "|a", "a^", "a"]);
+    assert!(e.undo());
+    assert_eq!(numbers(&e), [1, 2, 3, 4, 5]);
+    assert_eq!(show(&e), ["a", "|a", "a^", "a", "a"]);
+    assert!(e.redo());
+    assert_eq!(numbers(&e), [1, 4, 2, 3, 5]);
+    assert_eq!(show(&e), ["a", "a", "|a", "a^", "a"]);
+}
+
+#[test]
 fn k_1103_undo_goes_back_one_edit_at_a_time() {
     let mut e = Editor::blank(Box::new(ids(0)));
     e.type_text("[] ").unwrap();
