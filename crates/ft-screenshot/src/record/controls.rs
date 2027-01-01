@@ -33,6 +33,8 @@ pub enum Button {
     /// 重新錄製, while it records and after it.
     Again,
     Play,
+    /// 複製影片 or 複製 GIF: the file itself.
+    Copy,
     Folder,
     Close,
     /// The switch of a source, on the bar and in the panel.
@@ -455,6 +457,8 @@ pub struct After {
     /// The film is there to make one from.
     pub film: bool,
     pub again: bool,
+    /// It was copied just now.
+    pub copied: bool,
 }
 
 /// All that is there to be seen, but for the levels.
@@ -580,6 +584,11 @@ impl Face {
             false => tr!("打开视频", "Open Video"),
             true => tr!("打开 GIF", "Open GIF"),
         };
+        let copy = match (after.copied, after.gif) {
+            (true, _) => (tr!("已复制", "Copied"), Icon::Check),
+            (false, false) => (tr!("复制视频", "Copy Video"), Icon::Copy),
+            (false, true) => (tr!("复制 GIF", "Copy GIF"), Icon::Copy),
+        };
         let folder = tr!("在文件夹中显示", "Show in Folder");
         let mut all = vec![
             told(text),
@@ -587,15 +596,20 @@ impl Face {
             Piece::Space(8),
             pill(Button::Folder, folder, false),
         ];
-        let make = after
-            .film
-            .then_some((Button::Gif, tr!("制作 GIF", "Make GIF")));
-        let again = after.again.then_some((Button::Again, again()));
-        for (button, name) in make.into_iter().chain(again) {
-            all.extend([Piece::Space(8), pill(button, name, false)]);
+        if after.film {
+            let make = pill(Button::Gif, tr!("制作 GIF", "Make GIF"), false);
+            all.extend([Piece::Space(8), make]);
+        }
+        // What has an icon only is together, and apart from what closes it.
+        all.extend([
+            Piece::Space(6),
+            Piece::Key(key(Button::Copy, copy.0, copy.1)),
+        ]);
+        if after.again {
+            all.push(Piece::Key(key(Button::Again, again(), Icon::Again)));
         }
         let close = key(Button::Close, tr!("关闭", "Close"), Icon::Cross);
-        all.extend([Piece::Space(4), Piece::Key(close), Piece::Space(8)]);
+        all.extend([Piece::Rule, Piece::Key(close), Piece::Space(8)]);
         Self::plain(all)
     }
 
@@ -652,7 +666,7 @@ impl Piece {
                 at(16) + wide(text, FONT, dpi).max(wide(or, FONT, dpi)) + at(16)
             }
             Self::Pill { name, or, .. } => {
-                // The strong one is wider than it was measured.
+                // The longer the name, the more room it has around it.
                 let name = wide(name, FONT, dpi).max(wide(or, FONT, dpi));
                 (name * 11 / 10 + at(36)).max(at(72))
             }
@@ -693,7 +707,7 @@ pub struct Slot {
     pub button: Button,
     pub r: DesktopRect,
     pub enabled: bool,
-    name: &'static str,
+    pub name: &'static str,
 }
 
 /// Something in a panel.
@@ -1687,5 +1701,6 @@ fn paint_pill(
         }
     }
     let alpha = if enabled { 1. } else { 0.4 };
-    b.text(pill, name, FONT as f32, strong, alpha)
+    // The bold letters of Windows run together at this size.
+    b.text(pill, name, FONT as f32, false, alpha)
 }

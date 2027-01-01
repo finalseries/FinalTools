@@ -2,16 +2,17 @@
 use super::{
     super::{
         gif::{self, Gif},
-        told::{Next, Saved, Told},
+        told::{there, Next, Saved, Told},
         Phase,
     },
     *,
 };
 use crate::capture;
 use ::gif::{ColorOutput, DecodeOptions, Repeat};
+use ft_screenshot::output::copy::Attempt;
 use ft_shot_core::{
     record::{FilmName, GifRate, GifSize, Part, Unmade},
-    wire::State,
+    wire::{FromHelper, State},
 };
 use std::{
     fs::{File, OpenOptions},
@@ -19,7 +20,7 @@ use std::{
     time::Instant,
 };
 use windows::Win32::{
-    Foundation::GENERIC_WRITE,
+    Foundation::{GENERIC_WRITE, HWND},
     Storage::FileSystem::{DELETE, FILE_SHARE_READ},
 };
 
@@ -532,6 +533,154 @@ fn the_notice_makes_one_gif_after_the_other() {
         let told = end_of(film, mp4, other).tell(|_| ()).unwrap();
         assert!(told_slot(&told, Button::Again).is_none());
     }
+}
+
+thread_local! {
+    /// How often another program has the clipboard yet, what was put there, and
+    /// what the host was told.
+    static BUSY: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static PUT: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SAID: std::cell::RefCell<Vec<Notice>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// No test writes to the real clipboard.
+fn put(_: HWND, file: &Path) -> Attempt<()> {
+    if BUSY.get() > 0 {
+        BUSY.set(BUSY.get() - 1);
+        return Attempt::Busy(());
+    }
+    PUT.with_borrow_mut(|put| put.push(file.to_owned()));
+    Attempt::Committed
+}
+
+fn said(message: FromHelper) {
+    if let FromHelper::Notice(notice) = message {
+        SAID.with_borrow_mut(|said| said.push(notice));
+    }
+}
+
+fn name_of(told: &Told, button: Button) -> &'static str {
+    let slots = told.strip().plan.as_ref().unwrap().slots();
+    slots
+        .iter()
+        .find(|slot| slot.button == button)
+        .unwrap()
+        .name
+}
+
+/// SC-REQ-1153, SC-SAFE-08.
+#[test]
+fn the_notice_copies_the_file_it_is_about() {
+    let _guard = gdi();
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("copies");
+    let film = film_of(&folder, 10, hardware);
+    let layout = Layout::new(vec![AWAY]).unwrap();
+    let start = || {
+        let told = end_of(film.clone(), Choices::default(), layout.clone()).tell(said);
+        let mut told = told.unwrap();
+        told.put = put;
+        told
+    };
+    let taken = || PUT.take();
+    let heard = || SAID.take();
+    let mut told = start();
+    let copy = name_of(&told, Button::Copy);
+    told.poll(&mut told.choices());
+    assert!(taken().is_empty(), "nobody asked for it");
+    for _ in 0..2 {
+        assert_eq!(press(&mut told, Button::Copy), Next::Stay);
+        assert_eq!(taken(), std::slice::from_ref(&film.file));
+        assert_ne!(name_of(&told, Button::Copy), copy);
+    }
+    // The check mark is there for two seconds, and the notice for longer.
+    let until = now() + 10 * SECOND;
+    let since = now();
+    while name_of(&told, Button::Copy) != copy {
+        assert!(now() < until);
+        sleep(Duration::from_millis(5));
+        assert_eq!(told.poll(&mut told.choices()), Next::Stay);
+    }
+    assert!(now() - since > SECOND);
+
+    // Another program has it for a moment.
+    BUSY.set(2);
+    press(&mut told, Button::Copy);
+    assert!(taken().is_empty() && name_of(&told, Button::Copy) == copy);
+    let until = now() + 10 * SECOND;
+    while BUSY.get() > 0 || name_of(&told, Button::Copy) == copy {
+        assert!(now() < until);
+        sleep(Duration::from_millis(5));
+        told.poll(&mut told.choices());
+    }
+    assert_eq!((taken(), heard()), (vec![film.file.clone()], Vec::new()));
+    // It has it for too long.
+    BUSY.set(u32::MAX);
+    let since = now();
+    press(&mut told, Button::Copy);
+    while SAID.with_borrow(Vec::is_empty) {
+        assert!(now() - since < 10 * SECOND);
+        sleep(Duration::from_millis(5));
+        assert_eq!(told.poll(&mut told.choices()), Next::Stay);
+    }
+    assert!(now() - since > SECOND * 9 / 10);
+    assert_eq!(heard(), [Notice::CopyFailed]);
+    assert_eq!(name_of(&told, Button::Copy), copy);
+    // It goes away while another program has the clipboard.
+    let aside = folder.0.join("aside.mp4");
+    BUSY.set(3);
+    press(&mut told, Button::Copy);
+    fs::rename(&film.file, &aside).unwrap();
+    while SAID.with_borrow(Vec::is_empty) {
+        sleep(Duration::from_millis(5));
+        assert_eq!(told.poll(&mut told.choices()), Next::Stay);
+    }
+    assert_eq!(
+        (taken(), heard()),
+        (Vec::new(), vec![Notice::RecordingGone])
+    );
+    assert_eq!(name_of(&told, Button::Copy), copy);
+    fs::rename(&aside, &film.file).unwrap();
+    BUSY.set(u32::MAX);
+    // Whoever closes or hides it is told that there is no copy.
+    press(&mut told, Button::Copy);
+    assert_eq!(press(&mut told, Button::Close), Next::Over);
+    assert_eq!(heard(), [Notice::CopyFailed]);
+    let mut told = start();
+    press(&mut told, Button::Copy);
+    assert!(!told.hide());
+    assert_eq!(heard(), [Notice::CopyFailed]);
+    BUSY.set(0);
+
+    // The GIF, once it is what the notice is about.
+    let mut told = start();
+    press(&mut told, Button::Gif);
+    press(&mut told, Button::Make);
+    until_made(&mut told);
+    assert_ne!(name_of(&told, Button::Copy), copy);
+    press(&mut told, Button::Copy);
+    let of_gif = taken();
+    assert!(of_gif.len() == 1 && of_gif[0].extension().is_some_and(|e| e == "gif"));
+    assert!(of_gif[0].is_file() && film.file.is_file());
+    // The clipboard stays as it is for a file that is gone.
+    fs::remove_file(&of_gif[0]).unwrap();
+    assert_eq!(press(&mut told, Button::Copy), Next::Stay);
+    assert_eq!(
+        (taken(), heard()),
+        (Vec::new(), vec![Notice::RecordingGone])
+    );
+}
+
+/// SC-REQ-1153: only what is surely there is copied.
+#[test]
+fn a_file_windows_can_not_tell_of_is_not_copied() {
+    let here = std::env::current_exe().unwrap();
+    assert_eq!(there(&here), Ok(()));
+    for gone in [here.with_extension("gone"), here.parent().unwrap().into()] {
+        assert_eq!(there(&gone), Err(Notice::RecordingGone));
+    }
+    let odd = here.with_file_name("a|b?.mp4");
+    assert_eq!(there(&odd), Err(Notice::CopyFailed));
 }
 
 /// SC-SAFE-01, 02: a film that can not be deleted is told of, and a file that has
