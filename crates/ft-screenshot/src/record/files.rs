@@ -142,11 +142,12 @@ pub fn give_name_to(
 ) -> Option<Named> {
     let way = way_to(file)?;
     for leaf in names.take(NAMES) {
-        match rename(file, &way.with_file_name(&leaf)) {
+        let to = way.with_file_name(&leaf);
+        match rename(file, &to) {
             // A disk can give it another number with the name.
             Ok(()) => {
                 let state = State::of_open(file).ok();
-                return Some((called(file, folder.join(leaf), state), state));
+                return Some((called(file, folder.join(leaf), to, state), state));
             }
             Err(e)
                 if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
@@ -159,14 +160,15 @@ pub fn give_name_to(
 }
 
 /// This path, if it leads to the file. If a link in it leads elsewhere by now,
-/// it is the one without links.
-pub fn called(file: &File, path: PathBuf, state: Option<State>) -> PathBuf {
+/// it is the one without links. A disk does not need to have a letter, and then
+/// it is `way`, which is as [`way_to`] says.
+pub fn called(file: &File, path: PathBuf, way: PathBuf, state: Option<State>) -> PathBuf {
     let there = State::of(&path).ok().map(|there| there.number);
     if state.is_some_and(|state| there == Some(state.number)) {
         return path;
     }
     let Some(real) = real_path(file, VOLUME_NAME_DOS) else {
-        return path;
+        return way;
     };
     match real.to_str() {
         Some(real) => match real.strip_prefix(r"\\?\UNC\") {

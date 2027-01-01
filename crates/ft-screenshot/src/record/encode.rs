@@ -348,9 +348,9 @@ impl Writer {
         }
     }
 
-    /// Where it is, without a link in the path.
-    pub fn folder(&self) -> &Path {
-        self.path.parent().unwrap_or(&self.path)
+    /// The file, without a link in the path.
+    pub fn way(&self) -> &Path {
+        &self.path
     }
 
     /// As [`files::largest`] says.

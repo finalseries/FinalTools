@@ -667,7 +667,10 @@ fn a_recording_stays_in_the_folder_it_began_in() {
     lead(&folder, "two");
     let grey = vec![100; (SIZE.0 * SIZE.1 * 3 / 2) as usize];
     writer.write(&grey, 0, SECOND / 30).unwrap();
-    let (free, here) = (files::free(writer.folder()), files::free(&folder.0));
+    let (free, here) = (
+        files::free(writer.way().parent().unwrap()),
+        files::free(&folder.0),
+    );
     assert!(free.unwrap().abs_diff(here.unwrap()) < 1 << 30);
     let (film, closed) = writer.finish();
     closed.unwrap();
@@ -682,6 +685,9 @@ fn a_recording_stays_in_the_folder_it_began_in() {
     let real = fs::canonicalize(at("one")).unwrap().join("b.mp4");
     let real = real.to_str().unwrap().trim_start_matches(r"\\?\");
     assert_eq!(give("b.mp4"), Path::new(real));
+    // Neither path leads there, as on a disk without a letter.
+    let way = files::way_to(&copy).unwrap();
+    assert!(way.is_file() && way.ends_with("one/b.mp4"));
     lead(&folder, "one");
     assert_eq!(give("c.mp4"), at("link").join("c.mp4"));
     drop((film, copy));
