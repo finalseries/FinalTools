@@ -77,6 +77,9 @@ struct Inner {
     /// How much more of the processor it had, as a test would have it.
     #[cfg(test)]
     worked: Duration,
+    /// Its memory can't be read, as a test would have it.
+    #[cfg(test)]
+    unreadable: bool,
     /// It got as far as having nothing to do once.
     settled: bool,
     doing: Option<(Job, Instant)>,
@@ -333,7 +336,7 @@ impl Watch {
                 return None;
             }
             // All of it at once, with no wait for anybody: nothing of what comes after is among it.
-            let new = self.judge_now(&mut i, !window);
+            let new = self.judge_now(&mut i, !window, true);
             i.untold = self.found(&i, new);
             i.stirs();
             if i.untold.is_empty() {
@@ -395,12 +398,13 @@ impl Watch {
     /// to be looked into ([`looked_into`]).
     pub(super) fn judge(&self) -> Vec<Facts> {
         let mut i = self.inner();
-        let new = self.judge_now(&mut i, true);
+        let new = self.judge_now(&mut i, true, false);
         self.found(&i, new)
     }
 
     /// The judgement itself: whether its memory, if what it has is what it has at rest, and its time of the processor are newly wrong.
-    fn judge_now(&self, i: &mut Inner, memory: bool) -> (bool, bool) {
+    /// Where that is the `last` of this rest, its time of the processor is judged also where its memory can't be read.
+    fn judge_now(&self, i: &mut Inner, memory: bool, last: bool) -> (bool, bool) {
         if i.rests && i.rest.is_none() {
             i.lies_down();
         }
@@ -409,9 +413,10 @@ impl Watch {
             return (false, false);
         }
         // Its time of the processor is of this moment; the rest takes longer to read.
-        let ((cpu, clock, read), at) = Moment::of(|| (i.cpu(), i.clock(), sample(&i.stop.members())));
+        let ((cpu, clock, read), at) = Moment::of(|| (i.cpu(), i.clock(), i.sample()));
         let Some(rest) = i.rest.as_mut() else { return (false, false) };
-        let now_is = cpu.zip(read);
+        let memory = memory && read.is_some();
+        let now_is = cpu.zip(read.or_else(|| last.then(Default::default)));
         let judged = now_is.and_then(|(cpu, (each, all))| Some((each, rest.judge(clock, all.claimed, cpu, self.of.limit())?)));
         let (each, judged) = judged.unzip();
         // What it was before says nothing of now.
@@ -452,7 +457,7 @@ impl Watch {
     fn unwell(&self) -> Vec<Facts> {
         let found = {
             let mut i = self.inner();
-            self.judge_now(&mut i, true);
+            self.judge_now(&mut i, true, true);
             self.found(&i, (true, true))
         };
         looked_into(found)
@@ -573,6 +578,14 @@ impl Inner {
         cpu
     }
 
+    fn sample(&self) -> Option<(Each, Reading)> {
+        #[cfg(test)]
+        if self.unreadable {
+            return None;
+        }
+        sample(&self.stop.members())
+    }
+
     /// It failed before what it did was forgotten.
     fn failed_before(&self) -> bool {
         self.failed.zip(self.forgotten).is_some_and(|((at, ..), forgotten)| at <= forgotten)
@@ -601,7 +614,7 @@ impl Inner {
     fn troubles(&self, (memory, processor): (bool, bool), limit: u64) -> Vec<Trouble> {
         let Some(judged) = self.judged else { return Vec::new() };
         let mut all = Vec::new();
-        if let Some(since) = self.memory.filter(|_| memory) {
+        if let Some(since) = self.memory.filter(|_| memory && judged.memory == State::Unwell) {
             all.push(Trouble::Memory { claimed: judged.claimed, limit, since });
         }
         if let Some(since) = self.processor.filter(|_| processor) {
@@ -1150,6 +1163,8 @@ mod tests {
             let w = watch(&p);
             w.rested_for(LONG);
             w.inner().worked += LONG;
+            // That of the processor is, whether or not its memory can be read.
+            w.inner().unreadable = way == 1;
             let found = match way {
                 0 => w.rested(true, &p.looks),
                 1 => w.idles(false, true, false, &p.looks),
@@ -1202,6 +1217,22 @@ mod tests {
             drop((p, status));
             gone(&data);
         }
+    }
+
+    /// Where its memory can't be read as the person ends it, only its time of the processor is told of.
+    #[test]
+    fn what_could_not_be_read_as_it_ends_is_not_told() {
+        let (data, mut p) = begun("watch-unread-end", "");
+        visit(&mut p, "!grow 25");
+        assert_eq!(later(&mut p), State::Unwell);
+        {
+            let mut i = watch(&p).inner();
+            (i.unreadable, i.ahead, i.worked) = (true, i.ahead + LONG, LONG);
+        }
+        let found = watch(&p).unwell();
+        assert!(matches!(&found[..], [f] if matches!(f.trouble, Trouble::Processor { .. })), "{found:?}");
+        drop(p);
+        gone(&data);
     }
 
     /// One that was found and is not looked into yet is told of as the program ends.

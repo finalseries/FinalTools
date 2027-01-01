@@ -329,7 +329,7 @@ mod text {
     }
 
     pub fn ends_note() -> &'static str {
-        tr!("结束后不会自己再启动，直到你再次打开它。", "Once ended, it does not start by itself until you open it again.")
+        tr!("结束后不会自己再启动，直到你再次打开它。在后台运行的，下次打开 FinalTools 时也会启动。", "Once ended, it does not start by itself until you open it again. One that runs in the background also starts the next time FinalTools does.")
     }
 
     pub fn ask(act: &Ask, name: &str) -> String {
@@ -888,7 +888,8 @@ impl Live {
         let total = moment.all(kind, of);
         let stopped = moment.parts.iter().filter(|p| of(p)).all(PartNow::is_stopped);
         let ours = || (0..moment.parts.len()).filter(|i| of(&moment.parts[*i]));
-        let waits = |i: &usize| moment.waits(*i, kind, self.is_past());
+        let past = self.is_past();
+        let waits = |i: &usize| moment.waits(*i, kind, past);
         let waiting = ours().filter(waits).count();
         let missing = ours().filter(|i| moment.use_of(*i, kind).is_none() && !waits(i) && !moment.parts[*i].is_stopped()).count();
         let mut note = match (kind, total) {
@@ -1238,7 +1239,7 @@ mod tests {
             wrote: None,
             event: Default::default(),
             moment: Default::default(),
-            alike_since: Default::default(),
+            ways: Default::default(),
         }
     }
 

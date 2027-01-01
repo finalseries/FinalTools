@@ -604,6 +604,15 @@ pub enum Trouble {
 }
 
 impl Trouble {
+    /// Whether it happened the same way, as [`Record::alike`] counts it.
+    fn is_alike(&self, other: &Trouble) -> bool {
+        match (self, other) {
+            (Trouble::Hung { job: a, .. }, Trouble::Hung { job: b, .. }) => a == b,
+            (Trouble::Quit { code: a, .. }, Trouble::Quit { code: b, .. }) | (Trouble::NotStarted { code: a, .. }, Trouble::NotStarted { code: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
     /// Whether both are of one kind, and so one record (REQ-464 ④).
     pub fn same(&self, other: &Trouble) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
@@ -743,11 +752,13 @@ impl High {
 
     /// As it was `then`; none where nothing is known of it until then.
     fn until(&self, then: Moment) -> Option<High> {
-        let claimed = match &self.reached.0[..] {
-            [] => self.claimed,
-            all => all.iter().rfind(|(_, when)| when.0 <= then.0)?.0,
+        let (claimed, reached) = match &self.reached.0[..] {
+            [] => (self.claimed, self.moment),
+            all => *all.iter().rfind(|(_, when)| when.0 <= then.0)?,
         };
-        Some(High { claimed, ..self.clone() })
+        // Where it was seen after that too, when it was seen last until then is not known but for this.
+        let moment = if self.moment.0 <= then.0 { self.moment } else { reached };
+        Some(High { claimed, moment, ..self.clone() })
     }
 }
 
@@ -782,12 +793,47 @@ pub struct Record {
     /// Which trouble it is, in this run of the program: what is told of one a second time is no second one.
     #[serde(skip)]
     pub event: Event,
-    /// Since when it was the same each time ([`Record::alike`]).
     #[serde(skip)]
-    pub alike_since: Moment,
+    pub ways: Ways,
     /// What the program did not see happen itself, since it started, is from before all it did see, whatever the clock was set to.
     #[serde(skip)]
     pub moment: Moment,
+}
+
+/// How it happened each time, in this run of the program, in that order: one may be heard of late. Each with how often it was so in a
+/// row, which is more than once only for what the file had. It makes no two records different.
+#[derive(Clone, Debug, Default)]
+pub struct Ways(Vec<(Moment, Trouble, u32)>);
+
+impl PartialEq for Ways {
+    fn eq(&self, _: &Ways) -> bool {
+        true
+    }
+}
+
+impl Eq for Ways {}
+
+impl Ways {
+    /// So many are kept, the last ones.
+    const WAYS: usize = 64;
+
+    fn add(&mut self, at: Moment, trouble: Trouble, times: u32) {
+        self.0.insert(self.0.partition_point(|(when, ..)| when.0 <= at.0), (at, trouble, times));
+        if self.0.len() > Self::WAYS {
+            // What was alike stays counted.
+            let (_, first, times) = self.0.remove(0);
+            if first.is_alike(&self.0[0].1) {
+                self.0[0].2 = self.0[0].2.saturating_add(times);
+            }
+        }
+    }
+
+    /// How often in a row it was as it was last.
+    fn alike(&self) -> u32 {
+        let mut before = self.0.iter().rev();
+        let Some((_, last, times)) = before.next() else { return 1 };
+        before.take_while(|(_, trouble, _)| trouble.is_alike(last)).fold(*times, |all, (.., times)| all.saturating_add(*times))
+    }
 }
 
 impl Record {
@@ -806,15 +852,6 @@ impl Record {
             Trouble::Hung { job: Some(job), .. } if times >= 2 => Some(trf!("最近 {times} 次都是在处理{}时没有反应", "The last {times} times it was at {} when it stopped responding", job.name())),
             Trouble::Quit { code: Some(_), .. } | Trouble::NotStarted { code: Some(_), .. } if times >= 2 => Some(trf!("最近 {times} 次的退出代码都一样", "The last {times} times it ended with the same code")),
             _ => None,
-        }
-    }
-
-    /// Whether it happened the same way, as [`Record::alike`] counts it.
-    fn is_alike(&self, other: &Record) -> bool {
-        match (self.trouble, other.trouble) {
-            (Trouble::Hung { job: a, .. }, Trouble::Hung { job: b, .. }) => a == b,
-            (Trouble::Quit { code: a, .. }, Trouble::Quit { code: b, .. }) | (Trouble::NotStarted { code: a, .. }, Trouble::NotStarted { code: b, .. }) => a == b,
-            _ => false,
         }
     }
 
@@ -970,12 +1007,20 @@ fn span(ms: u64) -> String {
 pub struct Kept {
     #[serde(default)]
     pub records: Vec<Record>,
+    /// In this run of the program also some before that, as one may be heard of late ([`Kept::last_two`]).
     #[serde(default)]
     pub highs: BTreeMap<String, Vec<High>>,
     /// The events that were counted, of any record: one may be told of again, after however many others. One that nobody holds any
     /// more will not be.
     #[serde(skip)]
     pub counted: BTreeSet<Event>,
+}
+
+/// So many versions of a plug-in are known in one run of the program.
+const VERSIONS: usize = 8;
+
+fn last_two(all: &[High]) -> &[High] {
+    &all[all.len().saturating_sub(2)..]
 }
 
 impl Kept {
@@ -1008,7 +1053,8 @@ impl Kept {
     /// Takes `new` in. One that is kept already becomes what this one says, and counts one more unless it is about
     /// the same event. One from before the one that is kept, which took longer to be looked into, only counts.
     pub fn take(&mut self, mut new: Record, now: u64) {
-        (new.times, new.alike, new.alike_since) = (1, 1, new.moment);
+        (new.times, new.alike, new.ways) = (1, 1, Ways::default());
+        new.ways.add(new.moment, new.trouble, 1);
         new.processes.truncate(PROCESSES);
         let cut = new.course.len().saturating_sub(STEPS);
         new.course.drain(..cut);
@@ -1020,29 +1066,21 @@ impl Kept {
         self.counted.retain(Event::is_held);
         let one = u32::from(self.counted.insert(new.event.clone()));
         if let Some(at) = self.records.iter().position(|r| r.same(&new)) {
-            let old = self.records.remove(at);
-            new.times = old.times.saturating_add(one);
-            let is_alike = new.is_alike(&old);
-            if is_alike {
-                (new.alike, new.alike_since) = (old.alike.saturating_add(one), old.alike_since);
+            let mut old = self.records.remove(at);
+            let mut ways = std::mem::take(&mut old.ways);
+            if ways.0.is_empty() {
+                ways.add(old.moment, old.trouble, old.alike);
             }
+            if one > 0 {
+                ways.add(new.moment, new.trouble, 1);
+            }
+            let (times, alike) = (old.times.saturating_add(one), ways.alike());
             // The same told of again, and without what was found in its memory then.
             let says_less = new.event == old.event && new.moment.0 == old.moment.0 && new.made.is_none() && old.made.is_some();
-            if says_less || new.moment.0 < old.moment.0 && one == 0 {
+            if says_less || new.moment.0 < old.moment.0 {
                 new = old;
-            } else if new.moment.0 < old.moment.0 {
-                // Of those before only since when they were alike is known: only what is sure is said.
-                let is_among = new.moment.0 >= old.alike_since.0;
-                let (alike, alike_since) = match is_alike {
-                    true if is_among => (new.alike, old.alike_since),
-                    // Nothing else was before either.
-                    true if old.alike == old.times => (new.alike, new.moment),
-                    // It was between two of those, and how many came after it is not known.
-                    false if is_among => (1, old.moment),
-                    _ => (old.alike, old.alike_since),
-                };
-                new = Record { times: new.times, alike, alike_since, ..old };
             }
+            (new.times, new.alike, new.ways) = (times, alike, ways);
         }
         self.records.insert(0, new);
         self.tidy(now);
@@ -1058,8 +1096,13 @@ impl Kept {
         self.records.len() != before
     }
 
-    /// Plug-in `id`, in this version, had `claimed` at rest at `at`; whether that changes anything. Of the versions the two that were
-    /// seen last are kept, in the order they were, whatever is heard of first. Of more plug-ins than [`PLUGINS`] nothing is kept.
+    /// What of [`Kept::highs`] is for the file.
+    pub fn last_two(&self) -> BTreeMap<&str, &[High]> {
+        self.highs.iter().map(|(id, all)| (id.as_str(), last_two(all))).collect()
+    }
+
+    /// Plug-in `id`, in this version, had `claimed` at rest at `at`; whether that changes anything of the two versions that were seen
+    /// last. They are in the order they were seen, whatever is heard of first. Of more plug-ins than [`PLUGINS`] nothing is kept.
     pub fn rested(&mut self, id: &str, version: &str, claimed: u64, at: Moment) -> bool {
         if self.highs.len() >= PLUGINS && !self.highs.contains_key(id) {
             return false;
@@ -1072,18 +1115,17 @@ impl Kept {
         }
         // Those from the file stay as they stood there, before all that were seen since.
         all.sort_by_key(|h| h.moment.0);
-        all.drain(..all.len().saturating_sub(2));
-        *all != before
+        all.drain(..all.len().saturating_sub(VERSIONS));
+        last_two(all) != last_two(&before)
     }
 
     /// Of plug-in `id` the version before and this `version`, in that order, with what each had at most until `then`, whatever is known
     /// of them since; nothing where one of them was not known then.
     pub fn both(&self, id: &str, version: &str, then: Moment) -> Vec<High> {
-        let Some([a, b]) = self.highs.get(id).map(Vec::as_slice) else { return Vec::new() };
-        let both = if b.version == version { [a, b] } else { [b, a] };
-        let both = both.map(|h| h.until(then));
-        match both {
-            [Some(before), Some(now)] if now.version == version => vec![before, now],
+        let known = self.highs.get(id).into_iter().flatten().filter_map(|h| h.until(then));
+        let (mut now, before): (Vec<High>, Vec<High>) = known.partition(|h| h.version == version);
+        match (now.pop(), before.into_iter().max_by_key(|h| h.moment.0)) {
+            (Some(now), Some(before)) => vec![before, now],
             _ => Vec::new(),
         }
     }
@@ -1127,7 +1169,7 @@ mod tests {
             wrote: None,
             event: Event::new(),
             moment: moment(at),
-            alike_since: Moment::default(),
+            ways: Ways::default(),
         }
     }
 
@@ -1352,13 +1394,26 @@ mod tests {
         between.take(record(quit(5), 15), 22);
         assert_eq!((between.records[0].times, between.records[0].alike, between.records[0].at), (4, 1, 21));
         between.take(record(quit(101), 16), 22);
-        assert_eq!((between.records[0].times, between.records[0].alike), (5, 1));
+        assert_eq!((between.records[0].times, between.records[0].alike), (5, 2));
         // One that was before all that were alike is not between them.
         let mut early = Kept::default();
         for (code, at) in [(101, 20), (101, 30), (5, 10), (101, 8), (101, 25)] {
             early.take(record(quit(code), at), 30);
         }
         assert_eq!((early.records[0].times, early.records[0].alike, early.records[0].at), (5, 3, 30));
+        // Whatever is heard of first, they are in the order they happened, and what the file had is before them.
+        for order in [[(5, 10), (101, 30), (101, 20)], [(101, 20), (5, 10), (101, 30)], [(101, 30), (101, 20), (5, 10)]] {
+            let mut kept = Kept::default();
+            order.into_iter().for_each(|(code, at)| kept.take(record(quit(code), at), 30));
+            assert_eq!((kept.records[0].times, kept.records[0].alike), (3, 2), "{order:?}");
+            kept.records.iter_mut().for_each(|r| (r.moment, r.ways) = Default::default());
+            kept.take(record(quit(101), 40), 40);
+            assert_eq!((kept.records[0].times, kept.records[0].alike), (4, 3));
+            for n in 0..2 * Ways::WAYS as u64 {
+                kept.take(record(quit(101), 41 + n), 200);
+            }
+            assert!(kept.records[0].alike as usize == 3 + 2 * Ways::WAYS && kept.records[0].ways.0.len() == Ways::WAYS);
+        }
         // The clock was set back since: what this run of the program saw later is later.
         let mut back = kept.clone();
         back.take(Record { moment: moment(23), ..record(quit(9), 4) }, 4);
@@ -1447,6 +1502,19 @@ mod tests {
         assert_eq!(kept.both("echo", "2.0.0", moment(3)), [high("1.0.0", 5), high("2.0.0", 30)]);
         assert_eq!(kept.both("echo", "2.0.0", moment(5)), [high("1.0.0", 5), high("2.0.0", 80)]);
         assert_eq!(kept.both("echo", "1.0.0", moment(6)), [high("2.0.0", 80), high("1.0.0", 9)]);
+        // The version before is the same one, with the same, whatever is heard of first.
+        for order in [[0, 1, 2, 3], [0, 1, 3, 2], [3, 1, 2, 0]] {
+            let mut kept = Kept::default();
+            for (version, mb, at) in order.map(|i| [("a", 50, 1), ("b", 5, 2), ("a", 20, 3), ("c", 30, 4)][i]) {
+                kept.rested("echo", version, mb * MB, moment(at));
+            }
+            assert_eq!(kept.both("echo", "c", moment(9)), [high("a", 50), high("c", 30)], "{order:?}");
+            assert_eq!(kept.last_two()["echo"], [high("a", 50), high("c", 30)]);
+            for n in 0..20 {
+                kept.rested("echo", &format!("{n}"), MB, moment(10));
+            }
+            assert_eq!(kept.highs["echo"].len(), VERSIONS);
+        }
         // One that is heard of late is known for what came after it.
         kept.rested("echo", "2.0.0", 50 * MB, moment(3));
         assert_eq!(kept.both("echo", "2.0.0", moment(4)), [high("1.0.0", 5), high("2.0.0", 50)]);

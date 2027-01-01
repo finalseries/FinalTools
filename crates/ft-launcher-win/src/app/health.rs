@@ -324,7 +324,7 @@ impl Hub {
                 _ => Ok(()),
             }
         } else {
-            let text = serde_json::json!({ "v": FORMAT, "records": self.kept.records, "highs": self.kept.highs }).to_string();
+            let text = serde_json::json!({ "v": FORMAT, "records": self.kept.records, "highs": self.kept.last_two() }).to_string();
             // One that would not be read again is not put in the place of one that is.
             let fits = if text.len() as u64 <= READS { Ok(()) } else { Err(ErrorKind::FileTooLarge.into()) };
             fits.and_then(|()| std::fs::create_dir_all(self.file.parent().unwrap_or(&self.file))).and_then(|()| ft_win_common::files::write_replace(&self.file, &text))
@@ -413,7 +413,7 @@ impl Hub {
             wrote: None,
             event: Event::new(),
             moment: Moment::now(),
-            alike_since: Moment::default(),
+            ways: health::Ways::default(),
         }
     }
 
