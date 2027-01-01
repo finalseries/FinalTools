@@ -6,7 +6,8 @@ request to that repository, which the owner reviews and merges. This document co
 index and the package formats (fixed with the plug-in repository's tooling, PR 4), fetching and verifying them
 through the update module's adapters, installing into the data folder, `plugins.json`, and the management centre's
 插件 function with its two pages. The model (`design.md`), the process (`native.md`) and the panel (`panel.md`) are other
-documents' matter.
+documents' matter. The store's new look, its large cards for what is new and the fields they need are planned in `news.md`
+(2027-01-01), none of it built yet.
 
 ## 1. Shape
 
