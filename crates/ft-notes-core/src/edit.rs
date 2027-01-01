@@ -817,10 +817,7 @@ impl Editor {
                     removed,
                     inserted,
                 } => self.replace_lines(*at, inserted.len(), removed),
-                Change::Move { from, to } => {
-                    let line = self.lines.remove(*to);
-                    self.lines.insert(*from, line);
-                }
+                Change::Move { from, to } => self.relocate_line(*to, *from),
             }
         }
     }
@@ -839,10 +836,15 @@ impl Editor {
                 removed,
                 inserted,
             } => self.replace_lines(*at, removed.len(), inserted),
-            Change::Move { from, to } => {
-                let line = self.lines.remove(*from);
-                self.lines.insert(*to, line);
-            }
+            Change::Move { from, to } => self.relocate_line(*from, *to),
+        }
+    }
+
+    fn relocate_line(&mut self, from: usize, to: usize) {
+        if from < to {
+            self.lines[from..=to].rotate_left(1);
+        } else {
+            self.lines[to..=from].rotate_right(1);
         }
     }
 
