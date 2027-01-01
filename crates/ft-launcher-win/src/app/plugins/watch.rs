@@ -297,10 +297,12 @@ impl Watch {
         self.inner().failed.get_or_insert(when);
     }
 
-    /// It is about to be handed `call`: what it rested until now is over, and what came of that, if it is worth a record.
-    pub(super) fn takes(&self, call: &Call) -> Vec<Facts> {
+    /// It is about to be handed `call`, with its panel or a window of its own open or not until now: what it rested is over, and what came
+    /// of that, if it is worth a record. It may have had no rest since the last one, which is done all the same.
+    pub(super) fn takes(&self, call: &Call, panel: bool, window: bool) -> Vec<Facts> {
         let found = looked_into(self.judge());
         let mut i = self.inner();
+        i.settles(panel, window, self.of.limit());
         i.stirs();
         i.doing = Some((job_of(call), Instant::now()));
         found
@@ -324,43 +326,8 @@ impl Watch {
     fn idles_now(&self, panel: bool, window: bool, rests: bool) -> bool {
         let mut i = self.inner();
         let i = &mut *i;
-        let over = i.doing.take();
-        let changed = over.is_some() || panel != i.panel || window != i.window;
-        if !changed && rests == i.rests {
+        if !i.settles(panel, window, self.of.limit()) && rests == i.rests {
             return false;
-        }
-        let claimed = i.stop.claimed();
-        if changed {
-            let at = now();
-            let limit = self.of.limit();
-            let mut add = |did| i.course.push(Step::new(at, None, did, claimed));
-            match (i.panel, panel) {
-                (false, true) => add(Did::PanelOpened),
-                (true, false) => add(Did::PanelClosed),
-                _ => {}
-            }
-            match (i.window, window) {
-                (false, true) => add(Did::WindowOpened),
-                (true, false) => add(Did::WindowClosed),
-                _ => {}
-            }
-            let done = over.filter(|(job, _)| !matches!(job, Job::Starting | Job::Opening | Job::Closing));
-            if let Some((job, since)) = done {
-                add(Did::Done { job, times: 1, ms: since.elapsed().as_millis() as u64 });
-            }
-            if let Some((job, _)) = done.filter(|(job, _)| *job != Job::News) {
-                i.growth.did(Over::Job(job), claimed);
-            }
-            if i.panel && !panel {
-                i.growth.did(Over::Panel, claimed);
-            }
-            if i.window && !window {
-                i.growth.did(Over::Window, claimed);
-            }
-            if let Some(claimed) = claimed {
-                i.memory = (claimed > 2 * limit).then(|| i.memory.unwrap_or(at));
-            }
-            (i.panel, i.window) = (panel, window);
         }
         let first = !std::mem::replace(&mut i.settled, true);
         if !rests {
@@ -473,6 +440,13 @@ impl Watch {
         Seen { judged: i.judged, rests: i.rests, doing: i.doing.map(|(job, _)| job), panel: i.panel, window: i.window, unread: i.unread }
     }
 
+    /// What it did, each with how many times in a row.
+    #[cfg(test)]
+    pub(super) fn jobs(&self) -> Vec<(Job, u32)> {
+        let steps = self.inner().course.with(&Course::default());
+        steps.iter().filter_map(|s| if let Did::Done { job, times, .. } = s.did { Some((job, times)) } else { None }).collect()
+    }
+
     #[cfg(test)]
     pub(super) fn rested_for(&self, long: Duration) {
         let mut i = self.inner();
@@ -482,6 +456,45 @@ impl Watch {
 }
 
 impl Inner {
+    /// What it was doing is done, with its panel or a window of its own open or not now: whether anything of that is new.
+    fn settles(&mut self, panel: bool, window: bool, limit: u64) -> bool {
+        let over = self.doing.take();
+        if over.is_none() && panel == self.panel && window == self.window {
+            return false;
+        }
+        let claimed = self.stop.claimed();
+        let at = now();
+        let mut add = |did| self.course.push(Step::new(at, None, did, claimed));
+        match (self.panel, panel) {
+            (false, true) => add(Did::PanelOpened),
+            (true, false) => add(Did::PanelClosed),
+            _ => {}
+        }
+        match (self.window, window) {
+            (false, true) => add(Did::WindowOpened),
+            (true, false) => add(Did::WindowClosed),
+            _ => {}
+        }
+        let done = over.filter(|(job, _)| !matches!(job, Job::Starting | Job::Opening | Job::Closing));
+        if let Some((job, since)) = done {
+            add(Did::Done { job, times: 1, ms: since.elapsed().as_millis() as u64 });
+        }
+        if let Some((job, _)) = done.filter(|(job, _)| *job != Job::News) {
+            self.growth.did(Over::Job(job), claimed);
+        }
+        if self.panel && !panel {
+            self.growth.did(Over::Panel, claimed);
+        }
+        if self.window && !window {
+            self.growth.did(Over::Window, claimed);
+        }
+        if let Some(claimed) = claimed {
+            self.memory = (claimed > 2 * limit).then(|| self.memory.unwrap_or(at));
+        }
+        (self.panel, self.window) = (panel, window);
+        true
+    }
+
     /// That it is over, which was as it failed if it did, with what this program had then.
     fn step_over(&self, did: Did) -> Step {
         match self.failed {
@@ -933,6 +946,24 @@ mod tests {
         let told = troubles(&mut p);
         let steps: Vec<Did> = told[0].course.with(&Course::default()).iter().map(|s| s.did).collect();
         assert!(steps.first() == Some(&Did::Started) && steps.last() == Some(&Did::Quit), "{steps:?}");
+        drop(p);
+        gone(&data);
+    }
+
+    /// Each thing it does is done once the next begins, with no rest between them or with one; so is a panel that is gone as soon.
+    #[test]
+    fn what_it_does_without_a_rest_between_is_all_there() {
+        let (data, p) = begun("watch-busy", "");
+        let w = watch(&p);
+        for call in [Call::Input("a".into()), Call::Input("b".into()), Call::Shown, Call::Input("c".into())] {
+            w.takes(&call, false, false);
+        }
+        w.takes(&Call::Leave, true, false);
+        w.idles(false, false, true);
+        assert_eq!(w.jobs(), [(Job::Input, 2), (Job::News, 1), (Job::Input, 1)]);
+        let steps = w.inner().course.with(&Course::default());
+        assert!(steps.iter().filter(|s| matches!(s.did, Did::PanelOpened | Did::PanelClosed)).map(|s| s.did).eq([Did::PanelOpened, Did::PanelClosed]), "{steps:?}");
+        assert!(steps.iter().all(|s| s.claimed.is_some()), "{steps:?}");
         drop(p);
         gone(&data);
     }

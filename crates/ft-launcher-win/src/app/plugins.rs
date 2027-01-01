@@ -1854,6 +1854,11 @@ struct PluginLoop {
 }
 
 impl PluginLoop {
+    /// One with windows of its own has no panel, though it was opened as one.
+    fn has_panel(&self) -> bool {
+        self.gen != 0 && !self.status.alone
+    }
+
     fn turn(&mut self, block: bool) -> Turn {
         if self.ended {
             self.let_go();
@@ -1889,8 +1894,7 @@ impl PluginLoop {
             let idle = self.running.is_some() && !self.closing && !self.at_work() && self.waiting.is_empty();
             if idle {
                 let window = self.status.windows.load(Ordering::Acquire);
-                // One with windows of its own has no panel, though it was opened as one.
-                let panel = self.gen != 0 && !self.status.alone;
+                let panel = self.has_panel();
                 self.status.watch.idles(panel, window, !panel && !window && !self.status.is_edited() && !self.status.is_previewing() && self.question.is_none());
             }
             self.status.done.store(if idle { self.came + 1 } else { 0 }, Ordering::Release);
@@ -1953,7 +1957,15 @@ impl PluginLoop {
             return Turn::Did;
         }
         let app = matches!(call, Call::Services | Call::Open { .. }).then(|| self.service()).flatten();
-        let troubles = self.status.watch.takes(&call);
+        // What no longer fits is not handed on, and is nothing it does.
+        let fits = match &call {
+            Call::Event { event, .. } => fits_latest(&self.latest, event),
+            Call::Drop { zone, .. } => fits_latest(&self.latest, &pui::Event::Dropped { id: zone.clone(), files: Vec::new() }),
+            Call::Services => app.is_some(),
+            _ => true,
+        };
+        let (panel, window) = (self.has_panel(), self.status.windows.load(Ordering::Acquire));
+        let troubles = if fits { self.status.watch.takes(&call, panel, window) } else { Vec::new() };
         if !troubles.is_empty() && self.back.send(Back::Troubles(troubles)).is_ok() {
             (self.wake)();
         }
@@ -1975,7 +1987,7 @@ impl PluginLoop {
                 asked.map(|(_, actions)| actions)
             }
             Call::Event { event, tree, typed } => {
-                if fits_latest(&self.latest, &event) {
+                if fits {
                     self.latest.typed = typed;
                     running.event(event)
                 } else {
@@ -1984,7 +1996,7 @@ impl PluginLoop {
                 }
             }
             Call::Drop { zone, files, tree, typed } => {
-                if fits_latest(&self.latest, &pui::Event::Dropped { id: zone.clone(), files: Vec::new() }) {
+                if fits {
                     self.latest.typed = typed;
                     running.drop_files(&zone, files)
                 } else {
@@ -6462,6 +6474,25 @@ mod panel_tests {
         p.close();
         run_dry(&mut p, &tasks, &mut |_, _| {});
         assert!(tasks.borrow().is_empty(), "a panel that closed waits for nothing");
+    }
+
+    /// What no longer fits what the plug-in shows is not handed on, and is nothing it did.
+    #[test]
+    fn an_event_that_no_longer_fits_is_nothing_the_plugin_did() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let script: Script = Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))]));
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p").is_some());
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        let send = |p: &Plugins, call| p.open.as_ref().unwrap().calls.as_ref().unwrap().send(call).unwrap();
+        send(&p, Call::Event { event: pui::Event::Clicked { id: "gone".into() }, tree: 1, typed: 0 });
+        send(&p, Call::Drop { zone: "gone".into(), files: Vec::new(), tree: 1, typed: 0 });
+        send(&p, Call::Input("a".into()));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert_eq!(*seen.lock().unwrap(), [Got::Open, Got::Input("a".into())]);
+        let jobs = p.open.as_ref().unwrap().calls.as_ref().unwrap().status.watch.jobs();
+        assert_eq!(jobs, [(health::Job::Input, 1)]);
     }
 
     /// A plug-in that does something all the time is told what the window has for it all the same.

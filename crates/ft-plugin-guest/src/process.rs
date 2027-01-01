@@ -2,8 +2,10 @@
 //! [`Plugin`], and the way back that any thread may use.
 
 use std::any::Any;
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::fs::File;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{self, Write};
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
@@ -25,12 +27,6 @@ const CRASH_TEXT: usize = 12 * 1024;
 /// The last line of an error text the process did not end with, as far as it could say: whatever the text itself ends with, it is not taken
 /// for a [`last_word`].
 const WENT_ON: &str = "(the process went on, or did not get to say that it ended)\n";
-
-/// The places of so many different panics are kept in mind.
-const PANICS: usize = 16;
-
-/// The longest of them, in bytes.
-const PANIC_TEXT: usize = 2 * 1024;
 
 /// [`Link::stays`] where the host never said.
 const NOT_ASKED: u8 = 2;
@@ -84,25 +80,29 @@ impl Crash {
     }
 }
 
-/// What panics said, on any thread, and where that was, each pair once. One thrown on ([`resume_unwind`]) is not among them, and may say
-/// the same as one that is.
-static PANICKED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-
-fn keep(panics: &mut Vec<(String, String)>, payload: &(dyn Any + Send), place: String) {
-    if let Some(said) = said_by(payload).filter(|said| said.len() <= PANIC_TEXT && panics.len() < PANICS) {
-        let new = (said.to_string(), place);
-        if !panics.contains(&new) {
-            panics.push(new);
-        }
-    }
+/// The last panic of a thread.
+struct Last {
+    /// Its words: where they stand in memory, and a digest.
+    words: (usize, usize, u64),
+    place: String,
 }
 
-/// The error text of the panic with `payload`. Which one it was cannot be told for sure: it is only said where there was one with the same
-/// words.
-fn text_of(panics: &[(String, String)], payload: &(dyn Any + Send)) -> String {
+thread_local! {
+    static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
+}
+
+fn words_of(said: &str) -> (usize, usize, u64) {
+    (said.as_ptr() as usize, said.len(), BuildHasherDefault::<DefaultHasher>::default().hash_one(said))
+}
+
+/// The error text of the panic with `payload`. Where it was is said only if `last`, the last of this thread, is that very one: it has not
+/// only the same words, they are the same piece of memory. One that was caught before, or comes from another thread, is none of it.
+fn text_of(last: Option<&Last>, payload: &(dyn Any + Send)) -> String {
     let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
-    let places = panics.iter().filter(|(s, _)| s == said).map(|(_, place)| format!("\n(a panic that said the same, this one or another, was at {place})"));
-    format!("panicked:\n{said}{}", places.collect::<String>())
+    match last.filter(|last| !said.is_empty() && last.words == words_of(said)) {
+        Some(last) => format!("panicked at {}:\n{said}", last.place),
+        None => format!("panicked:\n{said}"),
+    }
 }
 
 fn said_by(payload: &(dyn Any + Send)) -> Option<&str> {
@@ -268,12 +268,13 @@ pub fn run<P: Plugin>() -> ! {
         let why = info.to_string();
         // Nothing is left to come after it where a panic aborts.
         of.crash.write(&why, cfg!(panic = "abort"));
-        let place = info.location().map_or_else(String::new, |l| l.to_string());
-        keep(&mut PANICKED.lock().unwrap_or_else(PoisonError::into_inner), info.payload(), place);
+        let last = said_by(info.payload()).zip(info.location()).map(|(said, place)| Last { words: words_of(said), place: place.to_string() });
+        // A thread that is on its way out has no place for it any more, and does not end the process.
+        let _ = LAST.try_with(|l| *l.borrow_mut() = last);
     }));
     // Only a panic that nobody caught comes back from there, and the process ends with it.
     let Err(payload) = catch_unwind(AssertUnwindSafe(|| works::<P>(&link, input, quitting)));
-    let why = text_of(&PANICKED.lock().unwrap_or_else(PoisonError::into_inner), &*payload);
+    let why = LAST.with(|last| text_of(last.borrow().as_ref(), &*payload));
     link.crash.write(&why, true);
     resume_unwind(payload)
 }
@@ -417,24 +418,29 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
     }
 
-    /// Where a panic with the same words was is said as just that, and what is kept to know it stays small.
+    /// Where a panic was is said of that one alone: not of another with the same words, on this thread or another.
     #[test]
     fn the_text_is_of_the_panic_the_process_ended_with() {
-        let mut panics = Vec::new();
-        for (place, said) in [("a.rs:1", "first"), ("b.rs:1", "of the second"), ("c.rs:1", "twice"), ("d.rs:1", "twice"), ("a.rs:1", "first")] {
-            keep(&mut panics, &said.to_string(), place.into());
-        }
-        assert_eq!(panics.len(), 4);
-        assert_eq!(text_of(&panics, &"first"), "panicked:\nfirst\n(a panic that said the same, this one or another, was at a.rs:1)");
-        assert_eq!(text_of(&panics, &"twice".to_string()), "panicked:\ntwice\n(a panic that said the same, this one or another, was at c.rs:1)\n(a panic that said the same, this one or another, was at d.rs:1)");
-        assert_eq!(text_of(&panics, &"second"), "panicked:\nsecond", "one only ends like it");
-        assert!(!text_of(&panics, &7).contains(".rs"));
-        let long = "x".repeat(PANIC_TEXT + 1);
-        keep(&mut panics, &long.clone(), "e.rs:1".into());
-        assert!(panics.len() == 4 && text_of(&panics, &long) == format!("panicked:\n{long}"));
-        for n in 0..2 * PANICS {
-            keep(&mut panics, &n.to_string(), "f.rs:1".into());
-        }
-        assert_eq!(panics.len(), PANICS);
+        let last = |said: &str| Last { words: words_of(said), place: "a.rs:1".into() };
+        let (one, other) = (String::from("timeout"), String::from("timeout"));
+        let of_one = last(&one);
+        assert_eq!(text_of(Some(&of_one), &other), "panicked:\ntimeout");
+        assert_eq!(text_of(Some(&of_one), &one), "panicked at a.rs:1:\ntimeout");
+        assert_eq!(text_of(None, &one), "panicked:\ntimeout");
+        assert_eq!(text_of(Some(&last("")), &""), "panicked:\n");
+        assert!(!text_of(Some(&of_one), &7).contains(".rs"));
+        // What the hook is shown is what comes back.
+        static SEEN: Mutex<Option<Last>> = Mutex::new(None);
+        let before = std::panic::take_hook();
+        let me = std::thread::current().id();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() == me {
+                *SEEN.lock().unwrap() = said_by(info.payload()).map(|said| Last { words: words_of(said), place: "b.rs:2".into() });
+            }
+        }));
+        let caught = [catch_unwind(|| panic!("plain")), catch_unwind(|| panic!("made {}", 7))].map(|c: Result<(), _>| c.unwrap_err());
+        let texts = caught.map(|payload| text_of(SEEN.lock().unwrap().as_ref(), &*payload));
+        std::panic::set_hook(before);
+        assert_eq!(texts, ["panicked:\nplain", "panicked at b.rs:2:\nmade 7"], "the first is not the last");
     }
 }

@@ -27,7 +27,7 @@ pub const KEPT_SECS: u64 = 30 * 24 * 60 * 60;
 /// The most steps a record holds (REQ-464 ②).
 pub const STEPS: usize = 50;
 /// So many are held, each for itself: what is heard of late, or comes from another course, may have been between any two.
-const HELD: usize = 4 * STEPS;
+const HELD: usize = 8 * STEPS;
 /// What is left after something was done is more than this, or it is none.
 const LEFT: u64 = MB / 2;
 /// The most processes a record lists.
@@ -359,13 +359,11 @@ pub struct Course(Vec<Step>);
 
 impl Course {
     /// Adds `step`. Things of one kind done one after the other are one step.
-    /// Takes `step` in where it belongs: one may be heard of late. Where there are too many, of a thing done over and over the earliest time
-    /// is forgotten, or the first of all.
+    /// Takes `step` in where it belongs: one may be heard of late. Where there are too many the first of all goes.
     pub fn push(&mut self, step: Step) {
         self.0.insert(self.0.partition_point(|s| s.order() <= step.order()), step);
         if self.0.len() > HELD {
-            let again = |two: &[Step]| matches!((two[0].did, two[1].did), (Did::Done { job: a, .. }, Did::Done { job: b, .. }) if a == b && two[0].who == two[1].who);
-            self.0.remove(self.0.windows(2).position(again).unwrap_or(0));
+            self.0.remove(0);
         }
     }
 
@@ -1001,17 +999,18 @@ mod tests {
         }
         // However often it is, it takes no more room, and stays on its side of what comes from another course.
         let mut often = Course::default();
-        often.push(step(0, Did::Started, 1));
-        for at in 0..10 * HELD as u64 {
+        for at in 1..10 * HELD as u64 {
             often.push(step(at, done, at));
         }
         assert_eq!(often.0.len(), HELD);
         let last = 10 * HELD as u64 - 1;
-        assert!(matches!(all(&often)[..], [Step { did: Did::Started, .. }, Step { did: Did::Done { times, .. }, at, .. }] if times as usize == HELD - 1 && at == last));
+        // What is heard of too late takes nothing of that away.
+        often.push(step(0, Did::Woke, 1));
+        assert!(matches!(all(&often)[..], [Step { did: Did::Done { times, .. }, at, .. }] if times as usize == HELD && at == last));
         let mut other = Course::default();
         other.push(step(last - 50, Did::Summoned, 0));
         let both = often.with(&other);
-        assert!(matches!(both[..], [_, Step { did: Did::Done { .. }, claimed: Some(_), at: before, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times: 50, .. }, .. }] if before == last - 50), "{both:?}");
+        assert!(matches!(both[..], [Step { did: Did::Done { .. }, claimed: Some(_), at: before, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times: 50, .. }, .. }] if before == last - 50), "{both:?}");
         let mut other = Course::default();
         other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
         other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });
