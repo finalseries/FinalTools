@@ -1254,6 +1254,8 @@ pub(super) fn open(what: Show, launcher: Option<HWND>, opened: impl FnOnce()) ->
         }
     });
     if !was_open {
+        // Also where it was put away minimised, and is restored.
+        health::windows(true);
         put_back(hwnd);
     }
     OPEN.with(|o| o.set(true));
@@ -1274,7 +1276,6 @@ pub(super) fn open(what: Show, launcher: Option<HWND>, opened: impl FnOnce()) ->
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else if !was_open {
-            health::windows(true);
             let _ = ShowWindow(hwnd, if maximised { SW_SHOWMAXIMIZED } else { SW_SHOW });
         }
         let _ = SetForegroundWindow(hwnd);
