@@ -15,6 +15,25 @@ pub(super) struct Getting {
     stop: Arc<AtomicBool>,
     /// Its thread is there; else others go first.
     begun: bool,
+    /// How many of its bytes have come.
+    here: Arc<AtomicU64>,
+}
+
+impl Getting {
+    /// How much of it has come, in hundredths. All of it is only once it is in place.
+    fn part(&self) -> u8 {
+        (self.here.load(Ordering::SeqCst) * 100 / self.entry.size.max(1)).min(99) as u8
+    }
+}
+
+/// How many times the pages hear of a package on its way, at the most.
+const TOLD: u64 = 20;
+
+/// Counts `n` more bytes of `size` to those that have come; whether there are enough more for the pages to hear of it.
+fn count(here: &AtomicU64, n: usize, size: u64) -> bool {
+    let was = here.fetch_add(n as u64, Ordering::SeqCst);
+    let step = (size / TOLD).max(1);
+    was / step != (was + n as u64) / step
 }
 
 impl Live {
@@ -30,7 +49,7 @@ impl Live {
 
     /// Those asked for, as the pages show them.
     pub(super) fn getting_now(&self) -> impl Iterator<Item = GettingNow> + '_ {
-        self.getting.iter().map(|g| GettingNow { id: g.entry.id.clone(), line: if g.begun { text::downloading(g.entry.shown_name()) } else { text::waiting(g.entry.shown_name()) }, waits: !g.begun })
+        self.getting.iter().map(|g| GettingNow { id: g.entry.id.clone(), line: if g.begun { text::downloading(g.entry.shown_name()) } else { text::waiting(g.entry.shown_name()) }, waits: !g.begun, part: g.begun.then(|| g.part()) })
     }
 }
 
@@ -53,7 +72,7 @@ pub(super) fn get(id: &str, version: Version) {
         match entry {
             Ok(entry) => {
                 l.unsaid(Some(id));
-                l.getting.push(Getting { entry, stop: Arc::default(), begun: false });
+                l.getting.push(Getting { entry, stop: Arc::default(), begun: false, here: Arc::default() });
                 begin(l);
             }
             Err(why) => l.say_of(id, false, why),
@@ -65,11 +84,16 @@ pub(super) fn get(id: &str, version: Version) {
 fn begin(l: &mut Live) {
     while l.getting.iter().filter(|g| g.begun).count() < AT_ONCE {
         let (Some(at), Some(releases)) = (l.getting.iter().position(|g| !g.begun), l.releases.clone()) else { return };
-        let (entry, stop) = (l.getting[at].entry.clone(), l.getting[at].stop.clone());
+        let (entry, stop, here) = (l.getting[at].entry.clone(), l.getting[at].stop.clone(), l.getting[at].here.clone());
         let (agent, mailbox, cancel, hwnd) = (l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd);
         log(&format!("plugins: fetching {} {} ({} bytes)", entry.id, entry.version, entry.size));
         let work = move || {
-            let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
+            let came = |n: usize| {
+                if count(&here, n, entry.size) {
+                    deliver(&mailbox, &cancel, hwnd, Arrived::Part);
+                }
+            };
+            let get = |url: &str, limit: usize| counted_get(url, &agent, limit, &releases, &stop, &came);
             let result = fetch_package(&get, &entry).map(Box::new);
             deliver(&mailbox, &cancel, hwnd, Arrived::Got(entry.id, result));
         };
@@ -206,6 +230,29 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
             drain();
         }
+    }
+
+    /// The pages hear how much of a package has come, a few times and not with every piece.
+    #[test]
+    fn how_much_has_come_is_told_in_steps() {
+        let come = AtomicU64::new(0);
+        assert_eq!((0..1000).filter(|_| count(&come, 1, 1000)).count(), TOLD as usize);
+        assert_eq!(come.load(Ordering::SeqCst), 1000);
+        assert!(count(&AtomicU64::new(0), 5, 3), "smaller than there are steps");
+        let (data, server) = listing("part", 1);
+        install(0);
+        let (_, mut to) = asked(&server);
+        let body = package_of(0);
+        let part = || current().unwrap().getting.first().and_then(|g| g.part);
+        assert_eq!(part(), Some(0));
+        to.write_all(format!("HTTP/1.1 200 X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes()).unwrap();
+        to.write_all(&body[..body.len() / 2]).unwrap();
+        wait_for(|| part().is_some_and(|p| (40..=50).contains(&p)));
+        to.write_all(&body[body.len() / 2..]).unwrap();
+        drop(to);
+        wait_for(|| here("p0"));
+        assert_eq!(part(), None);
+        over(&data);
     }
 
     /// None is answered before all there is room for are asked for: one after another they would never come. The one over

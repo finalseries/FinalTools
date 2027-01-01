@@ -314,23 +314,35 @@ keywords, 停用 and 在后台运行 stay.
 Three pages of 管理中心 (`PageId::PluginStore`, `PageId::PluginPage`, `PageId::PluginsInstalled`), each beside the column of pages
 (2026-12-29, the owner's wish; the first two had the whole window since 2026-12-24). 管理中心 opens on 商店.
 
-**商店.** The window's own box searches it (live, on id, name, author, description, keywords and the page's texts). Over the
-rows: 全部 or 还没装的, how many there are and how long ago the list was fetched (or that a refresh failed), and a button that
-fetches it again; before that 全部更新 (section 5) while there is an update it would bring in and nothing is searched for. A row (`Item::Shelf`) has the icon, the name, one line (`Page::summary`, else the description), one button and a
-mark that it leads on. No version, no keywords: those are on the page. The button is 安装, 更新, 重新安装, or 打开, which brings the
-plug-in up in the input window; a plug-in that is turned off, or has no panel, has 管理 there. 安装 and 重新安装 are an arrow
-down to a line in a circle and 更新 is two arrows round one (`Sign`), here and on the plug-in's page; the word comes up over it once a
-pointer rests on it. 打开 and 管理 are words. The line under the name says 需要更新
-FinalTools or 插件尚未更新 where that is why there is none. With no row to show, the page says why (fetching, not reached, the
-store off, nothing found) and offers 重试 or 清空搜索 where that helps. The source is said once, under the rows.
+**商店** (laid out anew 2027-01-01 to the owner's plan, `news.md`; the large cards of what is new are still to come). Over the page,
+which scrolls under them, stand the tabs: 发现, one for each category that something in the list is in, and 全部, with the button that
+fetches the list again at their end. They fold onto a second line where the window is too narrow for one. A tab is a place of its own:
+it keeps how far down it was. 发现 shows the first four of each category in the list's order, each part with 查看全部 to its tab, and
+last those of no category (其他; a list from before there were categories is one part without a title). Over them, while an update waits:
+which plug-ins, and 全部更新 (section 5), or 查看, to 我的扩展, where each of them has to be answered for.
 
-**A plug-in's page.** A press on a row, or Enter in the box for the first one found. The icon, the name, its line, who made it and the
-version (an update: the one installed → the one listed), 安装, 更新 or 打开, and 管理 for an installed one. Then the screenshots, each
-made large by a press, with the arrows to the next; what it does; what the listed version changed, and when it came out; and the
-facts: who made it, version, size, what to type (the person's own keywords once installed), what it needs, what it connects to,
-whether it runs all the time, what it costs, and its source code, which opens in the browser. A fact nobody gave is left out.
-A plug-in without a page of its own shows its manifest's words. Back leads to the store as it was left: the search, the place
-and the row; or to 我的扩展, whichever it was opened from.
+The window's own box searches the store (live, on id, name, author, description, keywords, the page's texts and those of its news, in
+either language). While something is looked for no tab is marked; what is found begins at its top, with how many there are, and each row has the
+first screenshot of its plug-in under it. Those are fetched once the same ones have been shown for 300 ms, and kept small until the store
+is left. A tab, or 查看全部扩展 where nothing was found, empties the box.
+
+Two rows stand side by side where the page has 640 units, else one (`Item::Goods`). A row has the icon, the name, a line
+(`Page::summary`, else the description; two lines at the most) and one button. No version, no keywords: those are on the page. The button is a word: 安装, 更新,
+重新安装, or 打开, which brings the plug-in up in the input window; one that is turned off, or has no panel, has 管理 there. The line under the name says 需要更新
+FinalTools or 扩展尚未更新 where that is why there is none. With no row to show, the page says why (fetching, not reached, the
+store off, nothing found) and offers 重试 or 查看全部扩展 where that helps. How many the store has, how long ago the list was fetched (or that a refresh failed) and the source are said once, under the rows.
+
+**A plug-in's page.** A press on a row, or Enter in the box for the first one found. The icon, the name, its line, 安装, 更新 or 打开,
+管理 for an installed one, and what to type. Then four facts side by side, two and two where it is narrow: what to type (the
+person's own first keyword once installed), whether it goes online (`Page::online`; left out where the entry does not say), whether it runs
+all the time, and its size and version (an update: the one installed → the one listed). Then the screenshots, each
+made large by a press, with the arrows to the next; what it does, beside what the listed version changed and when it came out;
+under 隐私与运行 what it connects to and what it does in the background, in its maker's words; under 信息 who made it, what it needs, what it costs, its other keywords, and its source code, which
+opens in the browser; and under 同类扩展 up to four others of its category, as rows of the store. A fact nobody gave is left out.
+A plug-in without a page of its own shows its manifest's words.
+
+Back says where it leads, and leads one step at a time: to the plug-in whose 同类扩展 it was opened from, and in the end to the store as it was left (the
+tab or 搜索结果, the place and the row) or to 我的扩展, whichever the first was opened from.
 
 **What asks first.** 安装 and 更新 on either page open a question over the window: the version, the size, who made it,
 此扩展会在后台持续运行 where it does (or, for an update that starts to, that the installed version does not), and
@@ -338,14 +350,14 @@ and the row; or to 我的扩展, whichever it was opened from.
 installs nothing. So every install and update there is two presses, never three, and nothing is fetched before the second. The
 version confirmed is the one shown; a list that lists another closes the question.
 
-What a step does stands on its plug-in's row and on its page: a ring that goes round in the button's place (下载中…, which stands
+What a step does stands on its plug-in's row and on its page: a ring in the button's place that fills as the package comes (the pages are told at most twenty times), or goes round while it is not known how much has come (and stands
 still where the person turned 动画效果 off in Windows), then why it failed, or that it is
 installed and the keyword that opens it. It goes when another plug-in is asked about or another step begins; only a failure is
 still said when the page is next opened. While that row is not among those shown it stands over the rows, and never in both places.
 What is wrong whatever the plug-in (`PluginsNow::alerts`: `plugins.json` not read or not written, `disabled.txt` not read) stands at
 the top of the page, apart from it.
 
-The arrows walk the rows, Enter opens one, Tab reaches its button. Esc takes one step back at a time: the question or the picture
+The arrows walk the rows as they are seen, side by side and from part to part, Enter opens one, Tab reaches its button. Esc takes one step back at a time: the question or the picture
 closes, then the search empties, then the window goes back.
 
 **我的扩展** (已安装 until 2026-12-28). The installed ones are listed under the page's own row in the column of 管理中心 (`NavPage::fold`,
@@ -418,7 +430,7 @@ install the app cannot start says why (the list changed, 商店列表里没有�
   with 请稍后再试 while it cannot be read; a picture taken only when it is the file the index names, and which are wanted in what order; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the pages:
-  opening 商店 or 我的扩展 fetches unless the list is fresh, search, the filter, what asks before an install, where each press leads and what is as it was left on the way back, a
+  opening 商店 or 我的扩展 fetches unless the list is fresh, search, the categories and 发现, the small screenshots of what is found, others like a plug-in and the way back from them one by one, how much of a package has come, what asks before an install, where each press leads and what is as it was left on the way back, a
   plug-in's page with its pictures, facts and screenshots, the pages keeping their list while another is fetched,
   a step told on its own row once, why the page does not connect and that it offers
   nothing then, a later and an earlier host said, 我的扩展's order, search, enable, update, remove after its confirm, the
@@ -434,6 +446,7 @@ install the app cannot start says why (the list changed, 商店列表里没有�
 `cargo run -p ft-launcher-win --example local_store -- <folder>` writes a key pair, a signed index of one shell
 plug-in (a program that does not answer) and its package into `<folder>` and serves them on a loopback port; its output
 names the lines for `store-test.txt`. `<folder> <port> <how many> <seconds>` makes several, each of whose packages takes that long: 安装 on one after
-another shows up to four 下载中 and the others 等待中. A release build with the test feature (the only build whose key can be the
+another shows up to four rings that fill and the others 等待中. `<folder> <port> 1 <seconds> <a store>`, where `<a store>` holds an `index.json` and the pictures it names, lists those plug-ins with
+their pages and pictures, each with the empty package: what the pages look like with real texts. A release build with the test feature (the only build whose key can be the
 test's) started with `--data-dir` on a folder holding that file: 管理中心 › 扩展 › 商店 lists the plug-in, 安装 and then 安装 in the question put it
 under `plugins/<id>/`, 我的扩展 shows it, 启用 off and on moves the mark, 移除… asks and removes the folder and the entry.

@@ -4,6 +4,8 @@ use ft_common::lang::{gap, sentences, Text};
 use ft_common::{tr, trf};
 use ft_plugin_core::version::Version;
 
+use crate::page::Category;
+
 /// The two pages under 插件.
 pub const STORE: Text = Text::new("商店", "Store");
 pub const INSTALLED: Text = Text::new("我的扩展", "My Extensions");
@@ -20,10 +22,14 @@ pub const STORE_OFF: Text = Text::new("已关闭「允许连接扩展商店」�
 pub const STORE_TITLE: Text = Text::new("扩展商店", "Extension Store");
 pub const SEARCH: Text = Text::new("搜索扩展商店", "Search Extension Store");
 pub const REFRESH: Text = Text::new("刷新", "Refresh");
-/// Which of its plug-ins the store lists.
+/// What of the store is shown, beside its categories.
+pub const FRONT: Text = Text::new("发现", "Discover");
 pub const ALL: Text = Text::new("全部", "All");
-pub const NOT_HERE: Text = Text::new("还没装的", "Not Installed");
-pub const ALL_HERE: Text = Text::new("商店里的扩展都已安装。", "You’ve installed all the extensions in the store.");
+/// The plug-ins on 发现 that are in no category.
+pub const OTHERS: Text = Text::new("其他", "More");
+pub const SEE_ALL: Text = Text::new("查看全部", "See All");
+/// To the plug-ins an update waits for, where there is none to bring in at once.
+pub const SEE: Text = Text::new("查看", "View");
 pub const GO_TO_STORE: Text = Text::new("逛商店", "Browse Store");
 /// To a plug-in's own page.
 pub const VIEW: Text = Text::new("在商店查看", "View in Store");
@@ -31,9 +37,23 @@ pub const VIEW: Text = Text::new("在商店查看", "View in Store");
 pub const OPEN: Text = Text::new("打开", "Open");
 /// On a plug-in's page.
 pub const DOES: Text = Text::new("能做什么", "What It Does");
-pub const NEWS: Text = Text::new("更新内容", "What’s New");
+pub const NEWS: Text = Text::new("新内容", "What’s New");
 pub const THIS_UPDATE: Text = Text::new("这次更新了什么", "What’s New in This Update");
+pub const PRIVACY: Text = Text::new("隐私与运行", "Privacy & Background Use");
+pub const ABOUT: Text = Text::new("信息", "Information");
+/// Others of the same category.
+pub const ALIKE: Text = Text::new("同类扩展", "Similar Extensions");
+pub const OPENS_WITH: Text = Text::new("打开方式", "Opens with");
 pub const TYPE_IT: Text = Text::new("在输入窗输入", "Type in the launcher");
+pub const NETWORK: Text = Text::new("联网", "Internet");
+pub const ONLINE: Text = Text::new("会联网", "Goes Online");
+pub const OFFLINE: Text = Text::new("不联网", "Stays Offline");
+pub const IN_BACKGROUND: Text = Text::new("后台", "Background");
+pub const STAYS_RUNNING: Text = Text::new("会运行", "Keeps Running");
+pub const ENDS: Text = Text::new("不运行", "Doesn’t Run");
+pub const SIZE: Text = Text::new("大小", "Size");
+/// Beside the keywords a plug-in's page says first.
+pub const ALSO: Text = Text::new("也可以输入", "Also opens with");
 pub const ON_GITHUB: Text = Text::new("在 GitHub 上查看 ↗", "View on GitHub ↗");
 pub const INSTALL: Text = Text::new("安装", "Install");
 pub const UPDATE: Text = Text::new("更新", "Update");
@@ -43,7 +63,6 @@ pub const CONFIRM_REMOVE: Text = Text::new("移除", "Remove");
 pub const CANCEL: Text = Text::new("取消", "Cancel");
 /// To a plug-in on 我的扩展.
 pub const MANAGE: Text = Text::new("管理", "Manage");
-pub const CLEAR_SEARCH: Text = Text::new("清空搜索", "Clear Search");
 pub const RETRY: Text = Text::new("重试", "Try Again");
 /// In place of 安装 on the row of the plug-in being fetched.
 pub const FETCHING: Text = Text::new("下载中…", "Downloading…");
@@ -69,7 +88,9 @@ pub const SOURCE: Text = Text::new("来源：GitHub 上的 finalseries/FinalTool
 pub const LOADING: Text = Text::new("正在获取扩展列表…", "Loading extensions…");
 pub const NOT_FETCHED: Text = Text::new("尚未获取扩展列表。", "The extension list hasn’t been loaded yet.");
 pub const EMPTY_STORE: Text = Text::new("商店里还没有扩展。", "There are no extensions in the store yet.");
-pub const NO_MATCH: Text = Text::new("没有匹配的扩展。", "No matching extensions.");
+/// Under [`not_found`], and the button there.
+pub const TRY_ANOTHER: Text = Text::new("换个说法试试，或者看看全部扩展。", "Try different words, or look through all the extensions.");
+pub const SHOW_ALL: Text = Text::new("查看全部扩展", "See All Extensions");
 pub const EMPTY_INSTALLED: Text = Text::new("还没有安装扩展。", "No extensions installed yet.");
 pub const UNREACHABLE: Text = Text::new("无法连接到 GitHub，未能获取扩展列表。", "Couldn’t connect to GitHub, so the extension list couldn’t be loaded.");
 pub const UNVERIFIABLE: Text = Text::new("扩展列表无法验证，已忽略。", "The extension list couldn’t be verified, so it wasn’t used.");
@@ -133,6 +154,36 @@ pub fn http(status: u32) -> String {
 /// Over the store's rows: how many there are, and how fresh the list is.
 pub fn listed(plugins: usize, age_secs: u64) -> String {
     trf!(zh: ("{plugins} 个 · {}更新", ft_update_core::text::age(age_secs)), en: ("{} · updated {}", ft_common::lang::count(plugins, "extension", "extensions"), ft_update_core::text::age(age_secs)))
+}
+
+/// A category by its name.
+pub const fn category(of: Category) -> Text {
+    match of {
+        Category::Files => Text::new("文件", "Files"),
+        Category::Ask => Text::new("AI 与查询", "AI & Lookup"),
+        Category::Media => Text::new("影音与创作", "Media & Creation"),
+        Category::System => Text::new("设备与系统", "Devices & System"),
+    }
+}
+
+/// In the place of what a search finds, when that is nothing.
+pub fn not_found(query: &str) -> String {
+    trf!("没有找到「{query}」", "No results for “{query}”")
+}
+
+/// Over what a search finds.
+pub fn found(plugins: usize) -> String {
+    trf!(zh: ("{plugins} 个结果"), en: ("{}", ft_common::lang::count(plugins, "result", "results")))
+}
+
+/// Over the names of those an update waits for.
+pub fn updates(plugins: usize) -> String {
+    trf!(zh: ("{plugins} 个扩展可以更新"), en: ("{}", ft_common::lang::count(plugins, "update available", "updates available")))
+}
+
+/// A version, or the one there is and the one it goes to ([`from_to`]).
+pub fn version_of(version: &str) -> String {
+    trf!("版本 {version}", "Version {version}")
 }
 
 /// The heading of what asks before an install, an update or a reinstall.
@@ -347,10 +398,10 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, ALL, NOT_HERE, ALL_HERE, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, NO_MATCH, EMPTY_INSTALLED, MANAGE, CLEAR_SEARCH, RETRY, FETCHING, WAITING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, FRONT, ALL, OTHERS, SEE_ALL, SEE, PRIVACY, ABOUT, ALIKE, OPENS_WITH, NETWORK, ONLINE, OFFLINE, IN_BACKGROUND, STAYS_RUNNING, ENDS, SIZE, ALSO, TRY_ANOTHER, SHOW_ALL, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, EMPTY_INSTALLED, MANAGE, RETRY, FETCHING, WAITING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
-        for t in [http(429), listed(5, 0), ask(INSTALL.s(), "E"), try_it("e"), from_to(&v, &v), downloading("E"), waiting("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
+        for t in [http(429), category(Category::Files).s().into(), category(Category::Ask).s().into(), category(Category::Media).s().into(), category(Category::System).s().into(), not_found("E"), found(2), updates(2), version_of("1"), listed(5, 0), ask(INSTALL.s(), "E"), try_it("e"), from_to(&v, &v), downloading("E"), waiting("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         let (a, b, c) = (|| "A".to_string(), || "B".to_string(), || "C".to_string());

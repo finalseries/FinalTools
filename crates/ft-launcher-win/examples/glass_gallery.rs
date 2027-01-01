@@ -1279,6 +1279,7 @@ mod store {
                 id: id.into(),
                 line: text::downloading(name),
                 waits: false,
+                part: Some(40),
             });
         });
     }
@@ -1539,7 +1540,7 @@ mod store {
                 PageId::PluginStore => scene.search = text::SEARCH.into(),
                 PageId::PluginPage => {
                     scene.search.clear();
-                    scene.chip = up.title().into();
+                    scene.chip = plugins::leads_back(up == PageId::PluginStore).unwrap_or_else(|| up.title().into());
                 }
                 _ => {}
             }
@@ -1549,7 +1550,7 @@ mod store {
             if page == PageId::PluginStore {
                 scene.typed.0 = plugins::query();
             }
-            (scene.items, scene.lead, scene.foot, scene.sheet) = (drawn.items, drawn.lead, drawn.foot, drawn.sheet);
+            (scene.items, scene.lead, scene.foot, scene.sheet, scene.tabs) = (drawn.items, drawn.lead, drawn.foot, drawn.sheet, drawn.tabs);
             (scene.bar, scene.comes) = (drawn.bar, drawn.comes);
             scene.page = TRAIL.with(|t| t.borrow().last().expect("a page").1);
             scene.typed.1 = scene.page;

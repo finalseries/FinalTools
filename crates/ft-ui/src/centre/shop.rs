@@ -1,12 +1,11 @@
-//! What the plug-ins' pages are made of besides the settings' cards: the store's rows, a plug-in's own page (its head,
-//! its screenshots, what it does and the facts about it), and what lies over the whole window: a question, or a
-//! screenshot made large.
+//! What the plug-ins' pages are made of besides the settings' cards and the store's own parts ([`goods`]): rows one under
+//! another, the head of a page, screenshots, and what lies over the whole window: a question, or a screenshot made large.
 
 use gpui::{img, ImageSource, ObjectFit};
 
 use super::*;
 
-/// A row of the store, and the least a list's row shows of its place.
+/// A row, and the least a list's row shows of its place.
 const WARE: f32 = 56.0;
 const WARE_ICON: f32 = 36.0;
 /// How round a tile's corners are, in parts of its side.
@@ -16,34 +15,16 @@ const ACT: f32 = 56.0;
 /// Where a row's texts begin, and the hairline over the row.
 const WARE_TEXT: f32 = 12.0 + WARE_ICON + 12.0;
 const HEAD_ICON: f32 = 48.0;
-const PAGE_ICON: f32 = 72.0;
+const PAGE_ICON: f32 = 112.0;
 /// A screenshot in its row.
 const SHOT: (f32, f32) = (296.0, 185.0);
-/// The facts beside what a plug-in does, and how wide the page is at the least for the two to lie side by side.
-const FACTS: f32 = 292.0;
-const FACT_NAME: f32 = 62.0;
-const BESIDE: f32 = 760.0;
 const ASK: f32 = 400.0;
 
 /// What lies over the window, as the host hears of it: [`Event::Escape`] and [`Event::Choose`] carry it. No page's
 /// control has this number.
 pub const SHEET: Id = Id::MAX - 1;
 
-/// The line above the store's rows.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Strip {
-    /// A choice of what is listed: [`Event::Choose`].
-    pub id: Id,
-    pub options: Vec<String>,
-    pub selected: usize,
-    pub text: String,
-    /// What is done with all that is listed, before the button of the list itself.
-    pub lead: Option<Button>,
-    /// Its label is a glyph of the system's icon font.
-    pub button: Option<Button>,
-}
-
-/// One row of an [`Item::Shelf`].
+/// One row of an [`Item::Shelf`] or an [`Item::Goods`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Ware {
     /// What tells it from the others: the keyboard stays with it while rows come and go around it.
@@ -53,6 +34,8 @@ pub struct Ware {
     pub line: String,
     pub tone: Tone,
     pub end: Option<Act>,
+    /// Under it, in an [`Item::Goods`].
+    pub shot: Option<Shot>,
 }
 
 /// The button at the end of a row.
@@ -73,7 +56,7 @@ pub struct Hero {
     pub icon: Option<RowIcon>,
     pub name: String,
     pub line: String,
-    /// Smaller, under that.
+    /// Smaller, under that; on a page of its own beside the buttons.
     pub note: String,
     /// Each in a small frame, after the note.
     pub tags: Vec<String>,
@@ -95,6 +78,8 @@ pub struct Shot {
 /// Lines under a title, each with a dot before it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Block {
+    /// It lies on a card of its own, under this glyph of the system's icon font, and its lines have no dots.
+    pub glyph: Option<char>,
     pub title: String,
     pub note: String,
     pub lines: Vec<String>,
@@ -179,7 +164,7 @@ impl Centre {
     }
 
     /// The row's button, or how it stands.
-    fn act(&self, id: Id, r: usize, act: &Act, look: &Look) -> AnyElement {
+    pub(super) fn act(&self, id: Id, r: usize, act: &Act, colour: gpui::Rgba, look: &Look) -> AnyElement {
         let t = look.t;
         let name = ("ft-ware-act", r);
         if let Some(sign) = act.sign {
@@ -208,23 +193,29 @@ impl Centre {
         }
         let host = self.host.clone();
         let made = base(option(name, look, act.strong, move |_| host.event(Event::Press(id, r))));
-        let made = if act.strong { Self::strong(made, look) } else { made.raised(&t).text_color(t.text).hover(|s| glass::lit(s, &t, look.raised_hover)) };
+        let made = if act.strong { Self::strong(made, look) } else { made.raised(&t).text_color(colour).hover(|s| glass::lit(s, &t, look.raised_hover)) };
         made.child(shared(&act.label)).into_any_element()
     }
 
-    /// The store's rows, on the ground: a picture, a name, one line and one button each.
+    /// What stands in the place of rows that are not there.
+    pub(super) fn nothing(&mut self, id: Id, empty: &[Item], look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let made: Vec<AnyElement> = empty
+            .iter()
+            .map(|item| match item {
+                Item::Buttons(_) => div().flex().flex_row().flex_wrap().justify_center().gap(px(8.0)).children(self.buttons(item, false, look, window, cx)).into_any_element(),
+                Item::Heading(text) => div().w_full().text_center().text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(text)).into_any_element(),
+                item => div().w_full().text_center().children(Self::text(item, look)).into_any_element(),
+            })
+            .collect();
+        div().debug_selector(move || format!("ft-item-{id}")).w_full().flex().flex_col().items_center().gap(px(12.0)).py(px(72.0)).children(made).into_any_element()
+    }
+
+    /// Rows one under another, on the ground: a picture, a name, one line and one button each.
     pub(super) fn shelf(&mut self, id: Id, rows: &[Ware], empty: &[Item], look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = look.t;
         let scale = window.scale_factor();
         if rows.is_empty() {
-            let made: Vec<AnyElement> = empty
-                .iter()
-                .map(|item| match item {
-                    Item::Buttons(_) => div().flex().flex_row().flex_wrap().justify_center().gap(px(8.0)).children(self.buttons(item, false, look, window, cx)).into_any_element(),
-                    item => div().w_full().text_center().children(Self::text(item, look)).into_any_element(),
-                })
-                .collect();
-            return div().debug_selector(move || format!("ft-item-{id}")).w_full().flex().flex_col().items_center().gap(px(12.0)).py(px(72.0)).children(made).into_any_element();
+            return self.nothing(id, empty, look, window, cx);
         }
         let heads = self.heads_of(id, rows.iter().map(|r| r.key.as_str()), cx);
         let made = rows.iter().enumerate().map(|(r, row)| {
@@ -272,7 +263,7 @@ impl Centre {
                 .hover(|s| glass::lit(s, &t, look.hover))
                 .child(tile(row.picture.as_ref(), WARE_ICON, look, scale))
                 .child(div().flex_1().min_w_0().child(cut(&row.name).text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text)).child(line))
-                .children(row.end.as_ref().map(|act| self.act(id, r, act, look)))
+                .children(row.end.as_ref().map(|act| self.act(id, r, act, t.text, look)))
                 // ChevronRight.
                 .child(Self::glyph("\u{E76C}", 10.0).text_color(t.secondary));
             let followed = self.follow.as_ref().is_some_and(|(of, key)| *of == id && *key == row.key);
@@ -292,42 +283,8 @@ impl Centre {
         Rc::new(keys.map(|key| (key.to_string(), heads.entry(key.to_string()).or_insert_with(|| button_focus(cx)).clone())).collect())
     }
 
-    pub(super) fn strip(&mut self, strip: &Strip, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
-        let t = look.t;
-        let id = strip.id;
-        let lead = strip.lead.as_ref().map(|b| div().flex_none().mr(px(4.0)).children(self.buttons_as(std::slice::from_ref(b), Kind::Small, look, window, cx)));
-        let options = strip.options.iter().enumerate().map(|(i, label)| {
-            let (host, chosen) = (self.host.clone(), i == strip.selected);
-            pressable(("ft-strip", i), look, move |_| host.event(Event::Choose(id, i)))
-                .debug_selector(move || format!("ft-strip-{id}-{i}"))
-                .flex_none()
-                .h(px(CARD_BUTTON))
-                .px(px(13.0))
-                .flex()
-                .items_center()
-                .rounded_full()
-                .whitespace_nowrap()
-                .text_size(px(NOTE))
-                .line_height(px(NOTE_LINE))
-                .map(|d| if chosen { d.raised(&t).text_color(t.text) } else { d.border_1().border_color(gpui::transparent_black()).text_color(t.secondary).hover(|s| glass::lit(s, &t, look.hover)) })
-                .child(shared(label))
-        });
-        let button = strip.button.as_ref().map(|b| self.glyph_button(b, look));
-        div()
-            .w_full()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .children(options)
-            .child(cut(&strip.text).flex_1().pl(px(8.0)).text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary))
-            .children(lead)
-            .children(button)
-            .into_any_element()
-    }
-
     /// A button whose label is a glyph.
-    fn glyph_button(&self, b: &Button, look: &Look) -> AnyElement {
+    pub(super) fn glyph_button(&self, b: &Button, look: &Look) -> AnyElement {
         let t = look.t;
         let (host, id) = (self.host.clone(), b.id);
         let glyph = div().font_family(GLYPH_FONT).text_size(px(12.0)).line_height(px(16.0)).child(shared(&b.label));
@@ -341,9 +298,11 @@ impl Centre {
     }
 
     pub(super) fn hero(&mut self, hero: &Hero, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if hero.large {
+            return self.head(hero, look, window, cx);
+        }
         let t = look.t;
-        let (icon, name, high) = if hero.large { (PAGE_ICON, 20.0, 27.0) } else { (HEAD_ICON, 17.0, 24.0) };
-        let buttons = self.buttons_as(&hero.buttons, if hero.large { Kind::Large } else { Kind::Small }, look, window, cx);
+        let buttons = self.buttons_as(&hero.buttons, Kind::Small, look, window, cx);
         let note = (!hero.note.is_empty() || !hero.tags.is_empty()).then(|| {
             div().flex().flex_row().flex_wrap().items_center().gap(px(6.0)).text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(cut(&hero.note).max_w_full()).children(hero.tags.iter().map(|text| tag(text, look)))
         });
@@ -352,18 +311,42 @@ impl Centre {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(if hero.large { 16.0 } else { 12.0 }))
-            .child(self.face(hero.picture.as_ref(), hero.icon.as_ref(), icon, look, window.scale_factor()))
+            .gap(px(12.0))
+            .child(self.face(hero.picture.as_ref(), hero.icon.as_ref(), HEAD_ICON, look, window.scale_factor()))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(cut(&hero.name).text_size(px(name)).line_height(px(high)).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
+                    .child(cut(&hero.name).text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text))
                     .children((!hero.line.is_empty()).then(|| div().text_color(t.text).child(shared(&hero.line))))
                     .children(note),
             )
             .children(hero.switch.as_ref().map(|(id, says, on, enabled)| self.head_switch(*id, says, (*on, *enabled), look)))
             .children((!buttons.is_empty()).then(|| div().flex_none().flex().flex_row().gap(px(8.0)).children(buttons)))
+            .into_any_element()
+    }
+
+    /// The head of a page of its own: what it is about beside the icon, and under that what is done with it.
+    fn head(&mut self, hero: &Hero, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = look.t;
+        let buttons = self.buttons_as(&hero.buttons, Kind::Large, look, window, cx);
+        let name = div().flex().flex_row().flex_wrap().items_center().gap_x(px(10.0)).child(div().max_w_full().text_size(px(24.0)).line_height(px(32.0)).font_weight(FontWeight::BOLD).text_color(t.text).child(shared(&hero.name))).children(hero.tags.iter().map(|text| tag(text, look)));
+        let note = (!hero.note.is_empty()).then(|| div().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(&hero.note)));
+        div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(20.0))
+            .child(self.face(hero.picture.as_ref(), hero.icon.as_ref(), PAGE_ICON, look, window.scale_factor()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(name)
+                    .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(t.secondary).child(shared(&hero.line)))
+                    .child(div().mt(px(12.0)).flex().flex_row().flex_wrap().items_center().gap_x(px(12.0)).gap_y(px(6.0)).child(div().flex_none().flex().flex_row().gap(px(8.0)).children(buttons)).children(note)),
+            )
             .into_any_element()
     }
 
@@ -386,83 +369,6 @@ impl Centre {
         });
         // Its own axis only: a wheel over it goes on scrolling the page.
         div().id(("ft-shots", id as usize)).w_full().overflow_x_scroll().restrict_scroll_to_axis().child(div().flex().flex_row().gap(px(12.0)).children(made)).into_any_element()
-    }
-
-    pub(super) fn about(&self, blocks: &[Block], facts: &[Fact], look: &Look, wide: f32) -> AnyElement {
-        let t = look.t;
-        let blocks = blocks.iter().map(|b| {
-            let lines = b.lines.iter().map(|line| {
-                div()
-                    .relative()
-                    .py(px(2.0))
-                    .pl(px(14.0))
-                    .child(div().absolute().left(px(2.0)).top(px(10.0)).size(px(4.0)).rounded_full().bg(t.secondary))
-                    .child(shared(line))
-            });
-            div()
-                .w_full()
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .pb(px(6.0))
-                        .child(div().flex_none().text_size(px(14.0)).font_weight(FontWeight::SEMIBOLD).child(shared(&b.title)))
-                        .child(cut(&b.note).text_size(px(SMALL)).text_color(t.secondary)),
-                )
-                .children(lines)
-        });
-        let facts = facts.iter().enumerate().map(|(i, f)| {
-            let keys = (!f.keys.is_empty()).then(|| {
-                div().pt(px(3.0)).flex().flex_row().flex_wrap().gap(px(4.0)).children(f.keys.iter().map(|k| div().flex_none().px(px(6.0)).rounded(px(5.0)).bg(t.blank).text_color(t.secondary).child(shared(k))))
-            });
-            let text = match f.link {
-                Some(id) => {
-                    let host = self.host.clone();
-                    pressable(("ft-link", id as usize), look, move |_| host.event(Event::Click(id)))
-                        .debug_selector(move || format!("ft-item-{id}"))
-                        .mx(px(-4.0))
-                        .px(px(3.0))
-                        .rounded(px(5.0))
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .text_color(t.text)
-                        .underline()
-                        .child(shared(&f.text))
-                        .into_any_element()
-                }
-                None => div().child(shared(&f.text)).into_any_element(),
-            };
-            div()
-                .relative()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .py(px(7.0))
-                .when(i > 0, |d| d.child(glass::hairline(&t, 0.0).top_0()))
-                .child(div().flex_none().w(px(FACT_NAME)).text_color(t.secondary).child(shared(&f.name)))
-                .child(div().flex_1().min_w_0().child(text).children(keys))
-        });
-        let beside = wide >= BESIDE;
-        div()
-            .w_full()
-            .flex()
-            .map(|d| if beside { d.flex_row().items_start().gap(px(32.0)) } else { d.flex_col().gap(px(20.0)) })
-            .child(div().min_w_0().when(beside, |d| d.flex_1()).when(!beside, |d| d.w_full()).flex().flex_col().gap(px(20.0)).children(blocks))
-            .child(
-                div()
-                    .flex_none()
-                    .map(|d| if beside { d.w(px(FACTS)) } else { d.w_full() })
-                    .px(px(13.0))
-                    .py(px(4.0))
-                    .rounded(px(glass::CARD_RADIUS))
-                    .raised(&t)
-                    .text_size(px(NOTE))
-                    .line_height(px(NOTE_LINE))
-                    .children(facts),
-            )
-            .into_any_element()
     }
 
     /// The keyboard goes to what is newly laid over the window, and back to where it was when that is gone. A button the

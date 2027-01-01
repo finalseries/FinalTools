@@ -21,6 +21,8 @@ pub enum Sign {
     Renew,
     /// Is doing it: a part of a ring that goes round.
     Busy,
+    /// So much of it is done, in hundredths: the ring closes from its top.
+    Part(u8),
 }
 
 /// The signs are drawn on a square of this side, with a line this wide.
@@ -101,6 +103,15 @@ impl Sign {
         let lines = match self {
             Sign::Get => vec![vec![(8.0, 2.4), (8.0, 10.6)], vec![(4.6, 7.4), (8.0, 10.8), (11.4, 7.4)], vec![(3.4, 13.8), (12.6, 13.8)]],
             Sign::Renew => [0.0, 180.0].into_iter().flat_map(arrow_round).collect(),
+            Sign::Part(done) => {
+                return canvas(|_, _, _| (), move |bounds, _, window, _| {
+                    stroke(vec![arc(RING, 0.0, 360.0)], WEIGHT, bounds.origin, side, track, window);
+                    let colour = window.text_style().color;
+                    stroke(vec![arc(RING, -90.0, f32::from(done.clamp(1, 100)) * 3.6)], WEIGHT, bounds.origin, side, colour, window);
+                })
+                .size(px(side))
+                .into_any_element();
+            }
             Sign::Busy => return div().size(px(side)).moves("ft-sign-busy", Move::again(TURN), move |d, gone| d.child(ring(gone))).into_any_element(),
         };
         canvas(|_, _, _| (), move |bounds, _, window, _| {
@@ -163,7 +174,7 @@ impl RenderOnce for Told {
 pub(super) fn button(name: (&'static str, usize), (sign, label): (Sign, Option<&str>), side: f32, (strong, enabled): (bool, bool), look: &Look, act: impl Fn(&mut App) + 'static) -> Stateful<Div> {
     let t = look.t;
     let base = |d: Stateful<Div>| d.relative().children(label.map(|label| Told(shared(label)))).flex_none().size(px(side)).flex().items_center().justify_center().rounded_full();
-    if sign == Sign::Busy {
+    if matches!(sign, Sign::Busy | Sign::Part(_)) {
         return base(div().id(name)).text_color(t.mark).child(sign.drawn((side * 0.72).round(), &t));
     }
     let drawn = sign.drawn((side * 0.5).round(), &t);
