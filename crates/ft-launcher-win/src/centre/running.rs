@@ -759,7 +759,7 @@ impl Live {
         let Some(View::Part(kept)) = self.views.last() else { return };
         let here = self.find(&kept.part).cloned();
         let is_plugin = matches!(kept.part, Part::Plugin(_));
-        let p = here.clone().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, processes: Vec::new(), runs: false, ends: false, asks: false, ..PartNow::clone(kept) });
+        let p = here.clone().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, claimed: None, place: kept.place.clone().map(|p| Place { claimed: None, ..p }), processes: Vec::new(), runs: false, ends: false, asks: false, ..PartNow::clone(kept) });
         let mut buttons: Vec<Button> = Vec::new();
         if is_plugin && here.is_some() {
             buttons.push(kit::button(ids::RESTART, text::restart()));
@@ -780,7 +780,9 @@ impl Live {
         }
         let mut rows = Vec::new();
         if let Some(place) = &p.place {
-            rows.push(kit::row(ids::PLAIN, text::claimed(), kit::info(&text::has(place.claimed.or(p.claimed)))).detail(text::claimed_note()));
+            if here.is_some() {
+                rows.push(kit::row(ids::PLAIN, text::claimed(), kit::info(&text::has(place.claimed.or(p.claimed)))).detail(text::claimed_note()));
+            }
             rows.push(kit::row(ids::PLAIN, text::limit(), kit::info(&bytes(place.limit))).detail(&place.from));
         }
         if let Some(compared) = &p.compared {
@@ -1184,6 +1186,8 @@ mod tests {
         let Item::Hero(hero) = drawn().items.remove(0) else { panic!("the head") };
         assert!(hero.buttons.is_empty());
         assert_eq!(of(|i| if let Item::Verdict(v) = i { Some(v.note) } else { None }), "现在没有运行");
+        assert_eq!(of(|i| if let Item::Zones(z) = i { Some(z.at) } else { None }), None, "what it had is over");
+        assert!(!drawn().items.iter().any(|i| matches!(i, Item::Group(g) if g.rows.iter().any(|r| r.title == text::claimed()))));
         leave();
     }
 }

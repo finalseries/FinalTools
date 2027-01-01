@@ -93,7 +93,7 @@ mod text {
     }
 
     pub fn went(short: &str, ago: &str) -> String {
-        trf!("{ago}：{short}", "{ago}: {short}")
+        trf!("{ago}{short}", "{short}, {ago}")
     }
 
     pub fn main_waits() -> &'static str {
