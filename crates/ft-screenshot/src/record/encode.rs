@@ -223,16 +223,23 @@ fn wide(path: &Path) -> Vec<u16> {
 /// stream it takes every picture and fails at the end.
 ///
 /// As long as the file that this gives is open, nobody else can rename or delete
-/// it, so the name leads to it and to no other one. It gets its last name, or is
-/// deleted, through this.
-fn take(path: &Path) -> Result<File> {
+/// it, and the path that comes with it leads to it and to no other one. It gets
+/// its last name, or is deleted, through this.
+fn take(path: &Path) -> Result<(File, PathBuf)> {
     let new = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .access_mode(GENERIC_READ.0 | DELETE.0)
         .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .open(path);
-    new.map_err(|e| windows::core::Error::from(e).into())
+    let new = new.map_err(windows::core::Error::from)?;
+    match files::way_to(&new) {
+        Some(way) => Ok((new, way)),
+        None => {
+            files::delete(&new);
+            Err(Error::Other)
+        }
+    }
 }
 
 /// Into a file of this name, which is lost.
@@ -269,9 +276,9 @@ pub struct Writer {
 impl Writer {
     pub fn create(path: &Path, film: Film, hardware: bool) -> Result<Self> {
         let calls = library()?;
-        let held = take(path)?;
+        let (held, path) = take(path)?;
         let start = || -> Result<(IMFSinkWriter, u32, Option<u32>)> {
-            let writer = sink(calls, path, &MFTranscodeContainerType_FMPEG4, hardware)?;
+            let writer = sink(calls, &path, &MFTranscodeContainerType_FMPEG4, hardware)?;
             // SAFETY: calls on objects of our own.
             unsafe {
                 let coded = film.media(calls, &MFVideoFormat_H264)?;
@@ -297,7 +304,7 @@ impl Writer {
             Ok((writer, pictures, sound)) => Ok(Self {
                 calls,
                 writer,
-                path: path.to_owned(),
+                path,
                 held,
                 film,
                 pictures,
@@ -339,6 +346,16 @@ impl Writer {
             sample.SetSampleDuration(lasts as i64)?;
             Ok(self.writer.WriteSample(stream, &sample)?)
         }
+    }
+
+    /// Where it is, without a link in the path.
+    pub fn folder(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
+    }
+
+    /// As [`files::largest`] says.
+    pub fn largest(&self) -> Option<u64> {
+        files::largest(&self.held)
     }
 
     /// Bytes in the file so far.
@@ -527,11 +544,11 @@ fn copy_with(
 ) -> Result<Option<File>> {
     let reader = Reader::open(from)?;
     let calls = library()?;
-    let held = take(to)?;
+    let (held, to) = take(to)?;
     let copy = || -> Result<bool> {
         // SAFETY: calls on objects of our own.
         unsafe {
-            let writer = sink(calls, to, &MFTranscodeContainerType_MPEG4, false)?;
+            let writer = sink(calls, &to, &MFTranscodeContainerType_MPEG4, false)?;
             let from: &[u32] = if reader.sound() {
                 &[VIDEO, AUDIO]
             } else {

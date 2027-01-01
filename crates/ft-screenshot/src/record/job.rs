@@ -324,7 +324,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         }
     };
     let size = (plan.film.width as usize, plan.film.height as usize);
-    let most = files::largest(&plan.folder);
+    let most = writer.largest();
     let mut pixels = Vec::new();
     nv12(screen.picture(), size.0, size.1, &mut pixels);
     let (mut clock, mut pace) = (Clock::default(), Pace::new(plan.film.rate));
@@ -414,7 +414,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         shared.show(|view| (view.film, view.rough) = (film, pace.rough()));
         if film / SECOND != looked {
             looked = film / SECOND;
-            if files::free(&plan.folder).is_some_and(|free| free < LEAST_FREE) {
+            if files::free(writer.folder()).is_some_and(|free| free < LEAST_FREE) {
                 break Some(Ended::DiskLow);
             }
             if most.is_some_and(|most| writer.size() > most) {
@@ -464,7 +464,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     // It keeps the name of an unfinished one if there is no other.
     let (file, state) = file.unwrap_or_else(|| {
         let state = files::State::of_open(&film).ok();
-        (path, state)
+        (files::called(&film, path, state), state)
     });
     Stage::Saved { file, state, ended }
 }
@@ -503,12 +503,13 @@ fn in_order(
     leaving: impl Fn() -> bool,
 ) -> Option<files::Named> {
     let path = files::way_to(film)?;
+    let folder = path.parent()?;
     let size = film.metadata().ok()?.len();
-    if files::free(&plan.folder)? < size + LEAST_FREE {
+    if files::free(folder)? < size + LEAST_FREE {
         return None;
     }
     for leaf in name.scratch().take(files::NAMES) {
-        let copy = plan.folder.join(leaf);
+        let copy = folder.join(leaf);
         match encode::put_in_order(&path, &copy, times, &leaving) {
             Err(Error::Exists) => continue,
             Err(_) => return None,

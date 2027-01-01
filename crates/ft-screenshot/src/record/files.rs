@@ -100,16 +100,15 @@ pub fn free(folder: &Path) -> Option<u64> {
     Some(free)
 }
 
-/// A little less than the most a file can have on this disk, if that is known
+/// A little less than the most this file can have on its disk, if that is known
 /// to be little. Only FAT32 has such a limit.
 // https://learn.microsoft.com/windows/win32/fileio/filesystem-functionality-comparison
-pub fn largest(folder: &Path) -> Option<u64> {
-    let (mut root, mut kind) = ([0_u16; 1024], [0_u16; 32]);
-    // SAFETY: valid places with their lengths.
+pub fn largest(file: &File) -> Option<u64> {
+    let mut kind = [0_u16; 32];
+    // SAFETY: an open file, and a valid place with its length.
     unsafe {
-        GetVolumePathNameW(&name(folder), &mut root).ok()?;
-        let root = PCWSTR(root.as_ptr());
-        GetVolumeInformationW(root, None, None, None, None, Some(&mut kind)).ok()?;
+        let file = HANDLE(file.as_raw_handle());
+        GetVolumeInformationByHandleW(file, None, None, None, None, Some(&mut kind)).ok()?;
     }
     let kind = String::from_utf16_lossy(&kind);
     most(kind.trim_end_matches('\0'))
@@ -134,17 +133,21 @@ pub fn give_name(file: &Path, folder: &Path, names: impl Iterator<Item = String>
 pub type Named = (PathBuf, Option<State>);
 
 /// The same for this very file, whatever its name is by now. It is open with
-/// the right to delete it.
+/// the right to delete it. It stays in the folder that it is in: `folder` is
+/// what the user calls that one.
 pub fn give_name_to(
     file: &File,
     folder: &Path,
     names: impl Iterator<Item = String>,
 ) -> Option<Named> {
+    let way = way_to(file)?;
     for leaf in names.take(NAMES) {
-        let to = folder.join(leaf);
-        match rename(file, &to) {
+        match rename(file, &way.with_file_name(&leaf)) {
             // A disk can give it another number with the name.
-            Ok(()) => return Some((to, State::of_open(file).ok())),
+            Ok(()) => {
+                let state = State::of_open(file).ok();
+                return Some((called(file, folder.join(leaf), state), state));
+            }
             Err(e)
                 if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
                     .iter()
@@ -153,6 +156,25 @@ pub fn give_name_to(
         }
     }
     None
+}
+
+/// This path, if it leads to the file. If a link in it leads elsewhere by now,
+/// it is the one without links.
+pub fn called(file: &File, path: PathBuf, state: Option<State>) -> PathBuf {
+    let there = State::of(&path).ok().map(|there| there.number);
+    if state.is_some_and(|state| there == Some(state.number)) {
+        return path;
+    }
+    let Some(real) = real_path(file, VOLUME_NAME_DOS) else {
+        return path;
+    };
+    match real.to_str() {
+        Some(real) => match real.strip_prefix(r"\\?\UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(real.strip_prefix(r"\\?\").unwrap_or(real)),
+        },
+        None => real.into(),
+    }
 }
 
 // https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_rename_info
@@ -199,7 +221,6 @@ pub struct State {
 }
 
 impl State {
-    #[cfg(test)]
     pub fn of(file: &Path) -> std::io::Result<Self> {
         open_for(file, FILE_READ_ATTRIBUTES, ANYONE).and_then(|file| Self::of_open(&file))
     }
@@ -231,17 +252,19 @@ impl State {
 /// A path to this very file without a link or a drive letter in it. Nobody can
 /// make it lead to another one as long as the file is open and is not shared for
 /// a deletion, for no folder above an open file can be renamed or replaced.
-// https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
 pub fn way_to(file: &File) -> Option<PathBuf> {
+    let mut way = OsString::from(r"\\?\GLOBALROOT");
+    way.push(real_path(file, VOLUME_NAME_NT)?);
+    Some(way.into())
+}
+
+// https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
+fn real_path(file: &File, kind: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<OsString> {
     let mut path = vec![0; 1 << 15];
     // SAFETY: an open file and a place for the path.
-    let len = unsafe {
-        GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut path, VOLUME_NAME_NT)
-    };
+    let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut path, kind) };
     let path = path.get(..len as usize).filter(|path| !path.is_empty())?;
-    let mut way = OsString::from(r"\\?\GLOBALROOT");
-    way.push(OsString::from_wide(path));
-    Some(way.into())
+    Some(OsString::from_wide(path))
 }
 
 /// Removes this very file if it is still called so and is as it was. False if it

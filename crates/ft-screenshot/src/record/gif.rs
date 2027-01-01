@@ -204,10 +204,10 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
         // Someone wrote to it. It stays.
         return Err(Unmade::Read);
     }
-    let folder = film.parent().ok_or(Unmade::Write)?;
     // A folder above it can be a link that leads elsewhere by the time the film
-    // is read or deleted.
+    // is read or deleted. The GIF is where the film is.
     let way = files::way_to(&source).ok_or(Unmade::Read)?;
+    let folder = way.parent().ok_or(Unmade::Write)?;
     enough(folder)?;
     // Nobody else can write to it, and it is named and deleted through this, so
     // no other file can take its place.
@@ -221,7 +221,8 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
         // that succeeds makes it whole: nothing that has its name is deleted, and
         // it is told that it is there.
         let names = gif_names(&files::leaf(film)).take_while(|_| shared.go_on().is_ok());
-        let name = files::give_name_to(&gif, folder, names);
+        let called = film.parent().ok_or(Unmade::Write)?;
+        let name = files::give_name_to(&gif, called, names);
         let name = name.map(|(name, _)| name);
         name.ok_or_else(|| shared.go_on().err().unwrap_or(Unmade::Write))
     });
@@ -386,12 +387,12 @@ fn write(
     shared: &Shared,
 ) -> Result<(), Unmade> {
     let size = plan.choices.size.of(plan.film.size);
+    let most = files::largest(&file);
     let counted = Counted {
         to: BufWriter::with_capacity(1 << 18, file),
         bytes: &shared.bytes,
     };
     let mut gif = Gif::new(counted, size)?;
-    let most = files::largest(folder);
     let mut changes = Changes::new((size.0 as usize, size.1 as usize));
     let mut looked = Instant::now();
     loop {

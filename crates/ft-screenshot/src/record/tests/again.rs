@@ -643,22 +643,61 @@ fn a_recording_keeps_its_place_until_it_has_its_name() {
     assert_eq!(folder.names(), ["c.mp4"]);
 }
 
+/// A link to one of two folders. It leads elsewhere with the next call.
+fn lead(folder: &Folder, to: &str) {
+    let at = |leaf: &str| folder.0.join(leaf);
+    for real in ["one", "two"] {
+        fs::create_dir_all(at(real)).unwrap();
+    }
+    let _ = fs::remove_dir(at("link"));
+    let mut link = std::process::Command::new("cmd");
+    link.args(["/d", "/c", "mklink", "/J"]);
+    let made = link.arg(at("link")).arg(at(to)).output().unwrap();
+    assert!(made.status.success(), "{made:?}");
+}
+
+/// SC-SAFE-01: a link above a recording can lead elsewhere while it goes on.
+#[test]
+fn a_recording_stays_in_the_folder_it_began_in() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("stays");
+    let at = |leaf: &str| folder.0.join(leaf);
+    lead(&folder, "one");
+    let writer = Writer::create(&at("link").join("a.mp4"), SMALL, hardware).unwrap();
+    lead(&folder, "two");
+    let grey = vec![100; (SIZE.0 * SIZE.1 * 3 / 2) as usize];
+    writer.write(&grey, 0, SECOND / 30).unwrap();
+    let (free, here) = (files::free(writer.folder()), files::free(&folder.0));
+    assert!(free.unwrap().abs_diff(here.unwrap()) < 1 << 30);
+    let (film, closed) = writer.finish();
+    closed.unwrap();
+    let way = files::way_to(&film).unwrap();
+    let copy = put_in_order(&way, &way.with_file_name("a.tmp"), &[], || false).unwrap();
+    assert!(files::delete(&film));
+    let give = |leaf: &str| {
+        let names = std::iter::once(leaf.to_owned());
+        files::give_name_to(&copy, &at("link"), names).unwrap().0
+    };
+    // The user is told where it is, as they call it if that still leads there.
+    let real = fs::canonicalize(at("one")).unwrap().join("b.mp4");
+    let real = real.to_str().unwrap().trim_start_matches(r"\\?\");
+    assert_eq!(give("b.mp4"), Path::new(real));
+    lead(&folder, "one");
+    assert_eq!(give("c.mp4"), at("link").join("c.mp4"));
+    drop((film, copy));
+    assert_eq!(pictures(&at("one").join("c.mp4")).unwrap().len(), 1);
+    assert_eq!(fs::read_dir(at("one")).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(at("two")).unwrap().count(), 0);
+    fs::remove_dir(at("link")).unwrap();
+}
+
 /// SC-SAFE-01: a link above the film can lead elsewhere while its GIF is made.
 #[test]
 fn a_film_is_read_and_deleted_where_it_was_found() {
     let Some(hardware) = ready(SMALL) else { return };
     let folder = Folder::new("link");
     let at = |leaf: &str| folder.0.join(leaf);
-    let lead = |to: &str| {
-        let mut link = std::process::Command::new("cmd");
-        link.args(["/d", "/c", "mklink", "/J"]);
-        let made = link.arg(at("link")).arg(at(to)).output().unwrap();
-        assert!(made.status.success(), "{made:?}");
-    };
-    for real in ["one", "two"] {
-        fs::create_dir(at(real)).unwrap();
-    }
-    lead("one");
+    lead(&folder, "one");
     let mut film = film_of(&folder, 10, hardware);
     let leaf = files::leaf(&film.file);
     fs::copy(&film.file, at("two").join(&leaf)).unwrap();
@@ -675,8 +714,7 @@ fn a_film_is_read_and_deleted_where_it_was_found() {
         .open(&film.file)
         .unwrap();
     let way = files::way_to(&held).unwrap();
-    fs::remove_dir(at("link")).unwrap();
-    lead("two");
+    lead(&folder, "two");
     assert_ne!(files::State::of(&film.file).unwrap().number, own.number);
     assert_eq!(files::State::of(&way).unwrap(), own);
     assert_eq!(pictures(&way).unwrap().len(), 10);
