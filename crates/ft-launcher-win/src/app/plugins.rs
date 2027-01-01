@@ -8860,16 +8860,21 @@ impl StorePicture {
     }
 }
 
-/// The pictures of what is new as they came, by their SHA-256: only those that show are kept decoded.
-type Packed = Arc<Mutex<HashMap<String, Arc<Vec<u8>>>>>;
+/// The pictures of what is new as they came, by their SHA-256: only those that show are kept decoded. Who fetches one
+/// holds its place, so that another who wants it, cut otherwise, waits for it and does not fetch it too.
+type Packed = Arc<Mutex<HashMap<String, Arc<Mutex<Option<Arc<Vec<u8>>>>>>>>;
 
 /// The picture `image`, decoded as `kind`: fetched, or where it is of what is new and came before, as it was kept.
 fn fetch_picture(get: Getter<'_>, image: &Image, kind: StorePicture, packed: &Packed) -> Result<Picture, String> {
-    let all = || packed.lock().unwrap_or_else(|e| e.into_inner());
-    let kept = if matches!(kind, StorePicture::New(_)) { all().get(&image.sha256).cloned() } else { None };
-    let bytes = match kept {
-        Some(bytes) => bytes,
-        None => Arc::new(fetch_file(get, image)?),
+    let bytes = if matches!(kind, StorePicture::New(_)) {
+        let place = packed.lock().unwrap_or_else(|e| e.into_inner()).entry(image.sha256.clone()).or_default().clone();
+        let mut place = place.lock().unwrap_or_else(|e| e.into_inner());
+        match &*place {
+            Some(bytes) => bytes.clone(),
+            None => place.insert(Arc::new(fetch_file(get, image)?)).clone(),
+        }
+    } else {
+        Arc::new(fetch_file(get, image)?)
     };
     let picture = match kind {
         StorePicture::Icon => Picture::from_sent(&bytes),
@@ -8877,11 +8882,7 @@ fn fetch_picture(get: Getter<'_>, image: &Image, kind: StorePicture, packed: &Pa
         StorePicture::Small | StorePicture::New(Cut::Small) => Picture::from_small_shot(&bytes),
         StorePicture::New(Cut::Beside) => Picture::from_top(&bytes, ft_ui::centre::TOLD_SHAPE),
     };
-    let picture = picture.ok_or("it is no picture")?;
-    if matches!(kind, StorePicture::New(_)) {
-        all().insert(image.sha256.clone(), bytes);
-    }
-    Ok(picture)
+    picture.ok_or_else(|| "it is no picture".into())
 }
 
 /// The file of `image`, its size and SHA-256 the index's.
@@ -10793,6 +10794,28 @@ mod tests {
             assert!(fetch_picture(&none, &image, StorePicture::New(cut), &packed).is_ok());
         }
         assert!(fetch_picture(&none, &image, StorePicture::Shot, &packed).is_err(), "others are not kept so");
+    }
+
+    /// Wanted in two cuts at once it is asked for once; one that could not be had is asked for again.
+    #[test]
+    fn a_picture_wanted_twice_at_once_is_fetched_once() {
+        let mut png = Vec::new();
+        super::panel_tests::image_png(&mut png);
+        let image = image_at("cover", &png);
+        let (packed, asked) = (Packed::default(), std::sync::atomic::AtomicUsize::new(0));
+        assert!(fetch_picture(&server(HashMap::new()), &image, StorePicture::New(Cut::Large), &packed).is_err());
+        let slow = |_: &str, _: usize| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(Response { status: 200, body: png.clone() })
+        };
+        std::thread::scope(|s| {
+            for cut in [Cut::Large, Cut::Small, Cut::Beside] {
+                let (slow, image, packed) = (&slow, &image, &packed);
+                s.spawn(move || assert!(fetch_picture(slow, image, StorePicture::New(cut), packed).is_ok()));
+            }
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// A thread that has its picture holds nothing the others wait for, and a stopped round hands out no more.

@@ -121,6 +121,13 @@ fn the_card_that_shows_stays_while_the_pages_change_and_only_few_pictures_are_th
         assert_eq!((board().unwrap().shown, wanted()), (2, vec![('b', Cut::Large), ('d', Cut::Large), ('a', Cut::Large), ('c', Cut::Large)]), "the one that goes too");
         did(Event::Choose(ids::BOARD, 9));
         assert_eq!(board().unwrap().shown, 2, "there is no such card");
+        // On another tab and among what is found no card shows, and none of their pictures is kept.
+        for (away, back) in [(Event::Choose(ids::TABS, 1), Event::Choose(ids::TABS, 0)), (Event::Search("feat".into()), Event::Search(String::new()))] {
+            did(away);
+            assert_eq!(wanted(), []);
+            did(back);
+            assert_eq!((board().unwrap().shown, wanted().len()), (2, 4));
+        }
         // The page it leads to has no large one of its own: the card that shows is kept for the way back.
         assert_eq!(goes_to(Event::Select(ids::BOARD, 2)), "fresh".into());
         assert_eq!(wanted(), [('b', Cut::Large)]);
@@ -177,6 +184,10 @@ fn a_feature_has_a_page_that_tells_of_it() {
         assert!(item(|i| matches!(i, Item::About { .. }).then_some(())).is_none());
         click(ids::GET);
         assert_eq!(asking(), Some("安装「feat tool」？".into()));
+        // The list that came has no such feature any more, but the plug-in as a new one: that is not told of here.
+        set(PluginsNow { index: ready(vec![with_news("feat", new("2026-12-31", 'a'))]), ..now() });
+        refresh();
+        assert_eq!((says(text::NOT_LISTED.s()), item(|i| matches!(i, Item::Opening(_)).then_some(()))), (1, None));
         // Gone from the list, the page says so.
         set(PluginsNow { index: ready(vec![entry("echo", "1.0.0")]), ..now() });
         refresh();

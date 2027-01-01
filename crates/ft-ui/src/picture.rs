@@ -31,12 +31,10 @@ thread_local! {
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A picture made smaller, by the picture it was made of and the width it was made for, and the height too where it fills
-/// its box.
+/// A picture made smaller, by the picture it was made of and the width it was made for.
 struct Drawn {
     of: Weak<RenderImage>,
     width: u32,
-    height: Option<u32>,
     made: Picture,
 }
 
@@ -180,45 +178,37 @@ impl Picture {
         if width == 0 || w < width * 3 / 2 {
             return self.clone();
         }
-        self.kept((width, None), || self.shrunk(width, (h * width).div_ceil(w).max(1)))
-    }
-
-    /// The picture that fills a box of so many physical pixels, its middle alone where it has another shape: what is cut
-    /// off by the box would be cut off with its corners, which are then not round. As [`Picture::drawn_at`] otherwise.
-    pub(crate) fn filling(&self, width: u32, height: u32) -> Picture {
-        let (w, h) = self.size();
-        if width == 0 || height == 0 {
-            return self.clone();
-        }
-        // As much of it as has the shape of the box.
-        let wide = (u64::from(h) * u64::from(width)).div_ceil(u64::from(height)).clamp(1, u64::from(w)) as u32;
-        let high = (u64::from(w) * u64::from(height)).div_ceil(u64::from(width)).clamp(1, u64::from(h)) as u32;
-        if (wide, high) == (w, h) {
-            return self.drawn_at(width);
-        }
-        self.kept((width, Some(height)), || {
-            let all = RgbaImage::from_raw(w, h, self.0.as_bytes(0)?.to_vec())?;
-            let middle = image::imageops::crop_imm(&all, (w - wide) / 2, (h - high) / 2, wide, high).to_image();
-            let middle = Picture(Arc::new(RenderImage::new(vec![Frame::new(middle)])));
-            if wide < width * 3 / 2 { Some(middle) } else { middle.shrunk(width, height) }
-        })
-    }
-
-    /// The picture made for a box of this size before, or what `make` makes of it now; itself where that fails.
-    fn kept(&self, (width, height): (u32, Option<u32>), make: impl FnOnce() -> Option<Picture>) -> Picture {
         DRAWN.with(|drawn| {
             let mut drawn = drawn.borrow_mut();
             drawn.retain(|d| d.of.strong_count() > 0);
-            if let Some(d) = drawn.iter().find(|d| (d.width, d.height) == (width, height) && std::ptr::eq(d.of.as_ptr(), Arc::as_ptr(&self.0))) {
+            if let Some(d) = drawn.iter().find(|d| d.width == width && std::ptr::eq(d.of.as_ptr(), Arc::as_ptr(&self.0))) {
                 return d.made.clone();
             }
-            let Some(made) = make() else { return self.clone() };
+            let Some(made) = self.shrunk(width, (h * width).div_ceil(w).max(1)) else { return self.clone() };
             if drawn.len() >= MAX_DRAWN {
                 drawn.remove(0);
             }
-            drawn.push(Drawn { of: Arc::downgrade(&self.0), width, height, made: made.clone() });
+            drawn.push(Drawn { of: Arc::downgrade(&self.0), width, made: made.clone() });
             made
         })
+    }
+
+    /// The picture that fills a box of so many physical pixels, its middle alone where it has another shape: what the box
+    /// would cut off goes with the corners, which are then not round. Made anew each time: who draws it keeps it.
+    pub(crate) fn filling(&self, width: u32, height: u32) -> Picture {
+        let (w, h) = self.size();
+        if width == 0 || height == 0 || (u64::from(w) * u64::from(height) == u64::from(h) * u64::from(width) && w < width * 3 / 2) {
+            return self.clone();
+        }
+        // As much of it as has the shape of the box, to a pixel of its own; what that is off goes as it gets the box's size.
+        let wide = (u64::from(h) * u64::from(width)).div_ceil(u64::from(height)).clamp(1, u64::from(w)) as u32;
+        let high = (u64::from(w) * u64::from(height)).div_ceil(u64::from(width)).clamp(1, u64::from(h)) as u32;
+        let made = || {
+            let all = RgbaImage::from_raw(w, h, self.0.as_bytes(0)?.to_vec())?;
+            let middle = image::imageops::crop_imm(&all, (w - wide) / 2, (h - high) / 2, wide, high).to_image();
+            Picture(Arc::new(RenderImage::new(vec![Frame::new(middle)]))).shrunk(width, height)
+        };
+        made().unwrap_or_else(|| self.clone())
     }
 
     /// The picture turned around its middle, in the same box: for one that is drawn turning.
@@ -377,10 +367,10 @@ mod tests {
         let made = |w: u32, h: u32| Picture::from_premultiplied_bgra(w, h, &[255; 4].repeat((w * h) as usize)).unwrap();
         let tall = made(1_224, 900);
         assert_eq!(tall.filling(414, 300).size(), (414, 300));
-        assert_eq!(tall.filling(414, 300), tall.filling(414, 300), "made once");
-        assert_eq!(tall.filling(1_224, 444).size(), (1_224, 444), "not made larger or smaller");
+        assert_eq!(tall.filling(1_224, 444).size(), (1_224, 444));
         assert_eq!(made(300, 100).filling(100, 100).size(), (100, 100));
         assert_eq!(made(900, 100).filling(50, 50).size(), (50, 50));
+        assert_eq!(made(2, 2).filling(414, 300).size(), (414, 300), "a pixel of it is many of the box");
         let fits = made(50, 50);
         assert_eq!(fits.filling(50, 50), fits);
     }

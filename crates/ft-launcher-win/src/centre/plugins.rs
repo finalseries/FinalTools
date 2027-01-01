@@ -759,6 +759,11 @@ fn settle() {
             l.places.push(place);
         }
     });
+    look_at_what_is_new();
+}
+
+/// The app hears which pictures of what is new the page needs, when those are others.
+fn look_at_what_is_new() {
     let new = with_live(|l| {
         let new = new_pictures(l);
         (new != l.asked).then(|| l.asked.clone_from(&new)).map(|()| new)
@@ -865,10 +870,16 @@ pub fn query() -> String {
 /// The store looks for `text`.
 pub fn search(text: &str) {
     with_live(|l| looks_for(l, text));
+    look_at_what_is_new();
 }
 
 fn is_searching(l: &Live) -> bool {
     !l.query.trim().is_empty()
+}
+
+/// The store shows 发现, where what is new stands.
+fn shows_front(l: &Live) -> bool {
+    l.tab == Tab::Front && !is_searching(l)
 }
 
 fn looks_for(l: &mut Live, text: &str) {
@@ -1145,11 +1156,20 @@ fn cards(l: &Live) -> Vec<Card<'_>> {
 
 /// What is new of one of [`GROUPS`]: with a card, and without.
 fn news_then(l: &Live, ago: Ago) -> Vec<Card<'_>> {
-    news(l).into_iter().filter(|c| front::ago(&c.news.date, &l.today) == ago).collect()
+    cards_then(l, &news(l), ago)
 }
 
 fn updated_then(l: &Live, ago: Ago) -> Vec<&Entry> {
-    front::updated(&l.entries, &l.today).into_iter().filter(|(_, day)| front::ago(day, &l.today) == ago).map(|(e, _)| e).collect()
+    rows_then(l, &front::updated(&l.entries, &l.today), ago)
+}
+
+/// The same, of all there is.
+fn cards_then<'a>(l: &Live, all: &[Card<'a>], ago: Ago) -> Vec<Card<'a>> {
+    all.iter().filter(|c| front::ago(&c.news.date, &l.today) == ago).copied().collect()
+}
+
+fn rows_then<'a>(l: &Live, all: &[(&'a Entry, &str)], ago: Ago) -> Vec<&'a Entry> {
+    all.iter().filter(|(_, day)| front::ago(day, &l.today) == ago).map(|(e, _)| *e).collect()
 }
 
 /// What tells a card from the others.
@@ -1174,7 +1194,8 @@ fn of_these<'a>(l: &'a Live, ids: &[String]) -> Vec<&'a Entry> {
 fn told_of(l: &Live) -> Option<Card<'_>> {
     match l.of.as_ref()? {
         Place::Own(title) => l.front.news.iter().find(|n| n.title == *title).map(|news| Card { entry: None, news }),
-        Place::Story(_) => shown_entry(l).and_then(|e| Some(Card { entry: Some(e), news: e.page.as_ref()?.news.as_ref()? })),
+        // The list that came meanwhile may have other news of it.
+        Place::Story(_) => shown_entry(l).and_then(|e| Some(Card { entry: Some(e), news: e.page.as_ref()?.news.as_ref().filter(|n| n.kind == Kind::Feature)? })),
         _ => None,
     }
 }
@@ -1191,6 +1212,10 @@ fn new_pictures(l: &Live) -> Vec<(Image, Cut)> {
     let (at, many) = (card_shown(l, &cards), cards.len());
     let shown = cards.get(at).map(|c| of(c.news, Cut::Large));
     if l.page == PageId::PluginStore {
+        // On no other tab, and not among what is found.
+        if !shows_front(l) {
+            return out;
+        }
         let before = l.card_before.as_ref().and_then(|key| cards.iter().find(|c| key_of(c) == *key));
         let beside = [1, many.saturating_sub(1)].into_iter().filter(|_| many > 1).map(|by| &cards[(at + by) % many]);
         out.extend(shown);
@@ -1506,6 +1531,7 @@ fn turn_tab(tab: impl FnOnce(&Live) -> Option<Tab>) {
         l.tab = tab(l)?;
         Some(!std::mem::take(&mut l.query).is_empty())
     });
+    look_at_what_is_new();
     if emptied.flatten() == Some(true) {
         super::boxed();
     }
@@ -1793,11 +1819,11 @@ fn store_drawn(l: &Live) -> Drawn {
     items.extend(now.getting.iter().filter(|g| !g.waits && !shown(&g.id)).map(|g| kit::note(&g.line)));
     items.extend(now.outcomes.iter().filter(|o| !l.seen.contains(o) && !o.plugin.as_deref().is_some_and(shown)).map(|o| line(&(o.text.clone(), !o.ok))));
     let searching = is_searching(l);
-    if l.tab == Tab::Front && !searching {
+    if shows_front(l) {
         items.extend(board(l).into_iter().flat_map(|b| [Item::Board(b), Item::Gap]));
     }
     items.extend(updates(l).into_iter().flat_map(|b| [Item::Banner(b), Item::Gap]));
-    if l.tab == Tab::Front && !searching && !l.front.collections.is_empty() {
+    if shows_front(l) && !l.front.collections.is_empty() {
         items.extend([Item::Sets { id: ids::SETS, sets: l.front.collections.iter().map(|c| set(l, c)).collect() }, Item::Gap]);
     }
     let some = parts.iter().any(|p| !p.entries.is_empty());
@@ -1989,11 +2015,11 @@ fn said_here(l: &Live, shown: &dyn Fn(&str) -> bool) -> Vec<Item> {
 /// All that is new, by when it came.
 fn news_items(l: &Live) -> Vec<Item> {
     let mut out = vec![Item::Name { title: text::ALL_NEW.into(), note: String::new() }];
-    let listed = front::updated(&l.entries, &l.today);
+    let (told, listed) = (news(l), front::updated(&l.entries, &l.today));
     out.extend(said_here(l, &|id| listed.iter().any(|(e, _)| e.id == id)));
     let mut some = false;
     for (at, (ago, title)) in GROUPS.iter().enumerate() {
-        let (cards, rows) = (news_then(l, *ago), updated_then(l, *ago));
+        let (cards, rows) = (cards_then(l, &told, *ago), rows_then(l, &listed, *ago));
         let mut title = title.to_string();
         some |= !cards.is_empty() || !rows.is_empty();
         if !cards.is_empty() {

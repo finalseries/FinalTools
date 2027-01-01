@@ -122,8 +122,8 @@ pub(super) struct Turns {
     /// The one that shows, by its key, and how often another has come.
     shown: Option<String>,
     times: usize,
-    /// The one it came after, from which side it comes, and when that began.
-    came: Option<(usize, bool, Instant)>,
+    /// The one it came after, by its key, from which side it comes, and when that began.
+    came: Option<(String, bool, Instant)>,
     /// Until the next comes.
     waits: Option<Task<()>>,
     /// The keyboard is on it or on the row under it, wherever there.
@@ -134,11 +134,12 @@ pub(super) struct Turns {
     place: Rc<Kept<Bounds<Pixels>>>,
 }
 
-/// The pictures of cards: those drawn now, and those of the frame before.
+/// The pictures of cards, each as it was made for its box, by what it was made of and the box's size: those drawn now, and
+/// those of the frame before. No others are kept.
 #[derive(Default)]
 pub(super) struct Covers {
-    now: HashMap<ImageId, Picture>,
-    before: HashMap<ImageId, Picture>,
+    now: HashMap<(ImageId, u32, u32), Picture>,
+    before: HashMap<(ImageId, u32, u32), Picture>,
     /// The small cards in sight, as the host was told.
     seen: Rc<RefCell<HashSet<(Id, usize)>>>,
 }
@@ -146,15 +147,16 @@ pub(super) struct Covers {
 impl Covers {
     /// The picture that fills a box of this size.
     fn drawn(&mut self, picture: &Picture, (wide, high): (f32, f32), scale: f32) -> Img {
-        let made = picture.filling((wide * scale).round() as u32, (high * scale).round() as u32);
-        self.now.entry(made.0.id).or_insert_with(|| made.clone());
-        img(ImageSource::Render(made.0))
+        let (w, h) = ((wide * scale).round() as u32, (high * scale).round() as u32);
+        let key = (picture.0.id, w, h);
+        let made = self.now.entry(key).or_insert_with(|| self.before.get(&key).cloned().unwrap_or_else(|| picture.filling(w, h)));
+        img(ImageSource::Render(made.0.clone()))
     }
 
     /// The frame is made: what was drawn before and is not now leaves the atlas.
     pub(super) fn finish_frame(&mut self, window: &mut Window) {
-        for (id, picture) in std::mem::replace(&mut self.before, std::mem::take(&mut self.now)) {
-            if !self.before.contains_key(&id) {
+        for picture in std::mem::replace(&mut self.before, std::mem::take(&mut self.now)).into_values() {
+            if !self.before.values().any(|p| *p == picture) {
                 let _ = window.drop_image(picture.0);
             }
         }
@@ -352,8 +354,9 @@ impl Centre {
             .child(card)
             // Over the picture, which would cover a border of the card itself.
             .child(div().absolute().inset_0().rounded(px(ROUND)).border_2().border_color(gpui::transparent_black()).when(head.is_focused(window) && window.last_input_was_keyboard(), |d| d.border_color(ring)));
-        let gone = self.turns.came.filter(|(from, ..)| *from < many).map(|(from, forward, _)| {
-            let was = &board.tales[from];
+        // By its key: another list may have come meanwhile.
+        let came = self.turns.came.as_ref().and_then(|(from, forward, _)| Some((board.tales.iter().find(|t| t.key == *from)?, *forward)));
+        let gone = came.map(|(was, forward)| {
             let look = on(look, was.cover.ground, was.cover.ink);
             // Nothing on it can be pressed any more.
             let act = was.end.as_ref().map(|a| Self::still(a, &look));
@@ -440,13 +443,13 @@ impl Centre {
         let key = &board.tales[at].key;
         if let Some(was) = self.turns.shown.replace(key.clone()).filter(|was| was != key) {
             let from = board.tales.iter().position(|t| t.key == was).filter(|_| !cx.reduce_motion());
-            self.turns.came = from.map(|from| (from, forward(from, at, many), now));
+            self.turns.came = from.map(|from| (was, forward(from, at, many), now));
             self.turns.times += 1;
             // It stays as long as the others.
             self.turns.waits = None;
         }
         // The one that is out of sight is not drawn any more.
-        self.turns.came = self.turns.came.filter(|(_, _, began)| now.saturating_duration_since(*began) < COMES);
+        self.turns.came = self.turns.came.take().filter(|(_, _, began)| now.saturating_duration_since(*began) < COMES);
         if self.turns.waits.is_none() && many > 1 && window.is_window_active() && !cx.reduce_motion() {
             self.wait(window, cx);
         }

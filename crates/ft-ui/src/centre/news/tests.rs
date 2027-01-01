@@ -11,6 +11,8 @@ struct Front {
     told_of: Kept<bool>,
     asks: Kept<bool>,
     told: RefCell<Vec<Event>>,
+    /// The cards stand the other way round.
+    back_to_front: Kept<bool>,
 }
 
 const BOARD_ID: Id = 50;
@@ -60,9 +62,13 @@ impl CentreHost for Front {
             return Rc::new(Scene { page: 1, back: true, items, ..base });
         }
         let set = |i: usize| Together { key: format!("s{i}"), title: "题".repeat(12), line: "说".repeat(24), ground: [0x0f, 0x4c, 0x63], ink: [0xff; 3], pictures: vec![None; 2 + 3 * i] };
+        let mut tales: Vec<Tale> = (0..self.many.get()).map(tale).collect();
+        if self.back_to_front.get() {
+            tales.reverse();
+        }
         let row = Ware { key: "row".into(), name: "名".into(), ..Ware::default() };
         let items = vec![
-            Item::Board(Board { id: BOARD_ID, tales: (0..self.many.get()).map(tale).collect(), shown: self.shown.get(), all: Some(Button::new(ALL, "全部新鲜事")) }),
+            Item::Board(Board { id: BOARD_ID, tales, shown: self.shown.get(), all: Some(Button::new(ALL, "全部新鲜事")) }),
             Item::Sets { id: SETS, sets: (0..3).map(set).collect() },
             Item::Tales { id: SMALL, title: "今天".into(), tales: (0..5).map(tale).collect() },
             Item::Goods { id: ROWS, shelves: vec![Shelf { rows: vec![row], ..Shelf::default() }], empty: Vec::new() },
@@ -253,10 +259,19 @@ fn a_card_slides_in_once(cx: &mut TestAppContext) {
     let (host, view, mut cx) = front(cx, 4, (980.0, 640.0));
     redraw(&view, &mut cx);
     let place = at(&mut cx, "ft-board-50");
-    let came = |view: &Entity<Centre>, cx: &mut VisualTestContext| view.update(cx, |this, _| this.turns.came.map(|(from, forward, _)| (from, forward)));
+    let came = |view: &Entity<Centre>, cx: &mut VisualTestContext| view.update(cx, |this, _| this.turns.came.clone().map(|(from, forward, _)| (from, forward)));
     host.shown.set(1);
     redraw(&view, &mut cx);
-    assert_eq!(came(&view, &mut cx), Some((0, true)));
+    assert_eq!(came(&view, &mut cx), Some((tale(0).key, true)));
+    // In a list that comes meanwhile with another order it is still that one, and not the one that is in its place.
+    host.back_to_front.set(true);
+    host.shown.set(2);
+    redraw(&view, &mut cx);
+    assert_eq!(came(&view, &mut cx), Some((tale(0).key, true)));
+    let sizes = |view: &Entity<Centre>, cx: &mut VisualTestContext, i| view.update(cx, |this, _| this.covers.before.keys().filter(|(id, ..)| *id == picture(i).0.id).count());
+    assert_eq!((sizes(&view, &mut cx, 0), sizes(&view, &mut cx, 1), sizes(&view, &mut cx, 2)), (2, 2, 1), "large too, and not only among the small ones");
+    host.back_to_front.set(false);
+    host.shown.set(1);
     later(&view, &mut cx, 500);
     assert_eq!((came(&view, &mut cx), at(&mut cx, "ft-board-50")), (None, place));
     let covers = view.update(&mut cx, |this, _| this.covers.before.len());
