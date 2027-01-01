@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use serde::de::{DeserializeOwned, Error};
+use serde::de::{DeserializeOwned, Error, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -121,12 +121,24 @@ pub(crate) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> R
 
 /// Such a name, or none when it is anything else.
 fn lenient_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
-    Ok(word(Value::deserialize(from)?).ok())
+    Ok(lenient::<D, String>(from)?.and_then(|name| serde_json::from_value(Value::String(name)).ok()))
 }
 
-/// A value that is not told when it cannot be read.
-fn lenient<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
-    Ok(serde_json::from_value(Value::deserialize(from)?).ok())
+/// What is said, or anything else in its place. Not by way of a [`Value`], which takes an object with a key of
+/// `serde_json`'s own for what its text spells.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Said<T> {
+    It(T),
+    Else(IgnoredAny),
+}
+
+/// A value, or none when it is of another type.
+fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    Ok(match Said::deserialize(from)? {
+        Said::It(said) => Some(said),
+        Said::Else(_) => None,
+    })
 }
 
 /// A page's texts in English, and its screenshots where there are ones of the English interface.
@@ -309,7 +321,7 @@ mod tests {
         let said = read(r#","category":"media","online":false"#);
         assert_eq!((said.category, said.online, said.in_english().category), (Some(Category::Media), Some(false), Some(Category::Media)));
         assert_eq!(serde_json::to_string(&said).unwrap(), r#"{"summary":"一句话","category":"media","online":false}"#);
-        for off in [r#","category":"games","online":"no","news":{"kind":"new"}"#, r#","category":3,"online":0,"news":["new"]"#, r#","category":{"files":null},"online":{},"news":"new""#, r#","category":null,"online":null,"news":null"#] {
+        for off in [r#","category":"games","online":"no","news":{"kind":"new"}"#, r#","category":3,"online":0,"news":["new"]"#, r#","category":{"files":null},"online":{},"news":"new""#, r#","category":{"$serde_json::private::RawValue":"\"files\""},"online":{"$serde_json::private::RawValue":"false"}"#, r#","category":["files"],"online":[false]"#, r#","category":null,"online":null,"news":null"#] {
             assert_eq!(read(off), read(""), "{off}");
         }
     }

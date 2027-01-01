@@ -7,8 +7,8 @@ use serde_json::{Map, Value};
 
 /// How deep a text is read. What an index has is at most 11 deep.
 const MAX_DEPTH: usize = 16;
-/// `serde_json` takes an object with such a key for the value that its text spells.
-const PARSERS_OWN: &str = "$serde_json::private::";
+/// `serde_json` takes an object with this key for the value that its text spells.
+const PARSERS_OWN: &str = "$serde_json::private::RawValue";
 
 /// The value of `text`, or none when it is not JSON. In place of each value that cannot be held (one nested deeper than
 /// [`MAX_DEPTH`] and an object that has a key twice are among them) there is an object of one field without a name. Nothing
@@ -62,7 +62,7 @@ impl<'a> Reader<'a> {
         let mut map = Map::new();
         let mut whole = true;
         while !matches!(self.peek(), b'}' | 0) {
-            let key = serde_json::from_str::<String>(self.plain()).ok().filter(|k| !k.starts_with(PARSERS_OWN));
+            let key = serde_json::from_str::<String>(self.plain()).ok().filter(|k| k != PARSERS_OWN);
             let value = self.value(depth);
             whole &= key.is_some_and(|k| map.insert(k, value).is_none());
         }
@@ -126,6 +126,7 @@ pub(crate) mod tests {
             r#" { "a" : [ 1 , -2.5e3 , 18446744073709551615 , true , false , null , [ ] , { } ] , "b\"\\" : "]}, \\\" 一句话 \u4e00 \ud83d\ude00\n" } "#,
             r#"{"a":[1,[2,[3,{"b":"c\\"}]],"d"],"e":{"f":{},"g":[]}}"#,
             r#""一""#,
+            r#"{"$serde_json::private::note":"x"}"#,
             "0",
             "null",
             "[]",
