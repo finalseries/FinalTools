@@ -402,13 +402,16 @@ fn a_plug_in_that_ends_on_its_own_or_panics_is_noticed() {
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
     assert!(crash.contains("asked to trap") && !crash.contains("slip") && crash.ends_with(&ends), "{crash}");
 
-    // Of several it caught, the one it ends with, and not where another was.
-    let mut run = Run::open("first", Limits::default());
-    let ends = last_word(run.host.pid());
-    run.host.input("!trap first");
-    assert_eq!(run.ended(), End::Exited);
-    let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
-    assert!(crash.contains("asked to trap first") && !crash.contains("lib.rs:") && !crash.contains("second") && crash.ends_with(&ends), "{crash}");
+    // Of several it caught, the one it ends with, and where that was unless another said the same elsewhere.
+    for (which, placed) in [("first", 1), ("alike", 0)] {
+        let mut run = Run::open(which, Limits::default());
+        let ends = last_word(run.host.pid());
+        run.host.input(&format!("!trap {which}"));
+        assert_eq!(run.ended(), End::Exited);
+        let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
+        assert!(crash.contains("asked to trap first") && !crash.contains("second") && crash.ends_with(&ends), "{crash}");
+        assert_eq!(crash.matches("lib.rs:").count(), placed, "{crash}");
+    }
 
     // What cannot be sent is never answered: the plug-in ends instead of waiting for it.
     let mut run = Run::open("huge", Limits::default());

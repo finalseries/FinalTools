@@ -74,6 +74,9 @@ struct Inner {
     /// So much later it is for how long it rested.
     #[cfg(test)]
     ahead: Duration,
+    /// How much more of the processor it had, as a test would have it.
+    #[cfg(test)]
+    worked: Duration,
     /// It got as far as having nothing to do once.
     settled: bool,
     doing: Option<(Job, Instant)>,
@@ -311,31 +314,46 @@ impl Watch {
     /// It is about to be handed `call`, with its panel or a window of its own open or not until now: what it rested is over, and what came
     /// of that, if it is worth a record. It may have had no rest since the last one, which is done all the same.
     pub(super) fn takes(&self, call: &Call, panel: bool, window: bool, looks: &Looks) -> Option<(Vec<Facts>, mpsc::Sender<()>)> {
-        let found = {
-            // What is found is told once: nobody is to believe that nothing was before the look into it is among these.
-            let mut looks = looks.lock().unwrap_or_else(PoisonError::into_inner);
-            let found = self.judge();
-            (!found.is_empty()).then(|| {
-                let look = begins(&mut looks, found.clone());
-                (found, look)
-            })
-        };
-        let found = found.map(|(found, look)| (looked_into(found), look));
+        // None of the wait for the others is time it took.
+        let over = Instant::now();
+        let found = self.finds(looks, true);
         let mut i = self.inner();
-        i.settles(panel, window, self.of.limit());
+        i.settles(over, panel, window, self.of.limit());
         i.stirs();
         i.doing = Some((job_of(call), Instant::now()));
         found
     }
 
+    /// What is newly wrong with it, looked into, and what says that it is told once it goes. Of its memory only where that is what it
+    /// has at rest.
+    fn finds(&self, looks: &Looks, memory: bool) -> Option<(Vec<Facts>, mpsc::Sender<()>)> {
+        let (found, look) = {
+            // What is found is told once: nobody is to believe that nothing was before the look into it is among these.
+            let mut looks = looks.lock().unwrap_or_else(PoisonError::into_inner);
+            let found = self.judge_by(memory);
+            if found.is_empty() {
+                return None;
+            }
+            let look = begins(&mut looks, found.clone());
+            (found, look)
+        };
+        Some((looked_into(found), look))
+    }
+
     /// It has nothing to do just now, with its panel or a window of its own open or not. It `rests` when nobody looks at anything of
-    /// it either. This is asked often: also each time it did something by itself.
-    pub(super) fn idles(&self, panel: bool, window: bool, rests: bool) {
-        if self.idles_now(panel, window, rests) {
+    /// it either. This is asked often: also each time it did something by itself. What came of a rest that ended so is as in
+    /// [`Watch::takes`].
+    pub(super) fn idles(&self, panel: bool, window: bool, rests: bool, looks: &Looks) -> Option<(Vec<Facts>, mpsc::Sender<()>)> {
+        let over = Instant::now();
+        let stirred = !rests && self.inner().rests;
+        // It opened a window by itself: what it has by now is not what it had at rest.
+        let found = stirred.then(|| self.finds(looks, false)).flatten();
+        if self.idles_now(over, panel, window, rests) {
             // This takes a moment, for which nobody waits who asks how it is.
             let first = sample(&self.members()).and_then(|(each, _)| made_of(&each));
             self.inner().first = first;
         }
+        found
     }
 
     fn members(&self) -> Vec<Member> {
@@ -343,10 +361,10 @@ impl Watch {
     }
 
     /// Whether this is the first time.
-    fn idles_now(&self, panel: bool, window: bool, rests: bool) -> bool {
+    fn idles_now(&self, over: Instant, panel: bool, window: bool, rests: bool) -> bool {
         let mut i = self.inner();
         let i = &mut *i;
-        if !i.settles(panel, window, self.of.limit()) && rests == i.rests {
+        if !i.settles(over, panel, window, self.of.limit()) && rests == i.rests {
             return false;
         }
         let first = !std::mem::replace(&mut i.settled, true);
@@ -363,13 +381,17 @@ impl Watch {
     /// Judges it, if it rests long enough. What is newly wrong comes back for a record, as it is at this moment; its memory is still
     /// to be looked into ([`looked_into`]).
     pub(super) fn judge(&self) -> Vec<Facts> {
+        self.judge_by(true)
+    }
+
+    fn judge_by(&self, memory: bool) -> Vec<Facts> {
         let mut i = self.inner();
-        let new = self.judge_now(&mut i);
+        let new = self.judge_now(&mut i, memory);
         self.found(&i, new)
     }
 
-    /// The judgement itself: whether its memory and its time of the processor are newly wrong.
-    fn judge_now(&self, i: &mut Inner) -> (bool, bool) {
+    /// The judgement itself: whether its memory, if that is judged too, and its time of the processor are newly wrong.
+    fn judge_now(&self, i: &mut Inner, memory: bool) -> (bool, bool) {
         if i.rests && i.rest.is_none() {
             i.lies_down();
         }
@@ -378,7 +400,7 @@ impl Watch {
             return (false, false);
         }
         // Its time of the processor is of this moment; the rest takes longer to read.
-        let ((cpu, clock, read), at) = Moment::of(|| (i.stop.cpu(), i.clock(), sample(&i.stop.members())));
+        let ((cpu, clock, read), at) = Moment::of(|| (i.cpu(), i.clock(), sample(&i.stop.members())));
         let Some(rest) = i.rest.as_mut() else { return (false, false) };
         let now_is = cpu.zip(read);
         let judged = now_is.and_then(|(cpu, (each, all))| Some((each, rest.judge(clock, all.claimed, cpu, self.of.limit())?)));
@@ -386,11 +408,13 @@ impl Watch {
         // What it was before says nothing of now.
         (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
         let Some(judged) = judged else { return (false, false) };
-        i.highest.read(judged.claimed, at);
         let then = now();
-        i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
+        if memory {
+            i.highest.read(judged.claimed, at);
+            i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
+        }
         i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(judged.over.as_secs())));
-        let bad = (i.memory.is_some(), i.processor.is_some());
+        let bad = (if memory { i.memory.is_some() } else { i.told.0 }, i.processor.is_some());
         let new = (bad.0 && !i.told.0, bad.1 && !i.told.1);
         i.told = bad;
         if new.0 {
@@ -419,7 +443,7 @@ impl Watch {
     fn unwell(&self) -> Vec<Facts> {
         let found = {
             let mut i = self.inner();
-            self.judge_now(&mut i);
+            self.judge_now(&mut i, true);
             self.found(&i, (true, true))
         };
         looked_into(found)
@@ -485,10 +509,9 @@ impl Watch {
 }
 
 impl Inner {
-    /// What it was doing is done, with its panel or a window of its own open or not now: whether anything of that is new.
-    fn settles(&mut self, panel: bool, window: bool, limit: u64) -> bool {
-        // What is read after that is none of its work.
-        let over = self.doing.take().map(|(job, since)| (job, since.elapsed()));
+    /// What it was doing is done since `over`, with its panel or a window of its own open or not now: whether anything of that is new.
+    fn settles(&mut self, over: Instant, panel: bool, window: bool, limit: u64) -> bool {
+        let over = self.doing.take().map(|(job, since)| (job, over.saturating_duration_since(since)));
         if over.is_none() && panel == self.panel && window == self.window {
             return false;
         }
@@ -533,6 +556,13 @@ impl Inner {
         now
     }
 
+    fn cpu(&self) -> Option<Duration> {
+        let cpu = self.stop.cpu();
+        #[cfg(test)]
+        let cpu = cpu.map(|cpu| cpu + self.worked);
+        cpu
+    }
+
     /// It failed before what it did was forgotten.
     fn failed_before(&self) -> bool {
         self.failed.zip(self.forgotten).is_some_and(|((at, ..), forgotten)| at <= forgotten)
@@ -549,7 +579,7 @@ impl Inner {
     /// It rests from now on, if its time of the processor can be read; that is tried again otherwise.
     fn lies_down(&mut self) {
         let clock = self.clock();
-        self.rest = self.stop.cpu().map(|cpu| Rest::new(clock, cpu));
+        self.rest = self.cpu().map(|cpu| Rest::new(clock, cpu));
         self.unread = self.rest.is_none();
     }
 
@@ -1041,7 +1071,7 @@ mod tests {
             assert!(w.takes(&call, false, false, &p.looks).is_none());
         }
         w.takes(&Call::Leave, true, false, &p.looks);
-        w.idles(false, false, true);
+        w.idles(false, false, true, &p.looks);
         assert_eq!(w.jobs(), [(Job::Input, 2), (Job::News, 1), (Job::Input, 1)]);
         let steps = w.inner().course.with(&Course::default());
         assert!(steps.iter().filter(|s| matches!(s.did, Did::PanelOpened | Did::PanelClosed)).map(|s| s.did).eq([Did::PanelOpened, Did::PanelClosed]), "{steps:?}");
@@ -1073,6 +1103,42 @@ mod tests {
         let told = p.last_news(Duration::from_secs(20));
         assert!(told.iter().any(|n| matches!(n, News::Trouble(f) if matches!(f.trouble, Trouble::Memory { .. }))), "{told:?}");
         thread.join().unwrap();
+        drop(p);
+        gone(&data);
+    }
+
+    /// One that opens a window by itself is told of for what it did until then, and not for what the window takes.
+    #[test]
+    fn a_rest_that_ends_by_itself_is_judged_too() {
+        let (data, mut p) = begun("watch-stirs-itself", "");
+        visit(&mut p, "!grow 25");
+        let w = watch(&p);
+        w.rested_for(LONG);
+        w.inner().worked += LONG;
+        let (found, _look) = w.idles(false, true, false, &p.looks).expect("it was at work");
+        assert!(matches!(&found[..], [f] if matches!(f.trouble, Trouble::Processor { .. })), "{found:?}");
+        assert!(w.inner().highest.get().is_none() && !w.seen().rests);
+        // It is none of its rest any more.
+        assert!(w.idles(false, true, false, &p.looks).is_none());
+        drop(p);
+        gone(&data);
+    }
+
+    /// Time others were waited for is none a thing it did took.
+    #[test]
+    fn what_it_took_is_without_the_wait_for_others() {
+        let (data, p) = begun("watch-waits", "");
+        let w = watch(&p);
+        w.takes(&Call::Input("a".into()), false, false, &p.looks);
+        let held = p.looks.lock().unwrap();
+        std::thread::scope(|s| {
+            let next = s.spawn(|| w.takes(&Call::Shown, false, false, &p.looks).is_none());
+            std::thread::sleep(Duration::from_millis(1_500));
+            drop(held);
+            assert!(next.join().unwrap());
+        });
+        let steps = w.inner().course.with(&Course::default());
+        assert!(steps.iter().any(|s| matches!(s.did, Did::Done { job: Job::Input, ms, .. } if ms < 1_000)), "{steps:?}");
         drop(p);
         gone(&data);
     }

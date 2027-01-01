@@ -449,9 +449,9 @@ impl Echo {
                 std::hint::black_box(());
             },
             "trap" => {
-                if arg == "first" {
+                if matches!(arg, "first" | "alike") {
                     let first = catch_unwind(|| panic!("asked to trap first"));
-                    let _ = catch_unwind(|| panic!("asked to trap second"));
+                    let _ = catch_unwind(|| panic!("asked to trap {}", if arg == "first" { "second" } else { "first" }));
                     resume_unwind(first.expect_err("it panicked"));
                 }
                 let _slips = (arg == "late").then(|| Slips);

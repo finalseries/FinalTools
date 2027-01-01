@@ -1909,7 +1909,9 @@ impl PluginLoop {
             if idle {
                 let window = self.status.windows.load(Ordering::Acquire);
                 let panel = self.has_panel();
-                self.status.watch.idles(panel, window, !panel && !window && !self.status.is_edited() && !self.status.is_previewing() && self.question.is_none());
+                let rests = !panel && !window && !self.status.is_edited() && !self.status.is_previewing() && self.question.is_none();
+                let found = self.status.watch.idles(panel, window, rests, &self.under_way);
+                self.troubled(found);
             }
             self.status.done.store(if idle { self.came + 1 } else { 0 }, Ordering::Release);
             let got = match due {
@@ -1979,12 +1981,8 @@ impl PluginLoop {
             _ => true,
         };
         let (panel, window) = (self.has_panel(), self.status.windows.load(Ordering::Acquire));
-        if let Some((troubles, look)) = fits.then(|| self.status.watch.takes(&call, panel, window, &self.under_way)).flatten() {
-            if self.back.send(Back::Troubles(troubles)).is_ok() {
-                (self.wake)();
-            }
-            drop(look);
-        }
+        let found = fits.then(|| self.status.watch.takes(&call, panel, window, &self.under_way)).flatten();
+        self.troubled(found);
         let Some(running) = self.running.as_mut() else { return self.finish() };
         // One that is still starting is handed nothing.
         self.status.preview.ready.store(true, Ordering::Release);
@@ -2366,6 +2364,15 @@ impl PluginLoop {
             self.untaken = true;
             (self.wake)();
         }
+    }
+
+    /// What came of a rest that is over, for the window. Its look is over once that is told.
+    fn troubled(&self, found: Option<(Vec<watch::Facts>, mpsc::Sender<()>)>) {
+        let Some((troubles, look)) = found else { return };
+        if self.back.send(Back::Troubles(troubles)).is_ok() {
+            (self.wake)();
+        }
+        drop(look);
     }
 
     /// The plug-in is over, or goes now: the loop ends with nothing more to tell.

@@ -669,7 +669,7 @@ pub(super) fn files_stand() {
         // It may run all the same.
         look_into(Part::Files, trouble, each_of(&[Member::of(FILES_PID.load(Ordering::Acquire))]));
     }
-    files_read();
+    files_read(&now_is);
 }
 
 /// What the file search may have at most, for so many names.
@@ -677,12 +677,11 @@ fn files_limit(now: &settings::FilesNow, names: u64) -> Option<u64> {
     Some(now.choice.wanted()?.tier.most(names))
 }
 
-/// Judges the file search, if it is up to date, by what it has now.
-fn files_read() {
+/// Judges the file search as it stands, if it is up to date, by what it has now.
+fn files_read(now_is: &settings::FilesNow) {
     let pid = FILES_PID.load(Ordering::Acquire);
-    let Some(now_is) = files::current() else { return };
     let Health::Running(s) = &now_is.health else { return };
-    let Some(limit) = files_limit(&now_is, s.names).filter(|_| s.state == Index::Current) else { return };
+    let Some(limit) = files_limit(now_is, s.names).filter(|_| s.state == Index::Current) else { return };
     let Some((each, all)) = sample(&[Member::of(pid)]) else { return };
     files_judge(each, all.claimed, limit);
 }

@@ -78,26 +78,40 @@ impl Crash {
     }
 }
 
-/// The last panic of the thread [`run`] is on, which alone ends the process with one: what it said, and where it was. None where it said
-/// more than is written anyway: it may have been caught, and the process goes on with this.
-static LAST: Mutex<Option<(String, String)>> = Mutex::new(None);
+/// The panics of the process so far, on any thread: what each said, and where that was, if it was the same place each time. One that was
+/// caught may be thrown on later, and only what it said comes with it then.
+static PANICS: Mutex<Panics> = Mutex::new(Panics(Vec::new()));
 
-/// What of a panic is [`LAST`].
-fn kept(payload: &(dyn Any + Send), place: Option<&Location>) -> Option<(String, String)> {
-    let said = said_by(payload).filter(|said| said.len() <= CRASH_TEXT)?;
-    Some((said.to_string(), place?.to_string()))
-}
+struct Panics(Vec<(String, Option<String>)>);
 
-/// The error text of the panic with `payload`, which the process ends with. Nothing tells whether the `last` of that thread is that very
-/// one, as one that was caught may be thrown on after another: where that was is said as what it is, and only where it said the same.
-fn text_of(last: Option<&(String, String)>, payload: &(dyn Any + Send)) -> String {
-    let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
-    let last = last.filter(|(words, _)| words == said);
-    // More is not written.
-    let said = &said[..said.floor_char_boundary(CRASH_TEXT)];
-    match last {
-        Some((_, place)) => format!("panicked; the last panic of this thread said the same, at {place}:\n{said}"),
-        None => format!("panicked:\n{said}"),
+impl Panics {
+    /// The process may catch each and go on for long: all of them together are no longer than this, and one that finds no room has no place.
+    const MOST: usize = 4 * CRASH_TEXT;
+    /// About what one takes besides its words.
+    const EACH: usize = 128;
+
+    fn add(&mut self, payload: &(dyn Any + Send), place: Option<&Location>) {
+        let Some(said) = said_by(payload) else { return };
+        let place = place.map(Location::to_string);
+        if let Some((_, was)) = self.0.iter_mut().find(|(words, _)| words == said) {
+            if *was != place {
+                *was = None;
+            }
+        } else if said.len() + self.0.iter().map(|(words, _)| words.len() + Self::EACH).sum::<usize>() <= Self::MOST {
+            self.0.push((said.to_string(), place));
+        }
+    }
+
+    /// The error text of the panic with `payload`, which the process ends with.
+    fn text_of(&self, payload: &(dyn Any + Send)) -> String {
+        let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
+        let place = self.0.iter().find(|(words, _)| words == said).and_then(|(_, place)| place.as_ref());
+        // More is not written.
+        let said = &said[..said.floor_char_boundary(CRASH_TEXT)];
+        match place {
+            Some(place) => format!("panicked at {place}:\n{said}"),
+            None => format!("panicked:\n{said}"),
+        }
     }
 }
 
@@ -259,18 +273,16 @@ pub fn run<P: Plugin>() -> ! {
     let data_dir = PathBuf::from(data_dir);
     let crash = Crash { file: data_dir.join("crash.txt"), over: Mutex::default() };
     let link = Arc::new(Link { out: Mutex::new(output), data_dir, dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone(), crash });
-    let (of, here) = (link.clone(), std::thread::current().id());
+    let of = link.clone();
     std::panic::set_hook(Box::new(move |info| {
         let why = info.to_string();
         // Nothing is left to come after it where a panic aborts.
         of.crash.write(&why, cfg!(panic = "abort"));
-        if std::thread::current().id() == here {
-            *LAST.lock().unwrap_or_else(PoisonError::into_inner) = kept(info.payload(), info.location());
-        }
+        PANICS.lock().unwrap_or_else(PoisonError::into_inner).add(info.payload(), info.location());
     }));
     // Only a panic that nobody caught comes back from there, and the process ends with it.
     let Err(payload) = catch_unwind(AssertUnwindSafe(|| works::<P>(&link, input, quitting)));
-    let why = text_of(LAST.lock().unwrap_or_else(PoisonError::into_inner).as_ref(), &*payload);
+    let why = PANICS.lock().unwrap_or_else(PoisonError::into_inner).text_of(&*payload);
     link.crash.write(&why, true);
     // As the text says: whatever is around this, or on another thread, does not go on with it. The number is that of any program that
     // panics.
@@ -416,20 +428,31 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
     }
 
-    /// Where the last panic was is said as what it is, and not where it said something else.
+    /// Where it was is said only where every panic that said this was there: one may be caught, and thrown on after another.
     #[test]
     fn the_text_is_of_the_panic_the_process_ended_with() {
-        let last = Some(("timeout".to_string(), "a.rs:1".to_string()));
+        let (here, there) = (Location::caller(), Location::caller());
+        let mut panics = Panics(Vec::new());
+        panics.add(&"timeout", Some(here));
+        panics.add(&"another", Some(there));
+        panics.add(&"timeout", Some(here));
         for said in [Box::new("timeout") as Box<dyn Any + Send>, Box::new(String::from("timeout"))] {
-            assert_eq!(text_of(last.as_ref(), &*said), "panicked; the last panic of this thread said the same, at a.rs:1:\ntimeout");
-            assert_eq!(text_of(None, &*said), "panicked:\ntimeout");
+            assert_eq!(panics.text_of(&*said), format!("panicked at {here}:\ntimeout"));
         }
-        assert_eq!(text_of(last.as_ref(), &"another"), "panicked:\nanother");
-        assert_eq!(text_of(last.as_ref(), &7), "panicked with something that is no text");
-        assert!(text_of(None, &"x".repeat(2 * CRASH_TEXT)).len() < CRASH_TEXT + 20);
-        // However much was said in one that was caught, nothing of it stays.
-        let here = Some(Location::caller());
-        assert!(kept(&"x".repeat(CRASH_TEXT), here).is_some_and(|(said, place)| said.len() == CRASH_TEXT && place.contains("process.rs")));
-        assert!(kept(&"x".repeat(CRASH_TEXT + 1), here).is_none() && kept(&7, here).is_none());
+        // The first is thrown on after one that said the same elsewhere.
+        panics.add(&"timeout", Some(there));
+        panics.add(&"timeout", Some(there));
+        assert_eq!(panics.text_of(&"timeout"), "panicked:\ntimeout");
+        assert_eq!(panics.text_of(&"another"), format!("panicked at {there}:\nanother"));
+        assert_eq!(panics.text_of(&"never heard of"), "panicked:\nnever heard of");
+        assert_eq!(panics.text_of(&7), "panicked with something that is no text");
+        assert!(panics.text_of(&"x".repeat(2 * CRASH_TEXT)).len() < CRASH_TEXT + 20);
+        // However many are caught, no more of them stays.
+        for n in 0..10_000 {
+            panics.add(&format!("{n}"), Some(here));
+        }
+        panics.add(&"x".repeat(CRASH_TEXT), Some(here));
+        assert!(panics.0.len() < 1_000 && panics.0.iter().map(|(words, _)| words.len()).sum::<usize>() < Panics::MOST);
+        assert!(panics.text_of(&"9999").starts_with("panicked:"));
     }
 }
