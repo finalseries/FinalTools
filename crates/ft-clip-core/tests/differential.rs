@@ -219,6 +219,24 @@ fn fast_search_equals_reference_search() {
     println!("{} items, {} queries ({table_count} from the tables), {} comparisons, {} hits", items.len(), queries.len(), diff.compared, diff.hits);
 }
 
+#[test]
+fn building_releases_source_names_before_requesting_the_next_item() {
+    use std::rc::{Rc, Weak};
+
+    let items = items_of(&[vec!["x".repeat(1024)], vec![], vec!["one".into(), "two".into()]]);
+    let mut previous = Weak::new();
+    let source = items.iter().map(|item| {
+        assert!(previous.upgrade().is_none(), "still holding the previous item's names");
+        let next = Rc::new(item.clone());
+        previous = Rc::downgrade(&next);
+        next
+    });
+    let index = FastIndex::build_iter(source, items.len(), SMALL);
+    assert!(previous.upgrade().is_none());
+    assert_eq!(index.len(), items.len());
+    assert_eq!(index.bytes(), FastIndex::build(&items, SMALL).bytes());
+}
+
 /// The caps hold: `flat` texts and heads beyond them are not kept, and the index still answers.
 #[test]
 fn caps_bound_what_is_kept() {

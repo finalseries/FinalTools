@@ -88,6 +88,16 @@ impl Grey {
     /// `scale` times the size in both directions, without steps: each new
     /// pixel lies between the middles of two old ones, across and down.
     pub fn enlarge(&self, part: Part, scale: usize, out: &mut [u8]) {
+        // Keep the divisors constant in the pixel loops for both OCR passes.
+        match scale {
+            2 => self.enlarge_by(part, 2, out),
+            3 => self.enlarge_by(part, 3, out),
+            _ => self.enlarge_by(part, scale, out),
+        }
+    }
+
+    #[inline(always)]
+    fn enlarge_by(&self, part: Part, scale: usize, out: &mut [u8]) {
         // Of a new pixel: the old one before its middle, and how far the
         // middle is from there, in parts of `unit`.
         let unit = 2 * scale;
@@ -96,30 +106,29 @@ impl Grey {
             let (after, part) = (at / unit, at % unit);
             (after.saturating_sub(1), after.min(last), part as u32)
         };
-        let across = |y: usize| -> Vec<u16> {
+        let width = part.width as usize * scale;
+        let start = part.left as usize * scale;
+        let across = |y: usize, dest: &mut [u16]| {
             let row = &self.light[y * self.width..][..self.width];
-            let start = part.left as usize * scale;
-            let new = start..start + part.width as usize * scale;
-            new.map(|x| {
+            for (pixel, x) in dest.iter_mut().zip(start..start + width) {
                 let (a, b, part) = between(x, self.width - 1);
-                (u32::from(row[a]) * (unit as u32 - part) + u32::from(row[b]) * part) as u16
-            })
-            .collect()
+                *pixel =
+                    (u32::from(row[a]) * (unit as u32 - part) + u32::from(row[b]) * part) as u16;
+            }
         };
-        let mut rows = [(usize::MAX, Vec::new()), (usize::MAX, Vec::new())];
+        let empty = || (usize::MAX, vec![0; width]);
+        let mut rows = [empty(), empty()];
         let whole = (unit * unit) as u32;
         let first = part.top as usize * scale;
-        for (n, out) in out
-            .chunks_exact_mut(part.width as usize * scale)
-            .enumerate()
-        {
+        for (n, out) in out.chunks_exact_mut(width).enumerate() {
             let (a, b, part) = between(first + n, self.height - 1);
             if rows[1].0 == a {
                 rows.swap(0, 1);
             }
             for (row, y) in rows.iter_mut().zip([a, b]) {
                 if row.0 != y {
-                    *row = (y, across(y));
+                    across(y, &mut row.1);
+                    row.0 = y;
                 }
             }
             for ((out, a), b) in out.iter_mut().zip(&rows[0].1).zip(&rows[1].1) {
@@ -338,6 +347,27 @@ mod tests {
             for (y, row) in out.chunks(4 * scale).enumerate() {
                 let at = (y + 3 * scale) * 9 * scale + 2 * scale;
                 assert_eq!(row, &whole[at..][..row.len()], "{scale}, {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_single_column_is_clamped_at_both_ends() {
+        let grey = grey_of(1, 3, |_, y| if y == 1 { 255 } else { 0 });
+        let part = Part {
+            left: 0,
+            top: 0,
+            width: 1,
+            height: 3,
+        };
+        for (scale, expected) in [
+            (2, &[0, 64, 191, 191, 64, 0][..]),
+            (3, &[0, 0, 85, 170, 255, 170, 85, 0, 0]),
+        ] {
+            let mut out = vec![0; 3 * scale * scale];
+            grey.enlarge(part, scale, &mut out);
+            for (row, &light) in out.chunks_exact(scale).zip(expected) {
+                assert!(row.iter().all(|&pixel| pixel == light));
             }
         }
     }

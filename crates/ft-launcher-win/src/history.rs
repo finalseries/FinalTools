@@ -759,14 +759,12 @@ impl Work {
 
     /// The fast index of plan 1.5 over the history in zone order, built from the search names.
     fn build(&self) -> FastIndex {
-        let mut all = Vec::with_capacity(self.items.len());
-        for chunk in self.items.chunks(NAMES_PER_CALL) {
+        // Keep only one batch of source names alongside the capped index.
+        let items = self.items.chunks(NAMES_PER_CALL).flat_map(|chunk| {
             let names = self.engine.search_names(chunk.iter().map(|(id, _)| *id).collect());
-            for ((id, kind), names) in chunk.iter().zip(names) {
-                all.push(Item { id: *id, kind: *kind, names });
-            }
-        }
-        FastIndex::build(&all, Caps::PLAN)
+            chunk.iter().zip(names).map(|(&(id, kind), names)| Item { id, kind, names })
+        });
+        FastIndex::build_iter(items, self.items.len(), Caps::PLAN)
     }
 
     fn search(&mut self, r: &Request) -> Vec<Hit> {
