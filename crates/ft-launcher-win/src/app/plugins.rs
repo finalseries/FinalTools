@@ -9014,6 +9014,11 @@ impl StorePictures {
         self.coming.clear();
         self.failed.clear();
         self.packed = Packed::default();
+        // Its files go with it, though its threads may still be there.
+        let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
+        round.waiting.clear();
+        round.packed = self.packed.clone();
+        drop(round);
         let icons = || index.into_iter().flat_map(|i| i.plugins.iter()).filter_map(|e| e.page.as_ref()?.icon.as_ref());
         self.have.retain(|sha256, _| icons().any(|i| i.sha256 == *sha256));
     }
@@ -10781,7 +10786,9 @@ mod tests {
         assert_eq!(waiting(&p), ["ia", "ib"]);
         p.show_new(new(&["n3"]));
         assert_eq!(waiting(&p), ["ia", "ib"], "it was given up");
+        let files = Arc::downgrade(&p.packed);
         p.leave(Some(&index));
+        assert_eq!(files.strong_count(), 0, "the files go");
         assert!(p.failed.is_empty() && p.new.is_empty() && p.coming.is_empty());
         // A thread that is still there when the store opens again takes the files of that visit.
         p.looking = Some(None);
