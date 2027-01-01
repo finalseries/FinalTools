@@ -2455,7 +2455,7 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
-    mod news;
+    mod news_tests;
 
     /// The app as a test has it: what it shows, and what was asked of it.
     static ASKED: Mutex<Vec<PluginsAct>> = Mutex::new(Vec::new());

@@ -453,7 +453,7 @@ install the app cannot start says why (the list changed, 商店列表里没有�
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the pages:
   opening 商店 or 我的扩展 fetches unless the list is fresh, search, the categories and 发现, the small screenshots of what is found, others like a plug-in and the way back from them one by one, how much of a package has come, what asks before an install, where each press leads and what is as it was left on the way back, a
-  plug-in's page with its pictures, facts and screenshots, what is new (`plugins/tests/news.rs`: the cards, their order and where each leads, the card that shows
+  plug-in's page with its pictures, facts and screenshots, what is new (`plugins/tests/news_tests.rs`: the cards, their order and where each leads, the card that shows
   staying the same one, which pictures are asked for, the page of a feature, 新鲜事 by its days, a collection, the way back through them), the pages keeping their list while another is fetched,
   a step told on its own row once, why the page does not connect and that it offers
   nothing then, a later and an earlier host said, 我的扩展's order, search, enable, update, remove after its confirm, the
