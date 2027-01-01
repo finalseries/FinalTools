@@ -766,6 +766,12 @@ fn plugin_part(of: &Of, icons: &HashMap<String, Picture>) -> PartNow {
     PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id, &of.version, Moment::now())).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
 }
 
+/// Where a plug-in stands that had `claimed` as it was judged.
+fn place_of(of: &Of, claimed: Option<u64>) -> Option<Place> {
+    let from = if of.memory.is_some() { text::by_author() } else { text::common() };
+    Some(Place { claimed, limit: of.limit(), from: from.into() })
+}
+
 fn plugins_now() -> Vec<PartNow> {
     let Some((stands, icons)) = with(|a| (a.plugins.standing(), a.plugins.icons())) else { return Vec::new() };
     let at = now();
@@ -774,29 +780,26 @@ fn plugins_now() -> Vec<PartNow> {
     let stand: HashSet<String> = stands.iter().map(|s| s.of.id.clone()).collect();
     let mut all = Vec::new();
     for s in stands {
-        let limit = s.of.limit();
-        let from = if s.of.memory.is_some() { text::by_author() } else { text::common() };
         let base = PartNow { ends: true, asks: s.asks, ..plugin_part(&s.of, &icons) };
         all.push(match s.stage {
             Standing::Runs { number, seen, members, cpu } => {
                 let each = each_of(&members);
                 let r = sum_of(&members, &each);
-                let (state, mut why) = plugin_state(&seen, limit);
+                let (state, mut why) = plugin_state(&seen, s.of.limit());
                 why.extend(of_id.get(s.of.id.as_str()).map(|e| text::went(&e.trouble.short(), &health::ago(at, e.when))));
                 let claimed = r.map(|r| r.claimed);
-                PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
+                PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: place_of(&s.of, seen.judged.map(|j| j.claimed)), processes: rows(&each), ..base }
             }
             Standing::Failed { trouble, at: when, waits } => {
                 let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });
-                PartNow { state: State::Unwell, why: vec![why], ends: waits, place: Some(Place { claimed: None, limit, from: from.into() }), ..base }
+                PartNow { state: State::Unwell, why: vec![why], ends: waits, place: place_of(&s.of, None), ..base }
             }
         });
     }
     // One that is not kept running and went wrong is told of for a while (REQ-462 ⑥).
     for Ended { id, trouble, when, .. } in ended.iter().filter(|e| !stand.contains(&e.id)) {
         let Some(of) = plugins::installed_as(id) else { continue };
-        let from = if of.memory.is_some() { text::by_author() } else { text::common() };
-        all.push(PartNow { state: State::Unwell, why: vec![text::went(&trouble.short(), &health::ago(at, *when))], place: Some(Place { claimed: None, limit: of.limit(), from: from.into() }), ..plugin_part(&of, &icons) });
+        all.push(PartNow { state: State::Unwell, why: vec![text::went(&trouble.short(), &health::ago(at, *when))], place: place_of(&of, None), ..plugin_part(&of, &icons) });
     }
     all
 }

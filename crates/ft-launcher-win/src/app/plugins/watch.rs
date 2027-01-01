@@ -299,8 +299,14 @@ impl Watch {
 
     /// It is about to be handed `call`, with its panel or a window of its own open or not until now: what it rested is over, and what came
     /// of that, if it is worth a record. It may have had no rest since the last one, which is done all the same.
-    pub(super) fn takes(&self, call: &Call, panel: bool, window: bool) -> Vec<Facts> {
-        let found = looked_into(self.judge());
+    pub(super) fn takes(&self, call: &Call, panel: bool, window: bool, looks: &Looks) -> Option<(Vec<Facts>, mpsc::Sender<()>)> {
+        let found = {
+            // What is found is told once: nobody is to believe that nothing was before the look into it is among these.
+            let mut looks = looks.lock().unwrap_or_else(PoisonError::into_inner);
+            let found = self.judge();
+            (!found.is_empty()).then(|| (found, begins(&mut looks)))
+        };
+        let found = found.map(|(found, look)| (looked_into(found), look));
         let mut i = self.inner();
         i.settles(panel, window, self.of.limit());
         i.stirs();
@@ -536,6 +542,16 @@ fn looked_into(found: Vec<Facts>) -> Vec<Facts> {
     found.into_iter().map(|f| Facts { made: made.clone(), ..f }).collect()
 }
 
+/// The looks into plug-ins' memory under way: each ends once what it found is told, as its sender goes.
+pub(super) type Looks = Mutex<Vec<mpsc::Receiver<()>>>;
+
+fn begins(looks: &mut Vec<mpsc::Receiver<()>>) -> mpsc::Sender<()> {
+    let (look, ends) = mpsc::channel();
+    looks.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
+    looks.push(ends);
+    look
+}
+
 /// What the window hears of the plug-ins' processes.
 #[derive(Clone, Debug)]
 pub(in crate::app) enum News {
@@ -603,7 +619,8 @@ impl Plugins {
     /// The same as the program ends: what is being looked into is waited for, up to `limit`.
     pub(in crate::app) fn last_news(&mut self, limit: Duration) -> Vec<News> {
         let until = Instant::now() + limit;
-        for look in std::mem::take(&mut self.looks) {
+        let looks = std::mem::take(&mut *self.looks.lock().unwrap_or_else(PoisonError::into_inner));
+        for look in looks {
             // Nothing is ever sent: it ends with the look.
             let _ = look.recv_timeout(until.saturating_duration_since(Instant::now()));
         }
@@ -626,6 +643,8 @@ impl Plugins {
     pub(in crate::app) fn judge(&mut self) {
         let mut rested = Vec::new();
         let mut found = Vec::new();
+        let shared = self.looks.clone();
+        let mut looks = shared.lock().unwrap_or_else(PoisonError::into_inner);
         for (watch, _) in self.watches() {
             let new = watch.judge();
             if !new.is_empty() {
@@ -638,9 +657,8 @@ impl Plugins {
             return;
         }
         let (back, wake) = (self.results_to.clone(), self.wake.clone());
-        let (looks, looked) = mpsc::channel::<()>();
-        self.looks.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
-        self.looks.push(looked);
+        let look = begins(&mut looks);
+        drop(looks);
         // They are told once: where nobody can look into them they are told as they are.
         let found = Arc::new(Mutex::new(found));
         let held = found.clone();
@@ -652,7 +670,7 @@ impl Plugins {
                 wake();
             }
             // Whoever waits for this waits no more.
-            let _ = &looks;
+            let _ = &look;
             Turn::Ended
         });
         if !started {
@@ -684,13 +702,13 @@ impl Plugins {
         self.tell(found);
     }
 
-    /// Plug-in `id` is started again after it was ended, or stopped by itself. Whether it was; one that is not kept running is to
-    /// be opened otherwise.
     /// Whether `id` is one that is kept running without a panel.
     pub(in crate::app) fn keeps(&self, id: &str) -> bool {
         self.runtime.plugins().iter().any(|p| p.id == id && p.background)
     }
 
+    /// Plug-in `id` is started again after it was ended, or stopped by itself. Whether it was; one that is not kept running is to
+    /// be opened otherwise.
     pub(in crate::app) fn start_kept(&mut self, id: &str) -> bool {
         let Some(index) = self.runtime.plugins().iter().position(|p| p.id == id && p.background) else { return false };
         if self.is_withheld(id) || self.background.is_over() {
@@ -953,14 +971,35 @@ mod tests {
         let (data, p) = begun("watch-busy", "");
         let w = watch(&p);
         for call in [Call::Input("a".into()), Call::Input("b".into()), Call::Shown, Call::Input("c".into())] {
-            w.takes(&call, false, false);
+            assert!(w.takes(&call, false, false, &p.looks).is_none());
         }
-        w.takes(&Call::Leave, true, false);
+        w.takes(&Call::Leave, true, false, &p.looks);
         w.idles(false, false, true);
         assert_eq!(w.jobs(), [(Job::Input, 2), (Job::News, 1), (Job::Input, 1)]);
         let steps = w.inner().course.with(&Course::default());
         assert!(steps.iter().filter(|s| matches!(s.did, Did::PanelOpened | Did::PanelClosed)).map(|s| s.did).eq([Did::PanelOpened, Did::PanelClosed]), "{steps:?}");
         assert!(steps.iter().all(|s| s.claimed.is_some()), "{steps:?}");
+        drop(p);
+        gone(&data);
+    }
+
+    /// What is found as it stirs is looked into on its own thread: the program's end waits for that too.
+    #[test]
+    fn what_is_found_as_it_stirs_is_waited_for() {
+        let (data, mut p) = begun("watch-stirs", "");
+        visit(&mut p, "!grow 25");
+        watch(&p).rested_for(LONG);
+        let (found, look) = watch(&p).takes(&Call::Shown, false, false, &p.looks).expect("it has too much");
+        assert!(found[0].made.is_some() && watch(&p).judge().is_empty(), "it is told once");
+        let back = p.results_to.clone();
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(200));
+            back.send(Back::Troubles(found)).unwrap();
+            drop(look);
+        });
+        let told = p.last_news(Duration::from_secs(20));
+        assert!(told.iter().any(|n| matches!(n, News::Trouble(f) if matches!(f.trouble, Trouble::Memory { .. }))), "{told:?}");
+        thread.join().unwrap();
         drop(p);
         gone(&data);
     }

@@ -508,7 +508,18 @@ pub(super) fn leave() {
 
 /// The names and reasons that were read are in the other language: they are read again.
 pub(super) fn language_changed() {
-    if with_live(|l| (l.samples.clear(), l.between.clear(), l.latest = None)).is_some() {
+    let forget = |l: &mut Live| {
+        l.samples.clear();
+        l.between.clear();
+        l.latest = None;
+        // What was copied of a record is not what it says now.
+        for view in &mut l.views {
+            if let View::Record(s) = view {
+                s.copied = None;
+            }
+        }
+    };
+    if with_live(forget).is_some() {
         look();
     }
 }
@@ -1479,6 +1490,11 @@ mod tests {
         event(&Event::Click(ids::SAID));
         assert!(says().contains("secret-原文"));
         assert_eq!(copied(), says());
+        // In the other language it is another text, which nobody copied.
+        let is_copied = || with_live(|l| matches!(l.views.last(), Some(View::Record(s)) if s.copied == Some(true)));
+        assert_eq!(is_copied(), Some(true));
+        language_changed();
+        assert_eq!(is_copied(), Some(false));
         step_back();
         drawn();
         event(&Event::Click(ids::RECORD + 1));

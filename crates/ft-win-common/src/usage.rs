@@ -292,19 +292,22 @@ fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
         let Some(next) = (region.BaseAddress as usize).checked_add(size).filter(|next| *next > at) else { break };
         at = next;
     }
-    let (mut sizes, mut small) = (Vec::new(), 0);
-    for (_, bytes) in blocks {
-        if bytes >= LARGE { sizes.push(bytes) } else { small += bytes }
-    }
-    let large: u64 = sizes.iter().sum();
-    sizes.sort_unstable_by(|a, b| b.cmp(a));
-    sizes.truncate(LARGEST);
+    let (large, small, largest) = sorted(blocks.into_iter().map(|(_, bytes)| bytes).collect());
     let mut handles = 0;
     // SAFETY: the handle is owned throughout the call, which writes one number.
     unsafe { GetProcessHandleCount(process.handle(), &mut handles) }.map_err(drop)?;
     let objects = objects(process, GR_GDIOBJECTS)? + objects(process, GR_USEROBJECTS)?;
     let (claimed, _) = process.memory().ok_or(())?;
-    Ok(claimed.checked_sub(large + small + code).map(|other| Anatomy { large, small, code, other, largest: sizes, threads: 0, handles, objects }))
+    Ok(claimed.checked_sub(large + small + code).map(|other| Anatomy { large, small, code, other, largest, threads: 0, handles, objects }))
+}
+
+/// What blocks of these sizes come to, the large and the small, and the largest of all.
+fn sorted(mut sizes: Vec<u64>) -> (u64, u64, Vec<u64>) {
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let (large, small) = sizes.split_at(sizes.partition_point(|s| *s >= LARGE));
+    let (large, small) = (large.iter().sum(), small.iter().sum());
+    sizes.truncate(LARGEST);
+    (large, small, sizes)
 }
 
 /// How many of these things it holds to draw with or to show. Having none is told from not being told. `process` was opened with
@@ -425,6 +428,13 @@ mod tests {
 
     fn claimed(pid: u32) -> Option<u64> {
         Member::of(pid).claimed()
+    }
+
+    #[test]
+    fn the_largest_blocks_may_be_small_ones() {
+        assert_eq!(sorted(vec![1, LARGE - 1, 3]), (0, LARGE + 3, vec![LARGE - 1, 3, 1]));
+        assert_eq!(sorted(vec![5, LARGE, 4, 3 * LARGE, 2, 6]), (4 * LARGE, 17, vec![3 * LARGE, LARGE, 6, 5, 4]));
+        assert_eq!(sorted(Vec::new()), (0, 0, Vec::new()));
     }
 
     #[test]

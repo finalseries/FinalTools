@@ -1812,6 +1812,7 @@ struct PluginLoop {
     back: mpsc::Sender<Back>,
     /// What the window is to hear of it as soon as it asks, whatever it took of `back` by then.
     news: Arc<Mutex<Vec<News>>>,
+    under_way: Arc<watch::Looks>,
     wake: Wake,
     live: Arc<AtomicU64>,
     /// The newest generation of this plug-in ([`Plugins::newest`]).
@@ -1878,9 +1879,10 @@ impl PluginLoop {
             let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, stays: self.status.may_stay.then(|| self.status.stays.load(Ordering::Acquire)), before: std::mem::take(&mut self.before) };
             let started = opener(start).map(|(running, actions)| {
                 self.running = Some(running);
-                if let Some(news) = self.status.watch.began() {
-                    self.news.lock().unwrap_or_else(PoisonError::into_inner).push(news);
-                }
+                // Held until it is in there: whoever takes what came after finds it too.
+                let mut news = self.news.lock().unwrap_or_else(PoisonError::into_inner);
+                news.extend(self.status.watch.began());
+                drop(news);
                 actions
             });
             self.opening = self.gen != 0;
@@ -1963,9 +1965,11 @@ impl PluginLoop {
             _ => true,
         };
         let (panel, window) = (self.has_panel(), self.status.windows.load(Ordering::Acquire));
-        let troubles = if fits { self.status.watch.takes(&call, panel, window) } else { Vec::new() };
-        if !troubles.is_empty() && self.back.send(Back::Troubles(troubles)).is_ok() {
-            (self.wake)();
+        if let Some((troubles, look)) = fits.then(|| self.status.watch.takes(&call, panel, window, &self.under_way)).flatten() {
+            if self.back.send(Back::Troubles(troubles)).is_ok() {
+                (self.wake)();
+            }
+            drop(look);
         }
         let Some(running) = self.running.as_mut() else { return self.finish() };
         // One that is still starting is handed nothing.
@@ -2890,8 +2894,7 @@ pub struct Plugins {
     news: Vec<News>,
     /// The same, from the plug-ins' own threads.
     told: Arc<Mutex<Vec<News>>>,
-    /// The looks into plug-ins' memory under way ([`Plugins::judge`]): each ends with its own.
-    looks: Vec<mpsc::Receiver<()>>,
+    looks: Arc<watch::Looks>,
     /// What the processes that are over did, by plug-in, with its version then.
     courses: HashMap<String, (String, health::Course)>,
     /// The settings of a plug-in's own that 我的扩展 shows.
@@ -2984,7 +2987,7 @@ impl Plugins {
             opened: Vec::new(),
             news: Vec::new(),
             told: Arc::default(),
-            looks: Vec::new(),
+            looks: Arc::default(),
             courses: HashMap::new(),
             own: None,
             own_news: false,
@@ -3453,6 +3456,7 @@ impl Plugins {
             came: 0,
             back: self.results_to.clone(),
             news: self.told.clone(),
+            under_way: self.looks.clone(),
             wake: self.wake.clone(),
             live: self.live.clone(),
             newest,
