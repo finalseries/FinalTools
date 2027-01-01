@@ -36,6 +36,10 @@ pub enum Icon {
     Keyboard,
     Mouse,
     Cross,
+    /// Two sheets, one over the other.
+    Copy,
+    /// It is done.
+    Check,
     /// Around and back to where it began.
     Again,
     Pause,
@@ -254,6 +258,18 @@ fn parts(icon: Icon) -> &'static [Part] {
             Path(&[(12., 6.6), (12., 10.4)]),
         ],
         Icon::Cross => &[Path(&[(6., 6.), (18., 18.)]), Path(&[(18., 6.), (6., 18.)])],
+        Icon::Copy => &[
+            Frame(8.4, 8.4, 12., 12., 2.4),
+            Path(&[
+                (5.2, 15.6),
+                (3.6, 14.),
+                (3.6, 5.2),
+                (5.2, 3.6),
+                (14., 3.6),
+                (15.6, 5.2),
+            ]),
+        ],
+        Icon::Check => &[Path(&[(4.8, 12.6), (9.8, 17.6), (19.4, 7.)])],
         Icon::Again => &[
             Arc(12., 12.6, 7.6, -0.14, 0.86),
             Path(&[(17.2, 2.9), (17., 7.8), (12.1, 7.6)]),

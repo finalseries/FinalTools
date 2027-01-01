@@ -33,6 +33,8 @@ pub enum Button {
     /// 重新錄製, while it records and after it.
     Again,
     Play,
+    /// 複製影片 or 複製 GIF: the file itself.
+    Copy,
     Folder,
     Close,
     /// The switch of a source, on the bar and in the panel.
@@ -455,6 +457,8 @@ pub struct After {
     /// The film is there to make one from.
     pub film: bool,
     pub again: bool,
+    /// It was copied just now.
+    pub copied: bool,
 }
 
 /// All that is there to be seen, but for the levels.
@@ -580,11 +584,18 @@ impl Face {
             false => tr!("打开视频", "Open Video"),
             true => tr!("打开 GIF", "Open GIF"),
         };
+        let copy = match (after.copied, after.gif) {
+            (true, _) => (tr!("已复制", "Copied"), Icon::Check),
+            (false, false) => (tr!("复制视频", "Copy Video"), Icon::Copy),
+            (false, true) => (tr!("复制 GIF", "Copy GIF"), Icon::Copy),
+        };
         let folder = tr!("在文件夹中显示", "Show in Folder");
         let mut all = vec![
             told(text),
             pill(Button::Play, open, true),
-            Piece::Space(8),
+            Piece::Space(4),
+            Piece::Key(key(Button::Copy, copy.0, copy.1)),
+            Piece::Space(4),
             pill(Button::Folder, folder, false),
         ];
         let make = after
@@ -693,7 +704,7 @@ pub struct Slot {
     pub button: Button,
     pub r: DesktopRect,
     pub enabled: bool,
-    name: &'static str,
+    pub name: &'static str,
 }
 
 /// Something in a panel.

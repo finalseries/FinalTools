@@ -17,7 +17,7 @@ use ft_common::{lang::Lang, summon::Hotkey};
 use ft_shots_core::wire::Source;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.

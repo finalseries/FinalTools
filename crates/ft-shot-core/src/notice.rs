@@ -93,6 +93,8 @@ pub enum Notice {
     MakingGif,
     /// The film was moved or deleted (SC-REQ-1148).
     GifNoFilm,
+    /// The same, for a copy of it or of its GIF (SC-REQ-1153).
+    RecordingGone,
 }
 
 impl Notice {
@@ -154,6 +156,7 @@ impl Notice {
             Self::RecordFailed => tr!("无法录屏，请重试", "Couldn’t record the screen. Try again"),
             Self::MakingGif => tr!("正在制作 GIF，完成或取消后才能录屏", "A GIF is being made. Record once it’s done or canceled"),
             Self::GifNoFilm => tr!("找不到这部视频，没有制作 GIF", "The video couldn’t be found, so no GIF was made"),
+            Self::RecordingGone => tr!("没有复制：文件已不在原来的位置", "The file wasn’t copied because it’s no longer where it was saved"),
         }
         .to_owned()
     }

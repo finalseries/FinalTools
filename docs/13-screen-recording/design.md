@@ -33,7 +33,8 @@ five steps:
 | `ft_shot_core::record::gif` | Sizes, rates, which pictures of a film a GIF gets, and what is said of it. Pure |
 | `ft_shot_core::record::palette` | From one picture to the next: what changed, and its colours. Pure as well |
 | `ft-screenshot/src/record/gif.rs` | Makes one GIF from a film, on two threads |
-| `ft-screenshot/src/record/told.rs` | The notice at the end, the GIF that is made there, and what a crash left |
+| `ft-screenshot/src/record/told.rs` | The notice at the end, the GIF that is made there, the copy of the file, and what a crash left |
+| `ft-screenshot/src/file_clipboard.rs` | Puts a file on the clipboard as a list with one path, to be copied and not moved |
 | `ft-screenshot/src/record/files.rs` | The folder, the names and what is left in it |
 | `ft-launcher-win/src/app/shot/beside.rs` | Keeps the chosen microphone and the volumes in `recording-sound.json`, and the format with the size and rate of a GIF in `recording-format.json` |
 
@@ -131,6 +132,9 @@ The helper records, not the host, as for all pictures. The film goes from the th
   seconds, the most the format has, goes on as a clear picture of one pixel.
 - **Two threads make a GIF, with the usual priority.** Below it they got almost nothing while other programs were busy: a GIF that
   takes seconds took minutes. Nobody waits for the one that reads when it is cancelled: the decoder can take seconds to begin then.
+- **A copy is the file, not its pictures** (`CF_HDROP` and `Preferred DropEffect`), so it can be pasted into a folder or a chat. It
+  is written by the helper as the picture of a screenshot is, and tried again for one second while another program has the
+  clipboard. The clipboard history of the host takes it as any other copied file.
 - **While a GIF is made, its name is that of a file put in order** (`（整理中）`, `.tmp`). What is left of one after a crash is
   removed with those at the next start.
 - **Recording once more starts from the running recording**: the film is thrown away, and the countdown begins with the same

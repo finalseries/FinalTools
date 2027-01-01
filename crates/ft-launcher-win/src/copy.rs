@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ft_actions_core::action::{Failure, Outcome, Power};
 use ft_actions_win::{Kind, Seen, Start, System};
-use ft_clip_core::content::{Content, ImageBody, TextBody};
+use ft_clip_core::content::{Content, FilePath, FilesBody, ImageBody, PathKind, TextBody};
 use ft_clip_core::dib;
 use ft_clip_core::history::Refusal;
 use ft_clip_core::model::ItemId;
@@ -280,6 +280,16 @@ impl ThisRun<'_> {
                 Some(bitmap) => ft_actions_win::write_bitmap(&bitmap, &|| self.go_ahead()).0,
                 None => Outcome::Failed(Failure::Refused),
             },
+            Found::Closed => Outcome::Failed(Failure::ClipboardBusy),
+        }
+    }
+
+    /// A file itself, as the history writes its file items (15's REQ-1523).
+    pub fn copy_file(&self, path: String) -> Outcome {
+        match self.engine.settled(self.deadline) {
+            Found::Ready(engine) => self.copied(engine, Content::Files(FilesBody::new(vec![FilePath { path, kind: PathKind::File }]))).0,
+            Found::StillStarting => Outcome::Failed(Failure::TooLate),
+            Found::Failed => ft_actions_win::write_file(&path, &|| self.go_ahead()).0,
             Found::Closed => Outcome::Failed(Failure::ClipboardBusy),
         }
     }

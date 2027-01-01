@@ -10,6 +10,7 @@ use super::{
     Act, Start, Strip,
 };
 use crate::{capture, overlay::snapshot, pin_window::monitor_work_at_cursor, report};
+use ft_screenshot::output::copy::{Attempt, Pending, Progress};
 use ft_shot_core::{
     notice::Notice,
     record::{both_text, left_text, made_text, Choices, Ended, Format, Unmade, SECOND},
@@ -17,12 +18,22 @@ use ft_shot_core::{
     wire::{FromHelper, State},
 };
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{channel, Receiver},
 };
+use windows::Win32::Foundation::HWND;
 
 /// How long the end is told.
 const TOLD: u64 = 10 * SECOND;
+/// How long 複製 is a check mark after it.
+const COPIED: u64 = 2 * SECOND;
+
+/// One attempt to have the file on the clipboard, with this window for its owner.
+pub(super) type Put = fn(HWND, &Path) -> Attempt<()>;
+#[cfg(not(feature = "shot-test-actions"))]
+const PUT: Put = crate::file_clipboard::put;
+#[cfg(feature = "shot-test-actions")]
+const PUT: Put = |_, _| Attempt::Failed;
 
 /// A film that is there, and what to say of it once the bar is gone.
 pub struct Saved {
@@ -48,6 +59,9 @@ impl Saved {
             again: Some(self.again),
             choices: self.choices,
             panel: false,
+            copying: None,
+            copied: 0,
+            put: PUT,
             until: 0,
             report,
         };
@@ -113,6 +127,11 @@ pub struct Told {
     choices: Choices,
     /// The GIF panel is open.
     panel: bool,
+    /// Another program has the clipboard, so it is tried again.
+    copying: Option<Pending<PathBuf>>,
+    /// Until then it says that it was copied.
+    copied: u64,
+    pub(super) put: Put,
     until: u64,
     report: fn(FromHelper),
 }
@@ -134,6 +153,9 @@ impl Told {
             again: None,
             choices,
             panel: false,
+            copying: None,
+            copied: 0,
+            put: PUT,
             until: 0,
             report,
         };
@@ -177,6 +199,7 @@ impl Told {
     pub fn hide(&mut self) -> bool {
         // What came of a GIF and was not seen yet waits as well.
         let stays = self.making() || self.strip.is_none();
+        self.give_up_copy();
         self.strip = None;
         stays
     }
@@ -210,11 +233,65 @@ impl Told {
         }
     }
 
+    /// SC-REQ-1153. The clipboard stays as it is if the file is gone.
+    fn copy(&mut self) {
+        let What::Said { file, .. } = &self.what else {
+            return;
+        };
+        self.until = now() + TOLD;
+        self.copied = 0;
+        self.copying = None;
+        let gone = match files::any_length(file).metadata() {
+            Ok(there) => !there.is_file(),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        if gone {
+            (self.report)(FromHelper::Notice(Notice::RecordingGone));
+            return;
+        }
+        self.copying = Some(Pending::new(file.clone()));
+        self.try_copy();
+    }
+
+    /// For as long as SC-REQ-303 says.
+    fn try_copy(&mut self) {
+        let Some(strip) = &self.strip else { return };
+        let Some(pending) = self.copying.take() else {
+            return;
+        };
+        let (owner, put) = (strip.window.hwnd(), self.put);
+        let progress = pending.poll(now() / (SECOND / 1000), |file| match put(owner, &file) {
+            Attempt::Busy(()) => Attempt::Busy(file),
+            Attempt::Committed => Attempt::Committed,
+            Attempt::Failed => Attempt::Failed,
+            Attempt::Cleared => Attempt::Cleared,
+            Attempt::OutOfMemory => Attempt::OutOfMemory,
+        });
+        match progress {
+            Progress::Retry { pending, .. } => self.copying = Some(pending),
+            Progress::Finished(Notice::Copied) => {
+                self.copied = now() + COPIED;
+                self.until = now() + TOLD;
+            }
+            Progress::Finished(why) => (self.report)(FromHelper::Notice(why)),
+        }
+    }
+
+    /// Nobody looks after it from here on, and the user did ask for it.
+    fn give_up_copy(&mut self) {
+        if self.copying.take().is_some() {
+            (self.report)(FromHelper::Notice(Notice::CopyFailed));
+        }
+    }
+
     /// Of the film. It is there.
     fn make(&mut self, ended: Ended, instead: bool) -> Result<(), Notice> {
         let Some(film) = self.film.clone() else {
             return Ok(());
         };
+        // What is copied by now is not what the notice is about after this.
+        self.give_up_copy();
+        self.copied = 0;
         let job = Job::start(gif::Plan {
             film,
             choices: self.choices,
@@ -285,6 +362,7 @@ impl Told {
                     gif: *gif,
                     film: self.film.is_some(),
                     again: self.again.is_some(),
+                    copied: now() < self.copied,
                 };
                 let mut face = Face::told(text.clone(), after);
                 let film = self.film.as_ref().filter(|_| self.panel);
@@ -325,6 +403,7 @@ impl Told {
                 files::show_in_folder(file);
                 return Next::Over;
             }
+            (_, Button::Copy) => self.copy(),
             (_, Button::Close) => return Next::Over,
             (_, Button::Again) => return self.record_again(),
             (_, Button::Gif) => {
@@ -348,6 +427,9 @@ impl Told {
     pub fn poll(&mut self, choices: &mut Choices) -> Next {
         self.choices = *choices;
         let next = self.go_on();
+        if next != Next::Stay {
+            self.give_up_copy();
+        }
         *choices = self.choices;
         next
     }
@@ -369,6 +451,7 @@ impl Told {
         if !self.finish() {
             return Next::Over;
         }
+        self.try_copy();
         // It stays as it was if it can not be drawn.
         let _ = self.show();
         if self.strip.is_none() && !self.making() {

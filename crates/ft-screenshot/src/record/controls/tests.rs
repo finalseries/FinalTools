@@ -93,6 +93,7 @@ const ALL_AFTER: After = After {
     gif: false,
     film: true,
     again: true,
+    copied: false,
 };
 
 fn faces() -> Vec<Face> {

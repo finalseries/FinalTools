@@ -194,7 +194,7 @@ fn gap_anchor_uses_largest_overlap() {
 
 #[test]
 fn notices_round_trip_and_reject_old_version() {
-    assert_eq!(VERSION, 21);
+    assert_eq!(VERSION, 22);
     assert_eq!(handshake(1), FromHelper::Mismatch {});
     for (notice, text) in [
         (
@@ -210,6 +210,10 @@ fn notices_round_trip_and_reject_old_version() {
             "屏幕设置已改变，截图已取消，标注已舍弃",
         ),
         (Notice::CaptureFailed, "无法截图"),
+        (
+            Notice::RecordingGone,
+            "没有复制：文件已不在原来的位置",
+        ),
     ] {
         assert_eq!(HostNotice::Helper(notice.clone()).text(), text);
         let message = FromHelper::Notice(notice);

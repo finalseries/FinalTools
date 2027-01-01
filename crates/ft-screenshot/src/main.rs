@@ -7,6 +7,8 @@ mod ask;
 pub mod capture;
 mod escape;
 #[cfg(not(feature = "shot-test-actions"))]
+mod file_clipboard;
+#[cfg(not(feature = "shot-test-actions"))]
 mod image_clipboard;
 mod labels;
 mod made;
