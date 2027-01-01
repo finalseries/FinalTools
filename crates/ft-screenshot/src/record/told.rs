@@ -28,6 +28,16 @@ const TOLD: u64 = 10 * SECOND;
 /// How long 複製 is a check mark after it.
 const COPIED: u64 = 2 * SECOND;
 
+/// Whether there is such a file. One that Windows can not tell of now may be
+/// there, but is of no use.
+pub(super) fn there(file: &Path) -> Result<(), Notice> {
+    match files::any_length(file).metadata() {
+        Ok(there) if there.is_file() => Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(Notice::CopyFailed),
+        _ => Err(Notice::RecordingGone),
+    }
+}
+
 /// One attempt to have the file on the clipboard, with this window for its owner.
 pub(super) type Put = fn(HWND, &Path) -> Attempt<()>;
 #[cfg(not(feature = "shot-test-actions"))]
@@ -233,7 +243,7 @@ impl Told {
         }
     }
 
-    /// SC-REQ-1153. The clipboard stays as it is if the file is gone.
+    /// SC-REQ-1153.
     fn copy(&mut self) {
         let What::Said { file, .. } = &self.what else {
             return;
@@ -241,31 +251,31 @@ impl Told {
         self.until = now() + TOLD;
         self.copied = 0;
         self.copying = None;
-        let gone = match files::any_length(file).metadata() {
-            Ok(there) => !there.is_file(),
-            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        };
-        if gone {
-            (self.report)(FromHelper::Notice(Notice::RecordingGone));
-            return;
-        }
         self.copying = Some(Pending::new(file.clone()));
         self.try_copy();
     }
 
-    /// For as long as SC-REQ-303 says.
+    /// For as long as SC-REQ-303 says. The clipboard stays as it is if the file
+    /// is gone, also when it goes while another program has the clipboard.
     fn try_copy(&mut self) {
         let Some(strip) = &self.strip else { return };
         let Some(pending) = self.copying.take() else {
             return;
         };
         let (owner, put) = (strip.window.hwnd(), self.put);
-        let progress = pending.poll(now() / (SECOND / 1000), |file| match put(owner, &file) {
-            Attempt::Busy(()) => Attempt::Busy(file),
-            Attempt::Committed => Attempt::Committed,
-            Attempt::Failed => Attempt::Failed,
-            Attempt::Cleared => Attempt::Cleared,
-            Attempt::OutOfMemory => Attempt::OutOfMemory,
+        let mut missing = None;
+        let progress = pending.poll(now() / (SECOND / 1000), |file| {
+            if let Err(why) = there(&file) {
+                missing = Some(why);
+                return Attempt::Failed;
+            }
+            match put(owner, &file) {
+                Attempt::Busy(()) => Attempt::Busy(file),
+                Attempt::Committed => Attempt::Committed,
+                Attempt::Failed => Attempt::Failed,
+                Attempt::Cleared => Attempt::Cleared,
+                Attempt::OutOfMemory => Attempt::OutOfMemory,
+            }
         });
         match progress {
             Progress::Retry { pending, .. } => self.copying = Some(pending),
@@ -273,7 +283,9 @@ impl Told {
                 self.copied = now() + COPIED;
                 self.until = now() + TOLD;
             }
-            Progress::Finished(why) => (self.report)(FromHelper::Notice(why)),
+            Progress::Finished(why) => {
+                (self.report)(FromHelper::Notice(missing.unwrap_or(why)));
+            }
         }
     }
 

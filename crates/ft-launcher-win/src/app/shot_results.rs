@@ -164,11 +164,9 @@ pub(super) fn use_it(ticket: u64, place: Place, item: ShotItem) {
             work(ticket, move |run| run_action(&Action::Content(ContentAction::CopyPath(copy)), run, || true));
         }
         (Place::File(path), ShotItem::CopyFile) => work(ticket, move |run| {
-            if let Err(why) = is_there(&path) {
-                return Outcome::Failed(why);
-            }
             // As with the path.
-            String::from_utf16(&path).map_or(Outcome::Failed(Failure::Refused), |path| run.copy_file(path))
+            let Ok(text) = String::from_utf16(&path) else { return Outcome::Failed(Failure::Refused) };
+            run.copy_file(text, move || is_there(&path))
         }),
         (Place::File(path), ShotItem::CopyPicture) => {
             let whole = shots::whole(&path);

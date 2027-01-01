@@ -2,7 +2,7 @@
 use super::{
     super::{
         gif::{self, Gif},
-        told::{Next, Saved, Told},
+        told::{there, Next, Saved, Told},
         Phase,
     },
     *,
@@ -626,6 +626,22 @@ fn the_notice_copies_the_file_it_is_about() {
     assert!(now() - since > SECOND * 9 / 10);
     assert_eq!(heard(), [Notice::CopyFailed]);
     assert_eq!(name_of(&told, Button::Copy), copy);
+    // It goes away while another program has the clipboard.
+    let aside = folder.0.join("aside.mp4");
+    BUSY.set(3);
+    press(&mut told, Button::Copy);
+    fs::rename(&film.file, &aside).unwrap();
+    while SAID.with_borrow(Vec::is_empty) {
+        sleep(Duration::from_millis(5));
+        assert_eq!(told.poll(&mut told.choices()), Next::Stay);
+    }
+    assert_eq!(
+        (taken(), heard()),
+        (Vec::new(), vec![Notice::RecordingGone])
+    );
+    assert_eq!(name_of(&told, Button::Copy), copy);
+    fs::rename(&aside, &film.file).unwrap();
+    BUSY.set(u32::MAX);
     // Whoever closes or hides it is told that there is no copy.
     press(&mut told, Button::Copy);
     assert_eq!(press(&mut told, Button::Close), Next::Over);
@@ -653,6 +669,18 @@ fn the_notice_copies_the_file_it_is_about() {
         (taken(), heard()),
         (Vec::new(), vec![Notice::RecordingGone])
     );
+}
+
+/// SC-REQ-1153: only what is surely there is copied.
+#[test]
+fn a_file_windows_can_not_tell_of_is_not_copied() {
+    let here = std::env::current_exe().unwrap();
+    assert_eq!(there(&here), Ok(()));
+    for gone in [here.with_extension("gone"), here.parent().unwrap().into()] {
+        assert_eq!(there(&gone), Err(Notice::RecordingGone));
+    }
+    let odd = here.with_file_name("a|b?.mp4");
+    assert_eq!(there(&odd), Err(Notice::CopyFailed));
 }
 
 /// SC-SAFE-01, 02: a film that can not be deleted is told of, and a file that has
