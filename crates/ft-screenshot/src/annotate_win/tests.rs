@@ -1,7 +1,7 @@
 use super::{
     color_picker::*,
-    discard_confirm::{DiscardConfirm, DISCARD},
-    gdi_text::GdiTextRasterizer,
+    discard_confirm::{DiscardConfirm, Words, DISCARD},
+    gdi_text::{extent, GdiTextRasterizer},
     text_edit::{Event, FinishReason, TextEdit},
     Window,
 };
@@ -19,6 +19,7 @@ use windows::{
         System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS},
         UI::{
             Controls::{EM_GETLINECOUNT, EM_GETSEL},
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
         },
@@ -376,6 +377,32 @@ fn picker_cancel_after_init() {
         job.try_finish(),
         Some(ColorPickerResult::Cancelled { .. })
     ));
+}
+
+/// SC-REQ-1143: a longer name has room, and the button ends where it did.
+#[test]
+fn the_button_is_as_wide_as_its_text() {
+    let _guard = NATIVE_TEST.lock().unwrap();
+    let owner = owner();
+    let shown = |discard: fn() -> String| {
+        let words = Words {
+            title: || "title".into(),
+            body: || "body".into(),
+            discard,
+        };
+        let dialog = DiscardConfirm::ask(owner.0, owner.0, WORK, words).unwrap();
+        let mut r = RECT::default();
+        let dpi = unsafe {
+            let button = GetDlgItem(Some(dialog.hwnd()), DISCARD as i32).unwrap();
+            GetWindowRect(button, &mut r).unwrap();
+            GetDpiForWindow(button)
+        };
+        let (text, _) = extent(&discard(), 16 * dpi / 96);
+        assert!(r.right - r.left >= text as i32 + 16 * dpi as i32 / 96);
+        (r.right - r.left, r.right)
+    };
+    let (short, long) = (shown(|| "No".into()), shown(|| "Record Again".into()));
+    assert!(short.0 < long.0 && short.1 == long.1, "{short:?} {long:?}");
 }
 
 #[test]

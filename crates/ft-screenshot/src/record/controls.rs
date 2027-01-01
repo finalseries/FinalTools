@@ -701,6 +701,8 @@ pub struct Slot {
 enum Part {
     Icon(Icon, Switch),
     Text(String, f32),
+    /// In the GIF panel. The bold letters of Windows run together in 帧.
+    Plain(String),
     /// The track of a switch.
     Switch(Switch),
     Volume(Source, Loud),
@@ -816,7 +818,7 @@ impl Laid {
             (tr!("大小", "Size"), sizes),
             (tr!("每秒帧数", "Frame Rate"), rates),
         ] {
-            let text = Part::Text(name.to_owned(), 0.85);
+            let text = Part::Plain(name.to_owned());
             self.parts.push((text, part(16, y, 84, 32)));
             for (n, (button, text, chosen)) in (0..).zip(options) {
                 let r = part(GIF - 12 - OPTION * (3 - n), y, OPTION - 4, 32);
@@ -829,8 +831,7 @@ impl Laid {
         y += 12;
         let (width, height) = size.of(panel.film);
         let text = trf!("GIF：{width} × {height}", "GIF: {width} × {height}");
-        self.parts
-            .push((Part::Text(text, 0.85), part(16, y, 180, 36)));
+        self.parts.push((Part::Plain(text), part(16, y, 180, 36)));
         if panel.make {
             let r = part(GIF - 16 - 108, y, 108, 36);
             self.slot(Button::Make, true, r);
@@ -1307,6 +1308,7 @@ impl Plan {
                 paint_icon(b, *which, r, strength(*switch), !switch.on);
             }
             Part::Text(text, alpha) => b.text_from(r, text, 14., true, (WHITE, *alpha))?,
+            Part::Plain(text) => b.text_from(r, text, 14., false, (WHITE, 0.85))?,
             Part::Switch(switch) => {
                 let (color, alpha) = if switch.on {
                     (ACCENT, 1.)

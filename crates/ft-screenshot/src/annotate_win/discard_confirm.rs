@@ -141,12 +141,15 @@ impl DiscardConfirm {
                 WINDOW_STYLE::default(),
                 [18, 20, 404, 42],
             )?;
+            // Its text can be longer than a word.
+            let (text, _) = gdi_text::extent(&(words.discard)(), px(16) as u32);
+            let wide = (text as i32 * 96 / dpi as i32 + 32).clamp(100, 294);
             child(
                 DISCARD,
                 w!("BUTTON"),
                 words.discard,
                 WS_TABSTOP | WINDOW_STYLE(BS_PUSHBUTTON as u32),
-                [212, 70, 100, 34],
+                [312 - wide, 70, wide, 34],
             )?;
             let cancel = child(
                 CANCEL,
