@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use serde::de::{DeserializeOwned, Error, IgnoredAny};
+use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -59,15 +59,15 @@ pub struct Page {
     pub icon: Option<Image>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shots: Vec<Shot>,
-    /// What is new in it, told at length: one that cannot be read leaves the page without it, and [`News::held`] says
-    /// whether it is shown. It has its own English.
-    #[serde(default, deserialize_with = "lenient_part", skip_serializing_if = "Option::is_none")]
+    /// What is new in it, told at length, with its own rules ([`News::check`]) and its own English. The index leaves this
+    /// and the two below out of a page where they are off.
+    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
     pub news: Option<News>,
-    /// Where the store lists it besides 全部; one this build does not know is none.
-    #[serde(default, deserialize_with = "lenient_word", skip_serializing_if = "Option::is_none")]
+    /// Where the store lists it besides 全部.
+    #[serde(default, deserialize_with = "some_word", skip_serializing_if = "Option::is_none")]
     pub category: Option<Category>,
     /// Whether it connects to anything, the local network too. What is not said is not known.
-    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
     /// The same in English, for an interface that is not in Chinese.
     #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
@@ -109,36 +109,13 @@ pub(crate) fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) ->
     }
 }
 
-/// Such a part, or none when it is anything else.
-pub(crate) fn lenient_part<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
-    Ok(of_object::<T, serde_json::Error>(Value::deserialize(from)?).ok())
-}
-
 /// One of an enumeration's names. An object of one field that is null would be read as its name.
 pub(crate) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<T, D::Error> {
     serde_json::from_value(Value::String(String::deserialize(from)?)).map_err(Error::custom)
 }
 
-/// Such a name, or none when it is anything else.
-fn lenient_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
-    Ok(lenient::<D, String>(from)?.and_then(|name| serde_json::from_value(Value::String(name)).ok()))
-}
-
-/// What is said, or anything else in its place. Not by way of a [`Value`], which takes an object with a key of
-/// `serde_json`'s own for what its text spells.
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Said<T> {
-    It(T),
-    Else(IgnoredAny),
-}
-
-/// A value, or none when it is of another type.
-fn lenient<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
-    Ok(match Said::deserialize(from)? {
-        Said::It(said) => Some(said),
-        Said::Else(_) => None,
-    })
+fn some_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    word(from).map(Some)
 }
 
 /// A page's texts in English, and its screenshots where there are ones of the English interface.
@@ -316,13 +293,13 @@ mod tests {
     }
 
     #[test]
-    fn what_the_store_sorts_by_is_left_out_by_itself() {
-        let read = |more: &str| serde_json::from_str::<Page>(&format!(r#"{{"summary":"一句话"{more}}}"#)).unwrap();
-        let said = read(r#","category":"media","online":false"#);
+    fn what_the_store_sorts_by_is_read_as_strictly_as_the_rest() {
+        let read = |more: &str| serde_json::from_str::<Page>(&format!(r#"{{"summary":"一句话"{more}}}"#));
+        let said = read(r#","category":"media","online":false"#).unwrap();
         assert_eq!((said.category, said.online, said.in_english().category), (Some(Category::Media), Some(false), Some(Category::Media)));
         assert_eq!(serde_json::to_string(&said).unwrap(), r#"{"summary":"一句话","category":"media","online":false}"#);
-        for off in [r#","category":"games","online":"no","news":{"kind":"new"}"#, r#","category":3,"online":0,"news":["new"]"#, r#","category":{"files":null},"online":{},"news":"new""#, r#","category":{"$serde_json::private::RawValue":"\"files\""},"online":{"$serde_json::private::RawValue":"false"}"#, r#","category":["files"],"online":[false]"#, r#","category":null,"online":null,"news":null"#] {
-            assert_eq!(read(off), read(""), "{off}");
+        for off in [r#""category":"games""#, r#""category":{"files":null}"#, r#""online":"no""#, r#""online":0"#, r#""news":{"kind":"new"}"#, r#""news":["new"]"#] {
+            assert!(read(&format!(",{off}")).is_err(), "{off}");
         }
     }
 

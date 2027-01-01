@@ -7,6 +7,7 @@
 
 use std::borrow::Cow;
 
+use serde::de::Error;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -137,11 +138,11 @@ pub struct SectionText {
     pub text: String,
 }
 
-/// The English, or none when it cannot be read or has a picture: those are not its to say.
+/// The English, which has no pictures: those are not its to say.
 fn english<'de, D: Deserializer<'de>>(from: D) -> Result<Option<English>, D::Error> {
     let en = Value::deserialize(from)?;
     let pictured = en.get("cover").is_some() || en["sections"].as_array().is_some_and(|s| s.iter().any(|s| s.get("image").is_some()));
-    if pictured { Ok(None) } else { Ok(crate::page::lenient_part(en).unwrap_or_default()) }
+    if pictured { Err(D::Error::custom("the English has a picture")) } else { object(en).map_err(D::Error::custom) }
 }
 
 /// Plug-ins that go together, under one heading.
@@ -155,7 +156,7 @@ pub struct Collection {
     pub ink: Ink,
     /// Their ids.
     pub plugins: Vec<String>,
-    #[serde(default, deserialize_with = "crate::page::lenient_part", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
     pub en: Option<CollectionEnglish>,
 }
 
@@ -434,22 +435,19 @@ pub(crate) mod tests {
         assert!(!of("/en/sections", json!([])));
         assert!(!of("/en/before", json!("")), "the Chinese says it");
         assert!(!of("/requires", json!("")), "the Chinese does not say it");
-        assert!(!of("/en", json!(["a", "b"])), "a list is not an object");
-        assert!(!of("/en", json!({ "title": "a" })));
-        assert!(!of("/en/sections/0", json!({ "title": "a", "text": "b", "image": image() })), "the pictures are not its own");
-        let mut covered = feature();
-        covered["en"]["cover"] = cover();
-        assert_eq!(read(covered).held(&asset, None).expect("the card stays").en, None);
     }
 
     #[test]
-    fn a_list_or_an_object_in_place_of_another_shape_is_no_card() {
+    fn another_shape_in_place_of_a_part_is_no_card() {
         let listed = json!(["https://a.example/cover.png", 1000, "0a".repeat(32)]);
-        for (at, to) in [("/cover", listed.clone()), ("/sections/0", json!(["一", "二"])), ("/sections/0/image", listed), ("/kind", json!({ "feature": null })), ("/cover/ink", json!({ "light": null }))] {
+        for (at, to) in [("/cover", listed.clone()), ("/sections/0", json!(["一", "二"])), ("/sections/0/image", listed), ("/kind", json!({ "feature": null })), ("/cover/ink", json!({ "light": null })), ("/en", json!(["a", "b"])), ("/en", json!({ "title": "a" })), ("/en/sections/0", json!({ "title": "a", "text": "b", "image": image() }))] {
             let mut v = feature();
             *v.pointer_mut(at).unwrap() = to;
             assert!(serde_json::from_value::<News>(v).is_err(), "{at}");
         }
+        let mut covered = feature();
+        covered["en"]["cover"] = cover();
+        assert!(serde_json::from_value::<News>(covered).is_err());
     }
 
     #[test]
