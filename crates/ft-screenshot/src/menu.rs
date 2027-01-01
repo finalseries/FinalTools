@@ -141,8 +141,6 @@ struct Look<'a> {
     font: Owned<HFONT>,
     ground: Owned<HBRUSH>,
     dpi: i32,
-    /// The menu and what opens from it.
-    frames: RefCell<Vec<Frame>>,
 }
 
 /// The commands count from one, in the order of `acts`.
@@ -252,7 +250,9 @@ pub fn track<T>(
                 return Err(Notice::OutOfMemory);
             }
         }
+        let frames = Frames::watch();
         let chosen = show();
+        drop(frames);
         // The owner may have gone with the menu open.
         let _ = unsafe { RemoveWindowSubclass(owner, Some(owner_proc), SUBCLASS) };
         chosen
@@ -276,7 +276,6 @@ impl<'a> Look<'a> {
                 ground: Owned::new(ground),
                 font: message_font(dpi)?,
                 dpi: dpi as i32,
-                frames: RefCell::default(),
             })
         }
     }
@@ -447,6 +446,7 @@ unsafe extern "system" fn owner_proc(
     // SAFETY: the look, and the rows of its menu, outlive the subclass.
     let look = &*(look as *const Look);
     match m {
+        WM_INITMENUPOPUP => Frames::find(),
         WM_MEASUREITEM => {
             let item = &mut *(l.0 as *mut MEASUREITEMSTRUCT);
             let row = look.row(item.itemData);
@@ -463,7 +463,7 @@ unsafe extern "system" fn owner_proc(
             let item = &*(l.0 as *const DRAWITEMSTRUCT);
             let row = look.row(item.itemData);
             if let Some(row) = row.filter(|_| item.CtlType == ODT_MENU) {
-                look.frame();
+                Frames::find();
                 look.draw(item, row);
                 return LRESULT(1);
             }
@@ -486,29 +486,59 @@ unsafe extern "system" fn owner_proc(
 /// the lines; here it gets round corners and the ground of the menu.
 struct Frame(HWND);
 
-impl Look<'_> {
-    /// Every menu that is open has its frame, from its first line on.
-    fn frame(&self) {
-        unsafe extern "system" fn menu(h: HWND, found: LPARAM) -> BOOL {
-            let mut name = [0; 16];
-            let len = GetClassNameW(h, &mut name) as usize;
-            // The system's class of every popup menu.
-            if String::from_utf16_lossy(&name[..len]) == "#32768" {
-                (*(found.0 as *mut Vec<HWND>)).push(h);
+thread_local! {
+    /// Of the menu that is open, and of what opens from it.
+    static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+}
+
+/// While a menu is open, each window of it gets its frame as Windows makes it.
+/// Around one that is seen before it has round corners stays a square shadow.
+struct Frames(Option<HHOOK>);
+
+impl Frames {
+    // https://learn.microsoft.com/en-us/windows/win32/winmsg/cbtproc
+    fn watch() -> Self {
+        unsafe extern "system" fn made(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+            if code == HCBT_CREATEWND as i32 {
+                Frames::add(HWND(w.0 as *mut _), true);
             }
+            CallNextHookEx(None, code, w, l)
+        }
+        let thread = unsafe { GetCurrentThreadId() };
+        Self(unsafe { SetWindowsHookExW(WH_CBT, Some(made), None, thread) }.ok())
+    }
+
+    /// Those that were there already, or that the hook did not see.
+    fn find() {
+        unsafe extern "system" fn open(h: HWND, _: LPARAM) -> BOOL {
+            Frames::add(h, false);
             true.into()
         }
-        let mut open: Vec<HWND> = Vec::new();
         unsafe {
-            let to = LPARAM(&raw mut open as isize);
-            let _ = EnumThreadWindows(GetCurrentThreadId(), Some(menu), to);
+            let _ = EnumThreadWindows(GetCurrentThreadId(), Some(open), LPARAM(0));
         }
-        let mut frames = self.frames.borrow_mut();
-        for h in open {
-            if !frames.iter().any(|f| f.0 == h) {
-                frames.extend(Frame::new(h));
-            }
+    }
+
+    fn add(h: HWND, new: bool) {
+        let mut name = [0; 16];
+        let len = unsafe { GetClassNameW(h, &mut name) } as usize;
+        // The system's class of every popup menu.
+        let menu = String::from_utf16_lossy(&name[..len]) == "#32768";
+        let has = || FRAMES.with_borrow(|all| all.iter().any(|f| f.0 == h));
+        // A new one may have the handle of one that is gone.
+        if menu && (new || !has()) {
+            let frame = Frame::new(h, new);
+            FRAMES.with_borrow_mut(|all| all.extend(frame));
         }
+    }
+}
+
+impl Drop for Frames {
+    fn drop(&mut self) {
+        if let Some(hook) = self.0 {
+            let _ = unsafe { UnhookWindowsHookEx(hook) };
+        }
+        drop(FRAMES.take());
     }
 }
 
@@ -519,21 +549,27 @@ fn set<T>(h: HWND, what: DWMWINDOWATTRIBUTE, value: &T) -> bool {
 }
 
 impl Frame {
-    fn new(h: HWND) -> Option<Self> {
-        // Before Windows 11 it has no round corners, and the border is drawn here.
-        set(h, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
-        let border = !set(h, DWMWA_BORDER_COLOR, &colour(BORDER).0);
+    /// A `new` window takes its look only once it is made.
+    fn new(h: HWND, new: bool) -> Option<Self> {
         unsafe {
-            if !SetWindowSubclass(h, Some(frame_proc), SUBCLASS, border as usize).as_bool() {
+            if !SetWindowSubclass(h, Some(frame_proc), SUBCLASS, 0).as_bool() {
                 return None;
             }
-            // Windows drew its edge before the first line.
-            let dc = GetWindowDC(Some(h));
-            edge(h, dc, border);
-            ReleaseDC(Some(h), dc);
+            if !new {
+                dress(h);
+                // Windows drew its edge before the first line.
+                SendMessageW(h, WM_NCPAINT, Some(WPARAM(1)), None);
+            }
         }
         Some(Self(h))
     }
+}
+
+/// Before Windows 11 it has no round corners, and the border is drawn here.
+unsafe fn dress(h: HWND) {
+    set(h, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
+    let border = !set(h, DWMWA_BORDER_COLOR, &colour(BORDER).0);
+    let _ = SetWindowSubclass(h, Some(frame_proc), SUBCLASS, border as usize);
 }
 
 impl Drop for Frame {
@@ -560,6 +596,7 @@ unsafe extern "system" fn frame_proc(
 ) -> LRESULT {
     let done = DefSubclassProc(h, m, w, l);
     match m {
+        WM_CREATE => dress(h),
         WM_NCPAINT => {
             let dc = GetWindowDC(Some(h));
             edge(h, dc, border != 0);
@@ -684,6 +721,33 @@ mod tests {
             assert!(look.row(at.addr() + 1).is_none());
         }
         assert!(look.row(0).is_none() && look.row(7).is_none());
+    }
+
+    /// Round corners that come later leave the square shadow of Windows.
+    #[test]
+    fn a_menu_has_its_frame_before_it_is_seen() {
+        use windows::core::w;
+        let make = |class| unsafe {
+            let (none, at) = (WINDOW_EX_STYLE(0), (0, 0, 40, 40));
+            CreateWindowExW(
+                none, class, None, WS_POPUP, at.0, at.1, at.2, at.3, None, None, None, None,
+            )
+            .unwrap()
+        };
+        let framed = |h| FRAMES.with_borrow(|all| all.iter().any(|f| f.0 == h));
+        let early = make(w!("#32768"));
+        let frames = Frames::watch();
+        let (menu, other) = (make(w!("#32768")), make(w!("STATIC")));
+        assert!(framed(menu) && !framed(other) && !framed(early));
+        Frames::find();
+        assert!(framed(menu) && !framed(other) && framed(early));
+        drop(frames);
+        let late = make(w!("#32768"));
+        assert!(![early, menu, other, late].into_iter().any(framed));
+        assert!(FRAMES.with_borrow(Vec::is_empty));
+        for h in [early, menu, other, late] {
+            unsafe { DestroyWindow(h) }.unwrap();
+        }
     }
 
     /// Dark all over, and what can not be chosen is not lit.
