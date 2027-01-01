@@ -3,10 +3,13 @@
 //! given, and served on a loopback port until the process is ended. The lines printed go into `store-test.txt` in
 //! the data folder of a `desktop-tests` build.
 //!
-//! `cargo run -p ft-launcher-win --example local_store -- <folder> [<port> [<how many> [<seconds>]]]`
+//! `cargo run -p ft-launcher-win --example local_store -- <folder> [<port> [<how many> [<seconds> [<a store>]]]]`
 //!
-//! With more than one plug-in, each package takes that many seconds to come, so that several can be asked for meanwhile.
+//! Each package takes that many seconds to come, a piece at a time, so that several can be asked for meanwhile. `<a store>` is
+//! a folder with the `index.json` of a store and, under any name, the pictures it lists: its plug-ins are listed then, with
+//! their pages and pictures, and each package is as empty as the shell plug-in's.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
@@ -15,19 +18,20 @@ use std::time::Duration;
 
 use ft_plugin_core::manifest::{self, English, Manifest};
 use ft_plugin_store::index::{self, EntryFile, File, PackageFile};
-use ft_plugin_store::zip;
+use ft_plugin_store::{zip, RELEASES};
 use ft_update_core::hex;
 use ft_update_win::crypto::{sha256, KeyPair};
 
 fn main() {
     let mut args = std::env::args().skip(1);
     let Some(folder) = args.next() else {
-        eprintln!("usage: local_store <folder> [<port> [<how many> [<seconds>]]]");
+        eprintln!("usage: local_store <folder> [<port> [<how many> [<seconds> [<a store>]]]]");
         std::process::exit(2);
     };
     let port: u16 = args.next().and_then(|p| p.parse().ok()).unwrap_or(0);
     let many: usize = args.next().and_then(|p| p.parse().ok()).unwrap_or(1);
     let held = Duration::from_secs(args.next().and_then(|p| p.parse().ok()).unwrap_or(0));
+    let like = args.next();
     let folder = Path::new(&folder);
     std::fs::create_dir_all(folder).expect("the folder");
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("a loopback port");
@@ -37,7 +41,10 @@ fn main() {
     // Each shell plug-in: a manifest and a program that is no plug-in (this one: started without a folder it ends at
     // once), with a licence file, deflated.
     let program = std::env::current_exe().and_then(std::fs::read).expect("this program's own file");
-    let (plugins, packages): (Vec<_>, Vec<_>) = (1..=many).map(|n| shell(n, &program, &releases)).unzip();
+    let (plugins, packages): (Vec<_>, Vec<_>) = match &like {
+        Some(like) => listed(Path::new(like), &program, &releases),
+        None => (1..=many).map(|n| shell(n, &program, &releases)).unzip(),
+    };
     let index_text = index::encode(&File { v: index::FORMAT, generated: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), plugins, ..Default::default() });
     let pair = KeyPair::generate().expect("a key pair");
     let public = pair.public().expect("the public key");
@@ -68,12 +75,17 @@ fn main() {
             let request = String::from_utf8_lossy(&buf[..n]);
             let path = request.split_whitespace().nth(1).unwrap_or("/");
             eprintln!("asked {path}");
-            if path.ends_with(".zip") {
-                std::thread::sleep(held);
-            }
             let response = match files.iter().find(|(p, _)| p == path) {
                 Some((_, body)) => {
                     let mut r = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+                    if path.ends_with(".zip") && !held.is_zero() {
+                        let _ = stream.write_all(&r);
+                        for piece in body.chunks(body.len() / PIECES + 1) {
+                            std::thread::sleep(held / PIECES as u32);
+                            let _ = stream.write_all(piece);
+                        }
+                        return;
+                    }
                     r.extend_from_slice(body);
                     r
                 }
@@ -86,10 +98,61 @@ fn main() {
     }
 }
 
+/// How many pieces a package comes in.
+const PIECES: usize = 40;
+
+/// The plug-ins that `index.json` in folder `like` lists and a package for each, and the pictures of theirs that are there.
+fn listed(like: &Path, program: &[u8], releases: &str) -> (Vec<EntryFile>, Vec<(String, Vec<u8>)>) {
+    let text = std::fs::read_to_string(like.join("index.json")).expect("the store's index.json").replace(RELEASES, releases);
+    let list: File = serde_json::from_str(&text).expect("an index");
+    let mut pictures = HashMap::new();
+    let mut folders = vec![like.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for file in std::fs::read_dir(folder).expect("a folder").flatten() {
+            // What is only a link to elsewhere is neither here.
+            let Ok(kind) = file.file_type() else { continue };
+            if kind.is_dir() {
+                folders.push(file.path());
+            } else if let Some(bytes) = kind.is_file().then(|| std::fs::read(file.path()).ok()).flatten() {
+                pictures.insert(hex::encode(&sha256(&bytes).expect("a hash")), bytes);
+            }
+        }
+    }
+    let base = releases.strip_suffix("/r").expect("where the releases are");
+    let mut files = Vec::new();
+    let plugins = list.plugins.into_iter().map(|e| {
+        find(&e.page, &mut |url, sha256| files.extend(pictures.get(sha256).map(|bytes| (url.replacen(base, "", 1), bytes.clone()))));
+        let (mut made, package) = shell_of(Manifest { id: e.id.clone(), name: e.name.clone(), version: e.version.clone(), description: e.description.clone(), keywords: e.keywords.clone(), background: e.background, en: e.en.clone(), ..manifest_of(1) }, program, releases);
+        (made.page, made.author) = (e.page, e.author);
+        files.push(package);
+        made
+    });
+    let plugins = plugins.collect();
+    (plugins, files)
+}
+
+/// Each picture that `page` names.
+fn find(page: &serde_json::Value, each: &mut dyn FnMut(&str, &str)) {
+    match page {
+        serde_json::Value::Object(o) => {
+            if let (Some(url), Some(sha256)) = (o.get("url").and_then(|v| v.as_str()), o.get("sha256").and_then(|v| v.as_str())) {
+                each(url, sha256);
+            }
+            o.values().for_each(|v| find(v, each));
+        }
+        serde_json::Value::Array(all) => all.iter().for_each(|v| find(v, each)),
+        _ => {}
+    }
+}
+
 /// The `n`th shell plug-in as the index lists it, and its package under the path it is served at.
 fn shell(n: usize, program: &[u8], releases: &str) -> (EntryFile, (String, Vec<u8>)) {
+    shell_of(manifest_of(n), program, releases)
+}
+
+fn manifest_of(n: usize) -> Manifest {
     let of = if n == 1 { String::new() } else { n.to_string() };
-    let m = Manifest {
+    Manifest {
         api: ft_plugin_core::API,
         id: format!("shell{of}"),
         name: format!("空壳插件{of}"),
@@ -118,7 +181,11 @@ fn shell(n: usize, program: &[u8], releases: &str) -> (EntryFile, (String, Vec<u
         memory: None,
         removal: None,
         en: Some(English { name: format!("Shell {of}").trim_end().into(), description: "An empty plug-in for walks: a manifest, and a program that doesn’t answer.".into(), removal: None }),
-    };
+    }
+}
+
+/// The plug-in `m` with a program that does not answer.
+fn shell_of(m: Manifest, program: &[u8], releases: &str) -> (EntryFile, (String, Vec<u8>)) {
     let text = manifest::encode(&m);
     let package = zip::write(&[(manifest::FILE, text.as_bytes()), ("shell.exe", program), ("LICENSE", b"MIT OR Apache-2.0")], true);
     let path = format!("/download/{0}-v0.1.0/{0}-0.1.0.zip", m.id);

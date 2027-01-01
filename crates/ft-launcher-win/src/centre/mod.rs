@@ -95,6 +95,9 @@ const RUNNING_TIMER: usize = 0x4654_5055;
 /// A plug-in's own settings open, and it starts for them, once the person has stayed with it on 我的扩展 for this long: not for
 /// each they go past with the arrows.
 const OWN_TIMER: usize = 0x4654_5056;
+/// What is looked for in the store stands still for so long before its pictures are fetched.
+const FOUND_TIMER: usize = 0x4654_5057;
+const FOUND_MS: u32 = 300;
 const OWN_MS: u32 = 200;
 /// The slot of the recorder that is a hotkey of a plug-in's own: no row of the hotkey table has it.
 const OWN_KEYS: Slot = Slot::Plugin(u8::MAX);
@@ -242,6 +245,8 @@ thread_local! {
     static FOLDED: Cell<bool> = const { Cell::new(false) };
     /// Counts the times this module put a text in the box: the store's box and the other pages' hold their own.
     static BOXED: Cell<u32> = const { Cell::new(0) };
+    /// The plug-ins whose pictures are fetched when [`FOUND_TIMER`] is due.
+    static FOUND_WAITS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
     /// The plug-in whose own settings open when [`OWN_TIMER`] is due.
     static OWN_WAITS: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The plug-in to bring up in the input window once that is there, and the text for it ([`leads_to`]).
@@ -391,6 +396,7 @@ fn shows(id: PageId) -> bool {
 /// the recorder.
 fn dirty() {
     own_watch();
+    found_watch();
     SCENE.with(|s| *s.borrow_mut() = None);
     sync_input_method();
     redraw();
@@ -506,6 +512,13 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
                 plugins::own_due();
                 dirty();
             }
+            Some(LRESULT(0))
+        }
+        WM_TIMER if wp.0 == FOUND_TIMER => {
+            FOUND_WAITS.with(|f| f.borrow_mut().take());
+            watch(FOUND_TIMER, FOUND_MS, false);
+            plugins::found_due();
+            dirty();
             Some(LRESULT(0))
         }
         WM_TIMER if wp.0 == RUNNING_TIMER => {
@@ -652,7 +665,7 @@ fn on_told(told: Told) {
             close_asked();
         }
         Told::Ui(Event::Leave) => {
-            if (page == PageId::PluginsInstalled && plugins::step_back()) || (page == PageId::Running && running::step_back()) {
+            if (plugins::is_plugins(page) && plugins::step_back()) || (page == PageId::Running && running::step_back()) {
                 return;
             }
             if let Some((up, _)) = TRAIL.with(|t| t.borrow().last().copied()) {
@@ -913,8 +926,10 @@ fn leads_to(way: plugins::Way) {
             }
         }
         plugins::Way::Page(id) => {
-            plugins::turn_to(&id);
-            switch_to(PageId::PluginPage);
+            if !(shows(PageId::PluginPage) && plugins::go_on(&id)) {
+                plugins::turn_to(&id);
+                switch_to(PageId::PluginPage);
+            }
         }
         plugins::Way::Manage(id) => {
             switch_to(PageId::PluginsInstalled);
@@ -938,7 +953,7 @@ fn leads_to(way: plugins::Way) {
 }
 
 /// The box holds another text from now on.
-fn boxed() {
+pub(super) fn boxed() {
     BOXED.with(|b| b.set(b.get().wrapping_add(1)));
 }
 
@@ -1071,18 +1086,19 @@ fn build_scene() -> Scene {
             items = std::mem::take(&mut drawn.items);
         }
     }
+    let back = plugins::leads_back(up == Some(PageId::PluginStore));
     let (chip, search) = match page {
         PageId::PluginStore => (side.title(), ft_plugin_store::text::SEARCH.s()),
         // It leads back there.
-        PageId::PluginPage => (up.map_or(side.title(), PageId::title), ""),
+        PageId::PluginPage => (back.as_deref().or(up.map(PageId::title)).unwrap_or(side.title()), ""),
         _ => (side.title(), side.search()),
     };
     let text = if page == PageId::PluginStore { plugins::query() } else { SEARCHED.with(|s| s.borrow().clone()) };
     // These say themselves what they are about.
     let named = !page.is_store() && page != PageId::Commands && drawn.bar.as_ref().is_none_or(|b| b.back.is_none());
-    // 我的扩展 has a place for each plug-in, and for each page of its settings.
+    // 我的扩展 has a place for each plug-in, and for each page of its settings; the store one for each of its tabs.
     let place = match page {
-        PageId::PluginsInstalled => plugins::place() << 16,
+        _ if plugins::is_plugins(page) => plugins::place() << 16,
         PageId::Running => running::place() << 16,
         _ => 0,
     };
@@ -1093,6 +1109,7 @@ fn build_scene() -> Scene {
         typed: (text, BOXED.with(|b| b.get())),
         roster,
         lead: drawn.lead,
+        tabs: drawn.tabs,
         foot: drawn.foot,
         sheet: drawn.sheet,
         nav,
@@ -1694,6 +1711,14 @@ fn own_watch() {
     let waits = plugins::own_wanted().filter(|_| shows(PageId::PluginsInstalled));
     if OWN_WAITS.with(|o| o.replace(waits.clone())) != waits {
         watch(OWN_TIMER, OWN_MS, waits.is_some());
+    }
+}
+
+/// What was found in the store waits for its pictures, from the last change of it on.
+fn found_watch() {
+    let waits = plugins::found_wanted();
+    if FOUND_WAITS.with(|f| f.replace(waits.clone())) != waits {
+        watch(FOUND_TIMER, FOUND_MS, waits.is_some());
     }
 }
 
@@ -3205,8 +3230,17 @@ pub fn test_lines() -> String {
                 }
                 items.extend(rows.iter().map(|row| kit::text(&row.line)));
             }
+            Item::Goods { id, shelves, empty } => {
+                let rows: Vec<_> = shelves.iter().flat_map(|s| &s.rows).collect();
+                out.push_str(&format!("settings_list_{id}\t-1\t{}\n", rows.len()));
+                if rows.is_empty() {
+                    items.extend(empty);
+                }
+                items.extend(rows.iter().map(|row| kit::text(&row.line)));
+            }
+            Item::Banner(banner) => items.extend([kit::text(&banner.name), kit::note(&banner.line), kit::buttons([banner.button])]),
+            Item::Cells(cells) => items.extend(cells.iter().flat_map(|c| [kit::text(&c.text), kit::note(&c.note)])),
             Item::Hero(hero) => items.extend([Item::Heading(hero.name), kit::text(&hero.line), kit::note(&hero.note)]),
-            Item::Strip(strip) => items.push(kit::note(&strip.text)),
             Item::About { blocks, .. } => items.extend(blocks.iter().flat_map(|b| b.lines.iter().map(|l| kit::text(l)))),
             item => items.push(item),
         }
@@ -3660,18 +3694,34 @@ mod tests {
             told(Event::Search("unit".into()));
             told(Event::Step(1));
             assert_eq!(shown_page(), Some(PageId::PluginStore));
+            let found = build_scene();
+            assert_ne!(found.page, store.page, "what is found begins at its top");
             told(Event::Select(plugins::ids::STORE_LIST, 0));
             let page = build_scene();
-            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.search.as_str(), column(&page).1), (Some(PageId::PluginPage), "商店", true, "", vec!["商店".to_string()]));
-            assert_ne!(page.page, store.page);
+            assert_eq!((shown_page(), page.chip.as_str(), page.back, page.search.as_str(), column(&page).1), (Some(PageId::PluginPage), "搜索结果", true, "", vec!["商店".to_string()]));
+            assert!(page.page != store.page && page.page != found.page);
+            assert!(page.tabs.is_none() && found.tabs.is_some());
             told(Event::Leave);
             let back = build_scene();
-            assert_eq!((back.page, back.typed.0.as_str()), (store.page, "unit"));
+            assert_eq!((back.page, back.typed.0.as_str()), (found.page, "unit"));
             assert_ne!(back.typed.1, page.typed.1, "the box is filled again");
             // The row marked in the column leads back too.
             told(Event::Select(plugins::ids::STORE_LIST, 0));
             go(PageId::PluginStore);
+            assert_eq!(build_scene().page, found.page);
+            // With the box emptied 发现 shows where it was left; from it a page says so, and one it leads to says from which.
+            told(Event::Search(String::new()));
             assert_eq!(build_scene().page, store.page);
+            leads_to(plugins::Way::Page("echo".into()));
+            let first = build_scene();
+            leads_to(plugins::Way::Page("unit".into()));
+            let second = build_scene();
+            assert_eq!((first.chip.as_str(), second.chip.as_str()), ("发现", "echo tool"));
+            assert_ne!(first.page, second.page);
+            told(Event::Leave);
+            assert_eq!((shown_page(), build_scene().page), (Some(PageId::PluginPage), first.page));
+            told(Event::Leave);
+            assert_eq!((shown_page(), build_scene().page), (Some(PageId::PluginStore), store.page));
             go(PageId::PluginsInstalled);
             let scene = build_scene();
             assert_eq!((shown_page(), scene.typed.0.as_str()), (Some(PageId::PluginsInstalled), ""));

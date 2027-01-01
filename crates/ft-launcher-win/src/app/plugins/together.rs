@@ -138,7 +138,7 @@ impl Together {
 
     /// Those whose turn is still to come, as the pages show them.
     pub(super) fn waiting(&self) -> impl Iterator<Item = GettingNow> + '_ {
-        self.left.iter().map(|e| GettingNow { id: e.id.clone(), line: text::waiting(e.shown_name()), waits: true })
+        self.left.iter().map(|e| GettingNow { id: e.id.clone(), line: text::waiting(e.shown_name()), waits: true, part: None })
     }
 
     /// 允许连接扩展商店 was turned off, or the program ends.

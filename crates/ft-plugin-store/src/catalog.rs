@@ -7,6 +7,7 @@ use ft_plugin_core::manifest::{App, Plugin};
 use ft_plugin_core::version::Version;
 
 use crate::index::Entry;
+use crate::news::News;
 
 /// Where a listed plug-in stands against what is installed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +63,8 @@ fn matches(entry: &Entry, q: &Query, needle: &str) -> bool {
         || simplify(&entry.description).to_lowercase().contains(needle)
         || entry.page.as_ref().is_some_and(|p| {
             let en = p.en.iter().flat_map(|en| std::iter::once(&en.summary).chain(&en.features));
-            std::iter::once(&p.summary).chain(&p.features).chain(en).any(|l| simplify(l).to_lowercase().contains(needle))
+            let news = p.news.iter().flat_map(News::texts);
+            std::iter::once(&p.summary).chain(&p.features).chain(en).map(String::as_str).chain(news).any(|l| simplify(l).to_lowercase().contains(needle))
         })
     {
         return true;
@@ -163,6 +165,16 @@ mod tests {
                 let rows = ft_common::lang::with(lang, || listings(&idx, &[], &[], q).len());
                 assert_eq!(rows, 1, "{q}");
             }
+        }
+    }
+
+    #[test]
+    fn a_search_finds_what_is_told_of_what_is_new() {
+        let mut idx = entries(&[("one", "1.0.0", 2), ("two", "1.0.0", 2)]);
+        idx[1].page = Some(Page { news: Some(crate::news::tests::told()), ..Default::default() });
+        for text in crate::news::tests::told().texts() {
+            let found = |q: &str| listings(&idx, &[], &[], q).iter().map(|l| l.entry.id.clone()).collect::<Vec<_>>();
+            assert_eq!(found(text), ["two"], "{text}");
         }
     }
 

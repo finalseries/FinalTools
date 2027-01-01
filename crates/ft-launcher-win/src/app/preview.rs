@@ -1075,7 +1075,7 @@ mod tests {
         for busy in [
             PluginsNow { wanted: vec![ID.into()], ..page.clone() },
             PluginsNow { index: IndexNow::Fetching, ..page.clone() },
-            PluginsNow { getting: vec![GettingNow { id: ID.into(), line: String::new(), waits: false }], ..page.clone() },
+            PluginsNow { getting: vec![GettingNow { id: ID.into(), line: String::new(), waits: false, part: None }], ..page.clone() },
         ] {
             assert_eq!([next(&new, &Previewer::Missing, &busy), next(&begun, &Previewer::Missing, &over(busy, false, Some(ID)))], [Next::Wait, Next::Wait]);
         }

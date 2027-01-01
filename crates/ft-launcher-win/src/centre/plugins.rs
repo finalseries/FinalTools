@@ -1,13 +1,13 @@
 //! The 扩展 group's three pages. 商店 has the box at the top to itself, which searches it, and each plug-in
-//! is one row with one button. A row opens the plug-in's own page: its screenshots, what it does, what is new, and the
+//! is one row with one button. 发现 has the first few of each category, and the tabs over the page ([`Tab`]) have each whole. A row opens the plug-in's own page: its screenshots, what it does, what is new, and the
 //! facts about it. 我的扩展 is in 管理中心: the installed ones are listed under its row in the column of pages ([`fold`]), and
 //! the page is the one chosen (enable or disable, update, remove, the trigger keywords). As every page, these hold no value of their own: what they show comes
 //! from the app through [`PluginsHooks`] ([`PluginsNow`]), and what the person does goes back as a [`PluginsAct`],
 //! answered with the values as they stand after it. A network step the app starts (the index, a package, a picture)
 //! reports later through [`super::plugins_changed`], and the page reads the values again.
 //!
-//! The pages' own state is what the person has in hand here: the store's search and filter, which stay while its plug-ins'
-//! pages are looked at; the plug-in whose page it is; the installed one chosen, the keywords typed and not saved; a
+//! The pages' own state is what the person has in hand here: the store's search and the tab chosen, which stay while its
+//! plug-ins' pages are looked at; the plug-in whose page it is, and those whose pages led there; the installed one chosen, the keywords typed and not saved; a
 //! removal waiting for its confirm (an inline row whose 取消 gets the keyboard, SAFE-404); and an install or update
 //! waiting for its. That one lies over the window ([`Ask`]), the same from either page of the store: what a plug-in can
 //! do ([`text::TRUST`]) and whether it runs all the time stand on it, and nothing is fetched before its button is
@@ -40,9 +40,10 @@ use ft_plugin_core::settings::{Page, Value};
 use ft_plugin_core::version::Version;
 use ft_plugin_store::catalog::{self, Standing};
 use ft_plugin_store::index::Entry;
+use ft_plugin_store::page::Category;
 use ft_plugin_store::record::{check_keywords, join_keywords, parse_keywords};
 use ft_plugin_store::text;
-use ft_ui::centre::{Act, Bar, Block, Comes, Fact, Fold, Group, Hero, Leaf, Set, Setting, Sheet, Shot, Sign, Strip, Ware, SEARCH, SHEET};
+use ft_ui::centre::{Act, Banner, Bar, Block, Cell, Comes, Fact, Fold, Group, Hero, Leaf, Set, Setting, Sheet, Shelf, Shot, Sign, Tabs, Ware, SEARCH, SHEET};
 use ft_ui::picture::Picture;
 
 use super::kit::{self, Button, Event, FieldText, Id, Item, Says, Tone};
@@ -55,7 +56,8 @@ pub const SHOT_SWITCH: Text = Text::new("启用截图与贴图", "Turn on Screen
 /// The controls' ids.
 pub mod ids {
     use super::Id;
-    pub const FILTER: Id = 1601;
+    /// What of the store is shown.
+    pub const TABS: Id = 1601;
     pub const STORE_LIST: Id = 1602;
     pub const REFRESH: Id = 1603;
     /// 安装, 更新 or 重新安装, on what asks first.
@@ -63,7 +65,8 @@ pub mod ids {
     /// 取消 there.
     pub const CLOSE: Id = 1605;
     pub const MANAGE: Id = 1606;
-    pub const CLEAR_SEARCH: Id = 1607;
+    /// All there is, from where nothing was found.
+    pub const SHOW_ALL: Id = 1607;
     pub const RETRY: Id = 1608;
     /// On a plug-in's page: 安装, 更新 or 重新安装, which asks first.
     pub const GET: Id = 1609;
@@ -96,6 +99,12 @@ pub mod ids {
     pub const WAIT_NO_LONGER: Id = 1637;
     /// The row the keywords' field is on.
     pub const KEYWORDS_ROW: Id = 1638;
+    /// The plug-ins like the one whose page it is.
+    pub const ALIKE: Id = 1639;
+    /// To the plug-ins an update waits for.
+    pub const TO_UPDATES: Id = 1640;
+    /// 查看全部 of the first category, and from there on of each in its turn.
+    pub const SEE_ALL: Id = 1641;
 }
 
 /// The index as the app holds it.
@@ -192,6 +201,8 @@ pub struct GettingNow {
     pub line: String,
     /// Others go first.
     pub waits: bool,
+    /// How much of it has come, in hundredths, when that is known.
+    pub part: Option<u8>,
 }
 
 /// The plug-in that is asked before its removal.
@@ -324,6 +335,8 @@ pub enum PluginsAct {
     Renew,
     /// A page of the store shows: the icons the index names are fetched, and the screenshots of this plug-in first.
     Look(Option<String>),
+    /// The store shows these for what is looked for, each with its first screenshot: those are fetched too.
+    Found(Vec<String>),
     /// Install or update the plug-in the index lists under this id, at the version the page showed.
     Install { id: String, version: Version },
     /// Bring in every update that needs no answer of its own ([`PluginsNow::together`]).
@@ -383,16 +396,56 @@ pub enum Way {
     OpenWith(String, String),
 }
 
+/// The store's categories in the order they stand.
+const CATEGORIES: [Category; 4] = [Category::Files, Category::Ask, Category::Media, Category::System];
+/// How many of a category 发现 shows, and how many like it the page of a plug-in does.
+const FIRST: usize = 4;
+
+/// What of the store is shown while nothing is looked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    Front,
+    Of(Category),
+    All,
+}
+
+impl Tab {
+    fn title(self) -> &'static str {
+        match self {
+            Tab::Front => text::FRONT.s(),
+            Tab::Of(category) => text::category(category).s(),
+            Tab::All => text::ALL.s(),
+        }
+    }
+}
+
+/// Some of what the store lists, under a title or alone.
+struct Part<'a> {
+    of: Option<Category>,
+    title: String,
+    entries: Vec<&'a Entry>,
+}
+
 struct Live {
     page: PageId,
     now: PluginsNow,
     /// The last list there was: what the pages show while another is fetched.
     entries: Arc<Vec<Entry>>,
-    /// The store's box, and whether it lists only what is not installed.
+    /// The store's box, and what it shows while that is empty.
     query: String,
-    only_new: bool,
+    tab: Tab,
+    /// How often something was looked for: what is found each time is a place of its own.
+    searches: u32,
+    /// The plug-ins whose first screenshots were asked for last.
+    found: Vec<String>,
     /// The plug-in whose page [`PageId::PluginPage`] is.
     of: Option<String>,
+    /// Those whose pages led to it, the last one last, each with the number of its place; and the number of this one.
+    trail: Vec<(String, u32)>,
+    visit: u32,
+    /// The last number given to one: none is given twice, so that no page begins where another was left.
+    visits: u32,
     /// The install or update that waits for its confirm: the id, and the version the confirm shows, which is the one it
     /// installs.
     ask: Option<(String, Version)>,
@@ -469,7 +522,7 @@ pub fn create(id: PageId, back: bool) -> bool {
     }
     let kept = was.filter(|_| back || id == PageId::PluginPage);
     let mut live = match kept {
-        Some(l) => Live { page: id, ask: None, large: None, confirm_remove: None, ..l },
+        Some(l) => Live { page: id, ask: None, large: None, confirm_remove: None, trail: Vec::new(), visit: l.visits + 1, visits: l.visits + 1, ..l },
         None => Live {
             page: id,
             // A step that came to nothing is said when the page is next opened; one that did what was asked shows on the
@@ -478,8 +531,13 @@ pub fn create(id: PageId, back: bool) -> bool {
             now: now.clone(),
             entries,
             query: String::new(),
-            only_new: false,
+            tab: Tab::default(),
+            searches: 0,
+            found: Vec::new(),
             of,
+            trail: Vec::new(),
+            visit: 0,
+            visits: 0,
             ask: None,
             large: None,
             chosen: None,
@@ -496,7 +554,7 @@ pub fn create(id: PageId, back: bool) -> bool {
     own_at_once();
     if with_live(|l| may_connect(&l.now)).unwrap_or(false) {
         if id != PageId::PluginsInstalled {
-            act(PluginsAct::Look(with_live(|l| l.of.clone().filter(|_| id == PageId::PluginPage)).flatten()));
+            look_first(with_live(|l| l.of.clone().filter(|_| id == PageId::PluginPage)).flatten());
         }
         if with_live(|l| wants_index(id, back, &l.now)).unwrap_or(false) {
             act(PluginsAct::Renew);
@@ -526,6 +584,10 @@ fn take(l: &mut Live, now: PluginsNow) {
         IndexNow::Ready { entries, .. } => l.entries.clone_from(entries),
         IndexNow::Fetching => {}
         IndexNow::NotFetched | IndexNow::Failed(_) => l.entries = Arc::default(),
+    }
+    // The list that came has none of the category shown, and so no tab for it.
+    if matches!(now.index, IndexNow::Ready { .. }) && !tabs(l).contains(&l.tab) {
+        l.tab = Tab::Front;
     }
     l.now = now;
 }
@@ -624,17 +686,39 @@ fn own_at_once() {
     }
 }
 
-/// Which of the places on 我的扩展 shows, by a number of its own.
+/// Which of the places on the page shows, by a number of its own: each is scrolled by itself.
 pub fn place() -> u32 {
     with_live(|l| {
+        match l.page {
+            PageId::PluginPage => return l.visit,
+            PageId::PluginStore if is_searching(l) => return CATEGORIES.len() as u32 + 2 + l.searches,
+            PageId::PluginStore => {
+                return match l.tab {
+                    Tab::Front => 0,
+                    Tab::All => 1,
+                    Tab::Of(category) => 2 + CATEGORIES.iter().position(|c| *c == category).unwrap_or(0) as u32,
+                }
+            }
+            _ => {}
+        }
         let own = (l.chosen.as_deref(), l.own.place());
         l.places.iter().position(|(id, at)| (id.as_deref(), at.as_deref()) == own).unwrap_or(0) as u32
     })
     .unwrap_or(0)
 }
 
-/// From a page of a plug-in's own settings to the one it was opened from; false where there is none.
+/// From a page of a plug-in's own settings, or the page of one that another's led to, to the one it was opened from; false
+/// where there is none.
 pub(super) fn step_back() -> bool {
+    let up = with_live(|l| {
+        let (id, visit) = l.trail.pop().filter(|_| l.page == PageId::PluginPage)?;
+        (l.ask, l.large, l.visit, l.of) = (None, None, visit, Some(id.clone()));
+        Some(id)
+    });
+    if let Some(id) = up.flatten() {
+        look_at(id);
+        return true;
+    }
     let below = with_live(|l| (l.page == PageId::PluginsInstalled && l.own.place().is_some()).then(|| l.own.commit_all())).flatten();
     let Some(told) = below else { return false };
     tell(Some(told));
@@ -666,15 +750,84 @@ pub fn query() -> String {
 
 /// The store looks for `text`.
 pub fn search(text: &str) {
-    with_live(|l| {
-        l.query = text.to_string();
-        l.only_new = false;
-    });
+    with_live(|l| looks_for(l, text));
+}
+
+fn is_searching(l: &Live) -> bool {
+    !l.query.trim().is_empty()
+}
+
+fn looks_for(l: &mut Live, text: &str) {
+    let was = is_searching(l);
+    l.query = text.to_string();
+    if is_searching(l) && !was {
+        l.searches += 1;
+    }
 }
 
 /// The page of plug-in `id` is the one to show next.
 pub fn turn_to(id: &str) {
     with_live(|l| l.of = Some(id.to_string()));
+}
+
+/// From the page of a plug-in to that of `id`; false where no such page shows.
+pub(super) fn go_on(id: &str) -> bool {
+    let goes = with_live(|l| {
+        let from = l.of.clone().filter(|_| l.page == PageId::PluginPage)?;
+        l.trail.push((from, l.visit));
+        l.visits += 1;
+        (l.ask, l.large, l.visit, l.of) = (None, None, l.visits, Some(id.to_string()));
+        Some(())
+    });
+    if goes.flatten().is_some() {
+        look_at(id.to_string());
+        return true;
+    }
+    false
+}
+
+/// The pictures of the plug-in whose page shows now are fetched first.
+fn look_at(id: String) {
+    settle();
+    if with_live(|l| may_connect(&l.now)).unwrap_or(false) {
+        look_first(Some(id));
+    }
+}
+
+/// The pictures of this plug-in, or only the icons, are fetched, and no longer those of what was found before.
+fn look_first(of: Option<String>) {
+    with_live(|l| l.found.clear());
+    act(PluginsAct::Look(of));
+}
+
+/// Where the way back from a plug-in's page leads, when that is the store or another plug-in's page.
+pub fn leads_back(store: bool) -> Option<String> {
+    with_live(|l| match l.trail.last() {
+        Some((id, _)) => Some(l.entries.iter().find(|e| e.id == *id).map_or(id.as_str(), Entry::shown_name).to_string()),
+        None if !store => None,
+        None if is_searching(l) => Some(tr!("搜索结果", "Search Results").to_string()),
+        None => Some(l.tab.title().to_string()),
+    })
+    .flatten()
+}
+
+/// The plug-ins shown for what is looked for, while their first screenshots were not asked for yet; none of them once those
+/// asked for are no longer shown.
+pub(super) fn found_wanted() -> Option<Vec<String>> {
+    with_live(|l| {
+        let shown = l.page == PageId::PluginStore && is_searching(l) && may_connect(&l.now);
+        let found: Vec<String> = if shown { listed_here(l).iter().map(|e| e.id.clone()).collect() } else { Vec::new() };
+        (found != l.found).then_some(found)
+    })
+    .flatten()
+}
+
+/// The person looked at them for a moment.
+pub(super) fn found_due() {
+    if let Some(found) = found_wanted() {
+        with_live(|l| l.found.clone_from(&found));
+        act(PluginsAct::Found(found));
+    }
 }
 
 /// 我的扩展 shows plug-in `id`, if it is there.
@@ -759,11 +912,66 @@ fn is_here(now: &PluginsNow, id: &str) -> bool {
     installed_of(now, id).is_some() || broken_of(now, id).is_some()
 }
 
-/// The store's rows for the search as typed, in the index's order.
-fn store_rows(l: &Live) -> Vec<(Entry, Standing)> {
-    if l.entries.is_empty() { return Vec::new(); }
-    let matches = catalog::prepare_search(&l.query);
-    l.entries.iter().filter(|e| matches(e) && !(l.only_new && is_here(&l.now, &e.id))).map(|e| (e.clone(), standing(&l.now, e))).collect()
+fn category_of(e: &Entry) -> Option<Category> {
+    e.page.as_ref().and_then(|p| p.category)
+}
+
+/// The tabs there are: no category without a plug-in.
+fn tabs(l: &Live) -> Vec<Tab> {
+    let some = CATEGORIES.into_iter().filter(|c| l.entries.iter().any(|e| category_of(e) == Some(*c)));
+    std::iter::once(Tab::Front).chain(some.map(Tab::Of)).chain([Tab::All]).collect()
+}
+
+/// What the store lists now, in the parts it is shown in; in each in the index's order.
+fn parts(l: &Live) -> Vec<Part<'_>> {
+    let all = || l.entries.iter();
+    if l.entries.is_empty() {
+        return Vec::new();
+    }
+    if is_searching(l) {
+        let matches = catalog::prepare_search(&l.query);
+        let found: Vec<&Entry> = all().filter(|e| matches(e)).collect();
+        return vec![Part { of: None, title: text::found(found.len()), entries: found }];
+    }
+    match l.tab {
+        Tab::All => vec![Part { of: None, title: String::new(), entries: all().collect() }],
+        Tab::Of(category) => vec![Part { of: None, title: String::new(), entries: all().filter(|e| category_of(e) == Some(category)).collect() }],
+        Tab::Front => {
+            let mut parts: Vec<Part> = CATEGORIES
+                .into_iter()
+                .map(|c| Part { of: Some(c), title: text::category(c).into(), entries: all().filter(|e| category_of(e) == Some(c)).take(FIRST).collect() })
+                .filter(|p| !p.entries.is_empty())
+                .collect();
+            // One in no category is shown here all the same. A list from before there were any has no others.
+            let others: Vec<&Entry> = all().filter(|e| category_of(e).is_none()).collect();
+            if !others.is_empty() {
+                let title = if parts.is_empty() { String::new() } else { text::OTHERS.into() };
+                parts.push(Part { of: None, title, entries: others });
+            }
+            parts
+        }
+    }
+}
+
+/// The same, row after row.
+fn listed_here(l: &Live) -> Vec<&Entry> {
+    parts(l).into_iter().flat_map(|p| p.entries).collect()
+}
+
+/// Others of the category of the plug-in whose page it is.
+fn alike(l: &Live) -> Vec<&Entry> {
+    let Some((e, category)) = shown_entry(l).and_then(|e| Some((e, category_of(e)?))) else { return Vec::new() };
+    l.entries.iter().filter(|other| category_of(other) == Some(category) && other.id != e.id).take(FIRST).collect()
+}
+
+/// The plug-in on row `row` of one of the store's lists.
+fn on_list(l: &Live, list: Id, row: usize) -> Option<&Entry> {
+    let rows = match (l.page, list) {
+        (PageId::PluginStore, ids::STORE_LIST) => listed_here(l),
+        (PageId::PluginPage, ids::ALIKE) => alike(l),
+        _ => return None,
+    };
+    rows.get(row).copied()
 }
 
 /// The entry of the plug-in whose page it is.
@@ -790,11 +998,6 @@ fn verb(standing: &Standing, broken: Option<&BrokenNow>) -> Option<&'static str>
         Standing::Broken => Some(text::REINSTALL.s()),
         Standing::Installed(_) | Standing::NeedsNewerHost | Standing::NotUpdated => None,
     }
-}
-
-/// The sign the store has in the place of what [`verb`] gave: a plug-in brought here, or its newer version.
-fn sign(verb: &str) -> Sign {
-    if verb == text::UPDATE { Sign::Renew } else { Sign::Get }
 }
 
 fn verb_of(l: &Live, e: &Entry) -> Option<&'static str> {
@@ -969,14 +1172,14 @@ pub fn leads(event: &Event) -> Option<Way> {
     with_live(|l| {
         let shown = || l.of.clone().filter(|id| is_here(&l.now, id));
         match (l.page, event) {
-            (PageId::PluginStore, Event::Select(ids::STORE_LIST, row)) => store_rows(l).get(*row).map(|(e, _)| Way::Page(e.id.clone())),
-            (PageId::PluginStore, Event::Enter(SEARCH)) if !l.query.trim().is_empty() => store_rows(l).first().map(|(e, _)| Way::Page(e.id.clone())),
-            (PageId::PluginStore, Event::Press(ids::STORE_LIST, row)) => {
-                let rows = store_rows(l);
-                let id = rows.get(*row).filter(|(e, s)| verb(s, broken_of(&l.now, &e.id)).is_none()).map(|(e, _)| e.id.clone())?;
-                let p = installed_of(&l.now, &id)?;
-                Some(if p.opens() { Way::Open(id) } else { Way::Manage(id) })
+            (_, Event::Select(list @ (ids::STORE_LIST | ids::ALIKE), row)) => on_list(l, *list, *row).map(|e| Way::Page(e.id.clone())),
+            (PageId::PluginStore, Event::Enter(SEARCH)) if is_searching(l) => listed_here(l).first().map(|e| Way::Page(e.id.clone())),
+            (_, Event::Press(list @ (ids::STORE_LIST | ids::ALIKE), row)) => {
+                let e = on_list(l, *list, *row).filter(|e| verb_of(l, e).is_none())?;
+                let p = installed_of(&l.now, &e.id)?;
+                Some(if p.opens() { Way::Open(e.id.clone()) } else { Way::Manage(e.id.clone()) })
             }
+            (PageId::PluginStore, Event::Click(ids::TO_UPDATES)) => listed_ids(&l.now).next().cloned().map(Way::Manage),
             (PageId::PluginPage, Event::Click(ids::MANAGE)) => shown().map(Way::Manage),
             (PageId::PluginPage, Event::Click(ids::OPEN)) => shown().filter(|id| installed_of(&l.now, id).is_some_and(InstalledNow::opens)).map(Way::Open),
             (PageId::PluginsInstalled, Event::Click(ids::OPEN)) => loaded(l).filter(|p| p.opens()).map(|p| Way::Open(p.id.clone())),
@@ -1034,25 +1237,33 @@ fn bring_all() {
     }
 }
 
+/// The button of a row that installs, updates or reinstalls its plug-in asks first.
+fn press_on(list: Id, row: usize) {
+    if let Some(id) = with_live(|l| on_list(l, list, row).map(|e| e.id.clone())).flatten() {
+        ask(&id);
+    }
+}
+
+/// The store shows `tab`, and looks for nothing any more.
+fn turn_tab(tab: impl FnOnce(&Live) -> Option<Tab>) {
+    let emptied = with_live(|l| {
+        l.tab = tab(l)?;
+        Some(!std::mem::take(&mut l.query).is_empty())
+    });
+    if emptied.flatten() == Some(true) {
+        super::boxed();
+    }
+}
+
 fn store_event(event: &Event) -> bool {
     match event {
-        Event::Search(text) => {
-            with_live(|l| l.query.clone_from(text));
-        }
-        Event::Choose(ids::FILTER, option) => {
-            with_live(|l| l.only_new = *option == 1);
-        }
-        // The filter is not the search's: it stays.
-        Event::Click(ids::CLEAR_SEARCH) => {
-            with_live(|l| l.query.clear());
-        }
-        Event::Press(ids::STORE_LIST, row) => {
-            if let Some(id) = with_live(|l| store_rows(l).get(*row).map(|(e, _)| e.id.clone())).flatten() {
-                ask(&id);
-            }
-        }
+        Event::Search(text) => search(text),
+        Event::Choose(ids::TABS, at) => turn_tab(|l| tabs(l).get(*at).copied()),
+        Event::Click(ids::SHOW_ALL) => turn_tab(|_| Some(Tab::All)),
+        Event::Click(id) if (ids::SEE_ALL..ids::SEE_ALL + CATEGORIES.len() as Id).contains(id) => turn_tab(|_| CATEGORIES.get((id - ids::SEE_ALL) as usize).map(|c| Tab::Of(*c))),
+        Event::Press(ids::STORE_LIST, row) => press_on(ids::STORE_LIST, *row),
         Event::Click(ids::REFRESH | ids::RETRY) => fetch_index(),
-        Event::Click(ids::UPDATE_ALL) => bring_all(),
+        Event::Click(ids::UPDATE_ALL) if with_live(|l| updates(l).is_some()).unwrap_or(false) => bring_all(),
         _ => return false,
     }
     true
@@ -1065,6 +1276,7 @@ fn page_event(event: &Event) -> bool {
                 ask(&id);
             }
         }
+        Event::Press(ids::ALIKE, row) => press_on(ids::ALIKE, *row),
         Event::Click(ids::RETRY) => fetch_index(),
         Event::Choose(ids::SHOTS | SHEET, at) => {
             with_live(|l| {
@@ -1257,6 +1469,8 @@ pub struct Drawn {
     pub foot: Vec<Item>,
     /// At the end of the title's line.
     pub lead: Vec<Button>,
+    /// Over the page: what of the store it shows.
+    pub tabs: Option<Tabs>,
     pub sheet: Option<Sheet>,
     /// Over the page, and from where the page comes.
     pub bar: Option<Bar>,
@@ -1267,7 +1481,7 @@ pub struct Drawn {
 pub fn drawn(recording: bool, said: Option<&str>) -> Drawn {
     with_live(|l| {
         let mut out = match l.page {
-            PageId::PluginStore => Drawn { items: store_items(l), ..Drawn::default() },
+            PageId::PluginStore => store_drawn(l),
             PageId::PluginPage => Drawn { items: page_items(l), sheet: large(l), ..Drawn::default() },
             PageId::PluginsInstalled => installed_drawn(l, recording, said),
             _ => Drawn::default(),
@@ -1280,66 +1494,109 @@ pub fn drawn(recording: bool, said: Option<&str>) -> Drawn {
     .unwrap_or_default()
 }
 
-fn store_items(l: &Live) -> Vec<Item> {
+fn store_drawn(l: &Live) -> Drawn {
     let now = &l.now;
-    let mut out: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
-    let rows = store_rows(l);
+    let mut items: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
+    let status = store_status(now);
+    let nothing = l.entries.is_empty() && !matches!(now.index, IndexNow::Ready { .. });
     let mut empty = Vec::new();
-    if l.entries.is_empty() && !matches!(now.index, IndexNow::Ready { .. }) {
+    if nothing {
         empty = no_list(now);
     } else {
-        let status = store_status(now);
-        let text = match (&now.index, &status) {
-            (IndexNow::Ready { age_secs, .. }, _) => text::listed(rows.len(), *age_secs),
+        items.extend(status.as_ref().filter(|(_, warns)| *warns).map(line));
+        if l.entries.is_empty() {
+            empty.push(kit::note(text::EMPTY_STORE.s()));
+        } else {
+            empty.extend([Item::Heading(text::not_found(l.query.trim())), kit::note(text::TRY_ANOTHER.s()), kit::buttons([kit::button(ids::SHOW_ALL, text::SHOW_ALL.s())])]);
+        }
+    }
+    let parts = parts(l);
+    // Of those with a row it is said there; that the list is being fetched, in the list's place.
+    let shown = |id: &str| parts.iter().flat_map(|p| &p.entries).any(|e| e.id == id);
+    items.extend(now.getting.iter().filter(|g| !g.waits && !shown(&g.id)).map(|g| kit::note(&g.line)));
+    items.extend(now.outcomes.iter().filter(|o| !l.seen.contains(o) && !o.plugin.as_deref().is_some_and(shown)).map(|o| line(&(o.text.clone(), !o.ok))));
+    items.extend(updates(l).into_iter().flat_map(|b| [Item::Banner(b), Item::Gap]));
+    let searching = is_searching(l);
+    let some = parts.iter().any(|p| !p.entries.is_empty());
+    let shelves = parts.iter().map(|p| Shelf {
+        title: p.title.clone(),
+        more: p.of.and_then(|of| CATEGORIES.iter().position(|c| *c == of)).map(|at| kit::button(ids::SEE_ALL + at as Id, text::SEE_ALL.s())),
+        rows: p.entries.iter().map(|e| Ware { shot: first_shot(now, e).filter(|_| searching), ..ware(l, e) }).collect(),
+    });
+    items.push(Item::Goods { id: ids::STORE_LIST, shelves: shelves.collect(), empty });
+    if some {
+        let listed = match (&now.index, &status) {
+            (IndexNow::Ready { age_secs, .. }, _) => text::listed(l.entries.len(), *age_secs),
             (_, Some((text, _))) => text.clone(),
             _ => String::new(),
         };
-        out.push(Item::Strip(Strip {
-            id: ids::FILTER,
-            options: vec![text::ALL.into(), text::NOT_HERE.into()],
-            selected: usize::from(l.only_new),
-            text,
-            lead: update_all(l),
+        items.extend([Item::Gap, kit::note(&listed), kit::note(text::SOURCE.s())]);
+    }
+    let tabs = (!nothing).then(|| {
+        let all = tabs(l);
+        Tabs {
+            id: ids::TABS,
+            options: all.iter().map(|t| t.title().to_string()).collect(),
+            selected: all.iter().position(|t| *t == l.tab).filter(|_| !searching),
             // Refresh.
             button: Some(kit::button_if(ids::REFRESH, "\u{E72C}", can_connect(now))),
-        }));
-        out.extend(status.filter(|(_, warns)| *warns).as_ref().map(line));
-        if l.entries.is_empty() {
-            empty.push(kit::note(text::EMPTY_STORE.s()));
-        } else if !l.query.trim().is_empty() {
-            empty.extend([kit::note(text::NO_MATCH.s()), kit::buttons([kit::button(ids::CLEAR_SEARCH, text::CLEAR_SEARCH.s())])]);
-        } else {
-            empty.push(kit::note(text::ALL_HERE.s()));
         }
-    }
-    // Of those with a row it is said there; that the list is being fetched, in the list's place.
-    let shown = |id: &str| rows.iter().any(|(e, _)| e.id == id);
-    out.extend(now.getting.iter().filter(|g| !g.waits && !shown(&g.id)).map(|g| kit::note(&g.line)));
-    out.extend(now.outcomes.iter().filter(|o| !l.seen.contains(o) && !o.plugin.as_deref().is_some_and(shown)).map(|o| line(&(o.text.clone(), !o.ok))));
-    let some = !rows.is_empty();
-    out.push(Item::Shelf { id: ids::STORE_LIST, rows: rows.iter().map(|(e, s)| ware(l, e, s)).collect(), empty });
-    if some {
-        out.push(kit::note(text::SOURCE.s()));
-    }
-    out
+    });
+    Drawn { items, tabs, ..Drawn::default() }
 }
 
-/// A row of the store: one line, which says what a step does with the plug-in while there is something to say of it.
-fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
+/// On 发现, the plug-ins an update waits for: all of them are brought in at once, or where each has to be answered for, they
+/// are looked at.
+fn updates(l: &Live) -> Option<Banner> {
     let now = &l.now;
-    let (line, tone) = said_of(l, e).unwrap_or_else(|| match standing {
-        Standing::NeedsNewerHost | Standing::NotUpdated => (cannot(standing).to_string(), Tone::Warning),
+    let waiting: Vec<&String> = listed_ids(now).take(now.updates()).collect();
+    if waiting.is_empty() || l.tab != Tab::Front || is_searching(l) {
+        return None;
+    }
+    let name = |id: &str| installed_of(now, id).map(|p| p.name.clone()).or_else(|| broken_of(now, id).map(|b| broken_name(b).to_string())).unwrap_or_default();
+    Some(Banner {
+        pictures: waiting.iter().map(|id| icon(now, &l.entries, id)).collect(),
+        name: text::updates(waiting.len()),
+        line: waiting.iter().map(|id| name(id)).collect::<Vec<_>>().join(tr!("、", ", ")),
+        button: update_all(l).unwrap_or_else(|| kit::button(ids::TO_UPDATES, text::SEE.s())),
+    })
+}
+
+/// What a picture of the store is kept under where it is only shown small.
+pub fn small(sha256: &str) -> String {
+    format!("{sha256} small")
+}
+
+/// The first screenshot of a plug-in, as it is there: small, or large from its own page.
+fn first_shot(now: &PluginsNow, e: &Entry) -> Option<Shot> {
+    let page = e.shown_page()?;
+    let first = page.shots.first()?;
+    let kept = |key: &str| now.pictures.get(key).cloned();
+    Some(Shot { title: first.title.clone(), picture: kept(&small(&first.image.sha256)).or_else(|| kept(&first.image.sha256)) })
+}
+
+/// A row of the store, whose line says what a step does with the plug-in while there is something to say of it.
+fn ware(l: &Live, e: &Entry) -> Ware {
+    let now = &l.now;
+    let standing = standing(now, e);
+    let (line, tone) = said_of(l, e, true).unwrap_or_else(|| match &standing {
+        Standing::NeedsNewerHost | Standing::NotUpdated => (cannot(&standing).to_string(), Tone::Warning),
         Standing::Broken => (broken_of(now, &e.id).map(why).unwrap_or_default(), Tone::Warning),
         _ => (summary(e), Tone::Secondary),
     });
     let end = if let Some(g) = now.getting(&e.id) {
-        Some(Act { label: underway(g).into(), sign: (!g.waits).then_some(Sign::Busy), ..Act::default() })
-    } else if let Some(label) = verb(standing, broken_of(now, &e.id)) {
-        Some(Act { label: label.into(), strong: false, enabled: can_get(now, &e.id), sign: Some(sign(label)) })
+        Some(Act { label: underway(g).into(), sign: ring(g), ..Act::default() })
+    } else if let Some(label) = verb(&standing, broken_of(now, &e.id)) {
+        Some(Act { label: label.into(), strong: false, enabled: can_get(now, &e.id), sign: None })
     } else {
         installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true, sign: None })
     };
     Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end, ..Ware::default() }
+}
+
+/// In the button's place while it comes: how much of it has, when that is known.
+fn ring(g: &GettingNow) -> Option<Sign> {
+    (!g.waits).then(|| g.part.map_or(Sign::Busy, Sign::Part))
 }
 
 /// In place of the word on the button of one that is on its way.
@@ -1347,14 +1604,14 @@ fn underway(g: &GettingNow) -> &'static str {
     if g.waits { text::WAITING.s() } else { text::FETCHING.s() }
 }
 
-/// What a step does with a plug-in, or what the last one came to: how to open one that was installed.
-fn said_of(l: &Live, e: &Entry) -> Option<(String, Tone)> {
+/// What a step does with a plug-in, or what the last one came to; `hints` how to open one that was installed.
+fn said_of(l: &Live, e: &Entry, hints: bool) -> Option<(String, Tone)> {
     let now = &l.now;
     if let Some(g) = now.getting(&e.id) {
         return Some((g.line.clone(), Tone::Secondary));
     }
     let o = now.outcomes.iter().find(|o| !l.seen.contains(o) && o.plugin.as_ref() == Some(&e.id))?;
-    let opens = installed_of(now, &e.id).filter(|p| o.ok && p.opens()).and_then(|p| p.keywords.first());
+    let opens = installed_of(now, &e.id).filter(|p| hints && o.ok && p.opens()).and_then(|p| p.keywords.first());
     Some((ft_common::lang::sentences([&*o.text, &opens.map(|k| text::try_it(k)).unwrap_or_default()]), if o.ok { Tone::Text } else { Tone::Warning }))
 }
 
@@ -1374,7 +1631,7 @@ fn page_items(l: &Live) -> Vec<Item> {
     let (broken, installed) = (broken_of(now, &e.id), installed_of(now, &e.id));
     let mut buttons: Vec<Button> = Vec::new();
     if let Some(label) = verb(&standing, broken) {
-        let (label, sign) = now.getting(&e.id).map_or_else(|| (label, Some(sign(label))), |g| (underway(g), (!g.waits).then_some(Sign::Busy)));
+        let (label, sign) = now.getting(&e.id).map_or((label, None), |g| (underway(g), ring(g)));
         buttons.push(Button { sign, ..kit::strong_if(ids::GET, label, can_get(now, &e.id)) });
     } else if installed.is_some_and(InstalledNow::opens) {
         buttons.push(kit::strong_if(ids::OPEN, text::OPEN.s(), true));
@@ -1387,13 +1644,11 @@ fn page_items(l: &Live) -> Vec<Item> {
         Standing::Installed(v) => v.to_string(),
         _ => e.version.to_string(),
     };
-    let mut note = format!("{} · {version}", e.author);
-    if installed.is_some() {
-        note.push_str(&format!(" · {}", text::INSTALLED_MARK));
-    }
+    let keys = installed.map_or(&e.keywords, |p| &p.keywords);
+    let note = keys.first().map(|k| text::try_it(k)).unwrap_or_default();
     let page = e.shown_page().map(Cow::into_owned).unwrap_or_default();
     out.push(Item::Hero(Hero { picture: icon(&l.now, &l.entries, &e.id), icon: None, name: e.shown_name().to_string(), line: summary(e), note, tags: broken.map(|b| broken_mark(b).to_string()).into_iter().collect(), buttons, switch: None, large: true }));
-    out.extend(said_of(l, e).map(|(text, tone)| Item::Text { text, tone }));
+    out.extend(said_of(l, e, false).map(|(text, tone)| Item::Text { text, tone }));
     out.extend(broken.map(|b| kit::warn(&why(b))));
     if !cannot(&standing).is_empty() {
         out.push(kit::warn(cannot(&standing)));
@@ -1406,36 +1661,45 @@ fn page_items(l: &Live) -> Vec<Item> {
     if let Some((status, true)) = store_status(now) {
         out.push(kit::warn(&status));
     }
+    let cell = |name: ft_common::lang::Text, text: &str, note: &str| Cell { name: name.into(), text: text.into(), note: note.into() };
+    let mut cells = Vec::new();
+    cells.extend(keys.first().map(|k| cell(text::OPENS_WITH, k, text::TYPE_IT.s())));
+    cells.extend(page.online.map(|online| cell(text::NETWORK, if online { text::ONLINE } else { text::OFFLINE }.s(), "")));
+    cells.push(cell(text::IN_BACKGROUND, if e.background { text::STAYS_RUNNING } else { text::ENDS }.s(), ""));
+    cells.push(cell(text::SIZE, &text::size(e.size), &text::version_of(&version)));
+    out.push(Item::Cells(cells));
     if !page.shots.is_empty() {
         out.push(Item::Shots { id: ids::SHOTS, shots: page.shots.iter().map(|s| shot(now, s)).collect() });
     }
-    let mut blocks = Vec::new();
-    if page.features.is_empty() {
-        blocks.push(Block { title: text::DOES.into(), lines: vec![e.shown_description().to_string()], ..Block::default() });
-    } else {
-        blocks.push(Block { title: text::DOES.into(), lines: page.features, ..Block::default() });
-    }
+    let does = if page.features.is_empty() { vec![e.shown_description().to_string()] } else { page.features };
+    let mut blocks = vec![Block { title: text::DOES.into(), lines: does, ..Block::default() }];
     if !page.changes.is_empty() {
         let updates = matches!(standing, Standing::Updatable { .. });
         let day = text::day(&page.released);
         let note = if day.is_empty() { e.version.to_string() } else { format!("{} · {day}", e.version) };
-        blocks.push(Block { title: if updates { text::THIS_UPDATE } else { text::NEWS }.into(), note, lines: page.changes });
+        blocks.push(Block { title: if updates { text::THIS_UPDATE } else { text::NEWS }.into(), note, lines: page.changes, ..Block::default() });
     }
+    out.extend([Item::Gap, Item::About { title: String::new(), blocks }]);
     let running = if page.running.is_empty() && e.background { text::BACKGROUND.to_string() } else { page.running };
-    let keys = installed.map_or(&e.keywords, |p| &p.keywords).clone();
+    // Globe, and what goes on by itself.
+    let told = [(text::NETWORK, '\u{E774}', page.network), (text::IN_BACKGROUND, '\u{E895}', running)];
+    let blocks: Vec<Block> = told.into_iter().filter(|(_, _, line)| !line.is_empty()).map(|(title, glyph, line)| Block { glyph: Some(glyph), title: title.into(), lines: vec![line], ..Block::default() }).collect();
+    if !blocks.is_empty() {
+        out.extend([Item::Gap, Item::About { title: text::PRIVACY.into(), blocks }]);
+    }
     let facts = [
         fact(tr!("开发者", "Developer"), e.author.clone()),
-        fact(tr!("版本", "Version"), e.version.to_string()),
-        fact(tr!("大小", "Size"), text::size(e.size)),
-        Some(Fact { name: tr!("打开方式", "Opens with").into(), text: text::TYPE_IT.into(), keys, ..Fact::default() }),
         fact(tr!("需要", "Requires"), page.needs),
-        fact(tr!("联网", "Network"), page.network),
-        fact(tr!("后台", "Background"), running),
         fact(tr!("费用", "Price"), page.cost),
+        keys.get(1..).filter(|more| !more.is_empty()).map(|more| Fact { name: text::ALSO.into(), keys: more.to_vec(), ..Fact::default() }),
         fact(tr!("说明", "Notes"), page.note),
         Some(Fact { name: tr!("源代码", "Source Code").into(), text: text::ON_GITHUB.into(), link: Some(ids::SOURCE), ..Fact::default() }),
     ];
-    out.push(Item::About { blocks, facts: facts.into_iter().flatten().collect() });
+    out.extend([Item::Gap, Item::Facts { title: text::ABOUT.into(), facts: facts.into_iter().flatten().collect() }]);
+    let alike = alike(l);
+    if !alike.is_empty() {
+        out.extend([Item::Gap, Item::Goods { id: ids::ALIKE, shelves: vec![Shelf { title: text::ALIKE.into(), more: None, rows: alike.into_iter().map(|e| ware(l, e)).collect() }], empty: Vec::new() }]);
+    }
     out
 }
 
@@ -1518,11 +1782,9 @@ fn leaf<'a>(id: &str, picture: Option<Picture>, installed: Option<&InstalledNow>
     Leaf { picture, name: b.map_or(id, broken_name).to_string(), note: b.map(broken_mark).unwrap_or_default().to_string() }
 }
 
-/// 全部更新, over those an update waits for. Not over the few a search has found, nor over those that are not installed: it
-/// brings in others than those that are seen.
+/// 全部更新, over those an update waits for.
 fn update_all(l: &Live) -> Option<Button> {
-    let some = l.page == PageId::PluginStore && (!l.query.trim().is_empty() || l.only_new);
-    (l.now.together > 0 && !some).then(|| kit::button_if(ids::UPDATE_ALL, text::UPDATE_ALL.s(), can_connect(&l.now)))
+    (l.now.together > 0).then(|| kit::button_if(ids::UPDATE_ALL, text::UPDATE_ALL.s(), can_connect(&l.now)))
 }
 
 fn installed_drawn(l: &Live, recording: bool, said_of_keys: Option<&str>) -> Drawn {
@@ -1554,7 +1816,7 @@ fn installed_drawn(l: &Live, recording: bool, said_of_keys: Option<&str>) -> Dra
     }
     items.extend(said);
     let sheet = l.own.sheet(l.chosen.as_deref().and_then(|id| icon(now, &l.entries, id))).or_else(|| removes(l));
-    Drawn { items, foot, lead: update_all(l).into_iter().chain([check]).collect(), sheet, bar, comes: l.own.comes() }
+    Drawn { items, foot, tabs: None, lead: update_all(l).into_iter().chain([check]).collect(), sheet, bar, comes: l.own.comes() }
 }
 
 /// What 移除… asks first, unless the plug-in does.
@@ -1713,6 +1975,7 @@ pub(crate) mod tests {
     static ASKED: Mutex<Vec<PluginsAct>> = Mutex::new(Vec::new());
     /// The pages of the store it was told of.
     static LOOKED: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+    static FOUND: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
     static NOW: Mutex<Option<PluginsNow>> = Mutex::new(None);
     /// How many times the pages told the app they were left.
     static LEFT: Mutex<usize> = Mutex::new(0);
@@ -1810,7 +2073,7 @@ pub(crate) mod tests {
 
     fn on_its_way(id: &str, waits: bool) -> GettingNow {
         let name = format!("{id} tool");
-        GettingNow { id: id.into(), line: if waits { text::waiting(&name) } else { text::downloading(&name) }, waits }
+        GettingNow { id: id.into(), line: if waits { text::waiting(&name) } else { text::downloading(&name) }, waits, part: None }
     }
 
     fn set(now: PluginsNow) {
@@ -1825,9 +2088,16 @@ pub(crate) mod tests {
     /// takes it out; enable and keywords are applied.
     fn fake_act(a: PluginsAct) -> PluginsNow {
         let mut n = current().unwrap();
-        if let PluginsAct::Look(of) = a {
-            LOOKED.lock().unwrap().push(of);
-            return n;
+        match a {
+            PluginsAct::Look(of) => {
+                LOOKED.lock().unwrap().push(of);
+                return n;
+            }
+            PluginsAct::Found(ids) => {
+                FOUND.lock().unwrap().push(ids);
+                return n;
+            }
+            _ => {}
         }
         ASKED.lock().unwrap().push(a.clone());
         match a {
@@ -1844,7 +2114,7 @@ pub(crate) mod tests {
             }
             PluginsAct::UpdateAll => n.together = 0,
             PluginsAct::Want(id) => n.wanted.push(id),
-            PluginsAct::Look(_) | PluginsAct::Open(..) | PluginsAct::Source(_) => {}
+            PluginsAct::Look(_) | PluginsAct::Found(_) | PluginsAct::Open(..) | PluginsAct::Source(_) => {}
             PluginsAct::AskToLeave(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Asked }),
             PluginsAct::WaitNoLonger(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Unheard("it is silent".into()) }),
             PluginsAct::Remove(id) => {
@@ -1900,6 +2170,7 @@ pub(crate) mod tests {
         set(now);
         asked();
         LOOKED.lock().unwrap().clear();
+        FOUND.lock().unwrap().clear();
         *LEFT.lock().unwrap() = 0;
         std::thread::spawn(move || {
             install(PluginsHooks { current, act: fake_act, leave: || *LEFT.lock().unwrap() += 1 });
@@ -1964,11 +2235,19 @@ pub(crate) mod tests {
     /// Everything the pages show, one after another: the title's buttons, what stands on the page, under it and over it.
     fn all() -> Vec<Item> {
         let d = drawn();
-        let mut out = vec![kit::buttons(d.lead)];
+        let mut out = vec![kit::buttons(d.lead.into_iter().chain(d.tabs.and_then(|t| t.button)))];
         for item in d.items.into_iter().chain(d.foot) {
             match item {
                 Item::Shelf { rows, empty, .. } if rows.is_empty() => out.extend(empty),
-                Item::Strip(s) => out.extend([kit::note(&s.text), kit::buttons(s.lead.into_iter().chain(s.button))]),
+                Item::Goods { shelves, empty, .. } => {
+                    for s in &shelves {
+                        out.extend([kit::note(&s.title), kit::buttons(s.more.clone())]);
+                    }
+                    if shelves.iter().all(|s| s.rows.is_empty()) {
+                        out.extend(empty);
+                    }
+                }
+                Item::Banner(b) => out.extend([Item::Heading(b.name), kit::note(&b.line), kit::buttons([b.button])]),
                 Item::Hero(h) => {
                     out.extend(h.switch.map(|(id, says, on, enabled)| kit::switch_if(id, &says, on, enabled)));
                     out.extend([Item::Heading(h.name), kit::text(&h.line), kit::note(&h.note), kit::buttons(h.buttons)]);
@@ -1985,8 +2264,18 @@ pub(crate) mod tests {
         out
     }
 
+    /// The rows of list `list` under their titles.
+    fn shelves_of(list: Id) -> Vec<(String, Vec<Ware>)> {
+        drawn().items.into_iter().find_map(|i| if let Item::Goods { id, shelves, .. } = i { (id == list).then_some(shelves) } else { None }).unwrap_or_default().into_iter().map(|s| (s.title, s.rows)).collect()
+    }
+
     fn wares() -> Vec<Ware> {
-        drawn().items.into_iter().find_map(|i| if let Item::Shelf { id: ids::STORE_LIST, rows, .. } = i { Some(rows) } else { None }).expect("the store's rows")
+        shelves_of(ids::STORE_LIST).into_iter().flat_map(|(_, rows)| rows).collect()
+    }
+
+    /// The tabs over the store, and the one chosen.
+    fn tabs_now() -> (Vec<String>, Option<usize>) {
+        drawn().tabs.map(|t| (t.options, t.selected)).unwrap_or_default()
     }
 
     fn names() -> Vec<String> {
@@ -1994,7 +2283,7 @@ pub(crate) mod tests {
     }
 
     fn act_of(label: &str, enabled: bool) -> Option<Act> {
-        Some(Act { label: label.into(), strong: false, enabled, sign: Some(if label == text::UPDATE { Sign::Renew } else { Sign::Get }) })
+        Some(Act { label: label.into(), strong: false, enabled, sign: None })
     }
 
     fn other(label: &str) -> Option<Act> {
@@ -2051,8 +2340,8 @@ pub(crate) mod tests {
         PluginsAct::Install { id: id.into(), version: Version::parse(version).unwrap() }
     }
 
-    /// The store lists one row a plug-in, all alike; a search and the filter narrow them, and nothing is fetched before
-    /// the button of what asks first.
+    /// The store lists one row a plug-in, all alike; a search narrows them, and nothing is fetched before the button of what
+    /// asks first.
     #[test]
     fn opening_the_store_fetches_and_lists_search_and_install() {
         with_fake(now(), || {
@@ -2067,17 +2356,11 @@ pub(crate) mod tests {
             enter(PageId::PluginStore);
             assert_eq!(asked(), []);
             did(Event::Search("UNIT".into()));
-            assert_eq!((names(), says(&text::listed(1, 0))), (vec!["unit".to_string()], 1));
+            assert_eq!((names(), says(&text::found(1)), says(&text::listed(2, 0))), (vec!["unit".to_string()], 1, 1));
             did(Event::Search("zzz".into()));
-            assert!(names().is_empty() && says(text::NO_MATCH.s()) == 1);
-            click(ids::CLEAR_SEARCH);
-            assert_eq!((names().len(), query().as_str()), (2, ""));
-            // It clears the search alone.
-            did(Event::Choose(ids::FILTER, 1));
-            did(Event::Search("zzz".into()));
-            click(ids::CLEAR_SEARCH);
-            assert!(query().is_empty() && with_live(|l| l.only_new).unwrap());
-            did(Event::Choose(ids::FILTER, 0));
+            assert!(names().is_empty() && says(&text::not_found("zzz")) == 1);
+            click(ids::SHOW_ALL);
+            assert_eq!((names().len(), query().as_str(), tabs_now().1), (2, "", Some(1)));
             // 安装 asks first: what it is, what a plug-in can do, and the button that does it.
             did(Event::Press(ids::STORE_LIST, 0));
             assert_eq!((asked(), asking()), (vec![], Some("安装「echo tool」？".into())));
@@ -2098,11 +2381,6 @@ pub(crate) mod tests {
             did(Event::Press(ids::STORE_LIST, 1));
             click(ids::CLOSE);
             assert_eq!(wares()[0].line, "A test plug-in.");
-            // Only what is not here.
-            did(Event::Choose(ids::FILTER, 1));
-            assert_eq!(names(), ["unit"]);
-            did(Event::Choose(ids::FILTER, 0));
-            assert_eq!(names().len(), 2);
             click(ids::REFRESH);
             assert_eq!(asked(), [PluginsAct::Refresh]);
         });
@@ -2156,17 +2434,21 @@ pub(crate) mod tests {
             assert_eq!(*LOOKED.lock().unwrap(), [None, Some("echo".into())]);
             let hero = || drawn().items.into_iter().find_map(|i| if let Item::Hero(h) = i { Some(h) } else { None }).unwrap();
             let shots = || drawn().items.into_iter().find_map(|i| if let Item::Shots { shots, .. } = i { Some(shots) } else { None });
-            let about = || drawn().items.into_iter().find_map(|i| if let Item::About { blocks, facts } = i { Some((blocks, facts)) } else { None }).unwrap();
-            assert_eq!((hero().line.as_str(), hero().note.as_str(), hero().picture, hero().large), ("说一遍", "FinalTools · 0.2.0", None, true));
+            let about = || drawn().items.into_iter().find_map(|i| if let Item::About { title, blocks } = i { title.is_empty().then_some(blocks) } else { None }).unwrap();
+            let privacy = || drawn().items.into_iter().find_map(|i| if let Item::About { title, blocks } = i { (title == text::PRIVACY).then_some(blocks) } else { None }).unwrap_or_default();
+            let facts = || drawn().items.into_iter().find_map(|i| if let Item::Facts { facts, .. } = i { Some(facts) } else { None }).unwrap();
+            let cells = || drawn().items.into_iter().find_map(|i| if let Item::Cells(cells) = i { Some(cells) } else { None }).unwrap().into_iter().map(|c| (c.text, c.note)).collect::<Vec<_>>();
+            let cell = |text: &str, note: &str| (text.to_string(), note.to_string());
+            assert_eq!((hero().line.as_str(), hero().note.as_str(), hero().picture, hero().large), ("说一遍", text::try_it("echo").as_str(), None, true));
+            assert_eq!(cells(), [cell("echo", text::TYPE_IT.s()), cell(text::ENDS.s(), ""), cell("1 KB", &text::version_of("0.2.0"))], "whether it goes online is not said by this entry");
             assert_eq!(shots().unwrap().iter().map(|s| (s.title.as_str(), s.picture.is_some())).collect::<Vec<_>>(), [("one", false), ("two", false)]);
             let picture = Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255]).unwrap();
             set(PluginsNow { pictures: ["a", "c"].map(|d| (d.repeat(64), picture.clone())).into(), ..n.clone() });
             refresh();
             assert_eq!((hero().picture, shots().unwrap()[1].picture.clone()), (Some(picture.clone()), Some(picture.clone())));
-            let (blocks, facts) = about();
-            assert_eq!(blocks.iter().map(|b| (b.title.as_str(), b.note.as_str(), b.lines.len())).collect::<Vec<_>>(), [(text::DOES.s(), "", 2), (text::NEWS.s(), "0.2.0 · 2026 年 12 月 4 日", 1)]);
-            assert_eq!(facts.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["开发者", "版本", "大小", "打开方式", "需要", "联网", "源代码"], "no fact without a word");
-            assert_eq!(facts[3].keys, ["echo"]);
+            assert_eq!(about().iter().map(|b| (b.title.as_str(), b.note.as_str(), b.lines.len())).collect::<Vec<_>>(), [(text::DOES.s(), "", 2), (text::NEWS.s(), "0.2.0 · 2026 年 12 月 4 日", 1)]);
+            assert_eq!(privacy().iter().map(|b| (b.title.clone(), b.lines.clone())).collect::<Vec<_>>(), [(text::NETWORK.to_string(), vec!["不联网".to_string()])]);
+            assert_eq!(facts().iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["开发者", "需要", "源代码"], "no fact without a word");
             click(ids::SOURCE);
             assert_eq!(asked(), [PluginsAct::Source("echo".into())]);
             // One made large, and the next.
@@ -2181,11 +2463,11 @@ pub(crate) mod tests {
             assert_eq!(at(), None);
             // An installed one an update waits for: what this update changes, from which version to which, and the
             // person's own keywords.
-            set(PluginsNow { installed: vec![InstalledNow { keywords: vec!["回声".into()], update: Some(paged()), ..installed_now("echo", "0.1.0") }], ..n.clone() });
+            set(PluginsNow { installed: vec![InstalledNow { keywords: vec!["回声".into(), "again".into()], update: Some(paged()), ..installed_now("echo", "0.1.0") }], ..n.clone() });
             refresh();
-            let (blocks, facts) = about();
-            assert_eq!((blocks[1].title.as_str(), facts[3].keys.as_slice()), (text::THIS_UPDATE.s(), ["回声".to_string()].as_slice()));
-            assert_eq!(hero().note, "FinalTools · 0.1.0 → 0.2.0 · 已安装");
+            let more = facts().into_iter().find(|f| f.name == text::ALSO.s()).unwrap().keys;
+            assert_eq!((about()[1].title.as_str(), more), (text::THIS_UPDATE.s(), vec!["again".to_string()]));
+            assert_eq!((hero().note, &cells()[0], &cells()[2]), (text::try_it("回声"), &cell("回声", text::TYPE_IT.s()), &cell("1 KB", &text::version_of("0.1.0 → 0.2.0"))));
             assert_eq!(hero().buttons.iter().map(|b| (b.id, b.label.as_str())).collect::<Vec<_>>(), [(ids::GET, text::UPDATE.s()), (ids::MANAGE, text::MANAGE.s())]);
             click(ids::GET);
             assert_eq!((asked(), asking()), (vec![], Some("更新「echo tool」？".into())));
@@ -2193,7 +2475,7 @@ pub(crate) mod tests {
             assert_eq!(asked(), [install_of("echo", "0.2.0")]);
             // One whose entry has no page shows its manifest's words, and no screenshots.
             enter_of("unit");
-            assert_eq!((shots(), about().0[0].lines.as_slice()), (None, ["A test plug-in.".to_string()].as_slice()));
+            assert_eq!((shots(), about()[0].lines.as_slice()), (None, ["A test plug-in.".to_string()].as_slice()));
         });
     }
 
@@ -2386,11 +2668,10 @@ pub(crate) mod tests {
                 assert!(create(PageId::PluginStore, true));
             }
             assert_eq!((asked(), asking()), (vec![], None));
-            // One whose folder is here is not among those not here, whatever this build makes of the entry.
+            // One whose folder is here says what is the matter with it, whatever this build makes of the entry.
             set(PluginsNow { broken: vec![broken_now("future", None)], ..current().unwrap() });
             refresh();
-            did(Event::Choose(ids::FILTER, 1));
-            assert_eq!(names(), ["past"]);
+            assert_eq!((wares()[0].line.as_str(), wares()[0].end.clone()), (text::NEEDS_NEWER.s(), None));
         });
     }
 
@@ -2838,6 +3119,156 @@ pub(crate) mod tests {
         });
     }
 
+    /// An entry in category `of`, with a screenshot of its own.
+    fn of_kind(id: &str, of: &str) -> Entry {
+        let image = serde_json::json!({ "title": id, "url": format!("{}/download/store-index/{id}.png", ft_plugin_store::RELEASES), "size": 9, "sha256": id[id.len() - 1..].repeat(64) });
+        listed(id, "1.0.0", false, serde_json::json!({ "summary": id, "features": ["f"], "category": of, "shots": [image] }))
+    }
+
+    /// Five about files, one for the media and one of no category.
+    fn kinds() -> Vec<Entry> {
+        let files = (1..6).map(|n| of_kind(&format!("f{n}"), "files"));
+        files.chain([of_kind("m6", "media"), entry("echo", "1.0.0")]).collect()
+    }
+
+    /// 发现 shows the first of each category and leads to all of it; a category has a tab once something is in it.
+    #[test]
+    fn the_store_shows_its_categories_and_each_by_itself() {
+        with_fake(PluginsNow { index: ready(kinds()), ..now() }, || {
+            enter(PageId::PluginStore);
+            let files = text::category(Category::Files).to_string();
+            let media = text::category(Category::Media).to_string();
+            assert_eq!(tabs_now(), (vec![text::FRONT.to_string(), files.clone(), media.clone(), text::ALL.to_string()], Some(0)));
+            let shown = || shelves_of(ids::STORE_LIST).into_iter().map(|(title, rows)| (title, rows.into_iter().map(|w| w.key).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>();
+            assert_eq!(shown(), [(files, "f1 f2 f3 f4".to_string()), (media, "m6".into()), (text::OTHERS.to_string(), "echo".into())]);
+            assert_eq!(leads(&Event::Select(ids::STORE_LIST, 4)), Some(Way::Page("m6".into())), "counted through the parts");
+            click(ids::SEE_ALL);
+            assert_eq!((tabs_now().1, shown()), (Some(1), vec![(String::new(), "f1 f2 f3 f4 f5".to_string())]));
+            did(Event::Choose(ids::TABS, 2));
+            assert_eq!(shown(), [(String::new(), "m6".to_string())]);
+            did(Event::Choose(ids::TABS, 9));
+            assert_eq!(tabs_now().1, Some(2), "there is no such tab");
+            // While something is looked for no tab says what is shown, and a tab ends the search.
+            did(Event::Search("f2".into()));
+            assert_eq!((tabs_now().1, names()), (None, vec!["f2".to_string()]));
+            did(Event::Choose(ids::TABS, 3));
+            assert_eq!((query().as_str(), tabs_now().1, names().len()), ("", Some(3), 7));
+            // Each is a place of its own.
+            let places: Vec<u32> = (0..4).map(|t| { did(Event::Choose(ids::TABS, t)); place() }).chain([{ did(Event::Search("f".into())); place() }]).collect();
+            assert_eq!(places.iter().collect::<std::collections::HashSet<_>>().len(), 5, "{places:?}");
+        });
+        // The one category there was is gone from the list: 发现 shows, and the tabs say so.
+        with_fake(PluginsNow { index: ready(kinds()), ..now() }, || {
+            enter(PageId::PluginStore);
+            did(Event::Choose(ids::TABS, 2));
+            set(PluginsNow { index: ready(vec![entry("echo", "1.0.0")]), ..now() });
+            refresh();
+            assert_eq!((tabs_now(), names()), ((vec![text::FRONT.to_string(), text::ALL.to_string()], Some(0)), vec!["echo".to_string()]));
+            assert_eq!(shelves_of(ids::STORE_LIST)[0].0, "", "one part alone has no title");
+            set(PluginsNow { index: ready(kinds()), ..now() });
+            refresh();
+            did(Event::Choose(ids::TABS, 2));
+            set(PluginsNow { index: ready(Vec::new()), ..now() });
+            refresh();
+            assert_eq!((tabs_now().1, says(text::EMPTY_STORE.s())), (Some(0), 1), "nor has an empty one");
+        });
+    }
+
+    /// What is found shows a screenshot each, asked for once what is looked for has stood for a moment.
+    #[test]
+    fn what_is_found_shows_its_first_screenshot() {
+        with_fake(PluginsNow { index: ready(kinds()), ..now() }, || {
+            enter(PageId::PluginStore);
+            assert!(wares().iter().all(|w| w.shot.is_none()) && found_wanted().is_none());
+            did(Event::Search("f1".into()));
+            assert_eq!(wares()[0].shot, Some(Shot { title: "f1".into(), picture: None }), "its place is kept");
+            assert_eq!(found_wanted(), Some(vec!["f1".to_string()]));
+            found_due();
+            found_due();
+            assert_eq!((std::mem::take(&mut *FOUND.lock().unwrap()), found_wanted()), (vec![vec!["f1".to_string()]], None), "once");
+            let picture = Picture::from_premultiplied_bgra(1, 1, &[0, 0, 0, 255]).unwrap();
+            set(PluginsNow { pictures: [(small(&"1".repeat(64)), picture.clone())].into(), ..current().unwrap() });
+            refresh();
+            assert_eq!(wares()[0].shot.as_ref().unwrap().picture, Some(picture));
+            did(Event::Search("echo".into()));
+            assert_eq!(wares()[0].shot, None, "it has none");
+            did(Event::Search("zzz".into()));
+            assert_eq!(found_wanted(), Some(vec![]), "those asked for are no longer shown");
+            found_due();
+            assert_eq!((std::mem::take(&mut *FOUND.lock().unwrap()), found_wanted()), (vec![vec![]], None));
+            // The page of one is looked at: its own pictures alone. Back at the results the rest are asked for again.
+            did(Event::Search("f1".into()));
+            found_due();
+            enter_of("f1");
+            assert_eq!(found_wanted(), None);
+            assert!(create(PageId::PluginStore, true));
+            assert_eq!(found_wanted(), Some(vec!["f1".to_string()]));
+            found_due();
+            did(Event::Choose(ids::TABS, 0));
+            assert_eq!(found_wanted(), Some(vec![]));
+        });
+        with_fake(PluginsNow { store_allowed: false, index: ready(kinds()), ..now() }, || {
+            enter(PageId::PluginStore);
+            did(Event::Search("f1".into()));
+            assert_eq!(found_wanted(), None, "the store may not connect");
+        });
+    }
+
+    /// The page of a plug-in leads to others like it, and back one after another.
+    #[test]
+    fn a_page_leads_to_others_like_it_and_back_one_by_one() {
+        with_fake(PluginsNow { index: ready(kinds()), ..now() }, || {
+            let alike = || shelves_of(ids::ALIKE).into_iter().flat_map(|(_, rows)| rows).map(|w| w.key).collect::<Vec<_>>().join(" ");
+            enter(PageId::PluginStore);
+            did(Event::Choose(ids::TABS, 1));
+            enter_of("f1");
+            LOOKED.lock().unwrap().clear();
+            assert_eq!((alike().as_str(), leads_back(true)), ("f2 f3 f4 f5", Some(text::category(Category::Files).to_string())));
+            assert_eq!(leads_back(false), None, "it was opened from elsewhere");
+            let first = place();
+            assert_eq!(leads(&Event::Select(ids::ALIKE, 1)), Some(Way::Page("f3".into())));
+            assert!(go_on("f3"));
+            assert_eq!((alike().as_str(), leads_back(true)), ("f1 f2 f4 f5", Some("f1 tool".into())));
+            let second = place();
+            assert!(go_on("f1"), "round to the first: another page");
+            let third = place();
+            assert!(first != second && second != third && first != third);
+            assert!(step_back());
+            assert_eq!((place(), leads_back(true)), (second, Some("f1 tool".into())));
+            assert!(step_back());
+            assert_eq!(place(), first);
+            assert!(!step_back(), "the store is next");
+            assert!(go_on("f4"));
+            assert!(![first, second, third].contains(&place()), "it does not begin where one left before was");
+            assert!(step_back() && place() == first);
+            assert_eq!(LOOKED.lock().unwrap().iter().flatten().map(String::as_str).collect::<Vec<_>>(), ["f3", "f1", "f3", "f1", "f4", "f1"]);
+            // One of them is had without leaving the page.
+            did(Event::Press(ids::ALIKE, 0));
+            assert_eq!(asking(), Some("安装「f2 tool」？".into()));
+            click(ids::INSTALL);
+            assert_eq!(asked(), [install_of("f2", "1.0.0")]);
+            enter_of("echo");
+            assert_eq!(alike(), "", "of no category");
+        });
+    }
+
+    /// How much of a plug-in has come is seen where its button was; and updates of which each needs an answer are looked at.
+    #[test]
+    fn a_ring_fills_and_updates_that_ask_are_looked_at() {
+        let mut n = now();
+        n.index = ready(vec![entry_with("echo", "0.2.0", true), entry("unit", "1.0.0"), entry("wait", "1.0.0")]);
+        n.installed = vec![InstalledNow { update: Some(entry_with("echo", "0.2.0", true)), ..installed_now("echo", "0.1.0") }];
+        n.getting = vec![GettingNow { part: Some(40), ..on_its_way("unit", false) }, on_its_way("wait", true)];
+        with_fake(n, || {
+            enter(PageId::PluginStore);
+            assert_eq!(wares().iter().map(|w| w.end.as_ref().unwrap().sign).collect::<Vec<_>>(), [None, Some(Sign::Part(40)), None]);
+            assert_eq!((says(&text::updates(1)), button(ids::UPDATE_ALL)), (1, None), "it starts to run all the time");
+            assert_eq!(leads(&Event::Click(ids::TO_UPDATES)), Some(Way::Manage("echo".into())));
+            enter_of("unit");
+            assert_eq!(button(ids::GET).unwrap().sign, Some(Sign::Part(40)));
+        });
+    }
+
     /// 全部更新 stands over the updates that need no answer of their own, and not over what a search of the store has found.
     #[test]
     fn every_update_is_asked_for_at_once_while_there_are_some_to_bring_in() {
@@ -2890,18 +3321,18 @@ pub(crate) mod tests {
     #[test]
     fn the_store_brings_all_updates_in_too() {
         let mut n = now();
-        n.installed = vec![installed_now("echo", "0.1.0")];
+        n.installed = vec![InstalledNow { update: Some(entry("echo", "0.2.0")), ..installed_now("echo", "0.1.0") }];
         (n.index, n.together) = (ready(vec![entry("echo", "0.2.0")]), 1);
         with_fake(n, || {
             enter(PageId::PluginStore);
             did(Event::Search("echo".into()));
             assert_eq!(button(ids::UPDATE_ALL), None, "a search shows a few of them");
-            click(ids::UPDATE_ALL);
+            assert!(!event(&Event::Click(ids::UPDATE_ALL)));
             did(Event::Search(String::new()));
-            did(Event::Choose(ids::FILTER, 1));
-            assert_eq!(button(ids::UPDATE_ALL), None, "nor are those that are not installed");
-            click(ids::UPDATE_ALL);
-            did(Event::Choose(ids::FILTER, 0));
+            did(Event::Choose(ids::TABS, 1));
+            assert_eq!(button(ids::UPDATE_ALL), None, "it stands on 发现");
+            did(Event::Choose(ids::TABS, 0));
+            assert!(says(&text::updates(1)) == 1 && says("echo tool") == 1, "and names them");
             assert!(enabled(ids::UPDATE_ALL));
             click(ids::UPDATE_ALL);
             assert_eq!(asked(), [PluginsAct::UpdateAll]);

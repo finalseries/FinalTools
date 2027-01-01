@@ -741,6 +741,7 @@ impl Live {
                 level: Some(level(p.state)),
                 value: (moment.says(i, self.kind), moment.says(i, 1 - self.kind)),
                 end: None,
+                ..Ware::default()
             }
         });
         items.push(Item::Shelf { id: ids::LIST, rows: rows.collect(), empty: Vec::new() });

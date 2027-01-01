@@ -8888,8 +8888,24 @@ fn counted_get(url: &str, agent: &str, limit: usize, releases: &str, stop: &Atom
     http::get_counted(url, agent, limit, &http::Redirects { allow: &allow, max: index::MAX_REDIRECTS }, stop, came)
 }
 
-/// The picture `image` fetched, its size and SHA-256 the index's, and decoded: a screenshot, or an icon.
-fn fetch_picture(get: Getter<'_>, image: &Image, screenshot: bool) -> Result<Picture, String> {
+/// What one of the store's pictures is fetched as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StorePicture {
+    Icon,
+    Shot,
+    /// A screenshot where it is shown small.
+    Small,
+}
+
+impl StorePicture {
+    /// What the picture with this SHA-256 is kept under.
+    fn key(self, sha256: &str) -> String {
+        if self == StorePicture::Small { crate::centre::plugins::small(sha256) } else { sha256.to_string() }
+    }
+}
+
+/// The picture `image` fetched, its size and SHA-256 the index's, and decoded as `kind`.
+fn fetch_picture(get: Getter<'_>, image: &Image, kind: StorePicture) -> Result<Picture, String> {
     let bytes = match get(&image.url, image.size as usize) {
         Ok(Response { status: 200, body }) => body,
         Ok(Response { status, .. }) => return Err(format!("GitHub answered {status}")),
@@ -8898,7 +8914,12 @@ fn fetch_picture(get: Getter<'_>, image: &Image, screenshot: bool) -> Result<Pic
     if bytes.len() as u64 != image.size || ft_update_win::crypto::sha256(&bytes).is_none_or(|h| ft_update_core::hex::encode(&h) != image.sha256) {
         return Err("it is not the file the index names".into());
     }
-    if screenshot { Picture::from_shot(&bytes) } else { Picture::from_sent(&bytes) }.ok_or_else(|| "it is no picture".into())
+    let read = match kind {
+        StorePicture::Icon => Picture::from_sent,
+        StorePicture::Shot => Picture::from_shot,
+        StorePicture::Small => Picture::from_small_shot,
+    };
+    read(&bytes).ok_or_else(|| "it is no picture".into())
 }
 
 /// The pictures of the store's pages, fetched while one of them shows.
@@ -8906,7 +8927,9 @@ fn fetch_picture(get: Getter<'_>, image: &Image, screenshot: bool) -> Result<Pic
 struct StorePictures {
     /// A page of the store shows; with the plug-in whose own page it is.
     looking: Option<Option<String>>,
-    /// Those that are here, by SHA-256: icons, and until the store is left the screenshots of the plug-ins looked at.
+    /// The plug-ins the store shows with a screenshot each, for what is looked for.
+    found: Vec<String>,
+    /// Those that are here, by what they are kept under ([`StorePicture::key`]): icons, and until the store is left the screenshots of the plug-ins looked at.
     have: HashMap<String, Picture>,
     /// Stops the last round.
     stop: Arc<AtomicBool>,
@@ -8918,30 +8941,39 @@ struct StorePictures {
 /// goes on with the round there is by then, so however often the page changes there are no more than [`PICTURE_THREADS`].
 #[derive(Default)]
 struct Round {
-    waiting: VecDeque<(Image, bool)>,
+    waiting: VecDeque<(Image, StorePicture)>,
     stop: Arc<AtomicBool>,
     /// The threads that have not been told that nothing is left.
     threads: usize,
 }
 
 impl StorePictures {
-    /// What `index` names for the page that shows and is not here, that plug-in's own first; each with whether it is a
-    /// screenshot. What the index no longer names is let go.
-    fn missing(&mut self, index: &StoreIndex) -> VecDeque<(Image, bool)> {
+    /// What `index` names for the page that shows and is not here, that plug-in's own first. What the index no longer names
+    /// is let go.
+    fn missing(&mut self, index: &StoreIndex) -> VecDeque<(Image, StorePicture)> {
         let Some(of) = &self.looking else { return VecDeque::new() };
         let page = |e: &Entry| e.shown_page().map(Cow::into_owned).unwrap_or_default();
         let shown = index.plugins.iter().find(|e| Some(&e.id) == of.as_ref()).map(page).unwrap_or_default();
-        let own = shown.icon.into_iter().map(|i| (i, false)).chain(shown.shots.into_iter().map(|s| (s.image, true)));
-        let mut all: VecDeque<(Image, bool)> = VecDeque::new();
-        for (image, screenshot) in own.chain(index.plugins.iter().filter_map(|e| Some((page(e).icon?, false)))) {
-            if !all.iter().any(|(i, _)| i.sha256 == image.sha256) {
-                all.push_back((image, screenshot));
-            }
+        let own = shown.icon.into_iter().map(|i| (i, StorePicture::Icon)).chain(shown.shots.into_iter().map(|s| (s.image, StorePicture::Shot)));
+        let icons = index.plugins.iter().filter_map(|e| Some((page(e).icon?, StorePicture::Icon)));
+        let found = self.found.iter().filter_map(|id| index.plugins.iter().find(|e| e.id == *id));
+        let small = found.filter_map(|e| Some((page(e).shots.into_iter().next()?.image, StorePicture::Small))).filter(|(i, _)| !self.have.contains_key(&i.sha256));
+        let mut keys = HashSet::new();
+        let all: VecDeque<(Image, StorePicture)> = own
+            .chain(icons)
+            .chain(small)
+            .filter(|(image, kind)| {
+                let key = kind.key(&image.sha256);
+                !self.have.contains_key(&key) && keys.insert(key)
+            })
+            .collect();
+        let mut named = HashSet::new();
+        for p in index.plugins.iter().filter_map(|e| e.page.as_ref()) {
+            named.extend(p.icon.as_ref().map(|i| i.sha256.clone()));
+            let shots = p.shots.iter().chain(p.en.iter().flat_map(|en| &en.shots));
+            named.extend(shots.flat_map(|s| [StorePicture::Shot, StorePicture::Small].map(|k| k.key(&s.image.sha256))));
         }
-        let pages = || index.plugins.iter().filter_map(|e| e.page.as_ref());
-        let shots = |p: &'_ ft_plugin_store::page::Page, sha256: &str| p.shots.iter().chain(p.en.iter().flat_map(|en| &en.shots)).any(|s| s.image.sha256 == sha256);
-        self.have.retain(|sha256, _| pages().any(|p| p.icon.as_ref().is_some_and(|i| i.sha256 == *sha256) || shots(p, sha256)));
-        all.retain(|(i, _)| !self.have.contains_key(&i.sha256));
+        self.have.retain(|key, _| named.contains(key));
         all
     }
 
@@ -8949,6 +8981,7 @@ impl StorePictures {
     fn leave(&mut self, index: Option<&StoreIndex>) {
         self.stop();
         self.looking = None;
+        self.found.clear();
         let icons = || index.into_iter().flat_map(|i| i.plugins.iter()).filter_map(|e| e.page.as_ref()?.icon.as_ref());
         self.have.retain(|sha256, _| icons().any(|i| i.sha256 == *sha256));
     }
@@ -8960,7 +8993,7 @@ impl StorePictures {
 
     /// A new round, for these: how many threads it adds, one for each while there is room. Those still there may be
     /// held up for long, and are not counted on.
-    fn begin(&mut self, waiting: VecDeque<(Image, bool)>) -> usize {
+    fn begin(&mut self, waiting: VecDeque<(Image, StorePicture)>) -> usize {
         self.stop = Arc::default();
         let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
         let more = waiting.len().min(PICTURE_THREADS.saturating_sub(round.threads));
@@ -8969,10 +9002,10 @@ impl StorePictures {
     }
 
     /// A picture the round with this stop brought; one whose round was stopped is dropped. Whether it was kept.
-    fn take(&mut self, round: &AtomicBool, sha256: String, picture: Picture) -> bool {
+    fn take(&mut self, round: &AtomicBool, key: String, picture: Picture) -> bool {
         let kept = !round.load(Ordering::SeqCst);
         if kept {
-            self.have.insert(sha256, picture);
+            self.have.insert(key, picture);
         }
         kept
     }
@@ -8980,13 +9013,13 @@ impl StorePictures {
 
 /// The next picture, with the stop of its round; with none the thread that asked is to end. The round is free again once
 /// this returns: the threads fetch side by side.
-fn next_picture(round: &Mutex<Round>) -> Option<(Image, bool, Arc<AtomicBool>)> {
+fn next_picture(round: &Mutex<Round>) -> Option<(Image, StorePicture, Arc<AtomicBool>)> {
     let mut round = round.lock().unwrap_or_else(|e| e.into_inner());
     let next = if round.stop.load(Ordering::SeqCst) { None } else { round.waiting.pop_front() };
     if next.is_none() {
         round.threads = round.threads.saturating_sub(1);
     }
-    next.map(|(image, screenshot)| (image, screenshot, round.stop.clone()))
+    next.map(|(image, kind)| (image, kind, round.stop.clone()))
 }
 
 /// How many pictures are fetched at once.
@@ -8994,7 +9027,16 @@ const PICTURE_THREADS: usize = 4;
 
 /// A page of the store shows, that of plug-in `of` or the list ([`PluginsAct::Look`]).
 fn look(of: Option<String>) {
-    with_live(|l| l.pictures.looking = Some(of));
+    with_live(|l| {
+        l.pictures.looking = Some(of);
+        l.pictures.found.clear();
+    });
+    fetch_pictures();
+}
+
+/// The store shows these with a screenshot each ([`PluginsAct::Found`]).
+fn look_for(found: Vec<String>) {
+    with_live(|l| l.pictures.found = found);
     fetch_pictures();
 }
 
@@ -9017,10 +9059,10 @@ fn fetch_pictures() {
     for _ in 0..threads {
         let (of, releases, agent, mailbox, cancel) = (round.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone());
         let work = move || {
-            while let Some((image, screenshot, stop)) = next_picture(&of) {
+            while let Some((image, kind, stop)) = next_picture(&of) {
                 let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
-                match fetch_picture(&get, &image, screenshot) {
-                    Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(stop.clone(), image.sha256, picture)),
+                match fetch_picture(&get, &image, kind) {
+                    Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(stop.clone(), kind.key(&image.sha256), picture)),
                     Err(_) if stop.load(Ordering::SeqCst) => {}
                     Err(why) => log(&format!("plugins: the picture {} was not taken: {why}", image.url)),
                 }
@@ -9040,13 +9082,15 @@ fn fetch_pictures() {
 
 /// What a thread brought back.
 enum Arrived {
-    /// The picture with this SHA-256, and the stop of the round that fetched it.
+    /// The picture kept under this ([`StorePicture::key`]), and the stop of the round that fetched it.
     Picture(Arc<AtomicBool>, String, Picture),
     Index(Result<Index, FetchFailure>),
     /// The package of the plug-in with this id, verified, or the line that says why not: what the step under way fetched.
     Package(String, Result<Box<Package>, String>),
     /// The same, for one of those the person asked for ([`getting`]).
     Got(String, Result<Box<Package>, String>),
+    /// More of one of those has come.
+    Part,
     /// What this plug-in said to its removal.
     Farewell(farewell::Asking, farewell::Said),
 }
@@ -9479,8 +9523,12 @@ pub(super) fn drain() {
     let arrived: Vec<Arrived> = with_live(|l| std::mem::take(&mut *l.mailbox.lock().unwrap_or_else(|e| e.into_inner()))).unwrap_or_default();
     for a in arrived {
         match a {
-            Arrived::Picture(round, sha256, picture) => {
-                if with_live(|l| l.pictures.take(&round, sha256, picture)).unwrap_or(false) {
+            Arrived::Part => {
+                changed();
+                continue;
+            }
+            Arrived::Picture(round, key, picture) => {
+                if with_live(|l| l.pictures.take(&round, key, picture)).unwrap_or(false) {
                     changed();
                 }
                 continue;
@@ -10232,7 +10280,7 @@ fn now_of(l: &Live) -> PluginsNow {
         None => None,
     };
     let step = match (&l.job, &busy) {
-        (Some(Job::Install { id, .. }), Some(line)) => Some(GettingNow { id: id.clone(), line: line.clone(), waits: false }),
+        (Some(Job::Install { id, .. }), Some(line)) => Some(GettingNow { id: id.clone(), line: line.clone(), waits: false, part: None }),
         _ => None,
     };
     let getting = step.into_iter().chain(l.together.waiting()).chain(l.getting_now()).collect();
@@ -10331,6 +10379,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
         PluginsAct::Renew => start_index(),
         PluginsAct::Look(of) => look(of),
+        PluginsAct::Found(ids) => look_for(ids),
         PluginsAct::Open(id, input) => {
             #[cfg(not(test))]
             super::gui::open_plugin(&id, &input);
@@ -10602,19 +10651,19 @@ mod tests {
         super::panel_tests::image_png(&mut png);
         let image = image_at("icon", &png);
         let served = |status, body: &[u8]| server(HashMap::from([(image.url.clone(), (status, body.to_vec()))]));
-        for screenshot in [false, true] {
-            assert!(fetch_picture(&served(200, &png), &image, screenshot).is_ok());
+        for kind in [StorePicture::Icon, StorePicture::Shot, StorePicture::Small] {
+            assert!(fetch_picture(&served(200, &png), &image, kind).is_ok());
             // Another file of the same size; a shorter and a longer one; an answer that is no file; none at all.
             let mut other = png.clone();
             *other.last_mut().unwrap() ^= 1;
             let longer = [png.as_slice(), &[0]].concat();
             for (status, body) in [(200, other.as_slice()), (200, &png[1..]), (200, &longer), (404, &png)] {
-                assert!(fetch_picture(&served(status, body), &image, screenshot).is_err());
+                assert!(fetch_picture(&served(status, body), &image, kind).is_err());
             }
-            assert!(fetch_picture(&server(HashMap::new()), &image, screenshot).is_err());
+            assert!(fetch_picture(&server(HashMap::new()), &image, kind).is_err());
             // The file named, but no picture.
             let text = image_at("text", b"not a picture");
-            assert!(fetch_picture(&server(HashMap::from([(text.url.clone(), (200, b"not a picture".to_vec()))])), &text, screenshot).is_err());
+            assert!(fetch_picture(&server(HashMap::from([(text.url.clone(), (200, b"not a picture".to_vec()))])), &text, kind).is_err());
         }
     }
 
@@ -10624,21 +10673,28 @@ mod tests {
         let index = StoreIndex { at: Instant::now(), plugins: vec![shown_entry("a", "ia", &["a1", "a2"]), shown_entry("b", "ib", &["b1"]), shown_entry("c", "ia", &[])].into() };
         let mut p = StorePictures::default();
         let names = |p: &mut StorePictures| p.missing(&index).into_iter().map(|(i, shot)| (i.url.rsplit('/').next().unwrap().trim_end_matches(".png").to_string(), shot)).collect::<Vec<_>>();
-        let of = |list: &[(&str, bool)]| list.iter().map(|(n, s)| (n.to_string(), *s)).collect::<Vec<_>>();
+        let of = |list: &[(&str, StorePicture)]| list.iter().map(|(n, s)| (n.to_string(), *s)).collect::<Vec<_>>();
         assert_eq!(names(&mut p), [], "no page of the store shows");
         p.looking = Some(None);
-        assert_eq!(names(&mut p), of(&[("ia", false), ("ib", false)]), "each file once");
+        assert_eq!(names(&mut p), of(&[("ia", StorePicture::Icon), ("ib", StorePicture::Icon)]), "each file once");
         p.looking = Some(Some("b".into()));
-        assert_eq!(names(&mut p), of(&[("ib", false), ("b1", true), ("ia", false)]));
+        assert_eq!(names(&mut p), of(&[("ib", StorePicture::Icon), ("b1", StorePicture::Shot), ("ia", StorePicture::Icon)]));
         let picture = Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap();
         for name in ["ib", "b1", "gone"] {
             p.have.insert(image_at(name, name.as_bytes()).sha256, picture.clone());
         }
-        assert_eq!(names(&mut p), of(&[("ia", false)]));
+        assert_eq!(names(&mut p), of(&[("ia", StorePicture::Icon)]));
         assert_eq!(p.have.len(), 2, "what the index no longer names is let go");
+        // What is looked for shows the first screenshot of each, small: none for the one that is here as large as it is.
+        p.found = ["b", "a", "c", "gone"].map(String::from).into();
+        assert_eq!(names(&mut p), of(&[("ia", StorePicture::Icon), ("a1", StorePicture::Small)]));
+        p.have.insert(StorePicture::Small.key(&image_at("a1", b"a1").sha256), picture.clone());
+        assert_eq!((names(&mut p), p.have.len()), (of(&[("ia", StorePicture::Icon)]), 3));
+        p.looking = Some(Some("a".into()));
+        assert_eq!(names(&mut p), of(&[("ia", StorePicture::Icon), ("a1", StorePicture::Shot), ("a2", StorePicture::Shot)]), "its own page shows it large");
         let stop = p.stop.clone();
         p.leave(Some(&index));
-        assert!(stop.load(Ordering::SeqCst) && p.looking.is_none());
+        assert!(stop.load(Ordering::SeqCst) && p.looking.is_none() && p.found.is_empty());
         assert_eq!(p.have.keys().collect::<Vec<_>>(), [&image_at("ib", b"ib").sha256]);
         // One that comes in after its round was stopped is dropped; the next round's is kept.
         assert!(!p.take(&stop, "late".into(), picture.clone()) && !p.have.contains_key("late"));
@@ -10649,10 +10705,10 @@ mod tests {
     #[test]
     fn the_threads_take_their_pictures_side_by_side() {
         let mut p = StorePictures::default();
-        p.begin(VecDeque::from([(image_at("a", b"a"), false), (image_at("b", b"b"), true)]));
-        while let Some((_, screenshot, stop)) = next_picture(&p.round) {
+        p.begin(VecDeque::from([(image_at("a", b"a"), StorePicture::Icon), (image_at("b", b"b"), StorePicture::Shot)]));
+        while let Some((_, kind, stop)) = next_picture(&p.round) {
             assert!(p.round.try_lock().is_ok(), "free while this one is fetched");
-            stop.store(!screenshot, Ordering::SeqCst);
+            stop.store(kind == StorePicture::Icon, Ordering::SeqCst);
         }
         assert_eq!(p.round.lock().unwrap().waiting.len(), 1);
     }
@@ -10661,7 +10717,7 @@ mod tests {
     /// are go on with the page that shows.
     #[test]
     fn the_threads_for_pictures_stay_as_few_however_often_the_page_changes() {
-        let some = |of: &str, n: usize| (0..n).map(|i| (image_at(&format!("{of}{i}"), of.as_bytes()), false)).collect::<VecDeque<_>>();
+        let some = |of: &str, n: usize| (0..n).map(|i| (image_at(&format!("{of}{i}"), of.as_bytes()), StorePicture::Icon)).collect::<VecDeque<_>>();
         let mut p = StorePictures::default();
         assert_eq!(p.begin(some("a", 1)), 1);
         let (_, _, first) = next_picture(&p.round).unwrap();
@@ -10884,7 +10940,7 @@ mod tests {
     /// Until the step's thread delivered, then its result applied.
     pub(super) fn wait_and_drain() {
         let until = Instant::now() + Duration::from_secs(20);
-        while with_live(|l| l.mailbox.lock().unwrap().is_empty()).unwrap() {
+        while with_live(|l| l.mailbox.lock().unwrap().iter().all(|a| matches!(a, Arrived::Part))).unwrap() {
             assert!(Instant::now() < until, "the step never came back");
             std::thread::sleep(Duration::from_millis(10));
         }
