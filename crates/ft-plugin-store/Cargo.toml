@@ -14,7 +14,7 @@ ft-update-core = { path = "../ft-update-core", version = "0.0.0" }
 # Inflating a package's entries, with a size limit; the same version GPUI's own tree already carries.
 miniz_oxide = "0.8"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["raw_value"] }
+serde_json = "1"
 
 # What tells one folder from another (`install::StdFs`).
 [target.'cfg(windows)'.dependencies]

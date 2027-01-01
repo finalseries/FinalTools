@@ -24,6 +24,7 @@ pub mod catalog;
 pub mod front;
 pub mod index;
 pub mod install;
+mod json;
 pub mod news;
 pub mod package;
 pub mod page;

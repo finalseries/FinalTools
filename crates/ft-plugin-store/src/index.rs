@@ -11,7 +11,6 @@
 //! ([`crate::package::matches`]), so what the store page showed is what gets installed.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::fmt;
 
 use ft_common::lang;
@@ -20,10 +19,10 @@ use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use serde_json::value::RawValue;
 
+use crate::json;
 use crate::news::{Collection, Kind, MAX_COLLECTIONS, MAX_OWN, News};
 use crate::page::Page;
 
@@ -88,33 +87,11 @@ pub struct File {
     pub generated: u64,
     pub plugins: Vec<EntryFile>,
     /// What is new in FinalTools itself ([`News`]), a list as written: one that is off its shape is left out by itself.
-    #[serde(default, deserialize_with = "apart", skip_serializing_if = "Value::is_null")]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub news: Value,
     /// Plug-ins that go together ([`Collection`]), in the same way.
-    #[serde(default, deserialize_with = "apart", skip_serializing_if = "Value::is_null")]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub collections: Value,
-}
-
-/// How deep the parts that are left out by themselves are read. None of them is more than 7 deep.
-const MAX_DEPTH: usize = 12;
-
-/// Such a part, with null for each value in it that cannot be read: a number too large, say, or one nested deeper than
-/// [`MAX_DEPTH`]. Read at once with the index, it would cost the index.
-fn apart<'de, D: Deserializer<'de>>(from: D) -> Result<Value, D::Error> {
-    Ok(value_of(&Box::<RawValue>::deserialize(from)?, MAX_DEPTH))
-}
-
-fn value_of(raw: &RawValue, depth: usize) -> Value {
-    let text = raw.get();
-    if depth == 0 {
-        return Value::Null;
-    }
-    match text.as_bytes().first() {
-        Some(b'{') => serde_json::from_str::<BTreeMap<String, &RawValue>>(text).map(|m| m.into_iter().map(|(k, v)| (k, value_of(v, depth - 1))).collect()),
-        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text).map(|l| l.into_iter().map(|v| value_of(v, depth - 1)).collect()),
-        _ => serde_json::from_str(text),
-    }
-    .unwrap_or_default()
 }
 
 fn yes() -> bool {
@@ -155,7 +132,7 @@ pub struct EntryFile {
     #[serde(default, deserialize_with = "manifest::object", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
     /// What the store's page of it shows ([`Page`]), as written: one that is off its shape leaves the entry without a page.
-    #[serde(default, deserialize_with = "apart", skip_serializing_if = "Value::is_null")]
+    #[serde(default, skip_serializing_if = "Value::is_null")]
     pub page: Value,
     pub package: PackageFile,
 }
@@ -409,7 +386,7 @@ pub fn decode(text: &str, releases: &str) -> Result<Index, Refusal> {
     if text.len() > MAX_INDEX {
         return Err(Refusal::TooLong);
     }
-    let file: File = serde_json::from_str(text).map_err(|_| Refusal::Json)?;
+    let file: File = json::read(text).and_then(|file| serde_json::from_value(file).ok()).ok_or(Refusal::Json)?;
     if file.v != FORMAT {
         return Err(Refusal::Format(file.v));
     }
@@ -669,19 +646,30 @@ pub(crate) mod tests {
 
     #[test]
     fn what_cannot_be_read_costs_nothing_but_itself() {
-        let deep = format!("{}{}", "[".repeat(5000), "]".repeat(5000));
         let feature = crate::news::tests::feature().to_string().replace("https://a.example", &format!("{R}/download/store-index"));
         let both = r##"{"title":"一起用","lead":"两个扩展","background":"#000000","ink":"light","plugins":["a","b"]}"##;
         let written = |page: &str| serde_json::to_string(&entry("a", "0.4.0")).unwrap().replacen('{', &format!(r#"{{"page":{page},"#), 1);
-        for off in [deep.as_str(), "1e400", r#""\ud800""#] {
+        for off in json::tests::unreadables() {
             let page = |page: &str| {
                 let text = format!(r#"{{"v":1,"plugins":[{}]}}"#, written(page));
                 decode(&text, R).unwrap().plugins.remove(0).page
             };
-            assert_eq!(page(off), None);
-            let bad = page(&format!(r#"{{"summary":"一句话","later":{off},"category":{off},"news":{{"kind":"feature","since":{off}}}}}"#)).unwrap();
-            assert_eq!((bad.summary.as_str(), bad.category, bad.news), ("一句话", None, None));
-            let english = page(&format!(r#"{{"summary":"一句话","news":{}}}"#, feature.replace(r#""Drop a game in, and it finds the console""#, off)));
+            assert_eq!(page(&off), None);
+            let asks = serde_json::to_string(&entry("a", "0.4.0")).unwrap().replacen('{', &format!(r#"{{"permissions":{off},"#), 1);
+            let why = decode(&format!(r#"{{"v":1,"plugins":[{asks}]}}"#), R);
+            assert_eq!(why, Err(Refusal::Entry { at: 0, id: "a".into(), why: EntryRefusal::Manifest(manifest::Refusal::Permissions) }), "it is not as if it asked for none");
+            let bad = page(&format!(r#"{{"summary":"一句话","later":{off},"category":{off},"online":{off},"news":{{"kind":"feature","since":{off}}}}}"#)).unwrap();
+            assert_eq!((bad.summary.as_str(), bad.category, bad.online, bad.news), ("一句话", None, None, None));
+            for part in ["features", "needs", "icon", "shots", "en"] {
+                assert_eq!(page(&format!(r#"{{"summary":"一句话","{part}":{off}}}"#)), None, "{part} is not as if it were not said");
+            }
+            for at in ["/sections/0/image", "/points", "/before", "/cover"] {
+                let mut card: Value = serde_json::from_str(&feature).unwrap();
+                *card.pointer_mut(at).unwrap() = "HERE".into();
+                let held = page(&format!(r#"{{"summary":"一句话","news":{}}}"#, card.to_string().replace(r#""HERE""#, &off))).unwrap();
+                assert_eq!(held.news, None, "{at}");
+            }
+            let english = page(&format!(r#"{{"summary":"一句话","news":{}}}"#, feature.replace(r#""Drop a game in, and it finds the console""#, &off)));
             assert_eq!(english.unwrap().news.map(|n| n.en), Some(None), "only the English is left out");
 
             let text = format!(r#"{{"v":1,"news":[{off},{{"kind":"feature","since":{off}}},{feature}],"collections":[{both},{{"title":{off}}}],"plugins":[{},{}]}}"#, written("null"), serde_json::to_string(&entry("b", "0.1.0")).unwrap());
