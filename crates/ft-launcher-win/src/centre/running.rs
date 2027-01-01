@@ -588,16 +588,17 @@ impl Live {
         }
         let shares = now.parts.iter().map(|p| {
             let used = p.used?;
-            let used_at = used.at.unwrap_or(at);
-            let of = |s: &Sample| s.parts.iter().find(|b| b.part == p.part).and_then(|b| b.used);
-            // Over less than this a share says little. Each was read at a time of its own, however long the others took.
-            let (was, was_at) = self.samples.iter().rev().map(|s| (of(s), of(s).and_then(|u| u.at).unwrap_or(s.at))).find(|(_, was_at)| used_at.saturating_duration_since(*was_at) >= Duration::from_secs(1))?;
-            // One that was started again has none of its own before.
-            let was = was.filter(|was| was.began == used.began)?;
-            let between = used_at.saturating_duration_since(was_at);
+            let (used_at, cpu) = (used.at.unwrap_or(at), used.cpu?);
+            // Each was read at a time of its own, however long the others took, and not every time. One that was started again has none of
+            // its own before.
+            let (was, between) = self.samples.iter().rev().find_map(|s| {
+                let was = s.parts.iter().find(|b| b.part == p.part)?.used.filter(|was| was.began == used.began)?;
+                let between = used_at.saturating_duration_since(was.at.unwrap_or(s.at));
+                // Over less than this a share says little.
+                (between >= Duration::from_secs(1)).then_some((was.cpu?, between))
+            })?;
             let over = between.as_secs_f64() * f64::from(now.processors.max(1));
-            let spent = used.cpu?.checked_sub(was.cpu?)?.as_secs_f64();
-            (over > 0.0).then(|| (spent / over).min(1.0))
+            Some((cpu.checked_sub(was)?.as_secs_f64() / over).min(1.0))
         });
         let mut shares: Vec<Option<f64>> = shares.collect();
         // They are read one after the other, each over a time of its own: all together they had no more than there is.
@@ -1371,6 +1372,15 @@ mod tests {
         assert_eq!(take(50, 4_000, 2_050), text::reading(), "a full one, but for a moment");
         assert_eq!(take(550, 6_000, 3_000), "55.0%");
         assert_eq!(usage().peak, text::peak("55.0%"));
+        // One that could not be read in between is no reason to have none after it.
+        let unread = || {
+            let mut n = read(0, 7_000);
+            n.parts[0].used = n.parts[0].used.map(|u| Used { cpu: None, ..u });
+            n
+        };
+        with_live(|l| l.take(unread(), start + Duration::from_millis(8_000), true));
+        assert_eq!(usage().total, text::unread());
+        assert_eq!(take(1_550, 10_000, 8_000), "20.0%");
         leave();
     }
 

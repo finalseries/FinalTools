@@ -782,7 +782,8 @@ fn plugin_state(seen: &Seen, limit: u64) -> (State, Vec<String>) {
         return (State::Unjudged, vec![why]);
     };
     let busy = (j.processor.0 > State::Well).then(|| text::busy(&health::percent(j.processor.1)));
-    (j.state(), memory_why(j.memory, j.claimed, limit).into_iter().chain(busy).collect())
+    let unread = seen.unread.then(|| text::unread().into());
+    (j.state(), memory_why(j.memory, j.claimed, limit).into_iter().chain(busy).chain(unread).collect())
 }
 
 fn plugin_part(of: &Of, icons: &HashMap<String, Picture>) -> PartNow {
@@ -811,7 +812,7 @@ fn plugins_now() -> Vec<PartNow> {
                 let (state, mut why) = plugin_state(&seen, s.of.limit());
                 why.extend(of_id.get(s.of.id.as_str()).filter(|e| e.version == s.of.version).map(|e| text::went(&e.trouble.short(), &health::ago(at, e.when))));
                 let claimed = r.map(|r| r.claimed);
-                PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: place_of(&s.of, seen.judged.map(|j| j.claimed)), processes: rows(&each), ..base }
+                PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: place_of(&s.of, seen.judged.filter(|_| !seen.unread).map(|j| j.claimed)), processes: rows(&each), ..base }
             }
             Standing::Failed { trouble, at: when, waits } => {
                 let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });

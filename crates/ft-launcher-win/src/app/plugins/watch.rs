@@ -336,7 +336,7 @@ impl Watch {
                 return None;
             }
             // All of it at once, with no wait for anybody: nothing of what comes after is among it.
-            let new = self.judge_now(&mut i, !window, true);
+            let new = self.judge_now(&mut i, !window);
             i.untold = self.found(&i, new);
             i.stirs();
             if i.untold.is_empty() {
@@ -397,19 +397,14 @@ impl Watch {
     /// Judges it, if it rests long enough. What is newly wrong comes back for a record, as it is at this moment; its memory is still
     /// to be looked into ([`looked_into`]).
     pub(super) fn judge(&self) -> Vec<Facts> {
-        self.judged(false)
-    }
-
-    /// The same, where it may be for the `last` time.
-    fn judged(&self, last: bool) -> Vec<Facts> {
         let mut i = self.inner();
-        let new = self.judge_now(&mut i, true, last);
+        let new = self.judge_now(&mut i, true);
         self.found(&i, new)
     }
 
     /// The judgement itself: whether its memory, if what it has is what it has at rest, and its time of the processor are newly wrong.
-    /// Where that is the `last` of this rest, its time of the processor is judged also where its memory can't be read.
-    fn judge_now(&self, i: &mut Inner, memory: bool, last: bool) -> (bool, bool) {
+    /// Its time of the processor is judged also where its memory can't be read.
+    fn judge_now(&self, i: &mut Inner, memory: bool) -> (bool, bool) {
         if i.rests && i.rest.is_none() {
             i.lies_down();
         }
@@ -420,12 +415,13 @@ impl Watch {
         // Its time of the processor is of this moment; the rest takes longer to read.
         let ((cpu, clock, read), at) = Moment::of(|| (i.cpu(), i.clock(), i.sample()));
         let Some(rest) = i.rest.as_mut() else { return (false, false) };
-        let memory = memory && read.is_some();
-        let now_is = cpu.zip(read.or_else(|| last.then(Default::default)));
-        let judged = now_is.and_then(|(cpu, (each, all))| Some((each, rest.judge(clock, all.claimed, cpu, self.of.limit())?)));
-        let (each, judged) = judged.unzip();
         // What it was before says nothing of now.
-        (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
+        i.unread = read.is_none();
+        let memory = memory && read.is_some();
+        let (each, all) = read.unwrap_or_default();
+        let judged = cpu.and_then(|cpu| rest.judge(clock, all.claimed, cpu, self.of.limit()));
+        (i.judged, i.each) = (judged, each);
+        i.unread |= judged.is_none();
         let Some(judged) = judged else { return (false, false) };
         let then = now();
         if memory {
@@ -462,7 +458,7 @@ impl Watch {
     fn unwell(&self) -> Vec<Facts> {
         let found = {
             let mut i = self.inner();
-            self.judge_now(&mut i, true, true);
+            self.judge_now(&mut i, true);
             self.found(&i, (true, true))
         };
         looked_into(found)
@@ -510,7 +506,9 @@ impl Watch {
 
     fn seen(&self) -> Seen {
         let i = self.inner();
-        Seen { judged: i.judged, rests: i.rests, doing: i.doing.map(|(job, _)| job), panel: i.panel, window: i.window, unread: i.unread }
+        // Without its memory it is only known to be wrong.
+        let judged = i.judged.filter(|j| !i.unread || j.processor.0 > State::Well);
+        Seen { judged, rests: i.rests, doing: i.doing.map(|(job, _)| job), panel: i.panel, window: i.window, unread: i.unread }
     }
 
     /// What it did, each with how many times in a row.
@@ -874,7 +872,7 @@ impl Plugins {
         // Nobody asks it for what it did not tell yet once it is none of these.
         let found = {
             let _looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
-            [watch.untold(), watch.judged(true)]
+            [watch.untold(), watch.judge()]
         };
         self.tell(found.into_iter().flat_map(looked_into));
         self.news.extend(watch.take_highest().map(|(most, at)| News::Rested(of.clone(), most, at)));
@@ -1243,6 +1241,30 @@ mod tests {
         let _ = p.end_plugin("echo");
         let found = troubles(&mut p);
         assert!(is_it(&found), "{found:?}");
+        drop(p);
+        gone(&data);
+    }
+
+    /// A minute in which it was at work is one, though its memory could not be read at the end of it.
+    #[test]
+    fn a_minute_is_judged_where_its_memory_cannot_be_read() {
+        let (data, mut p) = begun("watch-unread-minute", "");
+        let judged = |unreadable, worked| {
+            let w = watch(&p);
+            {
+                let mut i = w.inner();
+                (i.unreadable, i.ahead, i.worked) = (unreadable, i.ahead + LONG, i.worked + worked);
+            }
+            let found = w.judge();
+            (found.len(), w.seen())
+        };
+        let (new, seen) = judged(true, LONG * 2 / 3);
+        assert!(new == 1 && seen.unread && seen.judged.is_some_and(|j| j.processor.0 == State::Unwell && j.memory == State::Well), "{seen:?}");
+        let (new, seen) = judged(true, Duration::ZERO);
+        assert!(new == 0 && seen.unread && seen.judged.is_none(), "{seen:?}");
+        let (new, seen) = judged(false, Duration::ZERO);
+        assert!(new == 0 && !seen.unread && seen.judged.is_some_and(|j| j.state() == State::Well && j.claimed > 0), "{seen:?}");
+        assert!(troubles(&mut p).is_empty() && watch(&p).inner().highest.get().is_some());
         drop(p);
         gone(&data);
     }
