@@ -11,6 +11,7 @@
 //! ([`crate::package::matches`]), so what the store page showed is what gets installed.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt;
 
 use ft_common::lang;
@@ -18,9 +19,10 @@ use ft_plugin_core::manifest::{self, App, English, Manifest, Plugin};
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
-use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::news::{Collection, Kind, MAX_COLLECTIONS, MAX_OWN, News};
 use crate::page::Page;
@@ -86,79 +88,33 @@ pub struct File {
     pub generated: u64,
     pub plugins: Vec<EntryFile>,
     /// What is new in FinalTools itself ([`News`]), a list as written: one that is off its shape is left out by itself.
-    #[serde(default, deserialize_with = "shallow", skip_serializing_if = "Value::is_null")]
+    #[serde(default, deserialize_with = "apart", skip_serializing_if = "Value::is_null")]
     pub news: Value,
     /// Plug-ins that go together ([`Collection`]), in the same way.
-    #[serde(default, deserialize_with = "shallow", skip_serializing_if = "Value::is_null")]
+    #[serde(default, deserialize_with = "apart", skip_serializing_if = "Value::is_null")]
     pub collections: Value,
 }
 
 /// How deep the parts that are left out by themselves are read. None of them is more than 7 deep.
 const MAX_DEPTH: usize = 12;
 
-/// Such a part, with null for what is deeper in it than [`MAX_DEPTH`]. Read whole, one that is nested past what the
-/// parser takes would cost the index; what is only passed over has no such limit.
-fn shallow<'de, D: Deserializer<'de>>(from: D) -> Result<Value, D::Error> {
-    Shallow(MAX_DEPTH).deserialize(from)
+/// Such a part, with null for each value in it that cannot be read: a number too large, say, or one nested deeper than
+/// [`MAX_DEPTH`]. Read at once with the index, it would cost the index.
+fn apart<'de, D: Deserializer<'de>>(from: D) -> Result<Value, D::Error> {
+    Ok(value_of(&Box::<RawValue>::deserialize(from)?, MAX_DEPTH))
 }
 
-#[derive(Clone, Copy)]
-struct Shallow(usize);
-
-impl<'de> DeserializeSeed<'de> for Shallow {
-    type Value = Value;
-
-    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Value, D::Error> {
-        if self.0 == 0 { IgnoredAny::deserialize(from).map(|_| Value::Null) } else { from.deserialize_any(self) }
+fn value_of(raw: &RawValue, depth: usize) -> Value {
+    let text = raw.get();
+    if depth == 0 {
+        return Value::Null;
     }
-}
-
-impl<'de> Visitor<'de> for Shallow {
-    type Value = Value;
-
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "any JSON value")
+    match text.as_bytes().first() {
+        Some(b'{') => serde_json::from_str::<BTreeMap<String, &RawValue>>(text).map(|m| m.into_iter().map(|(k, v)| (k, value_of(v, depth - 1))).collect()),
+        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text).map(|l| l.into_iter().map(|v| value_of(v, depth - 1)).collect()),
+        _ => serde_json::from_str(text),
     }
-
-    fn visit_unit<E>(self) -> Result<Value, E> {
-        Ok(Value::Null)
-    }
-
-    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
-        Ok(v.into())
-    }
-
-    fn visit_seq<A: SeqAccess<'de>>(self, mut from: A) -> Result<Value, A::Error> {
-        let mut list = Vec::new();
-        while let Some(v) = from.next_element_seed(Shallow(self.0 - 1))? {
-            list.push(v);
-        }
-        Ok(Value::Array(list))
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut from: A) -> Result<Value, A::Error> {
-        let mut map = serde_json::Map::new();
-        while let Some(key) = from.next_key::<String>()? {
-            map.insert(key, from.next_value_seed(Shallow(self.0 - 1))?);
-        }
-        Ok(Value::Object(map))
-    }
+    .unwrap_or_default()
 }
 
 fn yes() -> bool {
@@ -199,7 +155,7 @@ pub struct EntryFile {
     #[serde(default, deserialize_with = "manifest::object", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
     /// What the store's page of it shows ([`Page`]), as written: one that is off its shape leaves the entry without a page.
-    #[serde(default, deserialize_with = "shallow", skip_serializing_if = "Value::is_null")]
+    #[serde(default, deserialize_with = "apart", skip_serializing_if = "Value::is_null")]
     pub page: Value,
     pub package: PackageFile,
 }
@@ -712,17 +668,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn what_is_nested_past_the_parser_costs_nothing_but_itself() {
-        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+    fn what_cannot_be_read_costs_nothing_but_itself() {
+        let deep = format!("{}{}", "[".repeat(5000), "]".repeat(5000));
         let feature = crate::news::tests::feature().to_string().replace("https://a.example", &format!("{R}/download/store-index"));
         let both = r##"{"title":"一起用","lead":"两个扩展","background":"#000000","ink":"light","plugins":["a","b"]}"##;
-        let text = encode(&file(vec![EntryFile { page: serde_json::json!({ "summary": "一句话", "x": 0 }), ..entry("a", "0.1.0") }, EntryFile { page: serde_json::json!("x"), ..entry("b", "0.1.0") }]));
-        let text = text.replace("\"x\": 0", &format!("\"later\": {0}, \"news\": {{\"kind\": {0}}}", deep(5000))).replace("\"page\": \"x\"", &format!("\"page\": {}", deep(5000)));
-        let text = text.replacen('{', &format!("{{\"news\": [{0}, {{\"title\": {0}}}, {feature}], \"collections\": [{both}, {0}],", deep(5000)), 1);
-        let index = decode(&text, R).unwrap();
-        assert_eq!((index.news.len(), index.collections.len()), (1, 1), "the good ones are kept");
-        assert_eq!(index.plugins[0].page.as_ref().map(|p| (p.summary.as_str(), &p.news)), Some(("一句话", &None)));
-        assert_eq!(index.plugins[1].page, None);
+        let written = |page: &str| serde_json::to_string(&entry("a", "0.4.0")).unwrap().replacen('{', &format!(r#"{{"page":{page},"#), 1);
+        for off in [deep.as_str(), "1e400", r#""\ud800""#] {
+            let page = |page: &str| {
+                let text = format!(r#"{{"v":1,"plugins":[{}]}}"#, written(page));
+                decode(&text, R).unwrap().plugins.remove(0).page
+            };
+            assert_eq!(page(off), None);
+            let bad = page(&format!(r#"{{"summary":"一句话","later":{off},"category":{off},"news":{{"kind":"feature","since":{off}}}}}"#)).unwrap();
+            assert_eq!((bad.summary.as_str(), bad.category, bad.news), ("一句话", None, None));
+            let english = page(&format!(r#"{{"summary":"一句话","news":{}}}"#, feature.replace(r#""Drop a game in, and it finds the console""#, off)));
+            assert_eq!(english.unwrap().news.map(|n| n.en), Some(None), "only the English is left out");
+
+            let text = format!(r#"{{"v":1,"news":[{off},{{"kind":"feature","since":{off}}},{feature}],"collections":[{both},{{"title":{off}}}],"plugins":[{},{}]}}"#, written("null"), serde_json::to_string(&entry("b", "0.1.0")).unwrap());
+            let index = decode(&text, R).unwrap();
+            assert_eq!((index.news.len(), index.collections.len()), (1, 1), "the good ones are kept");
+        }
     }
 
     #[test]
