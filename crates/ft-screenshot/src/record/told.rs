@@ -58,7 +58,11 @@ impl Saved {
             }
         }
         told.look_at_screens();
-        told.show()?;
+        match told.show() {
+            // It is made all the same, and the end is told if it can be.
+            Err(n) if told.making() => report(FromHelper::Notice(n)),
+            shown => shown?,
+        }
         Ok(told)
     }
 }
@@ -337,7 +341,9 @@ impl Told {
         Next::Stay
     }
 
-    pub fn poll(&mut self, tick: bool) -> Next {
+    /// What is chosen can have changed while this was hidden.
+    pub fn poll(&mut self, tick: bool, choices: Choices) -> Next {
+        self.choices = choices;
         for (on, heard) in mouse::take() {
             let Some(strip) = self.strip.as_mut().filter(|_| on == On::Bar) else {
                 continue;

@@ -482,7 +482,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 }
             }
         } else if let Some(shown) = &mut told {
-            let next = shown.poll(tick);
+            let next = shown.poll(tick, choices);
             if shown.choices() != choices {
                 choices = shown.choices();
                 report(FromHelper::Choices(choices));

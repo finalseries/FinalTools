@@ -42,8 +42,8 @@ const LEAVE: Duration = Duration::from_millis(850);
 #[derive(Clone, Debug)]
 pub struct Film {
     pub file: PathBuf,
-    /// From before it got its name. None if it could not be had, and then it is
-    /// never deleted.
+    /// From before it got its name. None if it could not be had, and then there
+    /// is no GIF of it, for it could be another film by now.
     pub number: Option<Number>,
     pub length: u64,
     pub size: (u32, u32),
@@ -168,11 +168,11 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
         file: film, number, ..
     } = &plan.film;
     let source = hold(film, shared)?;
-    if let Some(number) = number {
+    let there = Number::of_open(&source).ok().zip(*number);
+    let (there, number) = there.ok_or(Unmade::Read)?;
+    if there != number {
         // Another one has its name, or a link that leads to one.
-        if Number::of_open(&source).map_err(|_| Unmade::Read)? != *number {
-            return Err(Unmade::Gone);
-        }
+        return Err(Unmade::Gone);
     }
     let folder = film.parent().ok_or(Unmade::Write)?;
     enough(folder)?;
@@ -194,11 +194,10 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
         // If it can not be, the next start removes it.
         files::delete(&gif);
     })?;
-    let goes = || number.is_some_and(|number| files::remove_own(film, number));
     Ok(Made {
         file,
         bytes: shared.bytes.load(Ordering::Relaxed),
-        film_stays: plan.instead && !goes(),
+        film_stays: plan.instead && !files::remove_own(film, number),
     })
 }
 
@@ -445,7 +444,11 @@ impl<W: Write> Gif<W> {
         };
         let mut left = until.saturating_sub(began);
         loop {
-            let now = left.min(LONGEST);
+            // What is left for the last one is never too short to be shown.
+            let now = match left {
+                0..=LONGEST => left,
+                _ => LONGEST.min(left - Beat::LEAST),
+            };
             frame.delay = now as u16;
             self.encoder
                 .write_lzw_pre_encoded_frame(&frame)

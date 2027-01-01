@@ -93,7 +93,7 @@ impl Beat {
     const NEAR: u64 = SECOND / 500;
     /// The least a picture can last. Many programs show a shorter one for
     /// longer.
-    const LEAST: u64 = 2;
+    pub const LEAST: u64 = 2;
     /// A film without gaps has a picture within this of each even time.
     const EVEN: u64 = SECOND / 25;
 

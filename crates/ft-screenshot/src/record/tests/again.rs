@@ -168,24 +168,37 @@ fn a_gif_shows_what_the_film_does() {
 fn a_gif_that_is_given_up_leaves_nothing() {
     let Some(hardware) = ready(SMALL) else { return };
     let folder = Folder::new("cancel");
-    let film = film_of(&folder, 300, hardware);
+    let mut film = film_of(&folder, 300, hardware);
     let names = folder.names();
     for closes in [false, true] {
-        let job = gif::Job::start(plan(&film, Choices::default(), true)).unwrap();
-        let until = now() + 20 * SECOND;
-        while job.view().1 == 0 && now() < until {
-            sleep(Duration::from_millis(1));
+        let mut cancelled = false;
+        for _ in 0..5 {
+            let job = gif::Job::start(plan(&film, Choices::default(), true)).unwrap();
+            let until = now() + 20 * SECOND;
+            while job.view().1 == 0 && now() < until {
+                sleep(Duration::from_millis(1));
+            }
+            let since = Instant::now();
+            if closes {
+                job.leave();
+            } else {
+                job.cancel();
+            }
+            let done = wait_for(&job);
+            let took = since.elapsed();
+            // Within one second, but a computer that tests can be busy.
+            assert!(took < Duration::from_secs(3), "{took:?}");
+            if let Ok(made) = done {
+                // This thread was away for so long that there was a GIF by then.
+                fs::remove_file(made.file).unwrap();
+                film = film_of(&folder, 300, hardware);
+                continue;
+            }
+            assert_eq!(done, Err(Unmade::Cancelled));
+            cancelled = true;
+            break;
         }
-        let since = Instant::now();
-        if closes {
-            job.leave();
-        } else {
-            job.cancel();
-        }
-        assert_eq!(wait_for(&job), Err(Unmade::Cancelled));
-        let took = since.elapsed();
-        // Within one second, but a computer that tests can be busy.
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(cancelled);
         assert_eq!(folder.names(), names);
     }
     // Nobody waited for the one that reads, and it lets go of the film on its own.
@@ -194,6 +207,12 @@ fn a_gif_that_is_given_up_leaves_nothing() {
         assert!(now() < until, "the film is still held");
         sleep(Duration::from_millis(10));
     }
+    // Without its number it could be another film.
+    let mut unknown = film.clone();
+    unknown.number = None;
+    let job = gif::Job::start(plan(&unknown, Choices::default(), true)).unwrap();
+    assert_eq!(wait_for(&job), Err(Unmade::Read));
+    assert_eq!(folder.names(), names);
     // What is no film, and what is not there.
     for (gone, why) in [(false, Unmade::Read), (true, Unmade::Gone)] {
         fs::write(&film.file, b"this is no film").unwrap();
@@ -232,6 +251,15 @@ fn a_still_picture_lasts_as_long_as_it_did() {
         there.map(|(_, lasts)| lasts).sum()
     };
     assert_eq!((of(grey(90)), of(grey(200))), (200_000, 50_000));
+    // None of its parts is too short to be shown for what it says.
+    for long in [65_535, 65_536, 65_537, 131_071] {
+        let mut gif = Gif::new(File::create(&path).unwrap(), (2, 1)).unwrap();
+        gif.add(part(90, None), 0).unwrap();
+        gif.finish(long * SECOND / 100).unwrap();
+        let lasts: Vec<_> = shown(&path).pictures.iter().map(|(_, n)| *n).collect();
+        assert!(lasts.iter().all(|n| *n >= 2), "{lasts:?}");
+        assert_eq!(lasts.iter().sum::<u64>(), long);
+    }
     let empty = Gif::new(Vec::new(), (2, 1)).unwrap();
     assert_eq!(empty.finish(SECOND), Err(Unmade::Read));
 }
@@ -385,7 +413,7 @@ fn press(told: &mut Told, button: Button) -> Next {
     for m in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
         unsafe { SendMessageW(window, m, Some(WPARAM(1)), Some(at)) };
     }
-    told.poll(false)
+    told.poll(false, told.choices())
 }
 
 fn end_of(film: gif::Film, choices: Choices, layout: Layout) -> Saved {
@@ -418,7 +446,7 @@ fn until_made(told: &mut Told) {
     while told.making() {
         assert!(now() < until);
         sleep(Duration::from_millis(5));
-        assert_eq!(told.poll(false), Next::Stay);
+        assert_eq!(told.poll(false, told.choices()), Next::Stay);
     }
 }
 
@@ -468,7 +496,7 @@ fn the_notice_makes_one_gif_after_the_other() {
     let until = now() + 20 * SECOND;
     while next == Next::Stay && now() < until {
         sleep(Duration::from_millis(5));
-        next = told.poll(false);
+        next = told.poll(false, told.choices());
     }
     assert_eq!(next, Next::Over);
     assert_eq!(folder.names().len(), 2);
@@ -519,6 +547,9 @@ fn only_the_film_goes_for_its_gif() {
     let mut told = end_of(film.clone(), gif, layout).tell(|_| ()).unwrap();
     until_made(&mut told);
     assert_eq!(folder.names().len(), 2);
+    // Chosen in between, while this was hidden.
+    told.poll(false, Choices::default());
+    assert_eq!(told.choices(), Choices::default());
     assert!(told_slot(&told, Button::Gif).is_some());
     drop(held);
 

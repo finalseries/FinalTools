@@ -287,16 +287,15 @@ impl Changes {
                 return None;
             }
         }
-        let first = self.shown.is_none();
         let changed = || picture.iter().zip(&self.changed).filter(|(_, changed)| **changed);
         let mut colors = self.colors.choose(changed().map(|(pixel, _)| pixel), 255);
-        let clear = (!first).then_some((colors.len() / 3) as u8);
-        if first {
+        let Some(shown) = &mut self.shown else {
             self.shown = Some(picture.to_vec());
-        } else {
-            colors.extend([0; 3]);
-        }
-        let shown = self.shown.get_or_insert_default();
+            let indices = picture.iter().map(|pixel| self.colors.index[cell(pixel)]).collect();
+            return Some(Part { left, top, width, height, colors, clear: None, indices });
+        };
+        let clear = (colors.len() / 3) as u8;
+        colors.extend([0; 3]);
         let mut indices = Vec::with_capacity((right - left) * (bottom - top));
         for y in top..bottom {
             let row = y * width + left..y * width + right;
@@ -306,10 +305,10 @@ impl Changes {
                     *old = *new;
                     self.colors.index[cell(new)]
                 } else {
-                    clear.unwrap_or_default()
+                    clear
                 }
             }));
         }
-        Some(Part { left, top, width: right - left, height: bottom - top, colors, clear, indices })
+        Some(Part { left, top, width: right - left, height: bottom - top, colors, clear: Some(clear), indices })
     }
 }
