@@ -21,6 +21,7 @@ pub use told::{Leftovers, Next, Saved, Told};
 
 use crate::{
     annotate_win::discard_confirm::{DiscardConfirm, Words},
+    ask::Part,
     capture,
     escape::{self, Escape},
     overlay::{
@@ -40,6 +41,7 @@ use controls::{
 };
 use encode::Film;
 use ft_common::{summon::Hotkey, tr};
+use ft_screenshot::glass::Icon;
 use ft_shot_core::{
     annotate::{AnnotatePrefs, AnnotateSession},
     notice::Notice,
@@ -1554,40 +1556,43 @@ fn one_of(notes: &[&'static str], at: u64) -> Option<&'static str> {
 }
 
 const GIVE_UP: Words = Words {
-    title: || tr!("放弃标注", "Discard Annotations").to_owned(),
-    body: || {
-        tr!(
-            "取消录屏会一起放弃已画的标注，确定要取消吗？",
-            "Cancel the recording? Your annotations will be discarded too. You can’t undo this."
-        )
-        .to_owned()
+    icon: Icon::Trash,
+    says: |part| match part {
+        Part::Name => tr!("放弃标注", "Discard Annotations"),
+        Part::Title => tr!("放弃已画的标注？", "Discard your annotations?"),
+        Part::Detail => tr!(
+            "录屏也会取消，标注不能恢复",
+            "The recording is canceled too. This can’t be undone."
+        ),
+        Part::Yes => tr!("放弃", "Discard"),
     },
-    discard: || tr!("放弃", "Discard").to_owned(),
 };
 
 const RETAKE: Words = Words {
-    title: || tr!("重新录制", "Record Again").to_owned(),
-    body: || {
-        tr!(
-            "确定要重新录制吗？这次已录的部分会被删除，不能恢复。",
-            "Record again from the start? What was recorded will be deleted. You can’t undo this."
-        )
-        .to_owned()
+    icon: Icon::Again,
+    says: |part| match part {
+        Part::Name | Part::Yes => tr!("重新录制", "Record Again"),
+        Part::Title => tr!("从头重新录制？", "Record again from the start?"),
+        Part::Detail => lost(),
     },
-    discard: || tr!("重新录制", "Record Again").to_owned(),
 };
 
 const DISCARD: Words = Words {
-    title: || tr!("放弃录屏", "Discard Recording").to_owned(),
-    body: || {
-        tr!(
-            "确定要放弃这次录屏吗？已录的部分会被删除，不能恢复。",
-            "Discard this recording? What was recorded will be deleted. You can’t undo this."
-        )
-        .to_owned()
+    icon: Icon::Trash,
+    says: |part| match part {
+        Part::Name => tr!("放弃录屏", "Discard Recording"),
+        Part::Title => tr!("放弃这次录屏？", "Discard this recording?"),
+        Part::Detail => lost(),
+        Part::Yes => tr!("放弃", "Discard"),
     },
-    discard: || tr!("放弃", "Discard").to_owned(),
 };
+
+fn lost() -> &'static str {
+    tr!(
+        "这次已录的部分会被删除，不能恢复",
+        "What was recorded will be deleted. This can’t be undone."
+    )
+}
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {

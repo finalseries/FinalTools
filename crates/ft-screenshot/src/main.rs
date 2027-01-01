@@ -3,6 +3,7 @@
 #[cfg(feature = "shot-test-actions")]
 mod acceptance;
 pub mod annotate_win;
+mod ask;
 pub mod capture;
 mod escape;
 #[cfg(not(feature = "shot-test-actions"))]
@@ -21,6 +22,7 @@ pub mod save;
 mod scroll;
 mod session;
 mod source;
+mod theme;
 
 use ft_shot_core::annotate::AnnotatePrefs;
 use ft_shot_core::notice::Notice;

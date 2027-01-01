@@ -6,12 +6,11 @@ mod focus;
 mod picture;
 #[cfg(test)]
 mod tests;
-mod theme;
 mod tools;
 mod window;
 
 pub use copy::{adapter, Commit};
-pub use window::message_font;
+pub use window::{message_font, work_area};
 
 use crate::ocr::recognizer::Read;
 use ft_screenshot::pin::PinImage;
