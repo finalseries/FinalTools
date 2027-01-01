@@ -238,13 +238,17 @@ pub fn export_with_screenshot(b: &Backup, screenshot: &str) -> Option<String> {
 }
 
 pub fn decode_with_screenshot(bytes: &[u8]) -> Result<(Backup, Option<String>), ImportError> {
-    let backup = decode(bytes)?;
-    let doc: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| ImportError::Unreadable)?;
+    let doc = parse_document(bytes)?;
+    let backup = decode_document(&doc)?;
     Ok((backup, doc.get("screenshot").map(ToString::to_string)))
 }
 
 /// A backup from a file's bytes: every rule checked, the first broken one named.
 pub fn decode(bytes: &[u8]) -> Result<Backup, ImportError> {
+    decode_document(&parse_document(bytes)?)
+}
+
+fn parse_document(bytes: &[u8]) -> Result<serde_json::Value, ImportError> {
     if bytes.len() as u64 > SIZE_CAP {
         return Err(ImportError::TooLarge);
     }
@@ -258,7 +262,10 @@ pub fn decode(bytes: &[u8]) -> Result<Backup, ImportError> {
             None => ImportError::Unreadable,
         });
     }
-    let doc: serde_json::Value = serde_json::from_str(text).map_err(|_| ImportError::Unreadable)?;
+    serde_json::from_str(text).map_err(|_| ImportError::Unreadable)
+}
+
+fn decode_document(doc: &serde_json::Value) -> Result<Backup, ImportError> {
     let Some(top) = doc.as_object() else { return Err(ImportError::NotABackup) };
     if top.get("format").and_then(serde_json::Value::as_str) != Some(FORMAT) {
         return Err(ImportError::NotABackup);
@@ -891,7 +898,9 @@ mod tests {
     }
 
     fn refusal(text: &str) -> ImportError {
-        decode(text.as_bytes()).expect_err(text)
+        let error = decode(text.as_bytes()).expect_err(text);
+        assert_eq!(decode_with_screenshot(text.as_bytes()).expect_err(text), error);
+        error
     }
 
     /// The text of `sample()` with one change made to its JSON.
@@ -914,6 +923,17 @@ mod tests {
             commands: CommandData::default(),
         };
         assert_eq!(decode(encode(&defaults).as_bytes()), Ok(defaults));
+    }
+
+    #[test]
+    fn only_the_top_level_screenshot_is_returned_as_compact_json() {
+        let nested = edited(|d| d["unknown"] = serde_json::json!({"screenshot": true}));
+        assert_eq!(decode_with_screenshot(nested.as_bytes()), Ok((sample(), None)));
+        for section in ["null", r#"{"keys":[true,null,"截图"]}"#] {
+            let text = export_with_screenshot(&sample(), section).unwrap();
+            assert_eq!(decode_with_screenshot(text.as_bytes()), Ok((sample(), Some(section.to_string()))));
+            assert_eq!(decode(text.as_bytes()), Ok(sample()));
+        }
     }
 
     /// K-468: 预览文件 is in the backup and comes back from it, 恢复默认 switches it on, and a file from before it has it on. 信息
@@ -1365,6 +1385,8 @@ mod tests {
         assert_eq!(refusal(&doubled), invalid(Item::Member("pinned_limit".into()), Why::Duplicate));
         let newer = good.replacen("\"v\": 1,", "\"v\": 2,\n  \"v\": 1,", 1);
         assert_eq!(refusal(&newer), invalid(Item::Member("v".into()), Why::Duplicate));
+        let repeated = r#"{"format":"finaltools-backup","v":2,"screenshot":{"quality":0,"quality":85}}"#;
+        assert_eq!(refusal(repeated), invalid(Item::Member("quality".into()), Why::Duplicate));
         assert_eq!(text::refused(&refusal(&newer), &OemNames::NONE), "无法导入：文件里的「v」重复。什么都没有改变。");
         // The same name in two objects is no repeat.
         assert!(decode(good.as_bytes()).is_ok());
