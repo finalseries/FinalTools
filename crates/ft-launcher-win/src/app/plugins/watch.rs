@@ -381,7 +381,7 @@ impl Watch {
     /// Of the two that are wrong, those of `which`.
     fn found(&self, i: &Inner, which: (bool, bool)) -> Vec<Facts> {
         let event = |t: &Trouble| if matches!(t, Trouble::Memory { .. }) { &i.events.0 } else { &i.events.1 };
-        i.troubles(which, self.of.limit()).into_iter().map(|t| Facts { processes: i.each.clone(), event: event(&t).clone(), ..self.facts(i, t) }).collect()
+        i.troubles(which, self.of.limit()).into_iter().map(|t| Facts { processes: i.each.clone(), ..self.facts(i, t, event(&t).clone()) }).collect()
     }
 
     /// What it did is forgotten, and what stayed each time.
@@ -421,13 +421,13 @@ impl Watch {
         // One that was ended by the host wrote nothing about that.
         let itself = matches!(trouble, Trouble::Quit { sent: false, .. } | Trouble::NotStarted { code: Some(_), .. });
         let wrote = i.stop.pid().filter(|_| itself).zip(i.words.as_ref()).and_then(|(pid, words)| words.wrote(pid));
-        Some(Facts { wrote, at, when, ..self.facts(&i, trouble) })
+        Some(Facts { wrote, at, when, ..self.facts(&i, trouble, Event::new()) })
     }
 
-    fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
+    fn facts(&self, i: &Inner, trouble: Trouble, event: Event) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, event: Event::new(), highest: i.highest.map_or(0, |(most, _)| most), clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), wrote: None }
+        Facts { of: self.of.clone(), trouble, event, highest: i.highest.map_or(0, |(most, _)| most), clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), wrote: None }
     }
 
     /// The most it had at rest since this was asked last.

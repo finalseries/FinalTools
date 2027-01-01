@@ -386,6 +386,11 @@ impl Course {
     }
 }
 
+/// Whether `c` may make another line, or is none that is shown.
+fn breaks(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')
+}
+
 /// The same thing done several times in a row is one step, and what it had is that of the last.
 fn in_a_row(all: impl IntoIterator<Item = Step>) -> Vec<Step> {
     let mut out: Vec<Step> = Vec::new();
@@ -557,7 +562,7 @@ impl Process {
     /// `name` is the file name of its program. It is kept only where it is the plug-in's `own` or one on the list that is the same
     /// for everybody (REQ-465 ③).
     pub fn new(name: &str, own: Option<&str>, claimed: u64, used: u64) -> Process {
-        let own = own.filter(|o| o.eq_ignore_ascii_case(name) && !name.contains(char::is_control));
+        let own = own.filter(|o| o.eq_ignore_ascii_case(name) && !name.contains(breaks));
         Process { name: own.or_else(|| known(name)).map(str::to_string), own: own.is_some(), claimed, used }
     }
 
@@ -707,7 +712,7 @@ impl Record {
 
     /// Held to what this program writes: whatever wrote it, nothing in it makes other lines or is longer than it may be.
     fn is_sound(&self) -> bool {
-        let plain = |t: &str| t.chars().count() <= 64 && !t.contains(char::is_control);
+        let plain = |t: &str| t.chars().count() <= 64 && !t.contains(breaks);
         let named = |n: &Name| plain(&n.zh) && plain(&n.en);
         named(&self.name)
             && plain(&self.version)
@@ -812,7 +817,7 @@ impl Kept {
             };
             r.processes = r.processes.iter().map(|p| p.checked(&r.part, program.as_deref())).collect();
         }
-        self.highs.retain(|id, all| all.len() <= 2 && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(char::is_control)));
+        self.highs.retain(|id, all| all.len() <= 2 && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(breaks)));
         while self.highs.len() > PLUGINS {
             self.highs.pop_last();
         }
@@ -1217,7 +1222,10 @@ mod tests {
         assert_eq!(named(Part::Plugin("echo".into()), &names), ["其他程序", "其他程序", "它自己的程序", "echo.exe", "echo.exe", "finaltools.exe"]);
         assert_eq!(named(Part::Plugin("gone".into()), &names)[..], [&others[..2], &["它自己的程序"], &others[..2], &["finaltools.exe"]].concat());
         assert_eq!(named(Part::Main, &names)[..], [&others[..], &["finaltools.exe"]].concat());
-        assert_eq!(text(Record { name: Name { zh: "a\n【问题】".into(), en: "a".into() }, ..record(quit(1), 5) }), 0);
+        for end in ['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'] {
+            assert_eq!(text(Record { name: Name { zh: format!("a{end}【问题】"), en: "a".into() }, ..record(quit(1), 5) }), 0);
+            assert_eq!(text(Record { version: format!("1{end}"), ..record(quit(1), 5) }), 0);
+        }
         assert_eq!(text(Record { version: "1".repeat(65), ..record(quit(1), 5) }), 0);
         assert_eq!(text(Record { course: vec![step(1, Did::Woke, 1); STEPS + 1], ..record(quit(1), 5) }), 0);
     }

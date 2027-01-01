@@ -511,6 +511,8 @@ pub(super) fn take_news() {
         return;
     }
     take_all(with(|a| a.plugins.take_news()).unwrap_or_default());
+    #[cfg(test)]
+    take_all(tests::PENDING.take());
 }
 
 fn take_all(news: Vec<News>) {
@@ -580,13 +582,14 @@ fn newly(since: &mut Option<u64>, bad: bool) -> Option<u64> {
 /// Looks into the memory of these processes, by which the trouble was found, beside the window, for a record.
 fn look_into(part: Part, trouble: Trouble, each: Each) {
     let (hwnd, at) = (handles().hwnd.0 as isize, Instant::now());
-    // What happens from here on is no part of it.
+    // What the plug-ins did before is part of it, and nothing that happens from here on.
+    take_news();
     let record = on(|h| {
         let (name, course) = match part {
             Part::Files => (both(text::files), &h.search),
             _ => (both(text::main), &h.main),
         };
-        let course = course.with(&Course::default());
+        let course = course.until(at).with(&Course::default());
         Record { course, processes: processes(each.clone(), None), ..h.record(part, name, h.version.clone(), trouble) }
     });
     let Some(record) = record else { return };
@@ -903,6 +906,11 @@ mod tests {
     use ft_plugin_core::process::last_word;
     use std::sync::Arc;
 
+    thread_local! {
+        /// What the plug-ins did and nobody asked about yet.
+        pub(super) static PENDING: RefCell<Vec<News>> = const { RefCell::new(Vec::new()) };
+    }
+
     struct Folder(PathBuf);
 
     impl Folder {
@@ -1072,6 +1080,9 @@ mod tests {
         let folder = Folder::new("ends");
         HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
         did(Did::Woke);
+        // That is not heard of yet as the trouble is found.
+        PENDING.set(vec![News::Did(facts("echo", QUIT).of, Step::new(now(), None, Did::PanelClosed, None))]);
+        std::thread::sleep(Duration::from_millis(2));
         let trouble = Trouble::Memory { claimed: 110 * MB, limit: MAIN, since: now() };
         look_into(Part::Main, trouble, each_of(&[Member::of(std::process::id())]));
         did(Did::Summoned);
@@ -1079,7 +1090,7 @@ mod tests {
         let kept = folder.hub().kept;
         let [r] = &kept.records[..] else { panic!("{kept:?}") };
         assert!(r.part == Part::Main && r.trouble == trouble && r.made.is_some() && r.processes.len() == 1, "{r:?}");
-        assert_eq!(r.course.iter().map(|s| s.did).collect::<Vec<_>>(), [Did::Woke]);
+        assert_eq!(r.course.iter().map(|s| s.did).collect::<Vec<_>>(), [Did::Woke, Did::PanelClosed]);
         // A plug-in's is of its moment too, though it is heard of later.
         std::thread::sleep(Duration::from_millis(2));
         let found = Facts { when: now() - 9, ..facts("echo", QUIT) };
