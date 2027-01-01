@@ -146,29 +146,35 @@ pub(in crate::app) fn words_in(file: &Path) -> std::io::Result<(Wrote, Vec<u8>)>
     Ok((Wrote { at, sum: sum.finish()? }, bytes))
 }
 
-/// The text a plug-in may write as it fails, and what was there before it was started, if that is known: what is there unchanged is
-/// an earlier one's, whatever the clock was set to.
-pub(in crate::app) struct Words(PathBuf, Option<Option<Wrote>>);
+/// The text a plug-in may write as it fails. Which failure one is about is told by three things together ([`Words::wrote`]): by what
+/// the program ended with, by when it ended, and by what was there as it was started.
+pub(in crate::app) struct Words {
+    file: PathBuf,
+    /// Nothing is known of a file that could not be read then; no text later is taken for this one's.
+    at_start: Option<Option<Wrote>>,
+}
 
 impl Words {
+    /// Of a plug-in that is about to be started in `folder`.
     pub fn before(folder: &Path) -> Words {
         let file = folder.join(SAID);
-        let then = match words_in(&file) {
+        let at_start = match words_in(&file) {
             Ok((wrote, _)) => Some(Some(wrote)),
             Err(e) if e.kind() == ErrorKind::NotFound => Some(None),
             Err(_) => None,
         };
-        Words(file, then)
+        Words { file, at_start }
     }
 
-    /// What was written of the failure that ended the program at `over`, with this code.
+    /// What was written of the failure that ended the program at `over`, with this code. A text about an error it went on after is
+    /// none: one that ends for another reason later ends with another code, and a panic that ends it has replaced that text.
     pub fn wrote(&self, over: u64, code: u32) -> Option<Wrote> {
-        let before = self.1?;
-        let (now, text) = words_in(&self.0).ok()?;
-        // Every panic writes its text in the place of the last one: after one that ended the program it is that one's.
+        let at_start = self.at_start?;
+        let (now, text) = words_in(&self.file).ok()?;
         let is_its = if text.starts_with(PANIC) { PANIC_CODES.contains(&code) } else { code == UNSENT_CODE };
-        let is_fresh = before != Some(now) && Duration::from_nanos(over.abs_diff(now.at)) <= SAID_WITHIN;
-        (is_its && is_fresh).then_some(now)
+        // Nothing it wrote is from after its end.
+        let is_last = over.checked_sub(now.at).is_some_and(|d| Duration::from_nanos(d) <= SAID_WITHIN);
+        (is_its && is_last && at_start != Some(now)).then_some(now)
     }
 }
 

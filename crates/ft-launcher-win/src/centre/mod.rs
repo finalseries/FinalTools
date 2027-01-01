@@ -665,8 +665,12 @@ fn on_told(told: Told) {
             close_asked();
         }
         Told::Ui(Event::Leave) => {
-            if (plugins::is_plugins(page) && plugins::step_back()) || (page == PageId::Running && running::step_back()) {
+            if plugins::is_plugins(page) && plugins::step_back() {
                 return;
+            }
+            if page == PageId::Running && running::step_back() {
+                // What it stepped back to is drawn at once, not with the next reading.
+                return dirty();
             }
             if let Some((up, _)) = TRAIL.with(|t| t.borrow().last().copied()) {
                 return switch_to(up);
@@ -3887,6 +3891,26 @@ mod tests {
             shown_on(PageId::PluginStore);
             told(Event::Leave);
             assert_eq!((shown_page(), backs()), (None, 2));
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Esc on a page inside 运行状态 leads to the page before it, which is drawn at once.
+    #[test]
+    fn a_step_back_in_the_running_status_is_drawn() {
+        std::thread::spawn(|| {
+            running::install(running::RunningHooks { current: Default::default, act: |_| unreachable!(), windows: |_| {}, said: |_| None, copy: |_| false });
+            for leave in [Event::Leave, Event::Escape(0)] {
+                shown_on(PageId::Running);
+                told(Event::Click(running::ids::RECORDS));
+                SCENE.with(|s| *s.borrow_mut() = Some(Rc::default()));
+                told(leave.clone());
+                assert_eq!(shown_page(), Some(PageId::Running));
+                assert!(SCENE.with(|s| s.borrow().is_none()), "{leave:?}");
+                told(leave);
+                assert_eq!(shown_page(), None, "there is no step left");
+            }
         })
         .join()
         .unwrap();

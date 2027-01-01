@@ -304,7 +304,9 @@ impl Hub {
             }
         } else {
             let text = serde_json::json!({ "v": FORMAT, "records": self.kept.records, "highs": self.kept.highs }).to_string();
-            std::fs::create_dir_all(self.file.parent().unwrap_or(&self.file)).and_then(|()| ft_win_common::files::write_replace(&self.file, &text))
+            // One that would not be read again is not put in the place of one that is.
+            let fits = if text.len() as u64 <= READS { Ok(()) } else { Err(ErrorKind::FileTooLarge.into()) };
+            fits.and_then(|()| std::fs::create_dir_all(self.file.parent().unwrap_or(&self.file))).and_then(|()| ft_win_common::files::write_replace(&self.file, &text))
         };
         if let Err(e) = &done {
             log(&format!("health: the records could not be written ({:?})", e.kind()));
@@ -1151,6 +1153,11 @@ mod tests {
         assert_eq!(ends("panicked at src/main.rs:1:1:\nonce\n"), [true, true, false, false]);
         assert_eq!(ends("too long\n"), [false, false, true, false]);
         assert!(words.wrote(nanos() + 10_000_000_000, 1).is_none());
+        // Nor is it of one that had ended before it was written.
+        let over = nanos();
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(folder.0.join(SAID), "somebody else's").unwrap();
+        assert!(words.wrote(over, 1).is_none() && words.wrote(nanos(), 1).is_some());
         HUB.with(|h| h.borrow_mut().take());
     }
 

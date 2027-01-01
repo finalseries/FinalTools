@@ -139,7 +139,7 @@ pub struct RunningHooks {
     pub copy: fn(&str) -> bool,
 }
 
-mod ids {
+pub(super) mod ids {
     use super::Id;
 
     pub const BACK: Id = 1901;
@@ -968,11 +968,7 @@ fn record_items(s: &Shown, items: &mut Vec<Item>) {
 
 /// One step back inside the page; false where there is none.
 pub(super) fn step_back() -> bool {
-    let went = with_live(|l| l.back()).unwrap_or(false);
-    if went {
-        super::dirty();
-    }
-    went
+    with_live(|l| l.back()).unwrap_or(false)
 }
 
 /// Whether the page had a use for it, and where it leads.
@@ -982,15 +978,7 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
         match event {
             Event::Click(ids::DO) => {
                 let Some(ask) = with_live(|l| l.ask.take()).flatten() else { return (true, None) };
-                look();
-                // Another process by now, which nobody was asked about yet: that is asked first, and nothing is done.
-                let now = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).cloned()).flatten();
-                if let Some(p) = now.filter(|p| ask.is_of_another(p)) {
-                    with_live(|l| l.ask = Some(Ask::new(p, &ask.id, ask.again)));
-                    super::focus_on(ids::CANCEL);
-                    return (true, None);
-                }
-                return (true, ends(hooks, ask.id, ask.again));
+                return (true, agreed(hooks, ask));
             }
             Event::Click(ids::CANCEL) | Event::Escape(SHEET) => {
                 with_live(|l| l.ask = None);
@@ -1091,6 +1079,19 @@ fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
         return None;
     }
     ends(hooks, id.clone(), again)
+}
+
+/// What `ask` asked was agreed to, which holds for the process it was asked about: nothing is done to one that was started in its
+/// place meanwhile, and the person is asked about that one.
+fn agreed(hooks: RunningHooks, ask: Ask) -> Option<Way> {
+    look();
+    let now = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).cloned()).flatten();
+    if let Some(other) = now.filter(|p| ask.is_of_another(p)) {
+        with_live(|l| l.ask = Some(Ask::new(other, &ask.id, ask.again)));
+        super::focus_on(ids::CANCEL);
+        return None;
+    }
+    ends(hooks, ask.id, ask.again)
 }
 
 fn ends(hooks: RunningHooks, id: String, again: bool) -> Option<Way> {
@@ -1394,9 +1395,7 @@ mod tests {
         event(&Event::Click(ids::RESTART));
         assert_eq!(acts(), [RunningAct::Restart("echo".into())]);
         // From the list of what is unhealthy too; one that runs only with its panel opens in the input window.
-        // The picture of before is not shown any longer, whoever asked for the step.
-        super::super::SCENE.with(|s| *s.borrow_mut() = Some(std::rc::Rc::default()));
-        assert!(step_back() && super::super::SCENE.with(|s| s.borrow().is_none()) && !step_back());
+        assert!(step_back() && !step_back());
         drawn();
         ANSWER.with(|a| a.set(Acted::Opens));
         let (_, way) = event(&Event::Click(ids::UNWELL));

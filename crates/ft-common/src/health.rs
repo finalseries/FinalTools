@@ -30,6 +30,8 @@ pub const STEPS: usize = 50;
 const LEFT: u64 = MB / 2;
 /// The most processes a record lists.
 const PROCESSES: usize = 20;
+/// Of so many plug-ins at most it is kept what they had at rest.
+const PLUGINS: usize = 1000;
 
 /// How something is, the more serious the greater.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -541,6 +543,20 @@ impl Process {
         Process { name: own.or_else(|| known(name)).map(str::to_string), claimed, used }
     }
 
+    /// Those of one record of `part`, as a file had them: no name but those [`Process::new`] keeps. The plug-in's own, which is the
+    /// same for all of them, is the name of a program, and no path.
+    fn check(all: &mut [Process], part: &Part) {
+        let is_program = |n: &str| n.len() <= 255 && n.to_ascii_lowercase().ends_with(".exe") && !n.contains(|c: char| c.is_control() || "\\/:*?\"<>|".contains(c));
+        let mut own = None;
+        for p in all {
+            let Some(name) = p.name.take() else { continue };
+            if own.is_none() && matches!(part, Part::Plugin(_)) && known(&name).is_none() && is_program(&name) {
+                own = Some(name.clone());
+            }
+            *p = Process::new(&name, own.as_deref(), p.claimed, p.used);
+        }
+    }
+
     fn told(&self) -> &str {
         self.name.as_deref().unwrap_or(tr!("其他程序", "Another program"))
     }
@@ -685,9 +701,9 @@ impl Record {
         named(&self.name)
             && plain(&self.version)
             && plain(&self.app)
+            && self.highs.len() <= 2
             && self.highs.iter().all(|h| plain(&h.version))
             && self.processes.len() <= PROCESSES
-            && self.processes.iter().all(|p| p.name.as_ref().is_none_or(|n| n.chars().count() <= 255 && !n.contains(char::is_control)))
             && self.course.len() <= STEPS
             && self.course.iter().all(|s| !matches!(&s.who, Some(Who::Listed(n)) if !named(n)))
             && self.made.iter().chain(&self.first).all(|m| m.largest.len() <= 16)
@@ -777,7 +793,11 @@ impl Kept {
     /// What a file held, with what this program never wrote left out.
     pub fn checked(mut self, now: u64) -> Kept {
         self.records.retain(Record::is_sound);
+        self.records.iter_mut().for_each(|r| Process::check(&mut r.processes, &r.part));
         self.highs.retain(|id, all| all.len() <= 2 && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(char::is_control)));
+        while self.highs.len() > PLUGINS {
+            self.highs.pop_last();
+        }
         self.tidy(now);
         self
     }
@@ -1107,6 +1127,19 @@ mod tests {
         let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default() }])]), ..Kept::default() };
         assert_eq!(good.clone().checked(5), good);
         let text = |r: Record| Kept { records: vec![r], ..Kept::default() }.checked(5).records.len();
+        let highs = |n| vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default() }; n];
+        assert_eq!([2, 3].map(|n| text(Record { highs: highs(n), ..record(quit(1), 5) })), [1, 0]);
+        let many = Kept { highs: (0..2 * PLUGINS).map(|n| (format!("p{n}"), highs(1))).collect(), ..Kept::default() };
+        assert_eq!(many.checked(5).highs.len(), PLUGINS);
+        // Of the names of processes only those that may be told are taken from it.
+        let named = |part, names: &[&str]| {
+            let processes = names.iter().map(|n| Process { name: Some(n.to_string()), claimed: MB, used: MB }).collect();
+            let kept = Kept { records: vec![Record { part, processes, ..record(quit(1), 5) }], ..Kept::default() }.checked(5);
+            kept.records[0].processes.iter().map(|p| p.name.clone().unwrap_or_default()).collect::<Vec<_>>()
+        };
+        let names = ["C:\\Users\\me\\echo.exe", "me/echo.exe", "my.txt", "echo.exe", "ECHO.exe", "other.exe", "FinalTools.exe"];
+        assert_eq!(named(Part::Plugin("echo".into()), &names), ["", "", "", "echo.exe", "echo.exe", "", "finaltools.exe"]);
+        assert_eq!(named(Part::Main, &names), ["", "", "", "", "", "", "finaltools.exe"]);
         assert_eq!(text(Record { name: Name { zh: "a\n【问题】".into(), en: "a".into() }, ..record(quit(1), 5) }), 0);
         assert_eq!(text(Record { version: "1".repeat(65), ..record(quit(1), 5) }), 0);
         assert_eq!(text(Record { course: vec![step(1, Did::Woke, 1); STEPS + 1], ..record(quit(1), 5) }), 0);
