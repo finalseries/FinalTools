@@ -40,6 +40,10 @@ pub enum Icon {
     Again,
     Pause,
     Play,
+    /// This one is chosen.
+    Check,
+    /// There is more beside it.
+    More,
     /// Over another icon: it is off.
     Slash,
 }
@@ -259,6 +263,8 @@ fn parts(icon: Icon) -> &'static [Part] {
             Path(&[(15.2, 5.8), (15.2, 18.2)]),
         ],
         Icon::Play => &[Path(&[(8., 5.2), (18.6, 12.), (8., 18.8), (8., 5.2)])],
+        Icon::Check => &[Path(&[(5., 12.6), (10., 17.4), (19., 7.)])],
+        Icon::More => &[Path(&[(9.4, 6.), (15.4, 12.), (9.4, 18.)])],
         Icon::Slash => &[Path(&[(3.6, 3.6), (20.4, 20.4)])],
     }
 }

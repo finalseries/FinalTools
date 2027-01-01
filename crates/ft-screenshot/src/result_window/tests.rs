@@ -1143,7 +1143,7 @@ fn each_window_keeps_its_own_size_of_the_text() {
             _ => None,
         });
         sizes.unwrap().into_iter().find_map(|e| match e {
-            Entry::Item {
+            Entry::Choice {
                 act: Act::Size(size),
                 checked: true,
                 ..
@@ -1185,7 +1185,7 @@ fn each_window_switches_its_own_picture_and_marks() {
         let find = |what: Act| {
             entries
                 .iter()
-                .any(|e| matches!(e, Entry::Item { act, checked: true, .. } if *act == what))
+                .any(|e| matches!(e, Entry::Choice { act, checked: true, .. } if *act == what))
         };
         (find(Act::Picture), find(Act::Marks))
     };
@@ -1231,7 +1231,7 @@ fn a_result_knows_the_language_that_was_asked_for() {
     let chosen = |e: &Entry| {
         matches!(
             e,
-            Entry::Item {
+            Entry::Choice {
                 act: Act::Language(None),
                 checked: true,
                 ..
