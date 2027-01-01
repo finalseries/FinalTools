@@ -126,7 +126,7 @@ mod tests {
                 e
             })
             .collect();
-        index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins }), crate::RELEASES).unwrap().plugins
+        index::decode(&index::encode(&index::File { v: 1, plugins, ..Default::default() }), crate::RELEASES).unwrap().plugins
     }
 
     fn installed(list: &[(&str, &str)]) -> Vec<Plugin> {

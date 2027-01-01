@@ -270,7 +270,7 @@ pub(super) mod tests {
         let path = |url: &str| url[url.find("/r/").unwrap()..].to_string();
         let pair = KeyPair::generate().unwrap();
         let mut all = HashMap::from([(path(&entry.package.url), (200, bytes))]);
-        all.extend(signed(&pair, &index::encode(&index::File { v: 1, generated: 0, plugins: vec![entry] })).into_iter().map(|(url, answer)| (path(&url), answer)));
+        all.extend(signed(&pair, &index::encode(&index::File { v: 1, generated: 0, plugins: vec![entry], ..Default::default() })).into_iter().map(|(url, answer)| (path(&url), answer)));
         *files.lock().unwrap() = all;
 
         let data = temp_dir(name);

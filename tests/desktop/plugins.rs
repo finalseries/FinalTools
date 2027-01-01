@@ -110,7 +110,7 @@ fn signed_index_all(pair: &KeyPair, releases: &str, listed: &[(&Manifest, &str, 
         page: Default::default(),
         package: PackageFile { url: format!("{releases}{}", &path["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
     };
-    let text = index::encode(&File { v: index::FORMAT, generated: 1, plugins: listed.iter().map(entry).collect() });
+    let text = index::encode(&File { v: index::FORMAT, generated: 1, plugins: listed.iter().map(entry).collect(), ..File::default() });
     let sig = pair.sign(&crypto::sha256(text.as_bytes()).unwrap()).unwrap();
     (text, index::encode_signature(&sig))
 }

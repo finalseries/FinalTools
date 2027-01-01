@@ -18,9 +18,12 @@ use ft_plugin_core::manifest::{self, App, English, Manifest, Plugin};
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::json;
+use crate::news::{Collection, Kind, MAX_COLLECTIONS, MAX_OWN, News};
 use crate::page::Page;
 
 pub const FORMAT: u32 = 1;
@@ -83,6 +86,12 @@ pub struct File {
     #[serde(default)]
     pub generated: u64,
     pub plugins: Vec<EntryFile>,
+    /// What is new in FinalTools itself ([`News`]), a list as written: one that is off its shape is left out by itself.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub news: Value,
+    /// Plug-ins that go together ([`Collection`]), in the same way.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub collections: Value,
 }
 
 fn yes() -> bool {
@@ -208,10 +217,12 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
     pub generated: u64,
     pub plugins: Vec<Entry>,
+    pub news: Vec<News>,
+    pub collections: Vec<Collection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,12 +357,40 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         icon: e.icon.clone(),
         app: p.app,
         en: p.en,
-        // A list would be read as the fields in their order.
-        page: Some(&e.page).filter(|page| page.is_object()).and_then(|page| Page::deserialize(page).ok()).filter(|p| p.check(&|url| is_asset(releases, url)).is_ok()),
+        page: page_of(e, releases),
         url: e.package.url.clone(),
         size: e.package.size,
         sha256,
     })
+}
+
+/// What is shown of an entry's page: nothing when it breaks a rule, and none of `news`, `category` and `online` when only
+/// that one does.
+fn page_of(e: &EntryFile, releases: &str) -> Option<Page> {
+    let asset = |url: &str| is_asset(releases, url);
+    let mut page = e.page.as_object()?.clone();
+    let news = page.remove("news").and_then(|news| told::<News>(&news)).and_then(|news| news.held(&asset, Some(&e.version)));
+    let category = page.remove("category").filter(Value::is_string).and_then(|name| serde_json::from_value(name).ok());
+    let online = page.remove("online").and_then(|online| online.as_bool());
+    let page: Page = serde_json::from_value(Value::Object(page)).ok()?;
+    page.check(&asset).ok()?;
+    Some(Page { news, category, online, ..page })
+}
+
+/// What an object tells, without its English when only that cannot be read.
+fn told<T: DeserializeOwned>(v: &Value) -> Option<T> {
+    // A list would be read as the fields in their order.
+    let fields = v.as_object()?;
+    T::deserialize(v).ok().or_else(|| {
+        let mut rest = fields.clone();
+        rest.remove("en")?;
+        T::deserialize(&Value::Object(rest)).ok()
+    })
+}
+
+/// The first `most` of a list that can be read and that `held` keeps.
+fn kept<T: DeserializeOwned>(list: &Value, most: usize, held: impl Fn(T) -> Option<T>) -> Vec<T> {
+    list.as_array().into_iter().flatten().filter_map(|v| told(v).and_then(&held)).take(most).collect()
 }
 
 /// The whole check of an index whose signature the caller has verified (or is about to: the shape check does not
@@ -360,7 +399,7 @@ pub fn decode(text: &str, releases: &str) -> Result<Index, Refusal> {
     if text.len() > MAX_INDEX {
         return Err(Refusal::TooLong);
     }
-    let file: File = serde_json::from_str(text).map_err(|_| Refusal::Json)?;
+    let file: File = json::read(text).and_then(|file| serde_json::from_value(file).ok()).ok_or(Refusal::Json)?;
     if file.v != FORMAT {
         return Err(Refusal::Format(file.v));
     }
@@ -372,7 +411,10 @@ pub fn decode(text: &str, releases: &str) -> Result<Index, Refusal> {
         let entry = check_entry(e, releases, &plugins).map_err(|why| Refusal::Entry { at, id: e.id.clone(), why })?;
         plugins.push(entry);
     }
-    Ok(Index { generated: file.generated, plugins })
+    let asset = |url: &str| is_asset(releases, url);
+    let news = kept(&file.news, MAX_OWN, |n: News| n.held(&asset, None).filter(|n| n.kind == Kind::Feature));
+    let collections = kept(&file.collections, MAX_COLLECTIONS, |c: Collection| c.held(&|id| plugins.iter().any(|p| p.id == id)));
+    Ok(Index { generated: file.generated, plugins, news, collections })
 }
 
 /// The 32 bytes of a package's `sha256`: exactly 64 lower-case hexadecimal digits, as the store format writes it.
@@ -401,7 +443,7 @@ pub fn encode_signature(signature: &[u8; 64]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const R: &str = crate::RELEASES;
@@ -427,7 +469,7 @@ mod tests {
     }
 
     fn file(plugins: Vec<EntryFile>) -> File {
-        File { v: FORMAT, generated: 1_766_100_000, plugins }
+        File { v: FORMAT, generated: 1_766_100_000, plugins, ..File::default() }
     }
 
     #[test]
@@ -534,6 +576,7 @@ mod tests {
         assert_eq!(decode("nope", R), Err(Refusal::Json));
         assert_eq!(decode("[]", R), Err(Refusal::Json));
         assert_eq!(decode(r#"{"v":1}"#, R), Err(Refusal::Json), "plugins is required");
+        assert_eq!(decode(r#"{"v":1,"plugins":[],"plugins":[]}"#, R), Err(Refusal::Json), "and is said once");
         assert_eq!(decode(r#"{"v":2,"plugins":[]}"#, R), Err(Refusal::Format(2)));
         assert_eq!(decode(&" ".repeat(MAX_INDEX + 1), R), Err(Refusal::TooLong));
         let many: Vec<EntryFile> = (0..=MAX_ENTRIES).map(|i| entry(&format!("p{i}"), "0.1.0")).collect();
@@ -589,6 +632,75 @@ mod tests {
         assert_eq!(decode(&encode(&file(vec![bad])), R), Err(Refusal::Entry { at: 0, id: "Echo".into(), why: EntryRefusal::Manifest(manifest::Refusal::Id) }));
         let twice = file(vec![entry("echo", "0.1.0"), entry("echo", "0.2.0")]);
         assert_eq!(decode(&encode(&twice), R), Err(Refusal::Entry { at: 1, id: "echo".into(), why: EntryRefusal::Repeated }));
+    }
+
+    #[test]
+    fn news_that_is_off_costs_nothing_but_itself() {
+        let at = |v: Value| serde_json::from_str::<Value>(&v.to_string().replace("https://a.example", &format!("{R}/download/store-index"))).unwrap();
+        let (new, feature) = (at(crate::news::tests::new()), at(crate::news::tests::feature()));
+        let page = |news: &Value| {
+            let page = serde_json::json!({ "summary": "一句话", "category": "media", "news": news });
+            decode(&encode(&file(vec![EntryFile { page, ..entry("echo", "0.3.0") }])), R).unwrap().plugins.remove(0).page.unwrap()
+        };
+        assert_eq!(page(&new).news.unwrap().kind, Kind::New);
+        let off = page(&feature);
+        assert_eq!((off.summary.as_str(), off.category.is_some(), off.news), ("一句话", true, None), "it is of 0.4.0, which is not listed");
+
+        let long = at(serde_json::json!({ "kind": "feature", "since": "1" }));
+        let both = |plugins: &[&str]| serde_json::json!({ "title": "一起用", "lead": "两个扩展", "background": "#000000", "ink": "light", "plugins": plugins });
+        let of = |news: Value, collections: Value| decode(&encode(&File { news, collections, ..file(vec![entry("a", "0.1.0"), entry("b", "0.1.0")]) }), R).unwrap();
+        let index = of(Value::Array(vec![new, long, feature.clone(), Value::Null, feature.clone()]), Value::Array(vec![both(&["a", "gone"]), Value::from(3), both(&["b", "gone", "a"])]));
+        assert_eq!((index.plugins.len(), index.news.len(), index.collections.len()), (2, 2, 1), "a new plug-in is not FinalTools' own");
+        assert_eq!(index.collections[0].plugins, ["b", "a"]);
+        let many = of(Value::Array(vec![feature.clone(); 7]), Value::Array(vec![both(&["a", "b"]); 6]));
+        assert_eq!((many.news.len(), many.collections.len()), (MAX_OWN, MAX_COLLECTIONS));
+        let mut pictured = feature.clone();
+        pictured["en"]["sections"][0]["image"] = feature["sections"][0]["image"].clone();
+        let mut listed = both(&["a", "b"]);
+        listed["en"] = serde_json::json!(["Together", "Two"]);
+        let chinese = of(Value::Array(vec![pictured]), Value::Array(vec![listed]));
+        assert_eq!((&chinese.news[0].en, &chinese.collections[0].en), (&None, &None), "only the English is off");
+        let none = of(feature, Value::from("x"));
+        assert_eq!((none.plugins.len(), none.news, none.collections), (2, vec![], vec![]), "what is no list is none");
+    }
+
+    #[test]
+    fn what_cannot_be_read_costs_nothing_but_itself() {
+        let feature = crate::news::tests::feature().to_string().replace("https://a.example", &format!("{R}/download/store-index"));
+        let both = r##"{"title":"一起用","lead":"两个扩展","background":"#000000","ink":"light","plugins":["a","b"]}"##;
+        let written = |page: &str| serde_json::to_string(&entry("a", "0.4.0")).unwrap().replacen('{', &format!(r#"{{"page":{page},"#), 1);
+        let own = |key: &str| format!(r#"{{"{key}serde_json::private::RawValue":"false"}}"#);
+        let other = ["null", r#"["files",false]"#, r#"{"files":null}"#].map(String::from);
+        for off in json::tests::unreadables().into_iter().chain([own("$"), own("\\u0024")]) {
+            let page = |page: &str| {
+                let text = format!(r#"{{"v":1,"plugins":[{}]}}"#, written(page));
+                decode(&text, R).unwrap().plugins.remove(0).page
+            };
+            assert_eq!(page(&off), None);
+            let asks = serde_json::to_string(&entry("a", "0.4.0")).unwrap().replacen('{', &format!(r#"{{"permissions":{off},"#), 1);
+            let why = decode(&format!(r#"{{"v":1,"plugins":[{asks}]}}"#), R);
+            assert_eq!(why, Err(Refusal::Entry { at: 0, id: "a".into(), why: EntryRefusal::Manifest(manifest::Refusal::Permissions) }), "it is not as if it asked for none");
+            for off in other.iter().chain([&off]) {
+                let bad = page(&format!(r#"{{"summary":"一句话","later":{off},"category":{off},"online":{off},"news":{{"kind":"feature","since":{off}}}}}"#)).unwrap();
+                assert_eq!((bad.summary.as_str(), bad.category, bad.online, bad.news), ("一句话", None, None, None), "{off}");
+                assert_eq!(page(&format!(r#"{{"summary":"一句话","news":{off}}}"#)).unwrap().news, None, "{off}");
+            }
+            for part in ["features", "needs", "icon", "shots", "en"] {
+                assert_eq!(page(&format!(r#"{{"summary":"一句话","{part}":{off}}}"#)), None, "{part} is not as if it were not said");
+            }
+            for at in ["/sections/0/image", "/points", "/before", "/cover"] {
+                let mut card: Value = serde_json::from_str(&feature).unwrap();
+                *card.pointer_mut(at).unwrap() = "HERE".into();
+                let held = page(&format!(r#"{{"summary":"一句话","news":{}}}"#, card.to_string().replace(r#""HERE""#, &off))).unwrap();
+                assert_eq!(held.news, None, "{at}");
+            }
+            let english = page(&format!(r#"{{"summary":"一句话","news":{}}}"#, feature.replace(r#""Drop a game in, and it finds the console""#, &off)));
+            assert_eq!(english.unwrap().news.map(|n| n.en), Some(None), "only the English is left out");
+
+            let text = format!(r#"{{"v":1,"later":{off},"later":1,"$serde_json::private::RawValue":"x","news":[{off},{{"kind":"feature","since":{off}}},{feature}],"collections":[{both},{{"title":{off}}}],"plugins":[{},{}]}}"#, written("null"), serde_json::to_string(&entry("b", "0.1.0")).unwrap());
+            let index = decode(&text, R).unwrap();
+            assert_eq!((index.news.len(), index.collections.len()), (1, 1), "the good ones are kept");
+        }
     }
 
     #[test]
