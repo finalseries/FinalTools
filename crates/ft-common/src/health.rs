@@ -4,7 +4,7 @@
 //! A record holds numbers, kinds and a few names, never a text from anywhere else: there is no field for one. How it reads is
 //! made when somebody looks ([`Record::text`]), so that it says how long ago things were then.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -297,11 +297,8 @@ impl PartialEq for Moment {
 
 impl Eq for Moment {}
 
-/// How many events are known to be counted. One is told of again within moments, if at all.
-const COUNTED: usize = 256;
-
 /// A trouble of its own, in this run of the program; the default is one of before.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Event(u64);
 
 impl Event {
@@ -761,9 +758,10 @@ pub struct Kept {
     pub records: Vec<Record>,
     #[serde(default)]
     pub highs: BTreeMap<String, Vec<High>>,
-    /// The last events that were counted, of any record: one may be told of again after another.
+    /// The events that were counted, of any record: one may be told of again, after however many others. They are few, and a number
+    /// each.
     #[serde(skip)]
-    pub counted: VecDeque<Event>,
+    pub counted: BTreeSet<Event>,
 }
 
 impl Kept {
@@ -784,11 +782,10 @@ impl Kept {
         new.course.drain(..cut);
         // One that is too old to be kept counts for nothing.
         self.tidy(now);
-        let one = u32::from(!self.counted.contains(&new.event));
-        if one == 1 {
-            self.counted.truncate(COUNTED - 1);
-            self.counted.push_front(new.event);
+        if now.saturating_sub(new.at) > KEPT_SECS {
+            return;
         }
+        let one = u32::from(self.counted.insert(new.event));
         if let Some(at) = self.records.iter().position(|r| r.same(&new)) {
             let old = self.records.remove(at);
             new.times = old.times.saturating_add(one);
@@ -1026,12 +1023,16 @@ mod tests {
         assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].at), (1, 1, 11));
         kept.take(Record { event: Event::new(), moment: moment(13), ..first.clone() }, 13);
         assert_eq!(kept.records[0].times, 2);
-        kept.take(first, 14);
-        assert_eq!(kept.records[0].times, 2, "the first once more, after the second");
+        for n in 0..300 {
+            kept.take(Record { part: Part::Main, ..record(quit(1), 13 + n) }, 400);
+        }
+        kept.take(first, 400);
+        assert_eq!(kept.records.iter().map(|r| r.times).collect::<Vec<_>>(), [300, 2], "the first once more, after all those");
         // One that is too old to be there is not counted on.
         let mut kept = Kept::default();
         kept.take(record(quit(101), 10), 10);
         kept.take(record(quit(101), 11 + KEPT_SECS), 11 + KEPT_SECS);
+        kept.take(record(quit(101), 9), 11 + KEPT_SECS);
         assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].alike), (1, 1, 1));
     }
 

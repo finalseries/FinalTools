@@ -101,6 +101,11 @@ impl Stop {
         self.started(Ender::exit_code)
     }
 
+    /// When that was, in nanoseconds since 1970.
+    pub fn ended_at(&self) -> Option<u64> {
+        self.started(Ender::ended_at)
+    }
+
     /// What its processes have in memory for themselves, while it runs.
     pub fn memory(&self) -> Option<u64> {
         self.started(Ender::memory)

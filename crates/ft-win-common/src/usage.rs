@@ -79,11 +79,7 @@ impl Open {
 
     /// When it started, and the time it had.
     fn times(&self) -> Option<(u64, Duration)> {
-        use windows::Win32::System::Threading::GetProcessTimes;
-        let [mut made, mut over, mut kernel, mut user] = [FILETIME::default(); 4];
-        // SAFETY: the handle is owned throughout the call, which writes the four times.
-        // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes
-        unsafe { GetProcessTimes(self.handle(), &mut made, &mut over, &mut kernel, &mut user) }.ok()?;
+        let [made, _, kernel, user] = times(self.handle())?;
         Some((ticks(made), span(kernel) + span(user)))
     }
 
@@ -127,6 +123,24 @@ impl Open {
         }
         None
     }
+}
+
+/// When the process started and ended, and the time it had in Windows and of its own.
+fn times(process: HANDLE) -> Option<[FILETIME; 4]> {
+    use windows::Win32::System::Threading::GetProcessTimes;
+    let [mut made, mut over, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: the handle is its owner's throughout the call, which writes the four times.
+    // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes
+    unsafe { GetProcessTimes(process, &mut made, &mut over, &mut kernel, &mut user) }.ok()?;
+    Some([made, over, kernel, user])
+}
+
+/// When this process, which is over, ended: in nanoseconds since 1970.
+pub(crate) fn over_at(process: HANDLE) -> Option<u64> {
+    // Windows counts from the start of 1601.
+    const UNTIL_1970: u64 = 11_644_473_600 * 10_000_000;
+    let [_, over, ..] = times(process)?;
+    ticks(over).checked_sub(UNTIL_1970)?.checked_mul(100)
 }
 
 fn ticks(t: FILETIME) -> u64 {

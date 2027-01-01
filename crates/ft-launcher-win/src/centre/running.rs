@@ -514,11 +514,11 @@ impl Live {
             (over > 0.0).then(|| (spent / over).min(1.0))
         });
         let shares = shares.collect();
-        // It may be called otherwise since, in another language.
+        // Once it is over its page shows it as it was last: it may be another version since, or called otherwise in another language.
         for view in &mut self.views {
             let View::Part(shown) = view else { continue };
             if let Some(p) = now.parts.iter().find(|p| p.part == shown.part) {
-                shown.name.clone_from(&p.name);
+                PartNow::clone_from(shown, p);
             }
         }
         for p in &now.parts {

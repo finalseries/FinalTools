@@ -295,7 +295,7 @@ impl Hub {
         if self.unread {
             return false;
         }
-        let done = if self.kept == Kept::default() {
+        let done = if self.kept.records.is_empty() && self.kept.highs.is_empty() {
             match std::fs::remove_file(&self.file) {
                 Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
                 _ => Ok(()),
@@ -635,7 +635,8 @@ pub(super) fn files_stand() {
         true
     });
     if let Some(trouble) = bad.filter(|_| new == Some(true)) {
-        look_into(Part::Files, trouble, Vec::new());
+        // It may run all the same.
+        look_into(Part::Files, trouble, each_of(&[Member::of(FILES_PID.load(Ordering::Acquire))]));
     }
     files_read();
 }
@@ -1055,6 +1056,12 @@ mod tests {
         let seen = hub.kept.records.iter().find(|r| matches!(r.trouble, Trouble::Quit { .. })).unwrap().clone();
         assert!(hub.delete(&Record { times: 9, ..seen.clone() }) == Acted::Newer && hub.kept.records.len() == 3);
         assert!(hub.delete(&seen) == Acted::Done && hub.delete(&seen) == Acted::Done);
+        // With the last of all that is kept the file goes.
+        let other = Folder::new("bare");
+        let mut bare = other.hub();
+        bare.take(facts("echo", QUIT));
+        let only = bare.kept.records[0].clone();
+        assert!(bare.file.exists() && bare.delete(&only) == Acted::Done && !bare.file.exists());
         hub.take(late);
         assert_eq!(hub.kept.records.len(), 2);
         let late = Facts { highest: 40 * MB, ..facts("echo", QUIT) };
@@ -1074,6 +1081,7 @@ mod tests {
         HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
         let of = plugins::folder_of(&folder.0, "echo");
         std::fs::create_dir_all(&of).unwrap();
+        let nanos = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
         // It runs, and wrote this much of a text as it failed.
         let failed = |text: Option<&str>| {
             let words = super::super::plugins::watch::Words::before(&of);
@@ -1082,7 +1090,7 @@ mod tests {
                 std::fs::write(of.join(SAID), text).unwrap();
             }
             on(|h| {
-                h.take(Facts { wrote: words.wrote(), ..facts("echo", QUIT) });
+                h.take(Facts { wrote: words.wrote(nanos()), ..facts("echo", QUIT) });
                 h.kept.records[0].clone()
             })
             .unwrap()
@@ -1112,7 +1120,7 @@ mod tests {
         let writes = std::fs::File::options().append(true).open(of.join(SAID)).unwrap();
         let words = super::super::plugins::watch::Words::before(&of);
         drop(writes);
-        assert!(words.wrote().is_none());
+        assert!(words.wrote(nanos()).is_none());
         HUB.with(|h| h.borrow_mut().take());
     }
 
