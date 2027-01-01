@@ -598,7 +598,7 @@ const MINUTE: Id = 50;
 const KIND: Id = 51;
 const NOW: Id = 52;
 
-fn usage(chosen: Option<usize>) -> Item {
+fn usage(chosen: Option<usize>, is_past: bool) -> Item {
     let share = |colour, name: &str, part| crate::centre::Share { colour, name: name.into(), value: "1.0 MB".into(), part };
     Item::Usage(Box::new(crate::centre::Usage {
         id: MINUTE,
@@ -609,6 +609,7 @@ fn usage(chosen: Option<usize>) -> Item {
         room: 30,
         bars: vec![Some(500), None, Some(1000)],
         chosen,
+        is_past,
         peak: "最高 640 MB".into(),
         when: "现在".into(),
         back: chosen.map(|_| crate::centre::Button::new(NOW, "回到现在")),
@@ -619,7 +620,7 @@ fn usage(chosen: Option<usize>) -> Item {
 /// the minute, one that could not be read among them.
 #[gpui::test]
 fn a_moment_of_the_minute_is_chosen(cx: &mut TestAppContext) {
-    let (host, view, mut cx) = shown(cx, vec![usage(None)]);
+    let (host, view, mut cx) = shown(cx, vec![usage(None, false)]);
     let bar = |cx: &mut VisualTestContext, i: usize| cx.debug_bounds(Box::leak(format!("ft-minute-{MINUTE}-{i}").into_boxed_str())).expect("the bar is drawn");
     let (first, last) = (bar(&mut cx, 0), bar(&mut cx, 2));
     let all = cx.debug_bounds("ft-usage").unwrap();
@@ -628,11 +629,19 @@ fn a_moment_of_the_minute_is_chosen(cx: &mut TestAppContext) {
     let second = bar(&mut cx, 1);
     cx.simulate_click(second.center(), Modifiers::default());
     assert_eq!(host.told(), [Event::Choose(MINUTE, 1)]);
-    *host.items.borrow_mut() = vec![usage(Some(1))];
-    again(&view, &mut cx);
-    for (key, to) in [("left", 0), ("right", 2), ("home", 0), ("end", 2)] {
-        cx.simulate_keystrokes(key);
-        assert_eq!(host.told(), [Event::Choose(MINUTE, to)], "{key}");
+    // What is now may have been read after the last bar: then it is behind that one.
+    for (chosen, is_past, keys) in [
+        (None, false, [("left", 1), ("right", 2), ("home", 0), ("end", 2)]),
+        (None, true, [("left", 2), ("right", 3), ("home", 0), ("end", 3)]),
+        (Some(2), true, [("left", 1), ("right", 3), ("home", 0), ("end", 3)]),
+        (Some(1), false, [("left", 0), ("right", 2), ("home", 0), ("end", 2)]),
+    ] {
+        *host.items.borrow_mut() = vec![usage(chosen, is_past)];
+        again(&view, &mut cx);
+        for (key, to) in keys {
+            cx.simulate_keystrokes(key);
+            assert_eq!(host.told(), [Event::Choose(MINUTE, to)], "{chosen:?} {is_past} {key}");
+        }
     }
     let back = cx.debug_bounds(Box::leak(format!("ft-item-{NOW}").into_boxed_str())).expect("the way back is drawn");
     cx.simulate_click(back.center(), Modifiers::default());

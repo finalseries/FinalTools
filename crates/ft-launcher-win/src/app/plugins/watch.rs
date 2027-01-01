@@ -128,8 +128,11 @@ pub(in crate::app) const SAID: &str = "crash.txt";
 
 /// It is written right before the program ends: what is older is about something else, after which the program went on.
 const SAID_WITHIN: Duration = Duration::from_secs(3);
-/// What a program ends with after it wrote one: a panic, one that could not be handed on, and a message nobody takes.
-const SAID_CODES: [u32; 3] = [101, 0xC000_0409, 1];
+/// How the text of a panic begins, and what a program ends with after one.
+const PANIC: &[u8] = b"panicked at ";
+const PANIC_CODES: [u32; 2] = [101, 0xC000_0409];
+/// What it ends with after any other text: a message that could not be sent.
+const UNSENT_CODE: u32 = 1;
 /// The most of it that is read.
 const SAID_MOST: u64 = 16 * 1024;
 
@@ -161,9 +164,11 @@ impl Words {
     /// What was written of the failure that ended the program at `over`, with this code.
     pub fn wrote(&self, over: u64, code: u32) -> Option<Wrote> {
         let before = self.1?;
-        let (now, _) = words_in(&self.0).ok()?;
-        let is_last = SAID_CODES.contains(&code) && Duration::from_nanos(over.abs_diff(now.at)) <= SAID_WITHIN;
-        (is_last && before != Some(now)).then_some(now)
+        let (now, text) = words_in(&self.0).ok()?;
+        // Every panic writes its text in the place of the last one: after one that ended the program it is that one's.
+        let is_its = if text.starts_with(PANIC) { PANIC_CODES.contains(&code) } else { code == UNSENT_CODE };
+        let is_fresh = before != Some(now) && Duration::from_nanos(over.abs_diff(now.at)) <= SAID_WITHIN;
+        (is_its && is_fresh).then_some(now)
     }
 }
 
@@ -368,8 +373,8 @@ impl Watch {
     }
 
     fn found(&self, i: &Inner, troubles: Vec<Trouble>) -> Vec<Facts> {
-        let event = |t: &Trouble| if matches!(t, Trouble::Memory { .. }) { i.events.0 } else { i.events.1 };
-        troubles.into_iter().map(|t| Facts { processes: i.each.clone(), event: event(&t), ..self.facts(i, t) }).collect()
+        let event = |t: &Trouble| if matches!(t, Trouble::Memory { .. }) { &i.events.0 } else { &i.events.1 };
+        troubles.into_iter().map(|t| Facts { processes: i.each.clone(), event: event(&t).clone(), ..self.facts(i, t) }).collect()
     }
 
     /// What it did is forgotten, and what stayed each time.

@@ -530,7 +530,7 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         WM_TIMER if wp.0 == STATUS_TIMER => {
             // Nothing is read for a window that is not to be seen (REQ-461 ⑥). SAFETY: a plain query.
             if shows(PageId::Running) && !hwnd().is_some_and(|w| unsafe { IsIconic(w) }.as_bool()) {
-                running::look();
+                running::tick();
                 dirty();
             }
             Some(LRESULT(0))

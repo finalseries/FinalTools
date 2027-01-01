@@ -21,8 +21,6 @@ use super::plugins::{Drawn, Way};
 /// How often everything is read while the page is to be seen, and how much of it is kept.
 pub const EVERY_MS: u32 = 2_000;
 const SAMPLES: usize = 30;
-/// The clock is not exact to the millisecond.
-const STEP: Duration = Duration::from_millis(EVERY_MS as u64 - 100);
 const MINUTE: Duration = Duration::from_secs(60);
 /// A longer pause between two readings (the window was minimised) begins the minute again.
 const PAUSE: Duration = Duration::from_secs(10);
@@ -380,11 +378,16 @@ pub struct Ask {
     picture: Option<Picture>,
     /// It is started again after.
     again: bool,
-    /// When the process it is asked about began, where that could be read.
+    /// When the process it is asked about began, where that could be read: by that it is known again.
     began: Option<u64>,
 }
 
 impl Ask {
+    /// `p` is not what was asked about: it was started again meanwhile.
+    fn is_of_another(&self, p: &PartNow) -> bool {
+        p.used.map(|u| u.began) != self.began
+    }
+
     fn new(p: PartNow, id: &str, again: bool) -> Ask {
         Ask { id: id.into(), name: p.name, picture: p.picture, again, began: p.used.map(|u| u.began) }
     }
@@ -496,15 +499,25 @@ pub(super) fn language_changed() {
     }
 }
 
-/// Reads everything. Nothing is held meanwhile: the app may tell this module of something.
-pub(super) fn look() {
+/// Reads everything, because something was pressed.
+fn look() {
+    read(false);
+}
+
+/// The next bar of the minute is due.
+pub(super) fn tick() {
+    read(true);
+}
+
+/// Nothing is held meanwhile: the app may tell this module of something.
+fn read(is_bar: bool) {
     let Some(hooks) = HOOKS.with(|h| h.get()).filter(|_| LIVE.with(|l| l.borrow().is_some())) else { return };
     let now = (hooks.current)();
-    with_live(|l| l.take(now, Instant::now()));
+    with_live(|l| l.take(now, Instant::now(), is_bar));
 }
 
 impl Live {
-    fn take(&mut self, now: RunningNow, at: Instant) {
+    fn take(&mut self, now: RunningNow, at: Instant, is_bar: bool) {
         if self.samples.back().is_some_and(|s| at.saturating_duration_since(s.at) > PAUSE) {
             self.samples.clear();
             self.between.clear();
@@ -535,8 +548,8 @@ impl Live {
             }
         }
         let sample = Rc::new(Sample { at, parts: now.parts, shares, idle: now.idle });
-        // What is read because something was pressed is no bar of its own.
-        if self.samples.back().is_none_or(|s| at.saturating_duration_since(s.at) >= STEP) {
+        // What is read because something was pressed is no bar of its own, unless it is the first of all.
+        if is_bar || self.samples.is_empty() {
             self.samples.push_back(sample.clone());
         } else {
             self.between.push(sample.clone());
@@ -837,6 +850,7 @@ impl Live {
             room: SAMPLES,
             bars: all.iter().map(|u| u.map(|u| if most > 0.0 { (u * 1000.0 / most).round() as u32 } else { 0 })).collect(),
             chosen,
+            is_past: self.samples.back().map(|s| s.at) != self.latest().map(|l| l.at),
             peak: peak.map_or_else(|| text::minute().into(), |most| text::peak(&amount(most, kind))),
             when: if chosen.is_some() { text::then(since) } else { text::now().into() },
             back: chosen.map(|_| kit::button(ids::NOW, text::to_now())),
@@ -954,7 +968,11 @@ fn record_items(s: &Shown, items: &mut Vec<Item>) {
 
 /// One step back inside the page; false where there is none.
 pub(super) fn step_back() -> bool {
-    with_live(|l| l.back()).unwrap_or(false)
+    let went = with_live(|l| l.back()).unwrap_or(false);
+    if went {
+        super::dirty();
+    }
+    went
 }
 
 /// Whether the page had a use for it, and where it leads.
@@ -965,9 +983,9 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
             Event::Click(ids::DO) => {
                 let Some(ask) = with_live(|l| l.ask.take()).flatten() else { return (true, None) };
                 look();
-                // Another process by now, which nobody was asked about yet.
-                let other = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).filter(|p| ask.began.zip(p.used).is_some_and(|(began, now)| began != now.began)).cloned()).flatten();
-                if let Some(p) = other {
+                // Another process by now, which nobody was asked about yet: that is asked first, and nothing is done.
+                let now = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).cloned()).flatten();
+                if let Some(p) = now.filter(|p| ask.is_of_another(p)) {
                     with_live(|l| l.ask = Some(Ask::new(p, &ask.id, ask.again)));
                     super::focus_on(ids::CANCEL);
                     return (true, None);
@@ -989,7 +1007,7 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
             with_live(|l| l.kind = *kind);
         }
         Event::Choose(ids::MINUTE, at) => {
-            // What was read last is now, which goes on. That may be later than the last bar.
+            // What was read last is now, which goes on. That may be later than the last bar, and is then the one after it.
             with_live(|l| l.chosen = l.samples.get(*at).map(|s| s.at).filter(|at| l.latest().is_none_or(|now| now.at != *at)));
         }
         Event::Click(ids::NOW) => {
@@ -1193,8 +1211,8 @@ mod tests {
         let now = |a, b, ms| RunningNow { parts: vec![part(Part::Main, a, ms, State::Unjudged), part(plugin("echo"), b, ms / 2, State::High)], installed: 1000 * MB, processors: 4, idle: 2, ..RunningNow::default() };
         begun(now(100, 20, 0));
         let start = with_live(|l| l.samples[0].at).unwrap();
-        with_live(|l| l.take(now(200, 50, 800), start + Duration::from_secs(2)));
-        with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(4)));
+        with_live(|l| l.take(now(200, 50, 800), start + Duration::from_secs(2), true));
+        with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(4), true));
         let u = usage();
         assert_eq!((u.total.as_str(), &u.bars[..], u.chosen), ("350 MB", &[Some(343), Some(714), Some(1000)][..], None));
         assert!(u.note.contains("35.0%"), "{}", u.note);
@@ -1214,10 +1232,10 @@ mod tests {
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text.contains("2 个扩展"))));
         // The minute is 60 seconds, and begins again after a pause.
         for s in 3..40 {
-            with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(s * 2)));
+            with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(s * 2), true));
         }
         assert_eq!(usage().bars.len(), SAMPLES);
-        with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(200)));
+        with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(200), true));
         assert_eq!(usage().bars.len(), 1);
         leave();
     }
@@ -1233,10 +1251,14 @@ mod tests {
         let both = |n: RunningNow, ms| RunningNow { parts: [n.parts, vec![part(Part::Main, 5, ms, State::Well)]].concat(), ..n };
         begun(now(1, 50, 0));
         let start = with_live(|l| l.samples[0].at).unwrap();
-        let take = |n: RunningNow, ms| with_live(|l| l.take(n, start + Duration::from_millis(ms)));
+        let take = |n: RunningNow, ms| with_live(|l| l.take(n, start + Duration::from_millis(ms), ms % 2000 == 0));
         event(&Event::Choose(ids::KIND, 1));
         assert_eq!((usage().total.as_str(), usage().peak.as_str()), ("正在读取", "最近 1 分钟"), "no highest yet, which is not 0");
+        // Something is pressed right before the next bar is due: that one is a bar all the same.
+        take(now(1, 240, 0), 1950);
+        assert!(usage().is_past && usage().bars.len() == 1);
         take(now(1, 250, 0), 2000);
+        assert!(!usage().is_past);
         assert_eq!((usage().total.as_str(), usage().bars.len()), ("10.0%", 2));
         for ms in [2010, 2500, 3300] {
             take(now(2, 900, 3), ms);
@@ -1270,10 +1292,10 @@ mod tests {
         begun(now(50));
         let start = with_live(|l| l.samples[0].at).unwrap();
         for n in 1..=31 {
-            with_live(|l| l.take(now(5), start + Duration::from_millis(1_900 * n)));
+            with_live(|l| l.take(now(5), start + Duration::from_millis(1_900 * n), true));
         }
         assert_eq!((usage().bars.len(), usage().peak.as_str()), (SAMPLES, "最近 1 分钟，最高 50 MB"));
-        with_live(|l| l.take(now(5), start + Duration::from_millis(60_500)));
+        with_live(|l| l.take(now(5), start + Duration::from_millis(60_500), true));
         assert_eq!(usage().peak, "最近 1 分钟，最高 5 MB");
         leave();
     }
@@ -1284,7 +1306,7 @@ mod tests {
         let now = |all: &[u64]| RunningNow { parts: vec![PartNow { processes: all.iter().map(|mb| (format!("{mb}.exe"), mb * MB)).collect(), ..part(plugin("echo"), all.iter().sum(), 0, State::Well) }], ..RunningNow::default() };
         begun(now(&[5, 7]));
         let start = with_live(|l| l.samples[0].at).unwrap();
-        with_live(|l| l.take(now(&[5]), start + Duration::from_secs(2)));
+        with_live(|l| l.take(now(&[5]), start + Duration::from_secs(2), true));
         drawn();
         event(&Event::Select(ids::LIST, 0));
         let named = || drawn().items.iter().flat_map(|i| if let Item::Group(g) = i { g.rows.iter().map(|r| r.title.clone()).collect() } else { Vec::new() }).filter(|t| t.ends_with(".exe")).collect::<Vec<_>>();
@@ -1295,17 +1317,19 @@ mod tests {
         with_live(|l| {
             let more = now(&[20]);
             let echo = PartNow { name: "Echo".into(), ..more.parts[0].clone() };
-            l.take(RunningNow { parts: vec![echo], ..more }, start + Duration::from_millis(2400));
+            l.take(RunningNow { parts: vec![echo], ..more }, start + Duration::from_millis(2400), false);
         });
         assert_eq!((usage().peak.as_str(), usage().bars), ("最近 1 分钟，最高 20 MB", vec![Some(600), Some(250)]));
         assert_eq!(drawn().bar.map(|b| b.title).as_deref(), Some("Echo"));
         // It ended between two bars: what it had is still to be seen, and the last bar is not now.
-        with_live(|l| l.take(RunningNow::default(), start + Duration::from_millis(2500)));
+        with_live(|l| l.take(RunningNow::default(), start + Duration::from_millis(2500), false));
         assert_eq!((usage().total.as_str(), usage().back.is_some(), named().len()), ("12 MB", true, 2));
         event(&Event::Click(ids::NOW));
         assert_eq!((usage().total.as_str(), named().len()), ("没有运行", 0));
         event(&Event::Choose(ids::MINUTE, 1));
-        assert_eq!((usage().total.as_str(), usage().chosen), ("5 MB", Some(1)));
+        assert_eq!((usage().total.as_str(), usage().chosen, usage().is_past), ("5 MB", Some(1), true));
+        event(&Event::Choose(ids::MINUTE, 2));
+        assert_eq!((usage().total.as_str(), usage().chosen), ("没有运行", None), "behind the last bar is now");
         leave();
     }
 
@@ -1370,7 +1394,9 @@ mod tests {
         event(&Event::Click(ids::RESTART));
         assert_eq!(acts(), [RunningAct::Restart("echo".into())]);
         // From the list of what is unhealthy too; one that runs only with its panel opens in the input window.
-        assert!(step_back() && !step_back());
+        // The picture of before is not shown any longer, whoever asked for the step.
+        super::super::SCENE.with(|s| *s.borrow_mut() = Some(std::rc::Rc::default()));
+        assert!(step_back() && super::super::SCENE.with(|s| s.borrow().is_none()) && !step_back());
         drawn();
         ANSWER.with(|a| a.set(Acted::Opens));
         let (_, way) = event(&Event::Click(ids::UNWELL));

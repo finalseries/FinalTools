@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -297,15 +298,21 @@ impl PartialEq for Moment {
 
 impl Eq for Moment {}
 
-/// A trouble of its own, in this run of the program; the default is one of before.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Event(u64);
+/// A trouble of its own, in this run of the program; the default is one of before. Whoever may tell of it again holds one, all of
+/// which share the second.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Event(u64, Arc<()>);
 
 impl Event {
     /// Another than any so far.
     pub fn new() -> Event {
         static LAST: AtomicU64 = AtomicU64::new(0);
-        Event(LAST.fetch_add(1, Ordering::Relaxed) + 1)
+        Event(LAST.fetch_add(1, Ordering::Relaxed) + 1, Arc::default())
+    }
+
+    /// Somebody else holds it too.
+    fn is_held(&self) -> bool {
+        Arc::strong_count(&self.1) > 1
     }
 }
 
@@ -760,8 +767,8 @@ pub struct Kept {
     pub records: Vec<Record>,
     #[serde(default)]
     pub highs: BTreeMap<String, Vec<High>>,
-    /// The events that were counted, of any record: one may be told of again, after however many others. They are few, and a number
-    /// each.
+    /// The events that were counted, of any record: one may be told of again, after however many others. One that nobody holds any
+    /// more will not be.
     #[serde(skip)]
     pub counted: BTreeSet<Event>,
 }
@@ -787,7 +794,8 @@ impl Kept {
         if now.saturating_sub(new.at) > KEPT_SECS {
             return;
         }
-        let one = u32::from(self.counted.insert(new.event));
+        self.counted.retain(Event::is_held);
+        let one = u32::from(self.counted.insert(new.event.clone()));
         if let Some(at) = self.records.iter().position(|r| r.same(&new)) {
             let old = self.records.remove(at);
             new.times = old.times.saturating_add(one);
@@ -971,7 +979,7 @@ mod tests {
         assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].alike, kept.records[0].at), (1, 2, 2, 20));
         assert_eq!(kept.records[0].clue().as_deref(), Some("最近 2 次的退出代码都一样"));
         // The same once more, only newer: nothing is counted.
-        kept.take(Record { event: kept.records[0].event, ..record(quit(101), 21) }, 21);
+        kept.take(Record { event: kept.records[0].event.clone(), ..record(quit(101), 21) }, 21);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at), (2, 2, 21));
         // One that happened before, and was looked into for longer, is counted and takes nobody's place.
         kept.take(Record { app: "late".into(), ..record(quit(101), 15) }, 22);
@@ -1015,6 +1023,7 @@ mod tests {
         for n in 0..300 {
             kept.take(Record { part: Part::Main, ..record(quit(1), 13 + n) }, 400);
         }
+        assert!(kept.counted.len() <= 4, "those nobody can tell of again are forgotten: {}", kept.counted.len());
         kept.take(first, 400);
         assert_eq!(kept.records.iter().map(|r| r.times).collect::<Vec<_>>(), [300, 2], "the first once more, after all those");
         // One that is too old to be there is not counted on.

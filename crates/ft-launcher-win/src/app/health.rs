@@ -253,10 +253,11 @@ impl Hub {
         let file = data_dir.join(FOLDER).join(FILE);
         let (kept, unread, dirty) = match read(&file) {
             Ok(held) => {
-                let mut kept = held.clone().checked(at);
-                // An id names a folder.
+                let mut kept = held.clone();
+                // An id names a folder. What is none takes no place among those that are kept.
                 kept.records.retain(|r| !matches!(&r.part, Part::Plugin(id) if !is_id(id)));
                 kept.highs.retain(|id, _| is_id(id));
+                let kept = kept.checked(at);
                 let dirty = kept != held;
                 (kept, false, dirty)
             }
@@ -446,7 +447,8 @@ fn read(file: &Path) -> std::io::Result<Kept> {
     }
     // One by one: a broken one takes none of the others along.
     let records = all["records"].as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect();
-    Ok(Kept { records, highs: serde_json::from_value(all["highs"].clone()).unwrap_or_default(), ..Kept::default() })
+    let highs = all["highs"].as_object().into_iter().flatten().filter_map(|(id, h)| Some((id.clone(), serde_json::from_value(h.clone()).ok()?))).collect();
+    Ok(Kept { records, highs, ..Kept::default() })
 }
 
 fn processes(all: Vec<(Option<String>, Reading)>, own: Option<&str>) -> Vec<Process> {
@@ -947,13 +949,23 @@ mod tests {
     fn a_record_leads_nowhere_else() {
         let folder = Folder::new("elsewhere");
         let mut hub = folder.hub();
-        for id in ["echo", "..", "../echo", "C:/echo", "//there/echo", "a.b", ""] {
-            hub.kept.records.push(hub.record(Part::Plugin(id.into()), Name::default(), "1.0.0".into(), QUIT));
+        for n in 0..health::KEPT {
+            hub.kept.records.push(hub.record(Part::Plugin("echo".into()), Name::default(), format!("1.{n}.0"), QUIT));
+        }
+        let sound = hub.kept.records.clone();
+        hub.kept.rested("echo", "1.0.0", MB, Moment::now());
+        for id in ["..", "../echo", "C:/echo", "//there/echo", "a.b", ""] {
+            hub.kept.records.insert(0, hub.record(Part::Plugin(id.into()), Name::default(), "1.0.0".into(), QUIT));
             hub.kept.rested(id, "1.0.0", MB, Moment::now());
         }
         hub.save();
         let again = folder.hub();
-        assert!(again.dirty && again.kept.records.len() == 1 && again.kept.highs.keys().eq(["echo"]));
+        assert!(again.dirty && again.kept.highs.keys().eq(["echo"]));
+        assert_eq!(again.kept.records.iter().map(|r| &r.version).collect::<Vec<_>>(), sound.iter().map(|r| &r.version).collect::<Vec<_>>(), "they take no place");
+        // What one had at rest is damaged: that of the others stays.
+        let text = std::fs::read_to_string(&again.file).unwrap().replace("\"highs\":{", "\"highs\":{\"bad\":null,");
+        std::fs::write(&again.file, text).unwrap();
+        assert!(folder.hub().kept.highs.keys().eq(["echo"]));
     }
 
     /// A file that is damaged is as none; one of a later version stays as it is.
@@ -1099,7 +1111,7 @@ mod tests {
                 std::fs::write(of.join(SAID), text).unwrap();
             }
             on(|h| {
-                h.take(Facts { wrote: words.wrote(nanos(), 101), ..facts("echo", QUIT) });
+                h.take(Facts { wrote: words.wrote(nanos(), 1), ..facts("echo", QUIT) });
                 h.kept.records[0].clone()
             })
             .unwrap()
@@ -1129,12 +1141,16 @@ mod tests {
         let writes = std::fs::File::options().append(true).open(of.join(SAID)).unwrap();
         let words = super::super::plugins::watch::Words::before(&of);
         drop(writes);
-        assert!(words.wrote(nanos(), 101).is_none());
+        assert!(words.wrote(nanos(), 1).is_none());
         // One that went on after it, or ended otherwise, did not end for that.
         let words = super::super::plugins::watch::Words::before(&folder.0);
-        std::fs::write(folder.0.join(SAID), "once").unwrap();
-        assert!(words.wrote(nanos(), 101).is_some() && words.wrote(nanos(), 7).is_none());
-        assert!(words.wrote(nanos() + 10_000_000_000, 101).is_none());
+        let ends = |text: &str| {
+            std::fs::write(folder.0.join(SAID), text).unwrap();
+            [101, 0xC000_0409, 1, 7].map(|code| words.wrote(nanos(), code).is_some())
+        };
+        assert_eq!(ends("panicked at src/main.rs:1:1:\nonce\n"), [true, true, false, false]);
+        assert_eq!(ends("too long\n"), [false, false, true, false]);
+        assert!(words.wrote(nanos() + 10_000_000_000, 1).is_none());
         HUB.with(|h| h.borrow_mut().take());
     }
 

@@ -58,6 +58,9 @@ pub struct Usage {
     pub room: usize,
     pub bars: Vec<Option<u32>>,
     pub chosen: Option<usize>,
+    /// What is shown while none is chosen was read after the last bar: it stands behind that one, and choosing the one behind leads
+    /// back to it.
+    pub is_past: bool,
     /// What the highest one is, and which moment is shown.
     pub peak: String,
     pub when: String,
@@ -211,6 +214,7 @@ impl Centre {
         });
         let host = self.host.clone();
         let accent = look.accent;
+        let now = if u.is_past { count } else { count.saturating_sub(1) };
         let drawn = div()
             .id(("ft-minute-all", id as usize))
             .debug_selector(move || format!("ft-item-{id}"))
@@ -226,12 +230,12 @@ impl Centre {
                 if event.keystroke.modifiers.modified() || count == 0 {
                     return;
                 }
-                let at = chosen.unwrap_or(count - 1);
+                let at = chosen.unwrap_or(now);
                 let to = match event.keystroke.key.as_str() {
                     "left" => at.saturating_sub(1),
-                    "right" => (at + 1).min(count - 1),
+                    "right" => (at + 1).min(now),
                     "home" => 0,
-                    "end" => count - 1,
+                    "end" => now,
                     _ => return,
                 };
                 cx.stop_propagation();
