@@ -632,7 +632,7 @@ impl Plugins {
     /// next one.
     pub(super) fn let_go_of(&mut self, status: &Status) {
         let (watch, of) = (&status.watch, &status.watch.of);
-        let found = watch.judge();
+        let found = looked_into(watch.judge());
         self.news.extend(found.into_iter().map(|f| News::Trouble(Box::new(f))));
         self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most, Instant::now())));
         let mut course = watch.inner().course.clone();

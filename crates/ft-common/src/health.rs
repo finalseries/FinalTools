@@ -4,7 +4,7 @@
 //! A record holds numbers, kinds and a few names, never a text from anywhere else: there is no field for one. How it reads is
 //! made when somebody looks ([`Record::text`]), so that it says how long ago things were then.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -296,6 +296,9 @@ impl PartialEq for Moment {
 }
 
 impl Eq for Moment {}
+
+/// How many events are known to be counted. One is told of again within moments, if at all.
+const COUNTED: usize = 256;
 
 /// A trouble of its own, in this run of the program; the default is one of before.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -758,6 +761,9 @@ pub struct Kept {
     pub records: Vec<Record>,
     #[serde(default)]
     pub highs: BTreeMap<String, Vec<High>>,
+    /// The last events that were counted, of any record: one may be told of again after another.
+    #[serde(skip)]
+    pub counted: VecDeque<Event>,
 }
 
 impl Kept {
@@ -778,9 +784,13 @@ impl Kept {
         new.course.drain(..cut);
         // One that is too old to be kept counts for nothing.
         self.tidy(now);
+        let one = u32::from(!self.counted.contains(&new.event));
+        if one == 1 {
+            self.counted.truncate(COUNTED - 1);
+            self.counted.push_front(new.event);
+        }
         if let Some(at) = self.records.iter().position(|r| r.same(&new)) {
             let old = self.records.remove(at);
-            let one = u32::from(new.event != old.event);
             new.times = old.times.saturating_add(one);
             let is_alike = new.is_alike(&old);
             new.alike = if is_alike { old.alike.saturating_add(one) } else { 1 };
@@ -820,6 +830,13 @@ impl Kept {
             return true;
         }
         let Some(h) = all.last_mut().filter(|h| claimed > h.claimed) else { return false };
+        h.claimed = claimed;
+        true
+    }
+
+    /// The same of what was so before what was said last: it changes only what is kept of that version, if anything is.
+    pub fn rested_before(&mut self, id: &str, version: &str, claimed: u64) -> bool {
+        let Some(h) = self.highs.get_mut(id).and_then(|all| all.iter_mut().find(|h| h.version == version && claimed > h.claimed)) else { return false };
         h.claimed = claimed;
         true
     }
@@ -1007,8 +1024,10 @@ mod tests {
         kept.take(Record { at: 11, moment: moment(11), ..first.clone() }, 11);
         kept.take(first.clone(), 12);
         assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].at), (1, 1, 11));
-        kept.take(Record { event: Event::new(), moment: moment(13), ..first }, 13);
+        kept.take(Record { event: Event::new(), moment: moment(13), ..first.clone() }, 13);
         assert_eq!(kept.records[0].times, 2);
+        kept.take(first, 14);
+        assert_eq!(kept.records[0].times, 2, "the first once more, after the second");
         // One that is too old to be there is not counted on.
         let mut kept = Kept::default();
         kept.take(record(quit(101), 10), 10);
@@ -1030,6 +1049,9 @@ mod tests {
         assert_eq!(kept.both("echo", "1.0.0"), [high("2.0.0", 30), high("1.0.0", 5)]);
         assert!(kept.rested("echo", "3.0.0", 7 * MB));
         assert_eq!(kept.both("echo", "3.0.0"), [high("1.0.0", 5), high("3.0.0", 7)]);
+        // What was so before puts no version in another's place.
+        assert!(kept.rested_before("echo", "1.0.0", 6 * MB) && !kept.rested_before("echo", "1.0.0", 4 * MB) && !kept.rested_before("echo", "2.0.0", 90 * MB));
+        assert_eq!(kept.both("echo", "3.0.0"), [high("1.0.0", 6), high("3.0.0", 7)]);
         assert_eq!(kept.both("other", "1.0.0"), []);
         assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12 MB，0.7.0 最高 86 MB");
     }
@@ -1077,7 +1099,7 @@ mod tests {
 
     #[test]
     fn what_this_program_never_wrote_is_not_read() {
-        let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1 }])]) };
+        let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1 }])]), ..Kept::default() };
         assert_eq!(good.clone().checked(5), good);
         let text = |r: Record| Kept { records: vec![r], ..Kept::default() }.checked(5).records.len();
         assert_eq!(text(Record { name: Name { zh: "a\n【问题】".into(), en: "a".into() }, ..record(quit(1), 5) }), 0);

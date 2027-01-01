@@ -594,10 +594,15 @@ impl Sample {
         (0..self.parts.len()).filter(|i| of(&self.parts[*i])).filter_map(|i| self.use_of(i, kind)).reduce(|a, b| a + b)
     }
 
+    /// The time of the processor was read, and there is none before to go by.
+    fn waits(&self, i: usize, kind: usize) -> bool {
+        kind == 1 && self.shares[i].is_none() && self.parts[i].used.is_some_and(|u| u.cpu.is_some())
+    }
+
     fn says(&self, i: usize, kind: usize) -> String {
         match self.use_of(i, kind) {
             Some(u) => amount(u, kind),
-            None if kind == 1 && self.parts[i].used.is_some() => text::reading().into(),
+            None if self.waits(i, kind) => text::reading().into(),
             None if self.parts[i].is_stopped() => text::stopped().into(),
             None => text::unread().into(),
         }
@@ -728,7 +733,11 @@ impl Live {
                 let set = if matches!(p.part, Part::Plugin(_)) { kit::act(text::restart()) } else { kit::info(State::Unwell.name()) };
                 kit::row(ids::UNWELL + i as Id, &p.name, set).detail(&p.why.join("\n"))
             });
-            items.push(Item::Group(kit::noted(kit::group("", rows), &self.said)));
+            items.push(Item::Group(kit::group("", rows)));
+        }
+        // What could not be started again may be none of them.
+        if !self.said.is_empty() {
+            items.push(kit::warn(&self.said));
         }
         let unwell = unwell.into_iter().map(|p| p.part.clone()).collect();
         items.push(Item::Usage(Box::new(self.usage(None))));
@@ -772,10 +781,10 @@ impl Live {
         let of = |p: &PartNow| one.is_none_or(|o| p.part == *o);
         let Some(moment) = self.moment() else { return Usage::default() };
         let total = moment.all(kind, of);
-        let waits = kind == 1 && moment.parts.iter().any(|p| of(p) && p.used.is_some());
         let stopped = moment.parts.iter().filter(|p| of(p)).all(PartNow::is_stopped);
-        let missing = moment.parts.iter().filter(|p| of(p) && p.used.is_none() && !p.is_stopped()).count();
-        let waiting = (0..moment.parts.len()).filter(|i| of(&moment.parts[*i]) && moment.parts[*i].used.is_some() && moment.use_of(*i, kind).is_none()).count();
+        let ours = || (0..moment.parts.len()).filter(|i| of(&moment.parts[*i]));
+        let waiting = ours().filter(|i| moment.waits(*i, kind)).count();
+        let missing = ours().filter(|i| moment.use_of(*i, kind).is_none() && !moment.waits(*i, kind) && !moment.parts[*i].is_stopped()).count();
         let mut note = match (kind, total) {
             (0, Some(t)) if self.installed > 0 => text::of_memory(&percent((t * 1000.0 / self.installed as f64).round() as u32), self.installed),
             (0, _) => text::used().into(),
@@ -814,7 +823,7 @@ impl Live {
         Usage {
             id: ids::MINUTE,
             kinds: Some((ids::KIND, vec![text::memory().into(), text::processor().into()], kind)),
-            total: total.map_or_else(|| if waits { text::reading() } else if stopped { text::stopped() } else { text::unread() }.into(), |t| amount(t, kind)),
+            total: total.map_or_else(|| if waiting > 0 { text::reading() } else if stopped { text::stopped() } else { text::unread() }.into(), |t| amount(t, kind)),
             note,
             shares,
             room: SAMPLES,
@@ -1220,7 +1229,7 @@ mod tests {
         let mut unread = now(2, 0, 3);
         unread.parts[0].used = unread.parts[0].used.map(|u| Used { cpu: None, ..u });
         take(unread, 3350);
-        assert_eq!(usage().total, "正在读取");
+        assert_eq!(usage().total, text::unread());
         take(now(2, 900, 3), 4000);
         take(now(2, 1100, 3), 6000);
         assert_eq!((usage().total.as_str(), usage().bars.len()), ("10.0%", 4));
@@ -1344,6 +1353,12 @@ mod tests {
         ANSWER.with(|a| a.set(Acted::Opens));
         let (_, way) = event(&Event::Click(ids::UNWELL));
         assert_eq!(way, Some(Way::Open("echo".into())));
+        // That it could not be started is said, though nothing is unhealthy any more.
+        ANSWER.with(|a| a.set(Acted::Failed));
+        NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| p.state = State::Well));
+        ends(HOOKS.with(|h| h.get()).unwrap(), "echo".into(), true);
+        assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::not_started())));
+        acts();
         ANSWER.with(|a| a.set(Acted::Done));
         leave();
     }

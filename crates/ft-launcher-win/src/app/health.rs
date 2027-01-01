@@ -180,8 +180,10 @@ struct Hub {
     /// When the person cleared all this: what was found before is not written down after.
     cleared: Option<Instant>,
     /// The same of single records, and of what a plug-in that was removed had at rest.
-    deleted: Vec<(Record, Instant)>,
+    deleted: Vec<((Part, String, Trouble), Instant)>,
     removed: HashMap<String, Instant>,
+    /// When what each plug-in had at rest was so, of the last that was told.
+    rested: HashMap<String, Instant>,
 }
 
 thread_local! {
@@ -280,6 +282,7 @@ impl Hub {
             cleared: None,
             deleted: Vec::new(),
             removed: HashMap::new(),
+            rested: HashMap::new(),
         }
     }
 
@@ -323,14 +326,26 @@ impl Hub {
 
     /// Plug-in `of` had `most` at rest, which was so at `at`.
     fn rested(&mut self, of: &Of, most: u64, at: Instant) {
-        if !self.is_over(at) && self.removed.get(&of.id).is_none_or(|removed| at > *removed) {
-            self.dirty |= self.kept.rested(&of.id, &of.version, most);
+        if self.is_over(at) || self.was_removed(&of.id, at) {
+            return;
         }
+        let last = self.rested.entry(of.id.clone()).or_insert(at);
+        self.dirty |= if at < *last {
+            self.kept.rested_before(&of.id, &of.version, most)
+        } else {
+            *last = at;
+            self.kept.rested(&of.id, &of.version, most)
+        };
+    }
+
+    /// Whether plug-in `id` was removed after `at`.
+    fn was_removed(&self, id: &str, at: Instant) -> bool {
+        self.removed.get(id).is_some_and(|removed| at <= *removed)
     }
 
     fn note(&mut self, record: Record) {
         // The person deleted the one it is of while this was looked into.
-        if self.deleted.iter().any(|(r, at)| r.same(&record) && record.moment.is_until(*at)) {
+        if self.deleted.iter().any(|((part, version, trouble), at)| (part, version) == (&record.part, &record.version) && trouble.same(&record.trouble) && record.moment.is_until(*at)) {
             return;
         }
         log(&format!("health: a record about {}", match &record.part {
@@ -372,7 +387,7 @@ impl Hub {
     fn take(&mut self, f: Facts) {
         let of = &f.of;
         // One that was looked into for longer may be older.
-        if f.trouble.is_end() && !self.ended.iter().any(|e| e.id == of.id && e.at > f.at) {
+        if f.trouble.is_end() && !self.was_removed(&of.id, f.at) && !self.ended.iter().any(|e| e.id == of.id && e.at > f.at) {
             self.ended.retain(|e| e.id != of.id);
             self.ended.push(Ended { id: of.id.clone(), trouble: f.trouble, at: f.at, when: f.when });
         }
@@ -401,8 +416,8 @@ impl Hub {
             self.kept.records.insert(at, was);
             return Acted::Failed;
         }
-        self.deleted.retain(|(r, _)| !r.same(&was));
-        self.deleted.push((was, Instant::now()));
+        self.deleted.retain(|((part, version, trouble), _)| (part, version) != (&was.part, &was.version) || !trouble.same(&was.trouble));
+        self.deleted.push(((was.part, was.version, was.trouble), Instant::now()));
         Acted::Done
     }
 
@@ -436,7 +451,7 @@ fn read(file: &Path) -> std::io::Result<Kept> {
     }
     // One by one: a broken one takes none of the others along.
     let records = all["records"].as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect();
-    Ok(Kept { records, highs: serde_json::from_value(all["highs"].clone()).unwrap_or_default() })
+    Ok(Kept { records, highs: serde_json::from_value(all["highs"].clone()).unwrap_or_default(), ..Kept::default() })
 }
 
 fn processes(all: Vec<(Option<String>, Reading)>, own: Option<&str>) -> Vec<Process> {
@@ -859,6 +874,7 @@ pub(super) fn clear() -> bool {
         }
         (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some(Instant::now()));
         (h.main, h.around, h.search) = Default::default();
+        h.deleted.clear();
         true
     })
     .unwrap_or(true)
@@ -922,7 +938,8 @@ mod tests {
         let again = folder.hub();
         // Which one it was in this run says nothing to the next.
         hub.kept.records.iter_mut().for_each(|r| r.event = Event::default());
-        assert_eq!(again.kept, hub.kept);
+        assert_eq!((again.kept.records, again.kept.highs), (hub.kept.records, hub.kept.highs));
+        let again = folder.hub();
         assert_eq!(again.kept.records.iter().map(|r| r.times).collect::<Vec<_>>().iter().sum::<u32>(), 3);
         let text = again.kept.records[0].text(now());
         assert!(text.contains("echo.exe") && !text.contains("秘密"), "{text}");
@@ -1044,7 +1061,7 @@ mod tests {
         HUB.with(|h| *h.borrow_mut() = Some(hub));
         removed("echo");
         on(|h| h.take(late));
-        on(|h| assert!(h.kept.highs.is_empty() && h.kept.records.len() == 3));
+        on(|h| assert!(h.kept.highs.is_empty() && h.kept.records.len() == 3 && h.recent("echo").is_none()));
         on(|h| h.take(Facts { highest: 40 * MB, ..facts("echo", QUIT) }));
         on(|h| assert_eq!(h.kept.highs["echo"][0].claimed, 40 * MB));
         HUB.with(|h| h.borrow_mut().take());

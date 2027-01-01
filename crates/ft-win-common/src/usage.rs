@@ -238,16 +238,16 @@ pub fn anatomy(pid: u32, began: u64) -> Option<Anatomy> {
 }
 
 /// How much of this memory of a program file is the process's alone: what it wrote to, unless the file has that part for all who use
-/// it to write to together. What is in memory says it for sure; of what is not, only what is `written` to now is counted.
-fn own_pages(process: &Open, base: usize, size: usize, written: bool) -> Option<u64> {
+/// it to write to together.
+fn own_pages(process: &Open, base: usize, size: usize) -> Option<u64> {
     use windows::Win32::System::ProcessStatus::{QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     let mut pages: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (base..base + size).step_by(PAGE).map(|at| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: at as *mut _, ..Default::default() }).collect();
     // SAFETY: the handle is owned throughout the call, which fills in the list it is given, told by its size in bytes. Each answer is
-    // also one number, in which bit 0 says that the page is in memory, and bit 15, either way, that others may have it too.
+    // also one number, in which bit 15 says that others may have the page too, whether or not it is in memory (bit 0).
     // https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-psapi_working_set_ex_block
     unsafe {
         QueryWorkingSetEx(process.handle(), pages.as_mut_ptr().cast(), size_of_val(&pages[..]) as u32).ok()?;
-        let is_own = |p: &&PSAPI_WORKING_SET_EX_INFORMATION| p.VirtualAttributes.Flags & (1 << 15) == 0 && (written || p.VirtualAttributes.Flags & 1 != 0);
+        let is_own = |p: &&PSAPI_WORKING_SET_EX_INFORMATION| p.VirtualAttributes.Flags & (1 << 15) == 0;
         Some((pages.iter().filter(is_own).count() * PAGE) as u64)
     }
 }
@@ -255,7 +255,7 @@ fn own_pages(process: &Open, base: usize, size: usize, written: bool) -> Option<
 /// One look at all of it, without the threads. `Ok(None)` when what was seen is more than there is; an error when it could not be
 /// seen.
 fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
-    use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+    use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE};
     use windows::Win32::System::Threading::{GetProcessHandleCount, GR_GDIOBJECTS, GR_USEROBJECTS};
     let (mut blocks, mut code) = (Vec::<(usize, u64)>::new(), 0u64);
     let (mut at, mut region) = (0usize, MEMORY_BASIC_INFORMATION::default());
@@ -279,9 +279,7 @@ fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
                     None => blocks.push((base, size as u64)),
                 }
             } else if region.Type == MEM_IMAGE {
-                // What was written to may be closed to writing again.
-                let written = [PAGE_READWRITE, PAGE_EXECUTE_READWRITE].contains(&region.Protect);
-                code += own_pages(process, region.BaseAddress as usize, size, written).ok_or(())?;
+                code += own_pages(process, region.BaseAddress as usize, size).ok_or(())?;
             }
         }
         let Some(next) = (region.BaseAddress as usize).checked_add(size).filter(|next| *next > at) else { break };
@@ -355,17 +353,23 @@ pub fn processors() -> u32 {
 /// The processes in `job`.
 pub(crate) fn members(job: HANDLE) -> io::Result<Vec<Member>> {
     use windows::Win32::System::JobObjects::IsProcessInJob;
-    let is_in = |m: &Member| {
-        // One that may not be asked is taken at its number.
-        let Some(process) = &m.process else { return true };
-        let mut inside = windows::core::BOOL(1);
+    let is_in = |m: &Member| -> io::Result<bool> {
+        // One that may not be asked is taken at its number: nothing of it is read, and it is missing unless it is gone.
+        let Some(process) = &m.process else { return Ok(true) };
+        let mut inside = windows::core::BOOL(0);
         // SAFETY: both handles are owned throughout the call, which writes one answer.
         // https://learn.microsoft.com/en-us/windows/win32/api/jobapi/nf-jobapi-isprocessinjob
-        let told = unsafe { IsProcessInJob(process.handle(), Some(job), &mut inside) };
-        told.is_err() || inside.as_bool()
+        unsafe { IsProcessInJob(process.handle(), Some(job), &mut inside) }?;
+        Ok(inside.as_bool())
     };
     // One that ended since may have left its number to another that is not in it.
-    Ok(numbers(job)?.into_iter().map(Member::of).filter(is_in).collect())
+    let mut all = Vec::new();
+    for member in numbers(job)?.into_iter().map(Member::of) {
+        if is_in(&member)? {
+            all.push(member);
+        }
+    }
+    Ok(all)
 }
 
 /// The numbers of the processes in `job`.
@@ -484,10 +488,11 @@ mod tests {
         assert_eq!((sum(&[over], &only), sum(&[], &only)), (None, None));
     }
 
-    /// What a program wrote to in its own file's memory is its alone, also once that is closed to writing again.
+    /// What a program wrote to in its own file's memory is its alone, also once that is closed to writing again and out of memory.
     #[test]
     fn what_was_written_to_in_a_program_file_counts() {
         use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READONLY};
+        use windows::Win32::System::{ProcessStatus::K32EmptyWorkingSet, Threading::GetCurrentProcess};
         const SIZE: usize = 4 << 20;
         static mut BLOCK: [u8; SIZE] = [1; SIZE];
         let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -504,9 +509,11 @@ mod tests {
             let mut was = PAGE_PROTECTION_FLAGS::default();
             VirtualProtect(from.cast(), size, PAGE_READONLY, &mut was).unwrap();
             let closed = code();
+            K32EmptyWorkingSet(GetCurrentProcess()).unwrap();
+            let out = code();
             VirtualProtect(from.cast(), size, was, &mut was).unwrap();
             assert!(written >= before + (SIZE - (64 << 10)) as u64 && written < before + 2 * SIZE as u64, "{before} {written}");
-            assert!(closed.abs_diff(written) < 256 << 10, "{written} {closed}");
+            assert!(closed.abs_diff(written) < 256 << 10 && out.abs_diff(written) < 256 << 10, "{written} {closed} {out}");
         }
     }
 
