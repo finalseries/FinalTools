@@ -26,10 +26,10 @@ const CRASH_TEXT: usize = 12 * 1024;
 /// for a [`last_word`].
 const WENT_ON: &str = "(the process went on, or did not get to say that it ended)\n";
 
-/// So many different panics are kept in mind: after more, where the last one was is not said.
+/// The places of so many different panics are kept in mind.
 const PANICS: usize = 16;
 
-/// The longest of them, in bytes: of a longer one it is not said either.
+/// The longest of them, in bytes.
 const PANIC_TEXT: usize = 2 * 1024;
 
 /// [`Link::stays`] where the host never said.
@@ -84,41 +84,25 @@ impl Crash {
     }
 }
 
-/// The panics of every thread, each that says something else or comes from another place once: by these it is known where the one the
-/// process ends with was.
-#[derive(Default)]
-struct Panics {
-    /// What each says, and with where it was.
-    all: Vec<(String, String)>,
-    /// There were more than are kept.
-    more: bool,
+/// What panics said, on any thread, and where that was, each pair once. One thrown on ([`resume_unwind`]) is not among them, and may say
+/// the same as one that is.
+static PANICKED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+fn keep(panics: &mut Vec<(String, String)>, payload: &(dyn Any + Send), place: String) {
+    if let Some(said) = said_by(payload).filter(|said| said.len() <= PANIC_TEXT && panics.len() < PANICS) {
+        let new = (said.to_string(), place);
+        if !panics.contains(&new) {
+            panics.push(new);
+        }
+    }
 }
 
-static PANICKED: Mutex<Panics> = Mutex::new(Panics { all: Vec::new(), more: false });
-
-impl Panics {
-    fn take(&mut self, payload: &(dyn Any + Send), text: String) {
-        // What is not kept for its length is no other's either: only one as long says the same.
-        let Some(said) = said_by(payload).filter(|said| said.len() <= PANIC_TEXT) else { return };
-        if self.all.iter().any(|(_, t)| *t == text) {
-            return;
-        }
-        if self.all.len() < PANICS {
-            self.all.push((said.into(), text));
-        } else {
-            self.more = true;
-        }
-    }
-
-    /// The error text of the panic with `payload`: with where it was only if no other said the same.
-    fn text_of(&self, payload: &(dyn Any + Send)) -> String {
-        let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
-        let mut its = self.all.iter().filter(|(s, _)| s == said);
-        match (its.next(), its.next()) {
-            (Some((_, text)), None) if !self.more => text.clone(),
-            _ => format!("panicked:\n{said}"),
-        }
-    }
+/// The error text of the panic with `payload`. Which one it was cannot be told for sure: it is only said where there was one with the same
+/// words.
+fn text_of(panics: &[(String, String)], payload: &(dyn Any + Send)) -> String {
+    let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
+    let places = panics.iter().filter(|(s, _)| s == said).map(|(_, place)| format!("\na panic that said this was at {place}"));
+    format!("panicked:\n{said}{}", places.collect::<String>())
 }
 
 fn said_by(payload: &(dyn Any + Send)) -> Option<&str> {
@@ -284,11 +268,12 @@ pub fn run<P: Plugin>() -> ! {
         let why = info.to_string();
         // Nothing is left to come after it where a panic aborts.
         of.crash.write(&why, cfg!(panic = "abort"));
-        PANICKED.lock().unwrap_or_else(PoisonError::into_inner).take(info.payload(), why);
+        let place = info.location().map_or_else(String::new, |l| l.to_string());
+        keep(&mut PANICKED.lock().unwrap_or_else(PoisonError::into_inner), info.payload(), place);
     }));
     // Only a panic that nobody caught comes back from there, and the process ends with it.
     let Err(payload) = catch_unwind(AssertUnwindSafe(|| works::<P>(&link, input, quitting)));
-    let why = PANICKED.lock().unwrap_or_else(PoisonError::into_inner).text_of(&*payload);
+    let why = text_of(&PANICKED.lock().unwrap_or_else(PoisonError::into_inner), &*payload);
     link.crash.write(&why, true);
     resume_unwind(payload)
 }
@@ -432,25 +417,24 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
     }
 
-    /// Where it happened is said of no other panic, and what is kept to know it stays small.
+    /// Where a panic with the same words was is said as just that, and what is kept to know it stays small.
     #[test]
     fn the_text_is_of_the_panic_the_process_ended_with() {
-        let mut panics = Panics::default();
-        for (place, said) in [("a", "first"), ("b", "of the second"), ("c", "twice"), ("d", "twice"), ("a", "first")] {
-            panics.take(&said.to_string(), format!("{place}.rs:1:\n{said}"));
+        let mut panics = Vec::new();
+        for (place, said) in [("a.rs:1", "first"), ("b.rs:1", "of the second"), ("c.rs:1", "twice"), ("d.rs:1", "twice"), ("a.rs:1", "first")] {
+            keep(&mut panics, &said.to_string(), place.into());
         }
-        assert_eq!(panics.all.len(), 4);
-        assert_eq!(panics.text_of(&"first"), "a.rs:1:\nfirst");
-        assert_eq!(panics.text_of(&"of the second".to_string()), "b.rs:1:\nof the second");
-        assert_eq!(panics.text_of(&"twice"), "panicked:\ntwice");
-        assert_eq!(panics.text_of(&"second"), "panicked:\nsecond", "it only ends as one of them");
-        assert!(!panics.text_of(&7).contains(".rs"));
+        assert_eq!(panics.len(), 4);
+        assert_eq!(text_of(&panics, &"first"), "panicked:\nfirst\na panic that said this was at a.rs:1");
+        assert_eq!(text_of(&panics, &"twice".to_string()), "panicked:\ntwice\na panic that said this was at c.rs:1\na panic that said this was at d.rs:1");
+        assert_eq!(text_of(&panics, &"second"), "panicked:\nsecond", "one only ends like it");
+        assert!(!text_of(&panics, &7).contains(".rs"));
         let long = "x".repeat(PANIC_TEXT + 1);
-        panics.take(&long.clone(), format!("e.rs:1:\n{long}"));
-        assert!(panics.all.len() == 4 && panics.text_of(&long) == format!("panicked:\n{long}") && panics.text_of(&"first").starts_with("a.rs"));
+        keep(&mut panics, &long.clone(), "e.rs:1".into());
+        assert!(panics.len() == 4 && text_of(&panics, &long) == format!("panicked:\n{long}"));
         for n in 0..2 * PANICS {
-            panics.take(&n.to_string(), format!("f.rs:1:\n{n}"));
+            keep(&mut panics, &n.to_string(), "f.rs:1".into());
         }
-        assert!(panics.all.len() == PANICS && panics.text_of(&"first") == "panicked:\nfirst");
+        assert_eq!(panics.len(), PANICS);
     }
 }

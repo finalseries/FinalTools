@@ -31,7 +31,8 @@ pub fn last_word(pid: u32) -> String {
 pub fn without_last_word(text: &str) -> &str {
     let at = text.trim_end().rfind('\n').map_or(0, |i| i + 1);
     let line = text[at..].trim_end();
-    if line.starts_with("(process ") && line.ends_with(" ended with this)") { &text[..at] } else { text }
+    let pid = line.strip_prefix("(process ").and_then(|rest| rest.split(' ').next()?.parse().ok());
+    if pid.is_some_and(|pid| last_word(pid).trim_end() == line) { &text[..at] } else { text }
 }
 
 /// Host to plug-in, about the process.
@@ -249,7 +250,7 @@ mod tests {
 
     #[test]
     fn the_last_word_of_an_error_text_is_for_the_host_alone() {
-        for text in ["", "once\n", "a\nb\n", "(process 7) failed\n"] {
+        for text in ["", "once\n", "a\nb\n", "(process 7) failed\n", "a\n(process cleanup ended with this)\n", "(process 007 ended with this)\n", "(process 7 ended with this) ended with this)\n"] {
             assert_eq!(without_last_word(text), text);
             assert_eq!(without_last_word(&format!("{text}{}", last_word(7))), text);
         }

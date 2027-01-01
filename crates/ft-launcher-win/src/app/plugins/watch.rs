@@ -86,8 +86,8 @@ struct Inner {
     growth: Growth,
     /// What it was made of when it had just started.
     first: Option<Made>,
-    /// The most it had at rest, until somebody took it.
-    highest: u64,
+    /// The most it had at rest, until somebody took it, and when it was read last.
+    highest: Option<(u64, Instant)>,
 }
 
 impl std::fmt::Debug for Inner {
@@ -386,7 +386,7 @@ impl Watch {
         // What it was before says nothing of now.
         (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
         let Some(judged) = judged else { return (false, false) };
-        i.highest = i.highest.max(judged.claimed);
+        i.highest = Some((i.highest.map_or(0, |(most, _)| most).max(judged.claimed), at));
         let then = now();
         i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
         i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(judged.over.as_secs())));
@@ -449,12 +449,12 @@ impl Watch {
     fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, event: Event::new(), highest: i.highest, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), wrote: None }
+        Facts { of: self.of.clone(), trouble, event: Event::new(), highest: i.highest.map_or(0, |(most, _)| most), clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), wrote: None }
     }
 
     /// The most it had at rest since this was asked last.
-    fn take_highest(&self) -> Option<u64> {
-        Some(std::mem::take(&mut self.inner().highest)).filter(|h| *h > 0)
+    fn take_highest(&self) -> Option<(u64, Instant)> {
+        self.inner().highest.take()
     }
 
     fn seen(&self) -> Seen {
@@ -602,7 +602,7 @@ impl Plugins {
             if !new.is_empty() {
                 found.push(new);
             }
-            rested.extend(watch.take_highest().map(|most| News::Rested(watch.of.clone(), most, Instant::now())));
+            rested.extend(watch.take_highest().map(|(most, at)| News::Rested(watch.of.clone(), most, at)));
         }
         self.news.extend(rested);
         if found.is_empty() {
@@ -701,7 +701,7 @@ impl Plugins {
         let (watch, of) = (&status.watch, &status.watch.of);
         let found = looked_into(watch.judge());
         self.tell(found);
-        self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most, Instant::now())));
+        self.news.extend(watch.take_highest().map(|(most, at)| News::Rested(of.clone(), most, at)));
         self.news.extend(watch.is_over(did));
         let course = watch.inner().course.clone();
         self.courses.insert(of.id.clone(), (of.version.clone(), course));
@@ -820,9 +820,9 @@ mod tests {
         // Seen again, it is no other.
         assert_eq!(later(&mut p), State::Unwell);
         // What was done until 清空日志 is in none after it, also not as more of the same.
-        watch(&p).inner().highest = 99 * MB;
+        watch(&p).inner().highest = Some((99 * MB, Instant::now()));
         p.forget_done();
-        assert_eq!(watch(&p).inner().highest, 0);
+        assert_eq!(watch(&p).inner().highest, None);
         assert!(watch(&p).inner().course.with(&Course::default()).is_empty());
         assert!(p.take_news().iter().all(|n| !matches!(n, News::Trouble(_))));
         // Before it is started again what it was is written once more, as the same.

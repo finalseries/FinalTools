@@ -373,7 +373,7 @@ impl Hub {
 
     /// A record about `part` with what is the same in all of them.
     fn record(&self, part: Part, name: Name, version: String, trouble: Trouble) -> Record {
-        let highs = if let Part::Plugin(id) = &part { self.kept.both(id, &version) } else { Vec::new() };
+        let highs = if let Part::Plugin(id) = &part { self.kept.both(id, &version, Moment::now()) } else { Vec::new() };
         Record {
             part,
             name,
@@ -414,7 +414,8 @@ impl Hub {
         // What happened around it until then, and not what did before this was heard of.
         let around = self.around.until(f.at);
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
-        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote: f.wrote, event: f.event, at: f.when, moment: f.at.into(), ..record };
+        let highs = self.kept.both(&of.id, &of.version, f.at.into());
+        let record = Record { highs, clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote: f.wrote, event: f.event, at: f.when, moment: f.at.into(), ..record };
         self.note(record);
     }
 
@@ -756,7 +757,7 @@ fn plugin_state(seen: &Seen, limit: u64) -> (State, Vec<String>) {
 }
 
 fn plugin_part(of: &Of, icons: &HashMap<String, Picture>) -> PartNow {
-    PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id, &of.version)).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
+    PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id, &of.version, Moment::now())).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
 }
 
 fn plugins_now() -> Vec<PartNow> {
@@ -1125,6 +1126,12 @@ mod tests {
         hub.take(Facts { highest: 30 * MB, ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) });
         let highs: Vec<u64> = hub.kept.records[0].highs.iter().map(|h| h.claimed / MB).collect();
         assert_eq!(highs, [5, 30]);
+        // What it came to only after that is no part of it.
+        let before = Facts { highest: 30 * MB, ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) };
+        std::thread::sleep(Duration::from_millis(2));
+        hub.rested(&before.of, 80 * MB, Instant::now());
+        hub.take(before);
+        assert!(hub.kept.records[0].highs.is_empty());
         // Nor does what is heard of after it bring back what was deleted, or what one that was removed had.
         let late = facts("echo", QUIT);
         let seen = hub.kept.records.iter().find(|r| matches!(r.trouble, Trouble::Quit { .. })).unwrap().clone();

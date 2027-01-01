@@ -357,21 +357,25 @@ pub struct Course(Vec<Step>);
 
 impl Course {
     /// Adds `step`. Things of one kind done one after the other are one step.
+    /// Takes `step` in where it belongs: one may be heard of late. The same thing done several times in a row is one step.
     pub fn push(&mut self, step: Step) {
-        if let (Some(last), Did::Done { job, times, ms }) = (self.0.last_mut(), step.did) {
-            if let Did::Done { job: before, times: so_far, ms: longest } = last.did {
-                if before == job && last.who == step.who {
-                    last.did = Did::Done { job, times: so_far.saturating_add(times), ms: longest.max(ms) };
-                    (last.at, last.moment, last.claimed) = (step.at, step.moment, step.claimed);
-                    return;
-                }
-            }
+        let at = self.0.partition_point(|s| s.order() <= step.order());
+        let alike = |other: &Step| match (other.did, step.did) {
+            (Did::Done { job: a, times: n, ms: x }, Did::Done { job: b, times: m, ms: y }) if a == b && other.who == step.who => Some(Did::Done { job: a, times: n.saturating_add(m), ms: x.max(y) }),
+            _ => None,
+        };
+        // What it had is that of the later one.
+        if let Some(did) = at.checked_sub(1).and_then(|before| alike(&self.0[before])) {
+            self.0[at - 1] = Step { did, ..step };
+            return;
         }
-        self.0.push(step);
-        // One may be heard of late: what goes is the first that happened.
+        if let Some(did) = self.0.get(at).and_then(alike) {
+            self.0[at].did = did;
+            return;
+        }
+        self.0.insert(at, step);
         if self.0.len() > STEPS {
-            let first = self.0.iter().enumerate().min_by_key(|(_, s)| s.order()).map_or(0, |(i, _)| i);
-            self.0.remove(first);
+            self.0.remove(0);
         }
     }
 
@@ -831,8 +835,13 @@ impl Kept {
             let is_alike = new.is_alike(&old);
             new.alike = if is_alike { old.alike.saturating_add(one) } else { 1 };
             if new.moment.0 < old.moment.0 {
-                // Where it stands among those before is not known: only what is sure is said.
-                new = Record { times: new.times, alike: if is_alike { old.alike } else { 1 }, ..old };
+                // Where it stands among those before is not known, which changes nothing where all are alike: only what is sure is said.
+                let alike = match is_alike {
+                    true if old.alike == old.times => new.alike,
+                    true => old.alike,
+                    false => 1,
+                };
+                new = Record { times: new.times, alike, ..old };
             }
         }
         self.records.insert(0, new);
@@ -867,9 +876,10 @@ impl Kept {
         *all != before
     }
 
-    /// Of plug-in `id` the version before and this `version`, in that order; nothing while one of them is not known.
-    pub fn both(&self, id: &str, version: &str) -> Vec<High> {
-        self.highs.get(id).filter(|all| matches!(&all[..], [_, now] if now.version == version)).cloned().unwrap_or_default()
+    /// Of plug-in `id` the version before and this `version`, in that order, as it was `then`; nothing while one of them is not known, or
+    /// was seen since, when it may have had less.
+    pub fn both(&self, id: &str, version: &str, then: Moment) -> Vec<High> {
+        self.highs.get(id).filter(|all| matches!(&all[..], [_, now] if now.version == version) && all.iter().all(|h| h.moment.0 <= then.0)).cloned().unwrap_or_default()
     }
 }
 
@@ -968,8 +978,15 @@ mod tests {
         course.push(step(5, Did::Summoned, 0));
         assert_eq!(course.0, full.0);
         course.push(step(25, Did::Summoned, 0));
-        assert!(course.0.len() == STEPS && course.0[0].at == 21 && course.ends_with(Did::Summoned));
+        assert!(course.0.len() == STEPS && course.0[0].at == 21 && course.0.iter().any(|s| s.did == Did::Summoned));
         let course = full;
+        // Nor is it taken for more of what came after something else.
+        let done = Did::Done { job: Job::Input, times: 1, ms: 5 };
+        let mut late = Course::default();
+        for (at, did) in [(2, Did::PanelClosed), (4, done), (1, done), (3, done)] {
+            late.push(step(at, did, at));
+        }
+        assert_eq!(late.0, [step(1, done, 1), step(2, Did::PanelClosed, 2), step(4, Did::Done { job: Job::Input, times: 2, ms: 5 }, 4)]);
         let mut other = Course::default();
         other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
         other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });
@@ -1022,11 +1039,13 @@ mod tests {
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at), (2, 2, 21));
         // One that happened before, and was looked into for longer, is counted and takes nobody's place.
         kept.take(Record { app: "late".into(), ..record(quit(101), 15) }, 22);
-        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at, kept.records[0].app.as_str()), (3, 2, 21, "0.22.0"));
+        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at, kept.records[0].app.as_str()), (3, 3, 21, "0.22.0"));
         // One that was otherwise may have been between those.
         let mut between = kept.clone();
         between.take(record(quit(5), 15), 22);
         assert_eq!((between.records[0].times, between.records[0].alike, between.records[0].at), (4, 1, 21));
+        between.take(record(quit(101), 16), 22);
+        assert_eq!((between.records[0].times, between.records[0].alike), (5, 1));
         // The clock was set back since: what this run of the program saw later is later.
         let mut back = kept.clone();
         back.take(Record { moment: moment(23), ..record(quit(9), 4) }, 4);
@@ -1078,25 +1097,25 @@ mod tests {
     fn the_most_at_rest_is_kept_of_this_version_and_the_one_before() {
         let mut kept = Kept::default();
         assert!(kept.rested("echo", "1.0.0", 5 * MB, moment(1)) && !kept.rested("echo", "1.0.0", 3 * MB, moment(1)) && !kept.rested("echo", "1.0.0", 5 * MB, moment(1)));
-        assert_eq!(kept.both("echo", "1.0.0"), []);
+        assert_eq!(kept.both("echo", "1.0.0", moment(99)), []);
         assert!(kept.rested("echo", "2.0.0", 30 * MB, moment(2)));
         let high = |v: &str, mb: u64| High { version: v.into(), claimed: mb * MB, moment: Moment::default() };
-        assert_eq!(kept.both("echo", "2.0.0"), [high("1.0.0", 5), high("2.0.0", 30)]);
-        assert_eq!(kept.both("echo", "3.0.0"), [], "nothing is known of this one yet");
+        assert_eq!(kept.both("echo", "2.0.0", moment(99)), [high("1.0.0", 5), high("2.0.0", 30)]);
+        assert_eq!(kept.both("echo", "3.0.0", moment(99)), [], "nothing is known of this one yet");
         assert!(kept.rested("echo", "1.0.0", 2 * MB, moment(3)), "gone back");
-        assert_eq!(kept.both("echo", "1.0.0"), [high("2.0.0", 30), high("1.0.0", 5)]);
+        assert_eq!(kept.both("echo", "1.0.0", moment(99)), [high("2.0.0", 30), high("1.0.0", 5)]);
         assert!(kept.rested("echo", "3.0.0", 7 * MB, moment(5)));
-        assert_eq!(kept.both("echo", "3.0.0"), [high("1.0.0", 5), high("3.0.0", 7)]);
+        assert_eq!(kept.both("echo", "3.0.0", moment(99)), [high("1.0.0", 5), high("3.0.0", 7)]);
         // What is heard of late stands where it was: 2.5.0 was between those, and 2.0.0 is not kept any more.
         assert!(kept.rested("echo", "1.0.0", 6 * MB, moment(3)) && !kept.rested("echo", "2.0.0", 90 * MB, moment(2)));
-        assert_eq!(kept.both("echo", "3.0.0"), [high("1.0.0", 6), high("3.0.0", 7)]);
+        assert_eq!(kept.both("echo", "3.0.0", moment(99)), [high("1.0.0", 6), high("3.0.0", 7)]);
         assert!(kept.rested("echo", "2.5.0", 9 * MB, moment(4)));
-        assert_eq!(kept.both("echo", "3.0.0"), [high("2.5.0", 9), high("3.0.0", 7)]);
+        assert_eq!(kept.both("echo", "3.0.0", moment(99)), [high("2.5.0", 9), high("3.0.0", 7)]);
         // So do those of the file, before any seen since.
         kept.highs.values_mut().flatten().for_each(|h| h.moment = Moment::default());
         assert!(kept.rested("echo", "2.5.0", MB, moment(6)));
-        assert_eq!(kept.both("echo", "2.5.0"), [high("3.0.0", 7), high("2.5.0", 9)]);
-        assert_eq!(kept.both("other", "1.0.0"), []);
+        assert_eq!(kept.both("echo", "2.5.0", moment(99)), [high("3.0.0", 7), high("2.5.0", 9)]);
+        assert_eq!(kept.both("other", "1.0.0", moment(99)), []);
         assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12 MB，0.7.0 最高 86 MB");
     }
 
