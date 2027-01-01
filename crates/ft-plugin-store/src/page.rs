@@ -8,8 +8,10 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::marker::PhantomData;
 
-use serde::de::{DeserializeOwned, Error};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -62,13 +64,13 @@ pub struct Page {
     /// What is new in it, told at length, with its own rules ([`News::check`]) and its own English. A page read by itself
     /// is refused when this or one of the two below is off, so that whoever builds it is told. Only `index::decode`
     /// leaves the one that is off out of the page.
-    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "given_part", skip_serializing_if = "Option::is_none")]
     pub news: Option<News>,
     /// Where the store lists it besides 全部.
-    #[serde(default, deserialize_with = "some_word", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "given_word", skip_serializing_if = "Option::is_none")]
     pub category: Option<Category>,
     /// Whether it connects to anything, the local network too. What is not said is not known.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "given", skip_serializing_if = "Option::is_none")]
     pub online: Option<bool>,
     /// The same in English, for an interface that is not in Chinese.
     #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
@@ -85,29 +87,50 @@ pub enum Category {
     System,
 }
 
-/// A part that is an object. A list would be read as the fields in their order.
-fn of_object<T: DeserializeOwned, E: Error>(part: Value) -> Result<T, E> {
-    if !part.is_object() {
-        return Err(E::custom("not an object"));
+/// A part that is an object: a list would be read as the fields in their order. It is read as it comes, so that a field
+/// said twice is refused.
+pub(crate) fn part<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<T, D::Error> {
+    struct Object<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Object<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(f, "an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<T, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(fields))
+        }
     }
-    serde_json::from_value(part).map_err(E::custom)
+    from.deserialize_map(Object(PhantomData))
 }
 
-pub(crate) fn part<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<T, D::Error> {
-    of_object(Value::deserialize(from)?)
+/// Such a part by itself, for a list of them and for one that may be null.
+struct Part<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Part<T> {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        part(from).map(Part)
+    }
 }
 
-/// A list of such parts.
-pub(crate) fn parts<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Vec<T>, D::Error> {
-    Vec::<Value>::deserialize(from)?.into_iter().map(of_object).collect()
+pub(crate) fn parts<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Vec<T>, D::Error> {
+    Ok(Vec::<Part<T>>::deserialize(from)?.into_iter().map(|p| p.0).collect())
 }
 
 /// Such a part, or one that is not there.
-pub(crate) fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
-    match Value::deserialize(from)? {
-        Value::Null => Ok(None),
-        part => of_object(part).map(Some),
-    }
+pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    Ok(Option::<Part<T>>::deserialize(from)?.map(|p| p.0))
+}
+
+/// Such a part where null is not one that is not there.
+fn given_part<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    part(from).map(Some)
+}
+
+/// A value, in the same way.
+fn given<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(from).map(Some)
 }
 
 /// One of an enumeration's names. An object of one field that is null would be read as its name.
@@ -115,7 +138,7 @@ pub(crate) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> R
     serde_json::from_value(Value::String(String::deserialize(from)?)).map_err(Error::custom)
 }
 
-fn some_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+fn given_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
     word(from).map(Some)
 }
 
@@ -299,7 +322,7 @@ mod tests {
         let said = read(r#","category":"media","online":false"#).unwrap();
         assert_eq!((said.category, said.online, said.in_english().category), (Some(Category::Media), Some(false), Some(Category::Media)));
         assert_eq!(serde_json::to_string(&said).unwrap(), r#"{"summary":"一句话","category":"media","online":false}"#);
-        for off in [r#""category":"games""#, r#""category":{"files":null}"#, r#""online":"no""#, r#""online":0"#, r#""news":{"kind":"new"}"#, r#""news":["new"]"#] {
+        for off in [r#""category":"games""#, r#""category":{"files":null}"#, r#""online":"no""#, r#""online":0"#, r#""news":{"kind":"new"}"#, r#""news":["new"]"#, r#""category":null"#, r#""online":null"#, r#""news":null"#] {
             assert!(read(&format!(",{off}")).is_err(), "{off}");
         }
     }

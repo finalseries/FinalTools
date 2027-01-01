@@ -7,9 +7,8 @@
 
 use std::borrow::Cow;
 
-use serde::de::Error;
+use serde::de::{Error, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
 
 use crate::page::{Image, MAX_SHOT, Refusal, is_day, object, part, parts, word};
 
@@ -90,7 +89,7 @@ pub struct News {
     /// What has to be there first.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub requires: String,
-    #[serde(default, deserialize_with = "english", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
 }
 
@@ -118,6 +117,8 @@ pub struct Section {
 pub struct English {
     pub title: String,
     pub lead: String,
+    #[serde(default, deserialize_with = "not_here", skip_serializing)]
+    cover: (),
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<String>,
     #[serde(default, deserialize_with = "parts", skip_serializing_if = "Vec::is_empty")]
@@ -136,13 +137,14 @@ pub struct English {
 pub struct SectionText {
     pub title: String,
     pub text: String,
+    #[serde(default, deserialize_with = "not_here", skip_serializing)]
+    image: (),
 }
 
-/// The English, which has no pictures: those are not its to say.
-fn english<'de, D: Deserializer<'de>>(from: D) -> Result<Option<English>, D::Error> {
-    let en = Value::deserialize(from)?;
-    let pictured = en.get("cover").is_some() || en["sections"].as_array().is_some_and(|s| s.iter().any(|s| s.get("image").is_some()));
-    if pictured { Err(D::Error::custom("the English has a picture")) } else { object(en).map_err(D::Error::custom) }
+/// What only the card itself says: its English has no pictures.
+fn not_here<'de, D: Deserializer<'de>>(from: D) -> Result<(), D::Error> {
+    IgnoredAny::deserialize(from)?;
+    Err(D::Error::custom("the English has a picture"))
 }
 
 /// Plug-ins that go together, under one heading.
@@ -318,7 +320,7 @@ fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn image() -> Value {
         json!({ "url": "https://a.example/cover.png", "size": 1000, "sha256": "0a".repeat(32) })
@@ -448,6 +450,12 @@ pub(crate) mod tests {
         let mut covered = feature();
         covered["en"]["cover"] = cover();
         assert!(serde_json::from_value::<News>(covered).is_err());
+        let text = feature().to_string();
+        assert!(serde_json::from_str::<News>(&text).is_ok());
+        for twice in [r#""kind":"feature""#, r#""title":"Drop it in""#, r#""ink":"light""#, r#""size":1000"#] {
+            let twice = text.replacen(twice, &format!("{twice},{twice}"), 1);
+            assert!(twice != text && serde_json::from_str::<News>(&twice).is_err(), "{twice}");
+        }
     }
 
     #[test]
