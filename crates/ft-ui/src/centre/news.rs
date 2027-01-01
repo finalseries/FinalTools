@@ -11,7 +11,7 @@ use std::cell::Cell as Kept;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use gpui::{img, linear_color_stop, linear_gradient, ImageSource, Img, MouseExitEvent, MouseMoveEvent, ObjectFit, Task};
+use gpui::{img, linear_color_stop, linear_gradient, ImageSource, Img, MouseMoveEvent, ObjectFit, Task};
 
 use super::goods::{columns, Heads};
 use super::*;
@@ -130,6 +130,8 @@ pub(super) struct Turns {
     within: Option<FocusHandle>,
     /// The pointer is on the page.
     over: bool,
+    /// The window had the pointer when it was last on the move: that it left is told by the window alone, no event comes.
+    inside: bool,
     /// Where it was last drawn.
     place: Rc<Kept<Bounds<Pixels>>>,
 }
@@ -444,6 +446,7 @@ impl Centre {
 
     /// Which card shows, and from where it came, as `board` has it now; and the next one waits.
     fn turned(&mut self, board: &Board, at: usize, window: &Window, cx: &mut Context<Self>) {
+        self.look_for_pointer(window, cx);
         let (now, many) = (cx.background_executor().now(), board.tales.len());
         let key = &board.tales[at].key;
         if let Some(was) = self.turns.shown.replace(key.clone()).filter(|was| was != key) {
@@ -486,15 +489,20 @@ impl Centre {
         self.wait(window, cx);
     }
 
+    /// The pointer may have gone from the page straight out of the window, which is drawn anew then.
+    fn look_for_pointer(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.turns.inside && !window.is_window_hovered() {
+            self.hovered(false, window, cx);
+        }
+    }
+
     /// Laid over the page: whether the pointer is there, over whatever part of it.
     pub(super) fn pointer(cx: &Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         canvas(
             |_, _, _| {},
             move |page: Bounds<Pixels>, (), window, _| {
-                let (moves, goes) = (view.clone(), view);
-                window.on_mouse_event(move |event: &MouseMoveEvent, _, window, cx| moves.update(cx, |this, cx| this.hovered(page.contains(&event.position), window, cx)));
-                window.on_mouse_event(move |_: &MouseExitEvent, _, window, cx| goes.update(cx, |this, cx| this.hovered(false, window, cx)));
+                window.on_mouse_event(move |event: &MouseMoveEvent, _, window, cx| view.update(cx, |this, cx| this.hovered(page.contains(&event.position), window, cx)));
             },
         )
         .absolute()
@@ -503,6 +511,7 @@ impl Centre {
 
     /// The pointer came to the page or left it: the card that shows then stays its whole time.
     fn hovered(&mut self, over: bool, window: &Window, cx: &mut Context<Self>) {
+        self.turns.inside = window.is_window_hovered();
         if std::mem::replace(&mut self.turns.over, over) && !over && self.turns.waits.is_some() {
             self.wait(window, cx);
         }

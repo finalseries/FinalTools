@@ -208,6 +208,15 @@ fn the_next_card_comes_when_nobody_is_at_it(cx: &mut TestAppContext) {
     assert_eq!(host.told(), [], "from when it left");
     later(&view, &mut cx, 100);
     assert_eq!(host.told(), [Event::Choose(BOARD_ID, 2)]);
+    // It left the window without a stop beside the page: only the window knows.
+    cx.simulate_mouse_move(button, None, Modifiers::default());
+    stays(&mut cx, "the pointer is on the page again");
+    view.update(&mut cx, |this, _| this.turns.inside = true);
+    redraw(&view, &mut cx);
+    later(&view, &mut cx, 5_000);
+    assert_eq!(host.told(), [Event::Choose(BOARD_ID, 0)]);
+    host.shown.set(2);
+    redraw(&view, &mut cx);
 
     view.update_in(&mut cx, |this, window, cx| {
         let head = this.heads_of(BOARD_ID, std::iter::once(BOARD), cx)[0].1.clone();
