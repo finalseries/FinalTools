@@ -355,8 +355,8 @@ fn things(l: &Live, now: &PluginsNow) -> Vec<Thing> {
         }
         Some(Thing {
             id: e.id.clone(),
-            name: e.name.clone(),
-            line: plugins::summary(e).to_string(),
+            name: e.shown_name().to_string(),
+            line: plugins::summary(e),
             picture: plugins::picture(now, Some(e), &e.id),
             missing: own.is_none().then(|| e.clone()),
             app: own.or_else(|| e.app.clone())?,

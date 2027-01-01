@@ -611,7 +611,7 @@ impl Plugins {
         if let State::Runs { calls, .. } = &r.state {
             let _ = calls.send(Call::Heard);
         }
-        let said = trf!("{}：{text}", "{}: {text}", r.plugin.name);
+        let said = trf!("{}：{text}", "{}: {text}", super::name_of(&r.plugin));
         self.background.said.push(said);
     }
 
@@ -647,7 +647,7 @@ impl Plugins {
         let Some(at) = self.background.list.iter().position(|r| r.run == run) else { return outcome };
         let r = &mut self.background.list[at];
         let State::Runs { stop, status, since, .. } = std::mem::replace(&mut r.state, State::Down) else { return outcome };
-        let (id, name) = (r.plugin.id.clone(), r.plugin.name.clone());
+        let (id, name) = (r.plugin.id.clone(), super::name_of(&r.plugin).to_string());
         // The place beside the results says it, or nobody saw anything.
         let quiet = previewed && !status.windows.load(Ordering::Acquire);
         (r.previews, r.hung) = (false, false);

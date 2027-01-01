@@ -56,10 +56,14 @@ fn matches(entry: &Entry, q: &Query, needle: &str) -> bool {
     let mut hit = |s: &str| matcher.match_name(q, &IndexedName::new(&simplify(s))).is_some();
     if hit(&entry.id)
         || hit(&entry.name)
+        || entry.en.as_ref().is_some_and(|en| hit(&en.name) || en.description.to_lowercase().contains(needle))
         || entry.keywords.iter().any(|k| hit(k))
         || simplify(&entry.author).to_lowercase().contains(needle)
         || simplify(&entry.description).to_lowercase().contains(needle)
-        || entry.page.as_ref().is_some_and(|p| std::iter::once(&p.summary).chain(&p.features).any(|l| simplify(l).to_lowercase().contains(needle)))
+        || entry.page.as_ref().is_some_and(|p| {
+            let en = p.en.iter().flat_map(|en| std::iter::once(&en.summary).chain(&en.features));
+            std::iter::once(&p.summary).chain(&p.features).chain(en).any(|l| simplify(l).to_lowercase().contains(needle))
+        })
     {
         return true;
     }
@@ -108,6 +112,9 @@ pub fn update_for<'a>(p: &Plugin, index: &'a [Entry]) -> Option<&'a Entry> {
 mod tests {
     use super::*;
     use crate::index::{self, EntryFile};
+    use crate::page::Page;
+    use ft_common::lang::Lang;
+    use ft_plugin_core::manifest::English;
     use ft_plugin_core::manifest::{self, Manifest};
 
     fn entries(list: &[(&str, &str, u32)]) -> Vec<Entry> {
@@ -144,6 +151,19 @@ mod tests {
 
         let rows = listings(&idx, &[], &[], "  圖片  TOOL  ");
         assert_eq!(rows.iter().map(|row| row.entry.id.as_str()).collect::<Vec<_>>(), ["first", "third"]);
+    }
+
+    #[test]
+    fn a_search_finds_what_is_said_in_english_in_either_language() {
+        let mut idx = entries(&[("one", "1.0.0", 2), ("two", "1.0.0", 2)]);
+        idx[0].en = Some(English { name: "Disk Space".into(), description: "See what fills a drive.".into(), removal: None });
+        idx[0].page = Some(Page { en: Some(crate::page::English { summary: "Find large folders".into(), ..Default::default() }), ..Default::default() });
+        for q in ["disk space", "ds", "fills a", "LARGE folders"] {
+            for lang in [Lang::Zh, Lang::En] {
+                let rows = ft_common::lang::with(lang, || listings(&idx, &[], &[], q).len());
+                assert_eq!(rows, 1, "{q}");
+            }
+        }
     }
 
     #[test]

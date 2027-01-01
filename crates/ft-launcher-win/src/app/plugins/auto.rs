@@ -130,7 +130,7 @@ pub(super) fn fetched(id: &str, result: Result<Box<Package>, String>, stopped: b
 
 /// Installs a package [`Auto::next`] has just asked for. One that fails makes the next step wait.
 fn bring_in(package: &Package) {
-    let (id, name, version) = (&package.plugin.id, &package.plugin.name, package.plugin.version);
+    let (id, name, version) = (&package.plugin.id, super::name_of(&package.plugin), package.plugin.version);
     let outcomes = with_live(|l| l.outcomes.clone()).unwrap_or_default();
     install_package(package, name);
     let is_in = has(id, &version);
@@ -139,7 +139,7 @@ fn bring_in(package: &Package) {
     }
     with_live(|l| {
         if is_in {
-            l.auto.done.push((name.clone(), version));
+            l.auto.done.push((name.to_string(), version));
             l.outcomes = vec![LastStep { plugin: None, ok: true, text: text::auto_updated(&l.auto.done) }];
         } else {
             l.auto.rules.update_failed(now(), id, version);

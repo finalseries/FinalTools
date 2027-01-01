@@ -10,9 +10,11 @@
 //! SHA-256. The package's manifest must say the same as the entry word for word before anything is installed
 //! ([`crate::package::matches`]), so what the store page showed is what gets installed.
 
+use std::borrow::Cow;
 use std::fmt;
 
-use ft_plugin_core::manifest::{self, App, Manifest, Plugin};
+use ft_common::lang;
+use ft_plugin_core::manifest::{self, App, English, Manifest, Plugin};
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
@@ -117,6 +119,9 @@ pub struct EntryFile {
     /// As in `plugin.json`: 应用 lists the entries that have it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<App>,
+    /// As in `plugin.json`.
+    #[serde(default, deserialize_with = "manifest::object", skip_serializing_if = "Option::is_none")]
+    pub en: Option<English>,
     /// What the store's page of it shows ([`Page`]), as written: one that is off its shape leaves the entry without a page.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub page: Value,
@@ -146,6 +151,7 @@ pub struct Entry {
     pub background: bool,
     pub icon: Option<String>,
     pub app: Option<App>,
+    pub en: Option<English>,
     pub page: Option<Page>,
     pub url: String,
     pub size: u64,
@@ -156,6 +162,28 @@ impl Entry {
     /// Whether this build can run the plug-in: its host API is this one's.
     pub fn runnable(&self) -> bool {
         self.api == ft_plugin_core::API
+    }
+
+    /// Its name in the language in use.
+    pub fn shown_name(&self) -> &str {
+        English::of(&self.en, lang::current().tag()).map_or(&self.name, |en| &en.name)
+    }
+
+    /// Its description, in the same way.
+    pub fn shown_description(&self) -> &str {
+        English::of(&self.en, lang::current().tag()).map_or(&self.description, |en| &en.description)
+    }
+
+    /// The one line of its page, in the same way, or what it says of itself where it has no page.
+    pub fn shown_summary(&self) -> &str {
+        let Some(page) = &self.page else { return self.shown_description() };
+        page.en.as_ref().filter(|_| lang::current() != lang::Lang::Zh).map_or(&page.summary, |en| &en.summary)
+    }
+
+    /// Its page, in the same way: `page` itself has both.
+    pub fn shown_page(&self) -> Option<Cow<'_, Page>> {
+        let page = self.page.as_ref()?;
+        Some(if lang::current() == lang::Lang::Zh { Cow::Borrowed(page) } else { page.in_english() })
     }
 
     /// The entry as written again.
@@ -173,6 +201,7 @@ impl Entry {
             background: self.background,
             icon: self.icon.clone(),
             app: self.app.clone(),
+            en: self.en.clone(),
             page: self.page.as_ref().and_then(|p| serde_json::to_value(p).ok()).unwrap_or_default(),
             package: PackageFile { url: self.url.clone(), size: self.size, sha256: hex::encode(&self.sha256) },
         }
@@ -273,7 +302,9 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         app: e.app.clone(),
         account: None,
         close_first: false,
-        removal: None,
+        // The index says nothing of a removal but here.
+        removal: e.en.as_ref().and_then(|en| en.removal.clone()),
+        en: e.en.clone(),
     }
 }
 
@@ -314,6 +345,7 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         background: p.background,
         icon: e.icon.clone(),
         app: p.app,
+        en: p.en,
         // A list would be read as the fields in their order.
         page: Some(&e.page).filter(|page| page.is_object()).and_then(|page| Page::deserialize(page).ok()).filter(|p| p.check(&|url| is_asset(releases, url)).is_ok()),
         url: e.package.url.clone(),
@@ -388,6 +420,7 @@ mod tests {
             background: false,
             icon: None,
             app: None,
+            en: None,
             page: Value::Null,
             package: PackageFile { url: format!("{R}/download/{id}-v{version}/{id}-{version}.zip"), size: 1234, sha256: "ab".repeat(32) },
         }
@@ -566,9 +599,32 @@ mod tests {
         let listed = read(good.clone());
         assert_eq!(listed.page.as_ref().unwrap().summary, "一句话");
         assert_eq!(listed.to_file().page, good);
-        for off in [Value::Null, serde_json::json!("text"), serde_json::json!(["一句话"]), serde_json::json!({}), serde_json::json!({"summary": 1}), icon("https://evil.example/icon.png")] {
+        for off in [Value::Null, serde_json::json!("text"), serde_json::json!(["一句话"]), serde_json::json!({}), serde_json::json!({"summary": 1}), serde_json::json!({"summary": "一句话", "en": ["One line"]}), icon("https://evil.example/icon.png")] {
             assert_eq!(read(off).page, None);
         }
+    }
+
+    #[test]
+    fn an_entry_is_shown_in_the_language_in_use() {
+        let english = |removal: Option<&str>| English { name: "Echo Tool".into(), description: "Shows what you drop on it.".into(), removal: removal.map(str::to_string) };
+        let page = serde_json::json!({ "summary": "一句话", "en": { "summary": "One line" } });
+        // The index does not say what is told before a removal but in English, which is not looked at here.
+        for removal in [None, Some("It keeps its notes.")] {
+            let written = EntryFile { en: Some(english(removal)), page: page.clone(), ..entry("echo", "0.1.0") };
+            let e = decode(&encode(&file(vec![written.clone()])), R).unwrap().plugins.remove(0);
+            assert_eq!(e.to_file(), written);
+            let shown = || (e.shown_name().to_string(), e.shown_description().to_string(), e.shown_page().unwrap().summary.clone());
+            assert_eq!(lang::with(lang::Lang::En, || e.shown_summary().to_string()), "One line");
+            assert_eq!(e.shown_summary(), "一句话");
+            assert_eq!(shown(), ("ECHO".into(), "A test plug-in.".into(), "一句话".into()));
+            assert_eq!(lang::with(lang::Lang::En, shown), ("Echo Tool".into(), "Shows what you drop on it.".into(), "One line".into()));
+        }
+        let alone = decode(&encode(&file(vec![entry("echo", "0.1.0")])), R).unwrap().plugins.remove(0);
+        assert_eq!(lang::with(lang::Lang::En, || (alone.shown_name().to_string(), alone.shown_page().is_none())), ("ECHO".into(), true));
+        assert_eq!(alone.shown_summary(), "A test plug-in.");
+        let off = EntryFile { en: Some(English { name: String::new(), ..english(None) }), ..entry("echo", "0.1.0") };
+        let why = EntryRefusal::Manifest(manifest::Refusal::English);
+        assert_eq!(decode(&encode(&file(vec![off])), R), Err(Refusal::Entry { at: 0, id: "echo".into(), why }));
     }
 
     #[test]

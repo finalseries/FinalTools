@@ -62,6 +62,7 @@ fn shell_manifest() -> Manifest {
         account: None,
         close_first: false,
         removal: None,
+        en: None,
     }
 }
 
@@ -105,6 +106,7 @@ fn signed_index_all(pair: &KeyPair, releases: &str, listed: &[(&Manifest, &str, 
         background: m.background,
         icon: None,
         app: m.app.clone(),
+        en: m.en.clone(),
         page: Default::default(),
         package: PackageFile { url: format!("{releases}{}", &path["/releases".len()..]), size: package.len() as u64, sha256: hex::encode(&crypto::sha256(package).unwrap()) },
     };
