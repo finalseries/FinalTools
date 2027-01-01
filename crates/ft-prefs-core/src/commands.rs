@@ -196,7 +196,7 @@ impl Row {
     }
 
     pub fn matches(&self, q: &Query, m: &mut Matcher) -> bool {
-        self.names.iter().any(|n| m.match_name(q, n).is_some())
+        self.names.iter().any(|n| m.is_match(q, n))
     }
 }
 
@@ -707,6 +707,24 @@ mod tests {
         row.location = Some("Microsoft.WindowsCalculator_8wekyb3d8bbwe!App".to_string());
         row.packaged = true;
         assert_eq!(row.note(), text::PACKAGED);
+    }
+
+    #[test]
+    fn req_424_filter_keeps_the_same_rows_as_ranked_matching() {
+        let mut w = World::new(&["Quarterly Financial Report", "音乐", "微信--App++", "银行"], &[r"C:\Docs\report.xlsx"], &[]);
+        w.user.add_alias(&w.key_of("银行"), "Quarterly");
+        w.reset();
+        let rows = w.rows();
+        let mut ranked = Matcher::new();
+        let mut predicate = Matcher::new();
+        for text in ["Ｑ uar", "report", ".xls", "qfr", "yinyue", "yinhang", "yh", "wxapp", "weixin--app++", "wx-app", "zyz"] {
+            let q = Query::parse(text).unwrap();
+            let expected: Vec<_> = rows.iter().enumerate()
+                .filter(|(_, row)| row.names.iter().any(|n| ranked.match_name(&q, n).is_some()))
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(filter(&rows, Filter::All, text, &mut predicate), expected, "{text}");
+        }
     }
 
     #[test]
