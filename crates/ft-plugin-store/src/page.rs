@@ -59,8 +59,9 @@ pub struct Page {
     pub icon: Option<Image>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shots: Vec<Shot>,
-    /// What is new in it, told at length, with its own rules ([`News::check`]) and its own English. The index leaves this
-    /// and the two below out of a page where they are off.
+    /// What is new in it, told at length, with its own rules ([`News::check`]) and its own English. A page read by itself
+    /// is refused when this or one of the two below is off, so that whoever builds it is told. Only `index::decode`
+    /// leaves the one that is off out of the page.
     #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
     pub news: Option<News>,
     /// Where the store lists it besides 全部.

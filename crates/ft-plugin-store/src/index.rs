@@ -380,10 +380,11 @@ fn page_of(e: &EntryFile, releases: &str) -> Option<Page> {
 /// What an object tells, without its English when only that cannot be read.
 fn told<T: DeserializeOwned>(v: &Value) -> Option<T> {
     // A list would be read as the fields in their order.
-    let mut v = v.as_object()?.clone();
-    T::deserialize(&Value::Object(v.clone())).ok().or_else(|| {
-        v.remove("en")?;
-        T::deserialize(&Value::Object(v)).ok()
+    let fields = v.as_object()?;
+    T::deserialize(v).ok().or_else(|| {
+        let mut rest = fields.clone();
+        rest.remove("en")?;
+        T::deserialize(&Value::Object(rest)).ok()
     })
 }
 
