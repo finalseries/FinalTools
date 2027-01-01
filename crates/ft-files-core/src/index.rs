@@ -987,11 +987,29 @@ impl Index {
         self.set_places(id, had.into_iter().chain(new).collect());
     }
 
+    /// Check the IDs too: tightening can renumber folders, and a loaded table may be out of order.
+    fn folders_in_order(&self) -> bool {
+        let mut previous = None;
+        for &id in &self.sorted {
+            let Some(key) = self.file(id) else { return false };
+            if previous.is_some_and(|p| p >= key) {
+                return false;
+            }
+            previous = Some(key);
+        }
+        true
+    }
+
     /// Puts the recent folders among the sorted ones.
     pub(crate) fn sort(&mut self) {
-        let mut all: Vec<u32> = (0..self.dirs.len() as u32).filter(|d| !self.dirs[*d as usize].gone()).collect();
-        all.sort_unstable_by_key(|d| self.dirs[*d as usize].key());
-        self.sorted = all;
+        self.spare = (0..self.dirs.len() as u32).filter(|d| self.dirs[*d as usize].gone()).collect();
+        // File changes leave the order alone. Strict order and the live count prove every folder occurs once.
+        let live = self.dirs.len() - self.spare.len();
+        if !self.recent.is_empty() || self.sorted.len() != live || !self.folders_in_order() {
+            let mut all: Vec<u32> = (0..self.dirs.len() as u32).filter(|d| !self.dirs[*d as usize].gone()).collect();
+            all.sort_unstable_by_key(|d| self.dirs[*d as usize].key());
+            self.sorted = all;
+        }
         self.recent = HashMap::new();
         self.known = HashMap::new();
         if self.texts.len() > self.texts_then as usize * 2 + (1 << 20) {
@@ -1005,7 +1023,6 @@ impl Index {
             self.texts.shrink_to_fit();
             self.texts_then = self.texts.len() as u32;
         }
-        self.spare = (0..self.dirs.len() as u32).filter(|d| self.dirs[*d as usize].gone()).collect();
         self.dirs.shrink_to_fit();
     }
 
@@ -1097,6 +1114,42 @@ fn split(kept: &[u8], room: usize) -> (usize, u32) {
 mod tests {
     use super::*;
     use crate::rules::{tests::choice, Range};
+
+    #[test]
+    fn saving_keeps_only_a_complete_order_of_live_folders() {
+        let rules = || Rules::new(&choice(Range::All));
+        let mut ix = Index::new(rules(), Tier::Plain);
+        ix.drives.push(Drive { letter: "C:".into(), serial: 1, journal: 1, next: 0 });
+        let root = ix.add(0, 1, NONE, b"C:", Zone::Usual);
+        let a = ix.add(0, 8, root, b"a", Zone::Usual);
+        let b = ix.add(0, 3, root, b"b", Zone::Usual);
+        ix.sort();
+        assert_eq!(ix.sorted, [root, b, a]);
+
+        let mut listing = Listing::default();
+        listing.push(false, &"new.txt".encode_utf16().collect::<Vec<_>>(), None);
+        ix.replace(a, (0, 8), &listing);
+        let mut saved = Vec::new();
+        ix.save(&mut saved).unwrap();
+        for stale in [vec![root, a, b], vec![root, b, b], vec![root, b], vec![root, b, NONE]] {
+            ix.sorted = stale;
+            let mut rebuilt = Vec::new();
+            ix.save(&mut rebuilt).unwrap();
+            assert_eq!(rebuilt, saved);
+        }
+
+        ix.deleted(0, 3);
+        assert!(ix.recent.is_empty());
+        ix.sort();
+        assert_eq!(ix.sorted, [root, a]);
+        assert_eq!(ix.add(0, 2, root, b"c", Zone::Usual), b);
+        let mut changed = Vec::new();
+        ix.save(&mut changed).unwrap();
+        let reopened = Index::load(&changed[..], rules(), Tier::Plain).unwrap();
+        assert_eq!(reopened.folder(0, 3), None);
+        assert_eq!(reopened.folder(0, 2), Some(b));
+        assert_eq!(reopened.folder(0, 8), Some(a));
+    }
 
     #[test]
     fn exclusions_match_unicode_and_escaped_folder_names() {
