@@ -128,6 +128,8 @@ pub(crate) struct Overlay<F = Frozen> {
     recognition: Cell<Recognition>,
     scroll: Cell<bool>,
     record: Cell<bool>,
+    /// A GIF is being made, and there is no recording meanwhile.
+    pub making: Cell<bool>,
     paused: Cell<bool>,
     #[cfg(test)]
     away: Cell<bool>,
@@ -387,6 +389,7 @@ impl<F: Background> Overlay<F> {
             recognition: Cell::default(),
             scroll: Cell::default(),
             record: Cell::default(),
+            making: Cell::default(),
             paused: Cell::default(),
             #[cfg(test)]
             away: Cell::default(),

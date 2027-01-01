@@ -272,12 +272,16 @@ impl Ear {
 
 /// COM for one thread. Make it before the first object, so that it goes last.
 // https://learn.microsoft.com/windows/win32/api/combaseapi/nf-combaseapi-couninitialize
-struct Com(bool);
+pub struct Com(bool);
 
 impl Com {
-    fn new() -> Self {
+    pub fn new() -> Self {
         // SAFETY: it is given back on the same thread, for this can not be sent.
         Self(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok())
+    }
+
+    pub fn is_there(&self) -> bool {
+        self.0
     }
 }
 

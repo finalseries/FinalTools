@@ -5,7 +5,7 @@ use crate::{
     annotate::AnnotatePrefs,
     notice::{HostNotice, Notice},
     ocr::{Languages, Recognition},
-    record::{Sounds, Switches},
+    record::{Choices, Sounds, Switches},
     wire::{Error, FromHelper, Made, QuitReason, SaveFolder, State, ToHelper, VERSION},
 };
 
@@ -99,6 +99,8 @@ pub enum Event {
     /// What was stored of the sound panel of a recording, at startup. As
     /// Recognition, before any message already in the pipe.
     Sounds(Sounds),
+    /// The same for what is chosen beside a recording.
+    Choices(Choices),
     /// The process asked for by StartHelper or StartForQuery could not be created.
     LaunchFailed,
     EndPlugin,
@@ -142,6 +144,8 @@ pub enum Effect {
     /// What the recordings have now: a new helper got it, or it was changed on the sound panel. Store it.
     /// Nothing is answered.
     Sounds(Sounds),
+    /// The same for what is chosen beside a recording.
+    Choices(Choices),
     Ready,
     Allow,
     Confirm {
@@ -248,6 +252,7 @@ pub struct Monitor {
     language: Option<Lang>,
     /// None until the host or a helper has said it.
     sounds: Option<Sounds>,
+    choices: Option<Choices>,
     previous: Option<SaveFolder>,
     process: Process,
     status: Status,
@@ -266,6 +271,7 @@ impl Monitor {
             recognition: None,
             language: None,
             sounds: None,
+            choices: None,
             previous: None,
             process: Process::Absent,
             status: if enabled {
@@ -372,6 +378,7 @@ impl Monitor {
                 }
             }
             Event::Sounds(sounds) => self.sounds = Some(sounds),
+            Event::Choices(choices) => self.choices = Some(choices),
             Event::LaunchFailed => {
                 self.spare = false;
                 self.answer(None, &mut out);
@@ -499,6 +506,10 @@ impl Monitor {
                     out.push(Effect::Send(ToHelper::Sounds(sounds.clone())));
                     out.push(Effect::Sounds(sounds));
                 }
+                if let Some(choices) = self.choices {
+                    out.push(Effect::Send(ToHelper::Choices(choices)));
+                    out.push(Effect::Choices(choices));
+                }
                 out.push(Effect::Ready);
                 if let Some(query) = &mut self.query {
                     live.request_list(query, out);
@@ -523,6 +534,10 @@ impl Monitor {
             Ok(FromHelper::Sounds(sounds)) if live.ready => {
                 self.sounds = Some(sounds.clone());
                 out.push(Effect::Sounds(sounds));
+            }
+            Ok(FromHelper::Choices(choices)) if live.ready => {
+                self.choices = Some(choices);
+                out.push(Effect::Choices(choices));
             }
             Ok(FromHelper::Mismatch {}) if !live.ready => {
                 self.process = Process::Quitting {

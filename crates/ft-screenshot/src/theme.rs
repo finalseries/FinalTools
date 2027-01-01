@@ -1,5 +1,5 @@
-//! The look of a result: that of the other windows of the screenshot tool, or
-//! the colours of the system while it uses a high contrast theme.
+//! The look of the results and the questions: that of the other windows of the
+//! screenshot tool, or the colours of the system while it uses a high contrast theme.
 use crate::platform::draw_pixels;
 use ft_screenshot::glass::{Canvas, Rect, Rgb, ACCENT, WHITE};
 use windows::{
@@ -19,7 +19,7 @@ use windows::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Theme {
+pub struct Theme {
     pub ground: Rgb,
     /// Behind the text and around the picture.
     pub field: Rgb,
@@ -34,7 +34,7 @@ pub(super) struct Theme {
     pub plain: bool,
 }
 
-pub(super) const DARK: Theme = Theme {
+pub const DARK: Theme = Theme {
     ground: [24, 28, 38],
     field: [17, 20, 28],
     text: [240, 243, 248],
@@ -45,12 +45,12 @@ pub(super) const DARK: Theme = Theme {
     plain: false,
 };
 
-pub(super) fn colour([r, g, b]: Rgb) -> COLORREF {
+pub fn colour([r, g, b]: Rgb) -> COLORREF {
     COLORREF(u32::from_le_bytes([r, g, b, 0]))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct Look {
+pub struct Look {
     pub main: bool,
     pub hot: bool,
     pub down: bool,

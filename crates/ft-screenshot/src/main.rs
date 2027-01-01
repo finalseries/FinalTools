@@ -3,6 +3,7 @@
 #[cfg(feature = "shot-test-actions")]
 mod acceptance;
 pub mod annotate_win;
+mod ask;
 pub mod capture;
 mod escape;
 #[cfg(not(feature = "shot-test-actions"))]
@@ -21,6 +22,7 @@ pub mod save;
 mod scroll;
 mod session;
 mod source;
+mod theme;
 
 use ft_shot_core::annotate::AnnotatePrefs;
 use ft_shot_core::notice::Notice;
@@ -110,6 +112,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
             | ToHelper::AnnotatePrefs(_)
             | ToHelper::Recognition(_)
             | ToHelper::Sounds(_)
+            | ToHelper::Choices(_)
             | ToHelper::Interface { .. } => {
                 if tx.send(message).is_err()
                     || unsafe {
@@ -157,11 +160,15 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut scrolling: Option<scroll::Scrolling> = None;
     let mut recording: Option<record::Recording> = None;
     let mut told: Option<record::Told> = None;
+    // What came of a GIF while it was hidden, if a recording began before it
+    // could be seen. It is told after that of the recording.
+    let mut untold: Vec<record::Told> = Vec::new();
     let mut leftovers = record::Leftovers::default();
     // Of the capture that is open, for a recording that comes of it.
     let mut chosen = None;
     let mut annotate_prefs = AnnotatePrefs::default();
     let mut sounds = ft_shot_core::record::Sounds::default();
+    let mut choices = ft_shot_core::record::Choices::default();
     let mut custom_colors = [0u32; 16];
     let mut hidden = None;
     let mut output = overlay::Output::default();
@@ -224,6 +231,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         sounds = kept;
                         continue;
                     }
+                    ToHelper::Choices(kept) => {
+                        choices = kept;
+                        continue;
+                    }
                     ToHelper::Interface { language } => {
                         ft_common::lang::set(language);
                         labels::renew();
@@ -282,6 +293,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 if capture.is_some() || scrolling.is_some() || testing {
                     continue;
                 }
+                if action == Action::Record && told.as_ref().is_some_and(record::Told::at_work) {
+                    unanswered = true;
+                    report(FromHelper::Notice(Notice::MakingGif));
+                    continue;
+                }
                 let purpose = match action {
                     Action::Capture => Some(Purpose::Capture(settings.selection)),
                     Action::Ocr => Some(Purpose::Ocr),
@@ -316,7 +332,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         }
                         continue;
                     }
-                    told = None;
+                    told.take_if(|shown| !shown.hide());
                     output.reset();
                     board.put_out_glows();
                     if settings.hide_pins {
@@ -374,8 +390,15 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
             || (msg.hwnd == control && msg.message == WM_TIMER && msg.wParam.0 == TICK_TIMER)
             || time.saturating_sub(last_tick) >= 250;
         let mut notify = |notice| report(FromHelper::Notice(notice));
+        if tick {
+            let notices = told.iter_mut().chain(&mut untold);
+            notices.for_each(record::Told::look_at_screens);
+        }
         let mut ended = false;
         if let Some(active) = &capture {
+            active
+                .making
+                .set(told.as_ref().is_some_and(record::Told::at_work));
             let mut result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
             if result == Ok(false) && !active.paused() {
                 result = recognition.capture(active, time, &mut notify);
@@ -406,14 +429,14 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     if let Some(ids) = hidden.take() {
                         board.restore_after_capture(&ids);
                     }
-                    match record::Recording::open(
+                    let start = record::Start {
                         region,
                         marks,
-                        &settings,
-                        sounds.clone(),
+                        settings: *settings,
                         ends,
                         program,
-                    ) {
+                    };
+                    match record::Recording::open(start, sounds.clone(), choices) {
                         Ok(opened) => recording = Some(opened),
                         Err(notice) => result = Err(notice),
                     }
@@ -443,14 +466,18 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 sounds.clone_from(active.sounds());
                 report(FromHelper::Sounds(sounds.clone()));
             }
+            if active.choices() != choices {
+                choices = active.choices();
+                report(FromHelper::Choices(choices));
+            }
             match result {
                 Ok(None) => (),
                 Ok(Some(outcome)) => {
                     // First, for there is one bar at a time.
                     recording = None;
                     if let record::Outcome::Saved(film) = outcome {
-                        match film.tell() {
-                            Ok(shown) => told = Some(shown),
+                        match film.tell(report) {
+                            Ok(shown) => untold.extend(told.replace(shown)),
                             Err(notice) => report(FromHelper::Notice(notice)),
                         }
                     }
@@ -461,11 +488,22 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 }
             }
         } else if let Some(shown) = &mut told {
-            if shown.poll() {
-                told = None;
+            let before = choices;
+            let next = shown.poll(&mut choices);
+            if choices != before {
+                report(FromHelper::Choices(choices));
+            }
+            // First, for there is one bar at a time.
+            let over = told.take_if(|_| next != record::Next::Stay);
+            let again = over.filter(|_| next == record::Next::Again);
+            if let Some(start) = again.and_then(record::Told::again) {
+                match record::Recording::open(start, sounds.clone(), choices) {
+                    Ok(opened) => recording = Some(opened),
+                    Err(notice) => report(FromHelper::Notice(notice)),
+                }
             }
         } else {
-            told = leftovers.poll();
+            told = untold.pop().or_else(|| leftovers.poll(choices));
         }
         if ended {
             if let Some(ids) = hidden.take() {
@@ -519,6 +557,8 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = recording
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
+        let notices = told.iter().chain(&untold);
+        let state = notices.fold(state, |state, shown| shown.merge_state(state));
         let state = output.merge_state(board.merge_state(state));
         // Until the host hears of a state, it takes every further press of the
         // key for a repeat. Nothing changed if no capture opened, for example.

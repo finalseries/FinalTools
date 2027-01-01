@@ -259,6 +259,14 @@ impl Annotate {
         }
     }
 
+    /// What is drawn, for another recording of the same region.
+    pub fn into_marks(mut self) -> AnnotateSession {
+        self.leave();
+        let mut marks = std::mem::take(&mut self.session);
+        marks.set_tool(None);
+        marks
+    }
+
     /// Commits the text that is being typed. `styled`: the press that ended it
     /// was for its looks, so it is at hand from now on.
     pub fn finish_text(&mut self, styled: bool) {

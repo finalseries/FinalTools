@@ -36,6 +36,8 @@ pub enum Icon {
     Keyboard,
     Mouse,
     Cross,
+    /// Around and back to where it began.
+    Again,
     Pause,
     Play,
     /// Over another icon: it is off.
@@ -248,6 +250,10 @@ fn parts(icon: Icon) -> &'static [Part] {
             Path(&[(12., 6.6), (12., 10.4)]),
         ],
         Icon::Cross => &[Path(&[(6., 6.), (18., 18.)]), Path(&[(18., 6.), (6., 18.)])],
+        Icon::Again => &[
+            Arc(12., 12.6, 7.6, -0.14, 0.86),
+            Path(&[(17.2, 2.9), (17., 7.8), (12.1, 7.6)]),
+        ],
         Icon::Pause => &[
             Path(&[(8.8, 5.8), (8.8, 18.2)]),
             Path(&[(15.2, 5.8), (15.2, 18.2)]),

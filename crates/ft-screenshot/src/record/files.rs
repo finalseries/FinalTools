@@ -1,22 +1,22 @@
 //! The folder for recordings, and the names in it.
 use ft_screenshot::output::{failure, Error};
-use ft_shot_core::{
-    notice::SaveError,
-    output::LocalTime,
-    record::{Ended, Left},
-    settings::valid_folder,
-};
+use ft_shot_core::{notice::SaveError, output::LocalTime, record::Left, settings::valid_folder};
 use std::{
     borrow::Cow,
-    fs::{self, OpenOptions},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    ffi::OsString,
+    fs::{self, File, OpenOptions},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        fs::OpenOptionsExt,
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     time::Duration,
 };
 use windows::{
     core::{HSTRING, PCWSTR},
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_WRITE},
+        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_WRITE, HANDLE},
         Storage::FileSystem::*,
         System::{
             Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
@@ -100,16 +100,15 @@ pub fn free(folder: &Path) -> Option<u64> {
     Some(free)
 }
 
-/// A little less than the most a file can have on this disk, if that is known
+/// A little less than the most this file can have on its disk, if that is known
 /// to be little. Only FAT32 has such a limit.
 // https://learn.microsoft.com/windows/win32/fileio/filesystem-functionality-comparison
-pub fn largest(folder: &Path) -> Option<u64> {
-    let (mut root, mut kind) = ([0_u16; 1024], [0_u16; 32]);
-    // SAFETY: valid places with their lengths.
+pub fn largest(file: &File) -> Option<u64> {
+    let mut kind = [0_u16; 32];
+    // SAFETY: an open file, and a valid place with its length.
     unsafe {
-        GetVolumePathNameW(&name(folder), &mut root).ok()?;
-        let root = PCWSTR(root.as_ptr());
-        GetVolumeInformationW(root, None, None, None, None, Some(&mut kind)).ok()?;
+        let file = HANDLE(file.as_raw_handle());
+        GetVolumeInformationByHandleW(file, None, None, None, None, Some(&mut kind)).ok()?;
     }
     let kind = String::from_utf16_lossy(&kind);
     most(kind.trim_end_matches('\0'))
@@ -122,18 +121,34 @@ fn most(kind: &str) -> Option<u64> {
 }
 
 /// The first of the names that is free. It never replaces a file.
-// https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw
-pub fn give_name(
-    file: &Path,
+pub fn give_name(file: &Path, folder: &Path, names: impl Iterator<Item = String>) -> Option<Named> {
+    give_name_to(
+        &open_for(file, DELETE | FILE_READ_ATTRIBUTES, ANYONE).ok()?,
+        folder,
+        names,
+    )
+}
+
+/// A file under its new name, and as it is then.
+pub type Named = (PathBuf, Option<State>);
+
+/// The same for this very file, whatever its name is by now. It is open with
+/// the right to delete it. It stays in the folder that it is in: `folder` is
+/// what the user calls that one.
+pub fn give_name_to(
+    file: &File,
     folder: &Path,
     names: impl Iterator<Item = String>,
-) -> Option<PathBuf> {
+) -> Option<Named> {
+    let way = way_to(file)?;
     for leaf in names.take(NAMES) {
-        let to = folder.join(leaf);
-        // SAFETY: two valid paths.
-        let moved = unsafe { MoveFileExW(&name(file), &name(&to), MOVE_FILE_FLAGS(0)) };
-        match moved {
-            Ok(()) => return Some(to),
+        let to = way.with_file_name(&leaf);
+        match rename(file, &to) {
+            // A disk can give it another number with the name.
+            Ok(()) => {
+                let state = State::of_open(file).ok();
+                return Some((called(file, folder.join(leaf), to, state), state));
+            }
             Err(e)
                 if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
                     .iter()
@@ -142,6 +157,45 @@ pub fn give_name(
         }
     }
     None
+}
+
+/// This path, if it leads to the file. If a link in it leads elsewhere by now,
+/// it is the one without links. A disk does not need to have a letter, and then
+/// it is `way`, which is as [`way_to`] says.
+pub fn called(file: &File, path: PathBuf, way: PathBuf, state: Option<State>) -> PathBuf {
+    let there = State::of(&path).ok().map(|there| there.number);
+    if state.is_some_and(|state| there == Some(state.number)) {
+        return path;
+    }
+    let Some(real) = real_path(file, VOLUME_NAME_DOS) else {
+        return way;
+    };
+    match real.to_str() {
+        Some(real) => match real.strip_prefix(r"\\?\UNC\") {
+            Some(share) => PathBuf::from(format!(r"\\{share}")),
+            None => PathBuf::from(real.strip_prefix(r"\\?\").unwrap_or(real)),
+        },
+        None => real.into(),
+    }
+}
+
+// https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_rename_info
+fn rename(file: &File, to: &Path) -> windows::core::Result<()> {
+    let to: Vec<u16> = any_length(to).as_os_str().encode_wide().collect();
+    let long = size_of_val(&to[..]);
+    let size = size_of::<FILE_RENAME_INFO>() + long;
+    // As the structure is aligned. All zero: no file is replaced, and the name
+    // is a whole path with a null after it.
+    let mut info = vec![0_u64; size.div_ceil(8)];
+    let at = info.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: there is room for the structure and the name behind it.
+    unsafe {
+        (*at).FileNameLength = long as u32;
+        let name = (&raw mut (*at).FileName).cast::<u16>();
+        name.copy_from_nonoverlapping(to.as_ptr(), to.len());
+        let file = HANDLE(file.as_raw_handle());
+        SetFileInformationByHandle(file, FileRenameInfo, at.cast(), size as u32)
+    }
 }
 
 /// One of our own files. A scanner can hold a new one for a moment.
@@ -154,6 +208,119 @@ pub fn remove(file: &Path) {
             _ => return,
         }
     }
+}
+
+/// What tells a file from every other one on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Number([u32; 5]);
+
+/// A file, and that nobody has written to it since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    pub number: Number,
+    /// Its size and when it was last written to.
+    content: [u32; 4],
+}
+
+impl State {
+    pub fn of(file: &Path) -> std::io::Result<Self> {
+        open_for(file, FILE_READ_ATTRIBUTES, ANYONE).and_then(|file| Self::of_open(&file))
+    }
+
+    // https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information
+    pub fn of_open(file: &File) -> std::io::Result<Self> {
+        let mut of = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: an open file and a place for the answer.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut of) }?;
+        let (made, written) = (of.ftCreationTime, of.ftLastWriteTime);
+        Ok(Self {
+            number: Number([
+                of.dwVolumeSerialNumber,
+                of.nFileIndexHigh,
+                of.nFileIndexLow,
+                made.dwHighDateTime,
+                made.dwLowDateTime,
+            ]),
+            content: [
+                of.nFileSizeHigh,
+                of.nFileSizeLow,
+                written.dwHighDateTime,
+                written.dwLowDateTime,
+            ],
+        })
+    }
+}
+
+/// A path to this very file without a link or a drive letter in it. Nobody can
+/// make it lead to another one as long as the file is open and is not shared for
+/// a deletion, for no folder above an open file can be renamed or replaced.
+pub fn way_to(file: &File) -> Option<PathBuf> {
+    let mut way = OsString::from(r"\\?\GLOBALROOT");
+    way.push(real_path(file, VOLUME_NAME_NT)?);
+    Some(way.into())
+}
+
+// https://learn.microsoft.com/windows/win32/api/fileapi/nf-fileapi-getfinalpathnamebyhandlew
+fn real_path(file: &File, kind: GETFINALPATHNAMEBYHANDLE_FLAGS) -> Option<OsString> {
+    let mut path = vec![0; 1 << 15];
+    // SAFETY: an open file and a place for the path.
+    let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut path, kind) };
+    let path = path.get(..len as usize).filter(|path| !path.is_empty())?;
+    Some(OsString::from_wide(path))
+}
+
+/// Removes this very file if it is still called so and is as it was. False if it
+/// is there after this.
+pub fn remove_own(file: &Path, own: State) -> bool {
+    for _ in 0..20 {
+        // Nobody can write to it between the look and the end.
+        match open_for(file, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ) {
+            Ok(there) => match State::of_open(&there) {
+                Ok(other) if other.number != own.number => return true,
+                Ok(other) if other != own => return false,
+                Ok(_) if delete(&there) => return true,
+                _ => (),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => (),
+        }
+        // A scanner can hold a new one for a moment.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+const ANYONE: FILE_SHARE_MODE =
+    FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+
+fn open_for(
+    file: &Path,
+    access: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+) -> std::io::Result<File> {
+    OpenOptions::new()
+        .access_mode(access.0)
+        .share_mode(share.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(file)
+}
+
+/// It is gone when it is closed. It is open with the right to delete it.
+// https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info
+pub fn delete(file: &File) -> bool {
+    let gone = FILE_DISPOSITION_INFO {
+        DeleteFile: true.into(),
+    };
+    // SAFETY: an open file, and the size of what is given.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const gone).cast(),
+            size_of_val(&gone) as u32,
+        )
+    }
+    .is_ok()
 }
 
 /// Whether a program has the file open, as the recording does that writes it.
@@ -180,7 +347,8 @@ pub fn left(folder: &str) -> Vec<PathBuf> {
         match leaf.to_str().filter(|_| file).and_then(Left::of) {
             Some(_) if in_use(&entry.path()) => (),
             Some(Left::Film(name)) => {
-                films.extend(give_name(&entry.path(), folder, name.finished()));
+                let named = give_name(&entry.path(), folder, name.finished());
+                films.extend(named.map(|(film, _)| film));
             }
             Some(Left::Scratch) => {
                 let _ = fs::remove_file(entry.path());
@@ -239,11 +407,6 @@ pub fn show_in_folder(file: &Path) {
             ILFree(Some(item));
         }
     });
-}
-
-/// How the end is told.
-pub fn said(file: &Path, ended: Ended) -> String {
-    ended.text(&leaf(file))
 }
 
 #[cfg(test)]

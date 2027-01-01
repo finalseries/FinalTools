@@ -6,12 +6,12 @@ use super::{
     copy::{Commit, Writing},
     focus,
     picture::{self, Picture},
-    theme::{Look, Theme},
     tools::Tool,
     Class, Notice, Origin, Window,
 };
 use crate::labels::{keep, RENEWED};
 use crate::ocr::recognizer::Read;
+use crate::theme::{Look, Theme};
 use ft_common::{
     lang::{self, Lang},
     tr, trf, wtr,
@@ -172,7 +172,7 @@ pub(super) fn screen(center: Point) -> Result<(DesktopRect, u32), Notice> {
     }
 }
 
-pub(super) fn work_area(monitor: HMONITOR) -> Option<DesktopRect> {
+pub fn work_area(monitor: HMONITOR) -> Option<DesktopRect> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()

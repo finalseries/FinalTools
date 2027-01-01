@@ -1,13 +1,14 @@
 # 13-screen-recording: a film of a part of the screen (2026-12-28)
 
 `specs/screenshot/11-screen-recording/SPEC.md` says what it does. This document says how, and what was measured. It comes in
-four steps:
+five steps:
 
 1. **Recording and saving**: the region, the bar, the film without sound, and what is left after a crash.
 2. **Computer audio and microphone**: a switch for each on the bar and in the settings, and one sound track.
 3. **Keys and mouse shown in the film**, and then **annotation while it records**. After that everything
    came on **one bar**, with a choice of the microphone, two volumes and the level of each source (this one).
 4. The other switches, a shortcut, and the README.
+5. **Recording the same region once more**, and a **GIF** from a film (2027-01-01).
 
 ## 1. The parts
 
@@ -29,8 +30,12 @@ four steps:
 | `ft-screenshot/src/record/over.rs` | What the film gets over the screen: marks, trail and hint |
 | `ft-screenshot/src/annotate/live.rs` | Marks laid over a picture that keeps changing. Pixels only |
 | `ft-screenshot/src/record/encode.rs` | H.264 and AAC in MP4, by Media Foundation |
+| `ft_shot_core::record::gif` | Sizes, rates, which pictures of a film a GIF gets, and what is said of it. Pure |
+| `ft_shot_core::record::palette` | From one picture to the next: what changed, and its colours. Pure as well |
+| `ft-screenshot/src/record/gif.rs` | Makes one GIF from a film, on two threads |
+| `ft-screenshot/src/record/told.rs` | The notice at the end, the GIF that is made there, and what a crash left |
 | `ft-screenshot/src/record/files.rs` | The folder, the names and what is left in it |
-| `ft-launcher-win/src/app/shot/sound.rs` | Keeps the chosen microphone and the volumes in `recording-sound.json` |
+| `ft-launcher-win/src/app/shot/beside.rs` | Keeps the chosen microphone and the volumes in `recording-sound.json`, and the format with the size and rate of a GIF in `recording-format.json` |
 
 The helper records, not the host, as for all pictures. The film goes from the thread to the disk, and never over the pipe.
 
@@ -112,6 +117,25 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **The shortcut that ends the recording** is known to the host only. It comes with each action that starts something, and is left
   out of the hints.
 - **It sends no input and hooks nothing.** `Esc` is a hot key of the bar, only before the recording begins.
+- **A GIF is made from the film**, also when it was chosen before. So a crash or a full disk leaves the film, and the film can be
+  made into another GIF. It can be cancelled until the GIF gets its name, also between two names that are tried. A cancel during
+  the very rename that succeeds is too late, and the notice says that the GIF is there. The film goes only after that, and only
+  that very file as it was, not one that has its name by then. If it can not be deleted, the notice says so.
+- **Each picture of a GIF has colours of its own.** Only what changed since the last one is in it, and only those pixels get a
+  share of the 255 colours. What did not change stays clear. A difference of up to 2 of 255 counts as none, for an encoder leaves
+  such differences everywhere and they would make the file many times as large. What is compared is the picture that was last
+  shown, so small differences can not add up.
+- **The time of a GIF goes in hundredths of a second.** Each picture begins at the hundredth next to its even time, or
+  next to its own time in the film if that is more than 40 ms later, as after a gap in the film. That is counted from the start,
+  not one after the other, so the error does not add up. A picture that stays is written once. One that stays for more than 655
+  seconds, the most the format has, goes on as a clear picture of one pixel.
+- **Two threads make a GIF, with the usual priority.** Below it they got almost nothing while other programs were busy: a GIF that
+  takes seconds took minutes. Nobody waits for the one that reads when it is cancelled: the decoder can take seconds to begin then.
+- **While a GIF is made, its name is that of a file put in order** (`（整理中）`, `.tmp`). What is left of one after a crash is
+  removed with those at the next start.
+- **Recording once more starts from the running recording**: the film is thrown away, and the countdown begins with the same
+  marks, switches and volumes. From the notice at the end it is a new bar, with the marks and the settings as they were. That is
+  only possible while the screens are the same as at the end.
 
 ## 3. Measured
 
@@ -154,6 +178,14 @@ What lies over the screen, on the same day, for each picture of 2560 × 1440:
 To draw a mark for the first time takes 6 ms if it is as large as the screen. With a blur over all of such a screen the film has
 fewer pictures than it should, and the bar says so. None of them shows what is below.
 
+A GIF, on 2027-01-01, from films of 15 seconds at 1920 × 1080 and 30 per second, at full size and 15 per second. Other programs
+used nearly all of the processor meanwhile:
+
+| Film | Time | Size |
+| --- | --- | --- |
+| Typing | 6.0 s | 1.9 MB |
+| Scrolling through a page | 4.8 s | 22 MB |
+
 ## 4. Limits
 
 - One monitor, and at least 64 × 64 pixels.
@@ -163,4 +195,5 @@ fewer pictures than it should, and the bar says so. None of them shows what is b
 - What a program keeps from being captured is black or missing in the film.
 - A film of a screen that shows HDR has the colours Windows gives for a usual screen.
 - In a program that runs as administrator no key and no click is shown, for Windows does not give them.
+- A GIF has at most 255 new colours in each picture, so photos and gradients can show steps. Scrolling makes it large.
 - A finger or a pen on the screen was not tried. Only what comes as a mouse has marks.

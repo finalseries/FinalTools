@@ -17,7 +17,8 @@ use ft_shot_core::{
     wire::{FromHelper, Taken},
 };
 use std::{
-    path::{Path, PathBuf},
+    fs::File,
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError},
@@ -64,6 +65,7 @@ pub enum Stage {
     Saving,
     Saved {
         file: PathBuf,
+        state: Option<files::State>,
         ended: Ended,
     },
     /// There is no film, as the user wants it or because nothing was recorded.
@@ -322,7 +324,9 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         }
     };
     let size = (plan.film.width as usize, plan.film.height as usize);
-    let most = files::largest(&plan.folder);
+    let most = writer.largest();
+    let way = writer.way().to_owned();
+    let folder = way.parent().unwrap_or(&way);
     let mut pixels = Vec::new();
     nv12(screen.picture(), size.0, size.1, &mut pixels);
     let (mut clock, mut pace) = (Clock::default(), Pace::new(plan.film.rate));
@@ -412,7 +416,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         shared.show(|view| (view.film, view.rough) = (film, pace.rough()));
         if film / SECOND != looked {
             looked = film / SECOND;
-            if files::free(&plan.folder).is_some_and(|free| free < LEAST_FREE) {
+            if files::free(folder).is_some_and(|free| free < LEAST_FREE) {
                 break Some(Ended::DiskLow);
             }
             if most.is_some_and(|most| writer.size() > most) {
@@ -422,7 +426,6 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     };
     let Some((ended, since)) = ended.zip(since) else {
         writer.abandon();
-        files::remove(&path);
         return Stage::Nothing;
     };
     shared.show(|view| view.stage = Stage::Saving);
@@ -443,10 +446,11 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     for ear in &plan.ears {
         ear.want(false);
     }
-    let closed = writer.finish();
+    // Until it has its name, nothing else can have its place.
+    let (film, closed) = writer.finish();
     let failed = last.and(closed).err();
     if let Some(e) = failed.filter(|_| times.is_empty()) {
-        files::remove(&path);
+        files::delete(&film);
         let reason = SaveError::from(e);
         return Stage::Failed(Notice::RecordFolder { reason });
     }
@@ -456,14 +460,15 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let leaving = || shared.leaving.load(Ordering::Acquire);
     let calm = matches!(ended, Ended::Finished | Ended::Displays | Ended::Capture);
     let file = (whole && calm && !leaving())
-        .then(|| in_order(plan, &name, &path, &times, leaving))
+        .then(|| in_order(plan, &name, &film, &times, leaving))
         .flatten()
-        .or_else(|| files::give_name(&path, &plan.folder, name.finished()));
-    Stage::Saved {
-        // It keeps the name of an unfinished one if there is no other.
-        file: file.unwrap_or(path),
-        ended,
-    }
+        .or_else(|| files::give_name_to(&film, &plan.folder, name.finished()));
+    // It keeps the name of an unfinished one if there is no other.
+    let (file, state) = file.unwrap_or_else(|| {
+        let state = files::State::of_open(&film).ok();
+        (files::called(&film, path, way, state), state)
+    });
+    Stage::Saved { file, state, ended }
 }
 
 /// What to tell. What stopped it is told, and not what came of that.
@@ -495,23 +500,25 @@ fn a_film_that_could_not_be_closed_is_not_told_as_saved() {
 fn in_order(
     plan: &Plan,
     name: &FilmName,
-    path: &Path,
+    film: &File,
     times: &[u64],
     leaving: impl Fn() -> bool,
-) -> Option<PathBuf> {
-    let size = std::fs::metadata(path).ok()?.len();
-    if files::free(&plan.folder)? < size + LEAST_FREE {
+) -> Option<files::Named> {
+    let path = files::way_to(film)?;
+    let folder = path.parent()?;
+    let size = film.metadata().ok()?.len();
+    if files::free(folder)? < size + LEAST_FREE {
         return None;
     }
     for leaf in name.scratch().take(files::NAMES) {
-        let copy = plan.folder.join(leaf);
-        match encode::put_in_order(path, &copy, times, &leaving) {
+        let copy = folder.join(leaf);
+        match encode::put_in_order(&path, &copy, times, &leaving) {
             Err(Error::Exists) => continue,
             Err(_) => return None,
-            Ok(()) => {
-                let file = files::give_name(&copy, &plan.folder, name.finished());
+            Ok(made) => {
+                let file = files::give_name_to(&made, &plan.folder, name.finished());
                 // One of the two goes, never both.
-                files::remove(if file.is_some() { path } else { &copy });
+                files::delete(if file.is_some() { film } else { &made });
                 return file;
             }
         }

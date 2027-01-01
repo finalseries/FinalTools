@@ -1,12 +1,13 @@
 use super::{
-    confirm::{beside, Confirm, DISCARD},
+    confirm::Confirm,
     copy::write,
     focus::takes,
-    theme::{Theme, DARK},
     tools::{Act, Entry, Tool},
     window::{place, screen, work_area},
     *,
 };
+use crate::ask::{beside, YES};
+use crate::theme::{Theme, DARK};
 use crate::{ocr::fake::page, overlay::pick::clipboard::Clipboard, pin_window::NATIVE_TEST};
 use ft_screenshot::output::copy::Attempt;
 use ft_shot_core::{
@@ -686,7 +687,7 @@ fn closing_asks_only_when_an_edit_would_be_lost() {
         desk.poll();
         assert_eq!(prompt(&desk), Some(shown));
         if discard {
-            send(shown, WM_COMMAND, DISCARD, 0);
+            send(shown, WM_COMMAND, YES, 0);
             desk.poll();
         } else {
             // Enter means the default, and that is to keep the text.
@@ -1289,7 +1290,7 @@ fn a_high_contrast_theme_has_only_the_colours_of_the_system() {
         (system.field, COLOR_WINDOW),
     ];
     for (own, index) in pairs {
-        assert_eq!(super::theme::colour(own).0, of(index));
+        assert_eq!(crate::theme::colour(own).0, of(index));
     }
     // Readable without one: white on the accent, and grey on the ground.
     let light = |c: [u8; 3]| c.map(u32::from).iter().sum::<u32>();
@@ -1315,7 +1316,7 @@ fn an_open_window_and_its_prompt_change_their_language() {
     let (frame, edit) = (desk.frame(0), desk.edit());
     type_(edit, "x");
     let prompt = Confirm::open(frame, false).unwrap();
-    let discard = unsafe { GetDlgItem(Some(prompt.hwnd()), DISCARD as i32) }.unwrap();
+    let discard = unsafe { GetDlgItem(Some(prompt.hwnd()), YES as i32) }.unwrap();
     let seen = || [frame, desk.button(), prompt.hwnd(), discard].map(text);
     let chinese = ["文字识别结果", "复制", "文字识别结果", "舍弃"];
     assert_eq!(seen(), chinese);

@@ -212,6 +212,7 @@ fn idle_timer_requires_thirty_continuous_seconds_without_work() {
             recognizing: true,
             ..empty
         },
+        State { gif: true, ..empty },
     ] {
         let mut timer = IdleTimer::default();
         assert!(!timer.expired(0, empty));

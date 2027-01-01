@@ -1,12 +1,18 @@
 use super::{
     color_picker::*,
-    discard_confirm::{DiscardConfirm, DISCARD},
-    gdi_text::GdiTextRasterizer,
+    discard_confirm::{DiscardConfirm, Words},
+    gdi_text::{label, GdiTextRasterizer},
     text_edit::{Event, FinishReason, TextEdit},
     Window,
 };
-use crate::pin_window::NATIVE_TEST;
-use ft_screenshot::annotate::{compose, TextRasterizer};
+use crate::{
+    ask::{Part, DETAIL, TITLE, YES},
+    pin_window::NATIVE_TEST,
+};
+use ft_screenshot::{
+    annotate::{compose, TextRasterizer},
+    glass::Icon,
+};
 use ft_shot_core::{
     annotate::{Color, Key, LocalPoint, Mark, Thickness},
     region::DesktopRect,
@@ -19,6 +25,7 @@ use windows::{
         System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS},
         UI::{
             Controls::{EM_GETLINECOUNT, EM_GETSEL},
+            HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
         },
@@ -378,6 +385,49 @@ fn picker_cancel_after_init() {
     ));
 }
 
+/// SC-REQ-1143, 04's REQ-442: also of a longer text nothing is cut off, when it
+/// opens and after a change of the language.
+#[test]
+fn a_question_has_room_for_its_texts() {
+    let _guard = NATIVE_TEST.lock().unwrap();
+    let owner = owner();
+    let words = Words {
+        icon: Icon::Again,
+        says: |part| match part {
+            Part::Yes => ft_common::tr!("好", "Record Again"),
+            _ => ft_common::tr!(
+                "好吗？",
+                "Is there room for a text that is as long as this?"
+            ),
+        },
+    };
+    let dialog = DiscardConfirm::ask(owner.0, owner.0, WORK, words).unwrap();
+    let h = dialog.hwnd();
+    let seen = || unsafe {
+        let (dpi, mut window) = (GetDpiForWindow(h), RECT::default());
+        GetClientRect(h, &mut window).unwrap();
+        for (id, size) in [(TITLE, 17), (DETAIL, 13), (YES, 14)] {
+            let control = GetDlgItem(Some(h), id as i32).unwrap();
+            let (mut text, mut r) = ([0; 128], RECT::default());
+            let len = GetWindowTextW(control, &mut text) as usize;
+            GetClientRect(control, &mut r).unwrap();
+            let bold = id != DETAIL;
+            let text = String::from_utf16_lossy(&text[..len]);
+            let mask = label(&text, (size * dpi + 48) / 96, bold).unwrap();
+            assert!(r.right >= mask.width as i32, "{text}: {r:?}");
+            assert!(r.right < window.right);
+        }
+        window.right
+    };
+    let short = seen();
+    let long = ft_common::lang::with(ft_common::lang::Lang::En, || {
+        crate::labels::renew();
+        seen()
+    });
+    crate::labels::renew();
+    assert!(short < long && seen() == short, "{short} {long}");
+}
+
 #[test]
 fn discard_enter_keeps_marks() {
     let _guard = NATIVE_TEST.lock().unwrap();
@@ -403,7 +453,7 @@ fn discard_defaults_to_cancel() {
     for (msg, id, expected) in [
         (WM_COMMAND, 2, Choice::Cancel),
         (WM_CLOSE, 0, Choice::Cancel),
-        (WM_COMMAND, DISCARD, Choice::Confirm),
+        (WM_COMMAND, YES, Choice::Confirm),
     ] {
         let dialog = DiscardConfirm::open(owner.0, WORK).unwrap();
         let h = dialog.hwnd();

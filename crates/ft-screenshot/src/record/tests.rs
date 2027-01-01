@@ -1,21 +1,23 @@
+mod again;
+
 use super::{
     bar::Hint,
-    controls::{Button, Face, LISTED},
+    controls::{After, Button, Face, LISTED},
     encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
     hear::{unknown, Ear, Found, Microphones, Peaks, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
     mouse::{note, Heard, On},
-    one_of, Ears, Open, Recording, Strip, NOTE,
+    one_of, Ears, Open, Recording, Start, Strip, NOTE,
 };
 use crate::{overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
 use ft_shot_core::{
     annotate::{AnnotateSession, Color, Mark as Shape, Tool},
     notice::Notice,
     record::{
-        nv12, sample, Ended, Microphone, Rate, Shown, Sounds, Source, Switches, Volume, HEARD,
-        SECOND,
+        nv12, sample, Choices, Ended, Format, Microphone, Rate, Shown, Sounds, Source, Switches,
+        Volume, HEARD, SECOND,
     },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
@@ -187,7 +189,11 @@ fn film(job: &Job, tenths: u64) {
 
 fn saved(job: &Job) -> (PathBuf, Ended) {
     match wait(job, |view| view.stage.over()).stage {
-        Stage::Saved { file, ended } => (file, ended),
+        Stage::Saved { file, state, ended } => {
+            // It is known which one it is, for a GIF of it.
+            assert!(state.is_some() && state == files::State::of(&file).ok());
+            (file, ended)
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -678,7 +684,7 @@ fn a_film_that_never_ended_can_be_played_and_is_told_once() {
     let copy = folder.0.join("錄屏 20261228-101113（未完成，錄製中）.mp4");
     fs::copy(&path, &copy).unwrap();
     writer.abandon();
-    fs::remove_file(&path).unwrap();
+    assert!(!path.exists());
     fs::write(folder.0.join("錄屏 20261228-101113（整理中）.tmp"), "x").unwrap();
     fs::write(folder.0.join("mine.mp4"), "x").unwrap();
     let told = files::left(folder.0.to_str().unwrap());
@@ -705,13 +711,13 @@ fn putting_in_order_can_be_stopped() {
             .write(&picture, n * SECOND / 30, SECOND / 30)
             .unwrap();
     }
-    writer.finish().unwrap();
+    writer.finish().1.unwrap();
     assert_eq!(
-        put_in_order(&from, &to, &[], || true),
-        Err(Error::Cancelled)
+        put_in_order(&from, &to, &[], || true).err(),
+        Some(Error::Cancelled)
     );
     assert_eq!(folder.names(), ["a.mp4"]);
-    put_in_order(&from, &to, &[], || false).unwrap();
+    drop(put_in_order(&from, &to, &[], || false).unwrap());
     assert_eq!(pictures(&to).unwrap().len(), 30);
     length(&from);
 }
@@ -768,7 +774,7 @@ fn ears(sounds: Sounds, found: Found) -> Ears {
         keys: false,
         pointer: false,
     };
-    let mut ears = Ears::new(off, sounds).unwrap();
+    let mut ears = Ears::new(off, sounds, Format::Mp4).unwrap();
     ears.microphones = Microphones::of_test(found);
     ears
 }
@@ -916,7 +922,14 @@ fn recording_of(region: DesktopRect, shown: Shown) -> Option<Recording> {
     };
     let layout = Layout::new(vec![AWAY]).unwrap();
     let (marks, sounds) = (AnnotateSession::default(), Sounds::default());
-    Some(Recording::on(layout, region, marks, &settings, sounds, Vec::new()).unwrap())
+    let start = Start {
+        region,
+        marks,
+        settings,
+        ends: Vec::new(),
+        program: None,
+    };
+    Some(Recording::on(layout, start, sounds, Choices::default()).unwrap())
 }
 
 fn poll(this: &mut Recording) {
@@ -1210,7 +1223,7 @@ fn a_panel_never_brings_a_note_into_the_film() {
 fn a_bar_that_can_not_be_drawn_stays_as_it_was() {
     let _guard = gdi();
     let mut strip = Strip::new(AWAY, REGION).unwrap();
-    let (first, next) = (Face::saving(), Face::told("x".to_owned()));
+    let (first, next) = (Face::saving(), Face::told("x".to_owned(), After::default()));
     strip.show(first.clone(), [0; 2]).unwrap();
     let plan = strip.plan.clone();
     assert!(strip.shows(&first));
@@ -1371,7 +1384,7 @@ fn a_film_in_order_has_the_times_that_were_recorded() {
         let sound = vec![9; HEARD as usize / 30 * 4];
         writer.hear(&sound, n * each, each).unwrap();
     }
-    writer.finish().unwrap();
+    writer.finish().1.unwrap();
     let begins = |file: &Path| -> Vec<u64> {
         let all = pictures(file).unwrap();
         let end = all.last().map(|last| last.0 + last.1);
