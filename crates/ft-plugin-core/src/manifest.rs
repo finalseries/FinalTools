@@ -10,8 +10,9 @@
 use std::fmt;
 
 use crate::url::{self, Url};
-use serde::de::{DeserializeOwned, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::Value;
 
 use crate::script::{self, Scripts};
@@ -148,50 +149,9 @@ pub fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result
 
 /// A number of MB in [`MEMORY`]; anything else that stands there is none.
 fn memory<'de, D: Deserializer<'de>>(from: D) -> Result<Option<u32>, D::Error> {
-    struct Number;
-    impl<'de> Visitor<'de> for Number {
-        type Value = Option<u32>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a number of MB")
-        }
-
-        fn visit_u64<E>(self, mb: u64) -> Result<Option<u32>, E> {
-            Ok(u32::try_from(mb).ok().filter(|mb| MEMORY.contains(mb)))
-        }
-
-        fn visit_i64<E>(self, _: i64) -> Result<Option<u32>, E> {
-            Ok(None)
-        }
-
-        fn visit_f64<E>(self, _: f64) -> Result<Option<u32>, E> {
-            Ok(None)
-        }
-
-        fn visit_bool<E>(self, _: bool) -> Result<Option<u32>, E> {
-            Ok(None)
-        }
-
-        fn visit_str<E>(self, _: &str) -> Result<Option<u32>, E> {
-            Ok(None)
-        }
-
-        fn visit_unit<E>(self) -> Result<Option<u32>, E> {
-            Ok(None)
-        }
-
-        // However deep it goes: nothing of it is kept.
-        fn visit_seq<A: SeqAccess<'de>>(self, mut all: A) -> Result<Option<u32>, A::Error> {
-            while all.next_element::<IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut all: A) -> Result<Option<u32>, A::Error> {
-            while all.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
-        }
-    }
-    from.deserialize_any(Number)
+    // As it is written: neither how deep it goes nor how large it is makes the manifest one that cannot be read.
+    let written = Box::<RawValue>::deserialize(from)?;
+    Ok(written.get().parse().ok().filter(|mb| MEMORY.contains(mb)))
 }
 
 /// What the person is shown of a manifest, in English: where the interface is not in Chinese ([`Plugin::name_in`]).
@@ -943,7 +903,7 @@ mod tests {
     #[test]
     fn a_limit_that_is_none_leaves_the_rest_of_the_manifest_as_it_is() {
         let of = |memory: &str| decode(&encode(&good()).replace("\"memory\": 100", &format!("\"memory\": {memory}"))).map(|p| p.memory);
-        for (written, is) in [("1", Some(1)), ("1024", Some(1024)), ("0", None), ("1025", None), ("-3", None), ("99999999999", None), ("1.5", None), ("\"100\"", None), ("null", None), ("true", None), ("[7]", None), ("{\"a\": 7}", None)] {
+        for (written, is) in [("1", Some(1)), ("1024", Some(1024)), ("0", None), ("1025", None), ("-3", None), ("99999999999", None), ("1e400", None), ("-1e400", None), ("1e2", None), ("1.5", None), ("\"100\"", None), ("null", None), ("true", None), ("[7]", None), ("{\"a\": 7}", None)] {
             assert_eq!(of(written), Ok(is), "{written}");
         }
         for (open, close) in [("[", "]"), ("{\"a\":", "}")] {

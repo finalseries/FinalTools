@@ -80,27 +80,44 @@ impl Crash {
     }
 }
 
-/// The last panic of a thread.
-struct Last {
-    /// Its words: where they stand in memory, and a digest.
-    words: (usize, usize, u64),
-    place: String,
+/// The panics of a thread.
+#[derive(Default)]
+struct Panics {
+    /// The words of the last, where they stand in memory and a digest, and where it was; none where that cannot tell it from an earlier one.
+    last: Option<((usize, usize, u64), String)>,
+    /// Words that are part of the program, by where they stand: every panic with them has the same, and any but the first may be thrown on
+    /// once it was caught.
+    fixed: Vec<(usize, usize)>,
 }
 
 thread_local! {
-    static LAST: RefCell<Option<Last>> = const { RefCell::new(None) };
+    static PANICS: RefCell<Panics> = const { RefCell::new(Panics { last: None, fixed: Vec::new() }) };
+}
+
+impl Panics {
+    fn take(&mut self, payload: &(dyn Any + Send), place: String) {
+        self.last = said_by(payload).filter(|said| !said.is_empty()).map(|said| (words_of(said), place));
+        if let Some(said) = payload.downcast_ref::<&str>() {
+            let at = (said.as_ptr() as usize, said.len());
+            if self.fixed.contains(&at) {
+                self.last = None;
+            } else {
+                self.fixed.push(at);
+            }
+        }
+    }
 }
 
 fn words_of(said: &str) -> (usize, usize, u64) {
     (said.as_ptr() as usize, said.len(), BuildHasherDefault::<DefaultHasher>::default().hash_one(said))
 }
 
-/// The error text of the panic with `payload`. Where it was is said only if `last`, the last of this thread, is that very one: it has not
+/// The error text of the panic with `payload`. Where it was is said only if the last of this thread is that very one: it has not
 /// only the same words, they are the same piece of memory. One that was caught before, or comes from another thread, is none of it.
-fn text_of(last: Option<&Last>, payload: &(dyn Any + Send)) -> String {
+fn text_of(panics: &Panics, payload: &(dyn Any + Send)) -> String {
     let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
-    match last.filter(|last| !said.is_empty() && last.words == words_of(said)) {
-        Some(last) => format!("panicked at {}:\n{said}", last.place),
+    match panics.last.as_ref().filter(|(words, _)| *words == words_of(said)) {
+        Some((_, place)) => format!("panicked at {place}:\n{said}"),
         None => format!("panicked:\n{said}"),
     }
 }
@@ -268,13 +285,13 @@ pub fn run<P: Plugin>() -> ! {
         let why = info.to_string();
         // Nothing is left to come after it where a panic aborts.
         of.crash.write(&why, cfg!(panic = "abort"));
-        let last = said_by(info.payload()).zip(info.location()).map(|(said, place)| Last { words: words_of(said), place: place.to_string() });
+        let place = info.location().map_or_else(String::new, |l| l.to_string());
         // A thread that is on its way out has no place for it any more, and does not end the process.
-        let _ = LAST.try_with(|l| *l.borrow_mut() = last);
+        let _ = PANICS.try_with(|p| p.borrow_mut().take(info.payload(), place));
     }));
     // Only a panic that nobody caught comes back from there, and the process ends with it.
     let Err(payload) = catch_unwind(AssertUnwindSafe(|| works::<P>(&link, input, quitting)));
-    let why = LAST.with(|last| text_of(last.borrow().as_ref(), &*payload));
+    let why = PANICS.with(|p| text_of(&p.borrow(), &*payload));
     link.crash.write(&why, true);
     resume_unwind(payload)
 }
@@ -421,26 +438,36 @@ mod tests {
     /// Where a panic was is said of that one alone: not of another with the same words, on this thread or another.
     #[test]
     fn the_text_is_of_the_panic_the_process_ended_with() {
-        let last = |said: &str| Last { words: words_of(said), place: "a.rs:1".into() };
+        let mut panics = Panics::default();
         let (one, other) = (String::from("timeout"), String::from("timeout"));
-        let of_one = last(&one);
-        assert_eq!(text_of(Some(&of_one), &other), "panicked:\ntimeout");
-        assert_eq!(text_of(Some(&of_one), &one), "panicked at a.rs:1:\ntimeout");
-        assert_eq!(text_of(None, &one), "panicked:\ntimeout");
-        assert_eq!(text_of(Some(&last("")), &""), "panicked:\n");
-        assert!(!text_of(Some(&of_one), &7).contains(".rs"));
+        assert_eq!(text_of(&panics, &one), "panicked:\ntimeout");
+        panics.take(&one, "a.rs:1".into());
+        assert_eq!(text_of(&panics, &other), "panicked:\ntimeout");
+        assert!(!text_of(&panics, &7).contains(".rs"));
+        panics.take(&String::new(), "a.rs:1".into());
+        assert_eq!(text_of(&panics, &String::new()), "panicked:\n");
+        // Of words that are part of the program nobody can tell the second from the first.
+        const FIXED: &str = "fixed";
+        panics.take(&FIXED, "a.rs:1".into());
+        assert_eq!(text_of(&panics, &FIXED), "panicked at a.rs:1:\nfixed");
+        panics.take(&"between", "b.rs:2".into());
+        panics.take(&FIXED, "c.rs:3".into());
+        assert_eq!(text_of(&panics, &FIXED), "panicked:\nfixed");
         // What the hook is shown is what comes back.
-        static SEEN: Mutex<Option<Last>> = Mutex::new(None);
+        static SEEN: Mutex<Panics> = Mutex::new(Panics { last: None, fixed: Vec::new() });
         let before = std::panic::take_hook();
         let me = std::thread::current().id();
         std::panic::set_hook(Box::new(move |info| {
             if std::thread::current().id() == me {
-                *SEEN.lock().unwrap() = said_by(info.payload()).map(|said| Last { words: words_of(said), place: "b.rs:2".into() });
+                SEEN.lock().unwrap().take(info.payload(), "b.rs:2".into());
             }
         }));
-        let caught = [catch_unwind(|| panic!("plain")), catch_unwind(|| panic!("made {}", 7))].map(|c: Result<(), _>| c.unwrap_err());
-        let texts = caught.map(|payload| text_of(SEEN.lock().unwrap().as_ref(), &*payload));
+        let text = |caught: Result<(), Box<dyn Any + Send>>| text_of(&SEEN.lock().unwrap(), &*caught.unwrap_err());
+        let plain = catch_unwind(|| panic!("plain"));
+        let plain_again = text(catch_unwind(|| panic!("other")));
+        let made = catch_unwind(|| panic!("made {}", 7));
+        let texts = [plain_again, text(plain), text(made)];
         std::panic::set_hook(before);
-        assert_eq!(texts, ["panicked:\nplain", "panicked at b.rs:2:\nmade 7"], "the first is not the last");
+        assert_eq!(texts, ["panicked at b.rs:2:\nother", "panicked:\nplain", "panicked at b.rs:2:\nmade 7"]);
     }
 }

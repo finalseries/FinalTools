@@ -20,6 +20,7 @@ use ft_plugin_core::manifest::is_id;
 use ft_plugin_core::process::without_last_word;
 use ft_ui::picture::Picture;
 use ft_win_common::usage::{self, Member, Reading};
+use serde_json::value::RawValue;
 
 use super::plugins::watch::{each_of, made_of, now, sample, sum_of, words_in, Each, Facts, News, Of, Seen, Standing, SAID};
 use super::*;
@@ -458,13 +459,19 @@ fn read(file: &Path) -> std::io::Result<Kept> {
     if bytes.len() as u64 > READS {
         return Err(ErrorKind::InvalidData.into());
     }
-    let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Kept::default()) };
-    if all["v"].as_u64().is_none_or(|v| v > FORMAT.into()) {
+    // As they are written: what a later version put there need not be anything this one can read.
+    let Ok(all) = serde_json::from_slice::<HashMap<String, Box<RawValue>>>(&bytes) else {
+        return if serde_json::from_slice::<Box<RawValue>>(&bytes).is_ok() { Err(ErrorKind::Unsupported.into()) } else { Ok(Kept::default()) };
+    };
+    let part = |name: &str| all.get(name).map_or("null", |v| v.get());
+    if part("v").parse::<u32>().ok().is_none_or(|v| v > FORMAT) {
         return Err(ErrorKind::Unsupported.into());
     }
     // One by one: a broken one takes none of the others along.
-    let records = all["records"].as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect();
-    let highs = all["highs"].as_object().into_iter().flatten().filter_map(|(id, h)| Some((id.clone(), serde_json::from_value(h.clone()).ok()?))).collect();
+    let records: Vec<Box<RawValue>> = serde_json::from_str(part("records")).unwrap_or_default();
+    let highs: HashMap<String, Box<RawValue>> = serde_json::from_str(part("highs")).unwrap_or_default();
+    let records = records.iter().filter_map(|r| serde_json::from_str(r.get()).ok()).collect();
+    let highs = highs.into_iter().filter_map(|(id, h)| Some((id, serde_json::from_str(h.get()).ok()?))).collect();
     Ok(Kept { records, highs, ..Kept::default() })
 }
 
@@ -507,9 +514,6 @@ pub(super) fn take_news() {
 }
 
 fn take_all(news: Vec<News>) {
-    if news.is_empty() {
-        return;
-    }
     for n in news {
         match n {
             News::Did(of, step) => {
@@ -1008,6 +1012,13 @@ mod tests {
         std::fs::write(&file, "{ not").unwrap();
         folder.hub().take(facts("echo", QUIT));
         assert_eq!(folder.hub().kept.records.len(), 1);
+        // Whatever that holds: also what goes deeper than this one reads.
+        let (deep, end) = ("[".repeat(1000), "]".repeat(1000));
+        for later in [format!("{{\"new\":{deep}{end},\"v\":{},\"records\":[1e400]}}", FORMAT + 1), "{\"v\":1e400}".into(), "[2]".into()] {
+            std::fs::write(&file, &later).unwrap();
+            folder.hub().take(facts("echo", QUIT));
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), later);
+        }
         let later = format!("{{\"v\":{},\"records\":[]}}", FORMAT + 1);
         std::fs::write(&file, &later).unwrap();
         folder.hub().take(facts("echo", QUIT));
