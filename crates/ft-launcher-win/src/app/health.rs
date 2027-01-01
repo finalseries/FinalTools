@@ -413,6 +413,7 @@ impl Hub {
             wrote: None,
             event: Event::new(),
             moment: Moment::now(),
+            alike_since: Moment::default(),
         }
     }
 
@@ -1248,7 +1249,8 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         hub.rested(&before.of, 80 * MB, Instant::now());
         hub.take(before);
-        assert!(hub.kept.records[0].highs.is_empty());
+        let highs: Vec<u64> = hub.kept.records[0].highs.iter().map(|h| h.claimed / MB).collect();
+        assert_eq!((highs, hub.kept.highs["echo"][1].claimed), (vec![5, 30], 80 * MB));
         // Nor does what is heard of after it bring back what was deleted, or what one that was removed had.
         let late = facts("echo", QUIT);
         let seen = hub.kept.records.iter().find(|r| matches!(r.trouble, Trouble::Quit { .. })).unwrap().clone();

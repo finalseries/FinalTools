@@ -84,8 +84,8 @@ struct Inner {
     window: bool,
     /// Nobody looks at anything of it, and it has nothing to do: since when, once its time of the processor could be read.
     rests: bool,
-    /// It opened a window by itself since: its rest is over but for its judgement.
-    opened: bool,
+    /// What came of its last rest, until it is told of or looked into.
+    untold: Vec<Facts>,
     rest: Option<Rest>,
     judged: Option<Judged>,
     /// The processes it was judged by.
@@ -316,11 +316,9 @@ impl Watch {
     /// It is about to be handed `call`, with its panel or a window of its own open or not until now: what it rested is over, and what came
     /// of that, if it is worth a record. It may have had no rest since the last one, which is done all the same.
     pub(super) fn takes(&self, call: &Call, panel: bool, window: bool, looks: &Looks) -> Option<(Vec<Facts>, mpsc::Sender<()>)> {
-        // None of the wait for the others is time it took.
-        let over = Instant::now();
         let found = self.rested(window, looks);
         let mut i = self.inner();
-        i.settles(over, panel, window, self.of.limit());
+        i.settles(panel, window, self.of.limit());
         i.doing = Some((job_of(call), Instant::now()));
         found
     }
@@ -331,21 +329,21 @@ impl Watch {
     pub(super) fn rested(&self, window: bool, looks: &Looks) -> Option<(Vec<Facts>, mpsc::Sender<()>)> {
         {
             let mut i = self.inner();
-            // Only this thread ends its rest.
             if !i.rests {
                 return None;
             }
-            // Whoever judges it before this does knows that too.
-            i.opened |= window;
-        }
-        let (found, look) = {
-            // What is found is told once: nobody is to believe that nothing was before the look into it is among these.
-            let mut looks = looks.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut i = self.inner();
-            let new = self.judge_now(&mut i);
-            let found = self.found(&i, new);
+            // All of it at once, with no wait for anybody: nothing of what comes after is among it.
+            let new = self.judge_now(&mut i, !window);
+            i.untold = self.found(&i, new);
             i.stirs();
-            drop(i);
+            if i.untold.is_empty() {
+                return None;
+            }
+        }
+        // It is told once: here, or as the program ends, by whoever is first.
+        let (found, look) = {
+            let mut looks = looks.lock().unwrap_or_else(PoisonError::into_inner);
+            let found = self.untold();
             if found.is_empty() {
                 return None;
             }
@@ -355,13 +353,17 @@ impl Watch {
         Some((looked_into(found), look))
     }
 
+    /// What was found and nobody told of or looks into yet. To be asked with the looks held.
+    fn untold(&self) -> Vec<Facts> {
+        std::mem::take(&mut self.inner().untold)
+    }
+
     /// It has nothing to do just now, with its panel or a window of its own open or not. It `rests` when nobody looks at anything of
     /// it either. This is asked often: also each time it did something by itself. What came of a rest that ended so is as in
     /// [`Watch::takes`].
     pub(super) fn idles(&self, panel: bool, window: bool, rests: bool, looks: &Looks) -> Option<(Vec<Facts>, mpsc::Sender<()>)> {
-        let over = Instant::now();
         let found = if rests { None } else { self.rested(window, looks) };
-        if self.idles_now(over, panel, window, rests) {
+        if self.idles_now(panel, window, rests) {
             // This takes a moment, for which nobody waits who asks how it is.
             let first = sample(&self.members()).and_then(|(each, _)| made_of(&each));
             self.inner().first = first;
@@ -374,10 +376,10 @@ impl Watch {
     }
 
     /// Whether this is the first time.
-    fn idles_now(&self, over: Instant, panel: bool, window: bool, rests: bool) -> bool {
+    fn idles_now(&self, panel: bool, window: bool, rests: bool) -> bool {
         let mut i = self.inner();
         let i = &mut *i;
-        if !i.settles(over, panel, window, self.of.limit()) && rests == i.rests {
+        if !i.settles(panel, window, self.of.limit()) && rests == i.rests {
             return false;
         }
         let first = !std::mem::replace(&mut i.settled, true);
@@ -393,12 +395,12 @@ impl Watch {
     /// to be looked into ([`looked_into`]).
     pub(super) fn judge(&self) -> Vec<Facts> {
         let mut i = self.inner();
-        let new = self.judge_now(&mut i);
+        let new = self.judge_now(&mut i, true);
         self.found(&i, new)
     }
 
     /// The judgement itself: whether its memory, if what it has is what it has at rest, and its time of the processor are newly wrong.
-    fn judge_now(&self, i: &mut Inner) -> (bool, bool) {
+    fn judge_now(&self, i: &mut Inner, memory: bool) -> (bool, bool) {
         if i.rests && i.rest.is_none() {
             i.lies_down();
         }
@@ -416,12 +418,12 @@ impl Watch {
         (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
         let Some(judged) = judged else { return (false, false) };
         let then = now();
-        if !i.opened {
+        if memory {
             i.highest.read(judged.claimed, at);
             i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
         }
         i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(judged.over.as_secs())));
-        let bad = (if i.opened { i.told.0 } else { i.memory.is_some() }, i.processor.is_some());
+        let bad = (if memory { i.memory.is_some() } else { i.told.0 }, i.processor.is_some());
         let new = (bad.0 && !i.told.0, bad.1 && !i.told.1);
         i.told = bad;
         if new.0 {
@@ -450,7 +452,7 @@ impl Watch {
     fn unwell(&self) -> Vec<Facts> {
         let found = {
             let mut i = self.inner();
-            self.judge_now(&mut i);
+            self.judge_now(&mut i, true);
             self.found(&i, (true, true))
         };
         looked_into(found)
@@ -516,9 +518,10 @@ impl Watch {
 }
 
 impl Inner {
-    /// What it was doing is done since `over`, with its panel or a window of its own open or not now: whether anything of that is new.
-    fn settles(&mut self, over: Instant, panel: bool, window: bool, limit: u64) -> bool {
-        let over = self.doing.take().map(|(job, since)| (job, over.saturating_duration_since(since)));
+    /// What it was doing is done, with its panel or a window of its own open or not now: whether anything of that is new.
+    fn settles(&mut self, panel: bool, window: bool, limit: u64) -> bool {
+        // What is read after that is none of its work.
+        let over = self.doing.take().map(|(job, since)| (job, since.elapsed()));
         if over.is_none() && panel == self.panel && window == self.window {
             return false;
         }
@@ -591,7 +594,7 @@ impl Inner {
     }
 
     fn stirs(&mut self) {
-        (self.rests, self.opened, self.rest, self.judged, self.unread) = (false, false, None, None, false);
+        (self.rests, self.rest, self.judged, self.unread) = (false, None, None, false);
         self.each.clear();
     }
 
@@ -701,7 +704,13 @@ impl Plugins {
     /// What failed by now and nobody saw yet is told of too.
     pub(in crate::app) fn last_news(&mut self, limit: Duration) -> Vec<News> {
         let until = Instant::now() + limit;
-        let looks = std::mem::take(&mut *self.looks.lock().unwrap_or_else(PoisonError::into_inner));
+        let shared = self.looks.clone();
+        let (looks, untold) = {
+            let mut looks = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            let untold: Vec<Facts> = self.watches().flat_map(|(watch, _)| watch.untold()).collect();
+            (std::mem::take(&mut *looks), untold)
+        };
+        self.tell(untold);
         for (look, plain) in looks {
             // Nothing is ever sent: it ends with the look. Should that end yet, it tells of the same event.
             if look.recv_timeout(until.saturating_duration_since(Instant::now())) == Err(mpsc::RecvTimeoutError::Timeout) {
@@ -808,8 +817,10 @@ impl Plugins {
         }
         let stopped = at.map(|at| (at, self.background.list.remove(at)));
         let started = self.start_background(index, 0, &Arc::default(), 0, background::For::Itself).is_some();
-        if let Some((at, was)) = stopped.filter(|_| !started) {
-            // It stands as it stood, and what it waits for still comes.
+        if let Some((at, mut was)) = stopped.filter(|_| !started) {
+            // What it waits for still comes. What it stands for is this now.
+            let now = self.background.list.iter().position(|r| r.plugin.id == id).map(|at| self.background.list.remove(at));
+            was.trouble = now.map_or(was.trouble, |now| now.trouble);
             self.background.list.insert(at, was);
         }
         self.own_again(id);
@@ -825,6 +836,14 @@ impl Plugins {
         self.tell(facts);
     }
 
+    /// No process came to be for `status`, for the `row`th time in a row: what that is and when it was, for its place. It is told of once.
+    pub(super) fn could_not_start(&mut self, status: &Status, row: u32) -> Option<(Trouble, u64)> {
+        let facts = status.watch.ended(&Fault::Launch("no thread".into()), row)?;
+        let trouble = (facts.trouble, facts.when);
+        self.tell([facts]);
+        Some(trouble)
+    }
+
     /// The watch of a process about to be started for `plugin`. What the one before did is taken over once it is ([`Plugins::start_loop`]).
     pub(super) fn watch_for(&self, plugin: &Plugin) -> Watch {
         Watch::new(plugin, self.runtime.listed(&plugin.id), self.courses.get(&plugin.id).cloned())
@@ -834,8 +853,12 @@ impl Plugins {
     /// next one.
     pub(super) fn let_go_of(&mut self, status: &Status, did: Did) {
         let (watch, of) = (&status.watch, &status.watch.of);
-        let found = looked_into(watch.judge());
-        self.tell(found);
+        // Nobody asks it for what it did not tell yet once it is none of these.
+        let found = {
+            let _looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
+            [watch.untold(), watch.judge()]
+        };
+        self.tell(found.into_iter().flat_map(looked_into));
         self.news.extend(watch.take_highest().map(|(most, at)| News::Rested(of.clone(), most, at)));
         self.news.extend(watch.is_over(did));
         let course = watch.inner().course.clone();
@@ -1003,16 +1026,19 @@ mod tests {
             let stands = p.standing();
             assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: true, .. }, asks: false, .. }]), "{stands:?}");
             p.close();
-            // Where it cannot be started it stands as before, and what it did is not forgotten.
+            // Where it cannot be started that is told of as well, what it waits for still comes, and what it did is not forgotten.
             let runner = std::mem::replace(&mut p.runner, Runner::Fails);
             assert!(!p.start_kept("echo"));
             let stands = p.standing();
-            assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: true, .. }, .. }]), "{stands:?}");
+            assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::NotStarted { row: 1, .. }, waits: true, .. }, .. }]), "{stands:?}");
+            assert!(matches!(&troubles(&mut p)[..], [f] if matches!(f.trouble, Trouble::NotStarted { row: 1, .. })));
             // Nor when its wait is over, after which nothing tries again.
             let run = p.background.list[0].run;
             p.start_again(run);
             let stands = p.standing();
-            assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: false, .. }, .. }]), "{stands:?}");
+            assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::NotStarted { row: 2, .. }, waits: false, .. }, .. }]), "{stands:?}");
+            let told = troubles(&mut p);
+            assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::NotStarted { code: None, row: 2 }) && f.course.ends_with(Did::Quit)), "{told:?}");
             p.runner = runner;
             assert!(p.start_kept("echo"));
             rests(&mut p);
@@ -1139,45 +1165,55 @@ mod tests {
         }
     }
 
-    /// Who judges it while it waits for its turn to be judged for that does not take the window for its rest.
+    /// Its rest is over at once, whoever else judges or tells of it while it waits for its turn to be looked into: nobody takes the
+    /// window it opened for its rest, and what was found is told once.
     #[test]
     fn nobody_judges_the_window_it_opened() {
-        let (data, mut p) = begun("watch-opens-and-waits", "");
-        visit(&mut p, "!grow 25");
-        let w = watch(&p);
-        w.rested_for(LONG);
-        let held = p.looks.lock().unwrap();
-        std::thread::scope(|s| {
-            let opens = s.spawn(|| w.rested(true, &p.looks).is_none());
+        for ends in [false, true] {
+            let (data, mut p) = begun(&format!("watch-opens-and-waits-{ends}"), "");
+            visit(&mut p, "!grow 25");
+            watch(&p).rested_for(LONG);
+            watch(&p).inner().worked += LONG;
+            let Stage::Runs { status, .. } = &p.background.list[0].state else { panic!("it runs") };
+            let status = status.clone();
+            let looks = p.looks.clone();
+            let held = looks.lock().unwrap();
+            let opens = {
+                let (status, looks) = (status.clone(), looks.clone());
+                std::thread::spawn(move || status.watch.rested(true, &looks).map(|(found, _)| found))
+            };
+            let w = &status.watch;
             let t = Instant::now();
-            while !w.inner().opened {
+            while w.inner().untold.is_empty() {
                 assert!(t.elapsed() < Duration::from_secs(20));
                 std::thread::sleep(Duration::from_millis(1));
             }
-            assert!(w.judge().is_empty() && w.inner().highest.get().is_none());
-            drop(held);
-            assert!(opens.join().unwrap());
-        });
-        assert!(!w.inner().opened && !w.seen().rests);
-        drop(p);
-        gone(&data);
+            assert!(!w.seen().rests && w.judge().is_empty() && w.unwell().is_empty() && w.inner().highest.get().is_none());
+            let is_it = |f: &Facts| matches!(f.trouble, Trouble::Processor { .. });
+            if ends {
+                // The program ends before its turn comes.
+                let found = w.untold();
+                drop(held);
+                assert!(matches!(&found[..], [f] if is_it(f)) && opens.join().unwrap().is_none());
+            } else {
+                drop(held);
+                assert!(matches!(&opens.join().unwrap().unwrap()[..], [f] if is_it(f)));
+            }
+            drop((p, status));
+            gone(&data);
+        }
     }
 
-    /// Time others were waited for is none a thing it did took.
+    /// One that was found and is not looked into yet is told of as the program ends.
     #[test]
-    fn what_it_took_is_without_the_wait_for_others() {
-        let (data, p) = begun("watch-waits", "");
-        let w = watch(&p);
-        w.takes(&Call::Input("a".into()), false, false, &p.looks);
-        let held = p.looks.lock().unwrap();
-        std::thread::scope(|s| {
-            let next = s.spawn(|| w.takes(&Call::Shown, false, false, &p.looks).is_none());
-            std::thread::sleep(Duration::from_millis(1_500));
-            drop(held);
-            assert!(next.join().unwrap());
-        });
-        let steps = w.inner().course.with(&Course::default());
-        assert!(steps.iter().any(|s| matches!(s.did, Did::Done { job: Job::Input, ms, .. } if ms < 1_000)), "{steps:?}");
+    fn what_waits_for_its_look_is_told_as_the_program_ends() {
+        let (data, mut p) = begun("watch-untold", "");
+        visit(&mut p, "!grow 25");
+        watch(&p).rested_for(LONG);
+        let found = watch(&p).judge();
+        watch(&p).inner().untold = found;
+        let told = |p: &mut Plugins| p.last_news(Duration::ZERO).iter().filter(|n| matches!(n, News::Trouble(_))).count();
+        assert_eq!((told(&mut p), told(&mut p)), (1, 0));
         drop(p);
         gone(&data);
     }

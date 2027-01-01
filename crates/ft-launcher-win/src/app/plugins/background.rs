@@ -520,7 +520,15 @@ impl Plugins {
         }
         let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(what == For::Own), asked: AtomicBool::new(what == For::Answers), windows: AtomicBool::new(alone && gen != 0), watch, ..Status::default() });
         status.preview.wanted.store(what == For::Preview, Ordering::Release);
-        let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
+        let Some((calls, stop)) = self.start_loop(index, gen, books, status.clone()) else {
+            let trouble = self.could_not_start(&status, crashes as u32 + 1);
+            if plugin.background {
+                // Nothing tries again by itself.
+                let mark = self.runtime.mark(&plugin.id);
+                self.background.list.push(Resident { mark, kept: true, told: plugin.may_stay.then_some(true), owed: None, plugin, run, chosen: false, crashes: crashes + 1, gauges: Vec::new(), strip: None, previews: false, hung: false, trouble, state: State::Down });
+            }
+            return None;
+        };
         let why = match what {
             For::Own => " for its settings",
             For::Answers => " to be asked",
@@ -737,15 +745,11 @@ impl Plugins {
         if self.background.over {
             return;
         }
-        let mut r = self.background.list.remove(at);
+        let r = self.background.list.remove(at);
         if let Some(index) = self.runtime.plugins().iter().position(|p| p.id == r.plugin.id) {
             let id = r.plugin.id.clone();
             log(&format!("plugin {id}: started again after {} crash(es) in a row", r.crashes));
-            if self.start_background(index, 0, &Arc::default(), r.crashes, For::Itself).is_none() {
-                // Nothing tries again by itself. What it stopped over is still so.
-                r.state = State::Down;
-                self.background.list.insert(at, r);
-            }
+            self.start_background(index, 0, &Arc::default(), r.crashes, For::Itself);
             self.own_again(&id);
         }
     }

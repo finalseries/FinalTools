@@ -648,6 +648,11 @@ impl Live {
         self.samples.iter().find(|s| Some(s.at) == self.chosen).map(|s| &**s).or_else(|| self.latest())
     }
 
+    /// Whether that was before the last reading.
+    fn is_past(&self) -> bool {
+        self.moment().map(|m| m.at) != self.latest().map(|l| l.at)
+    }
+
     fn find(&self, part: &Part) -> Option<&PartNow> {
         self.latest()?.parts.iter().find(|p| p.part == *part)
     }
@@ -690,15 +695,16 @@ impl Sample {
         if kind == 1 { all.map(|share| share.min(1.0)) } else { all }
     }
 
-    /// The time of the processor was read, and there is none before to go by.
-    fn waits(&self, i: usize, kind: usize) -> bool {
-        kind == 1 && self.shares[i].is_none() && self.parts[i].used.is_some_and(|u| u.cpu.is_some())
+    /// The time of the processor was read, and there is none before to go by: the next reading has one. One of a moment that is `past` never
+    /// gets any.
+    fn waits(&self, i: usize, kind: usize, past: bool) -> bool {
+        !past && kind == 1 && self.shares[i].is_none() && self.parts[i].used.is_some_and(|u| u.cpu.is_some())
     }
 
-    fn says(&self, i: usize, kind: usize) -> String {
+    fn says(&self, i: usize, kind: usize, past: bool) -> String {
         match self.use_of(i, kind) {
             Some(u) => amount(u, kind),
-            None if self.waits(i, kind) => text::reading().into(),
+            None if self.waits(i, kind, past) => text::reading().into(),
             None if self.parts[i].is_stopped() => text::stopped().into(),
             None => text::unread().into(),
         }
@@ -826,7 +832,7 @@ fn verdict(parts: &[PartNow], past: bool) -> Verdict {
 impl Live {
     fn main_items(&mut self, items: &mut Vec<Item>) {
         let Some(latest) = self.latest() else { return };
-        let past = self.moment().is_some_and(|m| m.at != latest.at);
+        let past = self.is_past();
         items.push(Item::Verdict(verdict(&latest.parts, past)));
         let unwell: Vec<&PartNow> = latest.parts.iter().filter(|p| p.state == State::Unwell).collect();
         if !unwell.is_empty() {
@@ -859,7 +865,7 @@ impl Live {
                 line: stands(p),
                 tone: if p.state == State::Unwell { kit::Tone::Warning } else { kit::Tone::Secondary },
                 level: Some(level(p.state)),
-                value: (moment.says(i, self.kind), moment.says(i, 1 - self.kind)),
+                value: (moment.says(i, self.kind, past), moment.says(i, 1 - self.kind, past)),
                 end: None,
                 ..Ware::default()
             }
@@ -882,8 +888,9 @@ impl Live {
         let total = moment.all(kind, of);
         let stopped = moment.parts.iter().filter(|p| of(p)).all(PartNow::is_stopped);
         let ours = || (0..moment.parts.len()).filter(|i| of(&moment.parts[*i]));
-        let waiting = ours().filter(|i| moment.waits(*i, kind)).count();
-        let missing = ours().filter(|i| moment.use_of(*i, kind).is_none() && !moment.waits(*i, kind) && !moment.parts[*i].is_stopped()).count();
+        let waits = |i: &usize| moment.waits(*i, kind, self.is_past());
+        let waiting = ours().filter(waits).count();
+        let missing = ours().filter(|i| moment.use_of(*i, kind).is_none() && !waits(i) && !moment.parts[*i].is_stopped()).count();
         let mut note = match (kind, total) {
             (0, Some(t)) if moment.installed > 0 => text::of_memory(&percent((t * 1000.0 / moment.installed as f64).round() as u32), moment.installed),
             (0, _) => text::used().into(),
@@ -1231,6 +1238,7 @@ mod tests {
             wrote: None,
             event: Default::default(),
             moment: Default::default(),
+            alike_since: Default::default(),
         }
     }
 
@@ -1318,6 +1326,10 @@ mod tests {
         let u = usage();
         assert_eq!((u.total.as_str(), &u.bars[..]), ("15.0%", &[None, Some(1000), Some(1000)][..]));
         assert_eq!(rows()[1].1, "10.0%");
+        // That one never gets any.
+        event(&Event::Choose(ids::MINUTE, 0));
+        assert_eq!((usage().total.as_str(), rows()[1].1.as_str()), (text::unread(), text::unread()));
+        event(&Event::Click(ids::NOW));
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text.contains("2 个扩展"))));
         // The minute is 60 seconds, and begins again after a pause.
         for s in 3..40 {

@@ -3398,7 +3398,11 @@ impl Plugins {
             self.open_background(index, gen, &books, from.said)
         } else {
             let status = Arc::new(Status { watch: self.watch_for(plugin), ..Status::default() });
-            self.start_loop(index, gen, &books, status).map(|(calls, stop)| (0, calls, stop))
+            let started = self.start_loop(index, gen, &books, status.clone()).map(|(calls, stop)| (0, calls, stop));
+            if started.is_none() {
+                self.could_not_start(&status, 1);
+            }
+            started
         };
         let Some((run, calls, stop)) = started else {
             log(&format!("plugin {id}: could not be opened"));

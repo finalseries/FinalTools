@@ -697,8 +697,58 @@ impl Process {
 pub struct High {
     pub version: String,
     pub claimed: u64,
+    /// When it was seen last.
     #[serde(skip)]
     pub moment: Moment,
+    #[serde(skip)]
+    reached: Reached,
+}
+
+/// The mosts there were so far in this run of the program, the lowest first, each with when it was reached. What the file had was there
+/// before. It makes no two [`High`]s different.
+#[derive(Clone, Debug, Default)]
+struct Reached(Vec<(u64, Moment)>);
+
+impl PartialEq for Reached {
+    fn eq(&self, _: &Reached) -> bool {
+        true
+    }
+}
+
+impl Eq for Reached {}
+
+impl High {
+    /// So many of [`Reached`] are kept, the last ones.
+    const REACHED: usize = 32;
+
+    fn new(version: &str, claimed: u64, at: Moment) -> High {
+        High { version: version.to_string(), claimed, moment: at, reached: Reached(vec![(claimed, at)]) }
+    }
+
+    fn read(&mut self, claimed: u64, at: Moment) {
+        let all = &mut self.reached.0;
+        if all.is_empty() {
+            all.push((self.claimed, self.moment));
+        }
+        if all.iter().all(|(most, when)| *most < claimed || when.0 > at.0) {
+            all.retain(|(most, when)| *most > claimed || when.0 < at.0);
+            all.insert(all.partition_point(|(_, when)| when.0 < at.0), (claimed, at));
+            all.drain(..all.len().saturating_sub(Self::REACHED));
+        }
+        self.claimed = self.claimed.max(claimed);
+        if self.moment.0 < at.0 {
+            self.moment = at;
+        }
+    }
+
+    /// As it was `then`; none where nothing is known of it until then.
+    fn until(&self, then: Moment) -> Option<High> {
+        let claimed = match &self.reached.0[..] {
+            [] => self.claimed,
+            all => all.iter().rfind(|(_, when)| when.0 <= then.0)?.0,
+        };
+        Some(High { claimed, ..self.clone() })
+    }
 }
 
 /// One 异常记录.
@@ -732,6 +782,9 @@ pub struct Record {
     /// Which trouble it is, in this run of the program: what is told of one a second time is no second one.
     #[serde(skip)]
     pub event: Event,
+    /// Since when it was the same each time ([`Record::alike`]).
+    #[serde(skip)]
+    pub alike_since: Moment,
     /// What the program did not see happen itself, since it started, is from before all it did see, whatever the clock was set to.
     #[serde(skip)]
     pub moment: Moment,
@@ -955,7 +1008,7 @@ impl Kept {
     /// Takes `new` in. One that is kept already becomes what this one says, and counts one more unless it is about
     /// the same event. One from before the one that is kept, which took longer to be looked into, only counts.
     pub fn take(&mut self, mut new: Record, now: u64) {
-        (new.times, new.alike) = (1, 1);
+        (new.times, new.alike, new.alike_since) = (1, 1, new.moment);
         new.processes.truncate(PROCESSES);
         let cut = new.course.len().saturating_sub(STEPS);
         new.course.drain(..cut);
@@ -970,19 +1023,25 @@ impl Kept {
             let old = self.records.remove(at);
             new.times = old.times.saturating_add(one);
             let is_alike = new.is_alike(&old);
-            new.alike = if is_alike { old.alike.saturating_add(one) } else { 1 };
+            if is_alike {
+                (new.alike, new.alike_since) = (old.alike.saturating_add(one), old.alike_since);
+            }
             // The same told of again, and without what was found in its memory then.
             let says_less = new.event == old.event && new.moment.0 == old.moment.0 && new.made.is_none() && old.made.is_some();
             if says_less || new.moment.0 < old.moment.0 && one == 0 {
                 new = old;
             } else if new.moment.0 < old.moment.0 {
-                // Where it stands among those before is not known, which changes nothing where all are alike: only what is sure is said.
-                let alike = match is_alike {
-                    true if old.alike == old.times => new.alike,
-                    true => old.alike,
-                    false => 1,
+                // Of those before only since when they were alike is known: only what is sure is said.
+                let is_among = new.moment.0 >= old.alike_since.0;
+                let (alike, alike_since) = match is_alike {
+                    true if is_among => (new.alike, old.alike_since),
+                    // Nothing else was before either.
+                    true if old.alike == old.times => (new.alike, new.moment),
+                    // It was between two of those, and how many came after it is not known.
+                    false if is_among => (1, old.moment),
+                    _ => (old.alike, old.alike_since),
                 };
-                new = Record { times: new.times, alike, ..old };
+                new = Record { times: new.times, alike, alike_since, ..old };
             }
         }
         self.records.insert(0, new);
@@ -1008,8 +1067,8 @@ impl Kept {
         let all = self.highs.entry(id.to_string()).or_default();
         let before = all.clone();
         match all.iter_mut().find(|h| h.version == version) {
-            Some(h) => (h.claimed, h.moment) = (h.claimed.max(claimed), if h.moment.0 < at.0 { at } else { h.moment }),
-            None => all.push(High { version: version.to_string(), claimed, moment: at }),
+            Some(h) => h.read(claimed, at),
+            None => all.push(High::new(version, claimed, at)),
         }
         // Those from the file stay as they stood there, before all that were seen since.
         all.sort_by_key(|h| h.moment.0);
@@ -1017,10 +1076,16 @@ impl Kept {
         *all != before
     }
 
-    /// Of plug-in `id` the version before and this `version`, in that order, as it was `then`; nothing while one of them is not known, or
-    /// was seen since, when it may have had less.
+    /// Of plug-in `id` the version before and this `version`, in that order, with what each had at most until `then`, whatever is known
+    /// of them since; nothing where one of them was not known then.
     pub fn both(&self, id: &str, version: &str, then: Moment) -> Vec<High> {
-        self.highs.get(id).filter(|all| matches!(&all[..], [_, now] if now.version == version) && all.iter().all(|h| h.moment.0 <= then.0)).cloned().unwrap_or_default()
+        let Some([a, b]) = self.highs.get(id).map(Vec::as_slice) else { return Vec::new() };
+        let both = if b.version == version { [a, b] } else { [b, a] };
+        let both = both.map(|h| h.until(then));
+        match both {
+            [Some(before), Some(now)] if now.version == version => vec![before, now],
+            _ => Vec::new(),
+        }
     }
 }
 
@@ -1062,6 +1127,7 @@ mod tests {
             wrote: None,
             event: Event::new(),
             moment: moment(at),
+            alike_since: Moment::default(),
         }
     }
 
@@ -1287,6 +1353,12 @@ mod tests {
         assert_eq!((between.records[0].times, between.records[0].alike, between.records[0].at), (4, 1, 21));
         between.take(record(quit(101), 16), 22);
         assert_eq!((between.records[0].times, between.records[0].alike), (5, 1));
+        // One that was before all that were alike is not between them.
+        let mut early = Kept::default();
+        for (code, at) in [(101, 20), (101, 30), (5, 10), (101, 8), (101, 25)] {
+            early.take(record(quit(code), at), 30);
+        }
+        assert_eq!((early.records[0].times, early.records[0].alike, early.records[0].at), (5, 3, 30));
         // The clock was set back since: what this run of the program saw later is later.
         let mut back = kept.clone();
         back.take(Record { moment: moment(23), ..record(quit(9), 4) }, 4);
@@ -1349,7 +1421,7 @@ mod tests {
         assert!(kept.rested("echo", "1.0.0", 5 * MB, moment(1)) && !kept.rested("echo", "1.0.0", 3 * MB, moment(1)) && !kept.rested("echo", "1.0.0", 5 * MB, moment(1)));
         assert_eq!(kept.both("echo", "1.0.0", moment(99)), []);
         assert!(kept.rested("echo", "2.0.0", 30 * MB, moment(2)));
-        let high = |v: &str, mb: u64| High { version: v.into(), claimed: mb * MB, moment: Moment::default() };
+        let high = |v: &str, mb: u64| High { version: v.into(), claimed: mb * MB, moment: Moment::default(), reached: Reached::default() };
         assert_eq!(kept.both("echo", "2.0.0", moment(99)), [high("1.0.0", 5), high("2.0.0", 30)]);
         assert_eq!(kept.both("echo", "3.0.0", moment(99)), [], "nothing is known of this one yet");
         assert!(kept.rested("echo", "1.0.0", 2 * MB, moment(3)), "gone back");
@@ -1366,6 +1438,27 @@ mod tests {
         assert!(kept.rested("echo", "2.5.0", MB, moment(6)));
         assert_eq!(kept.both("echo", "2.5.0", moment(99)), [high("3.0.0", 7), high("2.5.0", 9)]);
         assert_eq!(kept.both("other", "1.0.0", moment(99)), []);
+        // What is told of late says what was known then: also where it was seen since, with less or with more.
+        let mut kept = Kept::default();
+        for (version, mb, at) in [("1.0.0", 5, 1), ("2.0.0", 30, 2), ("2.0.0", 20, 4), ("2.0.0", 80, 5), ("1.0.0", 9, 6)] {
+            kept.rested("echo", version, mb * MB, moment(at));
+        }
+        assert_eq!(kept.both("echo", "2.0.0", moment(1)), []);
+        assert_eq!(kept.both("echo", "2.0.0", moment(3)), [high("1.0.0", 5), high("2.0.0", 30)]);
+        assert_eq!(kept.both("echo", "2.0.0", moment(5)), [high("1.0.0", 5), high("2.0.0", 80)]);
+        assert_eq!(kept.both("echo", "1.0.0", moment(6)), [high("2.0.0", 80), high("1.0.0", 9)]);
+        // One that is heard of late is known for what came after it.
+        kept.rested("echo", "2.0.0", 50 * MB, moment(3));
+        assert_eq!(kept.both("echo", "2.0.0", moment(4)), [high("1.0.0", 5), high("2.0.0", 50)]);
+        assert_eq!(kept.both("echo", "2.0.0", moment(2)), [high("1.0.0", 5), high("2.0.0", 30)]);
+        // Of very many steps the last are kept, and what the file had was there before all.
+        kept.highs.values_mut().flatten().for_each(|h| (h.moment, h.reached) = Default::default());
+        assert_eq!(kept.both("echo", "2.0.0", moment(1)), [high("1.0.0", 9), high("2.0.0", 80)]);
+        for n in 1..=100 {
+            kept.rested("echo", "2.0.0", (80 + n) * MB, moment(n));
+        }
+        assert_eq!(kept.both("echo", "2.0.0", moment(99)), [high("1.0.0", 9), high("2.0.0", 179)]);
+        assert!(kept.highs["echo"].iter().all(|h| h.reached.0.len() <= High::REACHED) && kept.both("echo", "2.0.0", moment(1)).is_empty());
         assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12 MB，0.7.0 最高 86 MB");
     }
 
@@ -1375,7 +1468,7 @@ mod tests {
         let made = Made { large: 80 * MB, small: 4 * MB, code: MB, other: MB, largest: vec![5 * MB, 4 * MB], threads: 4, handles: 308, objects: 2 };
         let r = Record {
             clue: Some(Clue::Grows { what: Over::Panel, times: 16, each: 47 * MB / 10 }),
-            highs: vec![High { version: "0.9.0".into(), claimed: 5 * MB, moment: Moment::default() }, High { version: "1.0.0".into(), claimed: 86 * MB, moment: Moment::default() }],
+            highs: vec![High { version: "0.9.0".into(), claimed: 5 * MB, moment: Moment::default(), reached: Reached::default() }, High { version: "1.0.0".into(), claimed: 86 * MB, moment: Moment::default(), reached: Reached::default() }],
             first: Some(Made { large: 5 * MB, threads: 3, ..made.clone() }),
             made: Some(made),
             processes: vec![Process::new("ECHO.exe", Some("echo.exe"), 86 * MB, 71 * MB), Process::new("secret-文件.exe", Some("echo.exe"), MB, MB)],
@@ -1418,10 +1511,10 @@ mod tests {
 
     #[test]
     fn what_this_program_never_wrote_is_not_read() {
-        let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default() }])]), ..Kept::default() };
+        let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default(), reached: Reached::default() }])]), ..Kept::default() };
         assert_eq!(good.clone().checked(5, |_| None), good);
         let text = |r: Record| Kept { records: vec![r], ..Kept::default() }.checked(5, |_| None).records.len();
-        let highs = |n| vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default() }; n];
+        let highs = |n| vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default(), reached: Reached::default() }; n];
         assert_eq!([2, 3].map(|n| text(Record { highs: highs(n), ..record(quit(1), 5) })), [1, 0]);
         let many = Kept { highs: (0..2 * PLUGINS).map(|n| (format!("p{n}"), highs(1))).collect(), ..Kept::default() };
         let mut many = many.checked(5, |_| None);
@@ -1458,7 +1551,7 @@ mod tests {
         for t in [Trouble::Quit { code: None, ran: u64::MAX, row: 1, sent: false }, Trouble::Quit { code: None, ran: u64::MAX, row: 1, sent: true }, Trouble::Processor { share: 1, over: u64::MAX, since: 0 }] {
             assert!(record(t, 0).text(0).contains("小时"), "{t:?}");
         }
-        let mut kept = Kept { highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: u64::MAX, moment: Moment::default() }])]), ..Kept::default() };
+        let mut kept = Kept { highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: u64::MAX, moment: Moment::default(), reached: Reached::default() }])]), ..Kept::default() };
         assert!(!kept.rested("echo", "1.0.0", MB, Moment::now()));
         assert_eq!([0, 7, 801].map(percent), ["0.0%", "0.7%", "80.1%"]);
         assert_eq!([0, 5, 60, 7200, 90_000].map(|s| ago(100_000, 100_000 - s)), ["刚刚", "5 秒前", "1 分钟前", "2 小时前", "1 天前"]);
