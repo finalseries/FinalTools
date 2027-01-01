@@ -6,6 +6,8 @@
 //! - [`index`]: `index.json`, the list of plug-ins the store offers, and `index.sig`, the owner's signature over it.
 //! - [`zip`]: the one archive format a package comes in, read with every limit the host wants.
 //! - [`page`]: what the store's page of a plug-in shows besides its manifest, its icon and screenshots among it.
+//! - [`news`]: what is new, as the store's large cards tell it, and the collections.
+//! - [`front`]: which of it the store's first page shows, and in what order.
 //! - [`package`]: a package's contents checked against `plugin.json` and against the index entry it was fetched for.
 //! - [`install`]: a package written into the plug-ins folder whole or not at all; a plug-in taken out again.
 //! - [`record`]: `plugins.json` in the data folder: the store's two switches and each installed plug-in's settings.
@@ -19,8 +21,10 @@
 
 pub mod auto;
 pub mod catalog;
+pub mod front;
 pub mod index;
 pub mod install;
+pub mod news;
 pub mod package;
 pub mod page;
 pub mod record;

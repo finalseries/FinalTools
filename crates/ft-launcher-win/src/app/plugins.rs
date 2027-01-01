@@ -10524,7 +10524,7 @@ mod tests {
         Entry {
             id: id.into(),
             page: Some(ft_plugin_store::page::Page { icon: Some(image_at(icon, icon.as_bytes())), shots, ..Default::default() }),
-            ..index::decode(&index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&manifest(), b"zip")] }), R).unwrap().plugins.remove(0)
+            ..index::decode(&index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&manifest(), b"zip")], ..Default::default() }), R).unwrap().plugins.remove(0)
         }
     }
 
@@ -10642,7 +10642,7 @@ mod tests {
         let key = pair.public().unwrap();
         let m = manifest();
         let bytes = package(&m);
-        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &bytes)] });
+        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &bytes)], ..Default::default() });
         let files = signed(&pair, &text);
         let got = fetch_index(&server(files.clone()), R, &key).unwrap();
         assert_eq!(got.plugins.len(), 1);
@@ -10680,7 +10680,7 @@ mod tests {
         let pair = KeyPair::generate().unwrap();
         let key = pair.public().unwrap();
         let m = manifest();
-        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))] });
+        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))], ..Default::default() });
         let files = signed(&pair, &text);
         let serve = server(files);
         // The getter as the real one behaves: a stopped step's request is refused before it is sent. The pages are
@@ -10710,7 +10710,7 @@ mod tests {
         let at = |secs| start + Duration::from_secs(secs);
         let pair = KeyPair::generate().unwrap();
         let m = manifest();
-        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))] });
+        let text = index::encode(&index::File { v: 1, generated: 7, plugins: vec![entry_of(&m, &package(&m))], ..Default::default() });
         let mut got = fetch_index(&server(signed(&pair, &text)), R, &pair.public().unwrap()).unwrap();
         let (mut index, mut failed) = (None, None);
         assert_eq!(index_now(false, &index, &failed, at(100)), IndexNow::NotFetched);
@@ -10796,7 +10796,7 @@ mod tests {
     #[test]
     fn installed_rows_follow_the_current_disabled_list_even_when_many_are_off() {
         let dir = std::env::temp_dir().join(format!("ft-plugins-enabled-{}", std::process::id()));
-        let mut live = live_at(&dir, R, Index { generated: 0, plugins: Vec::new() });
+        let mut live = live_at(&dir, R, Index::default());
         std::fs::remove_dir(&dir).unwrap();
         for i in 0..160 {
             let id = format!("plug-{i}");
@@ -10840,7 +10840,7 @@ mod tests {
         let bytes = package(&m);
         let mut e = entry_of(&m, &bytes);
         e.package.url = e.package.url.replace(R, &releases);
-        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap();
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e], ..Default::default() }), &releases).unwrap();
         let version = index.plugins[0].version;
         // The server: each request logged and announced, its answer held until the test says go.
         let (asked_tx, asked_rx) = mpsc::channel::<String>();
@@ -10921,7 +10921,7 @@ mod tests {
         let zip = e.package.url.clone();
         let pair = KeyPair::generate().unwrap();
         let mut files: HashMap<String, (u32, Vec<u8>)> =
-            signed(&pair, &index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] })).into_iter().map(|(url, answer)| (url.replace(R, &releases), answer)).collect();
+            signed(&pair, &index::encode(&index::File { v: 1, generated: 0, plugins: vec![e], ..Default::default() })).into_iter().map(|(url, answer)| (url.replace(R, &releases), answer)).collect();
         files.insert(zip, (200, bytes));
         let origin = releases.strip_suffix("/r").unwrap().to_string();
         let port = listener.local_addr().unwrap().port();
@@ -10942,7 +10942,7 @@ mod tests {
             }
         });
         let dir = std::env::temp_dir().join(format!("ft-plugins-setup-{}", std::process::id()));
-        let none = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), &releases).unwrap();
+        let none = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![], ..Default::default() }), &releases).unwrap();
         let begin = |choices: &str| {
             let mut live = live_at(&dir, &releases, none.clone());
             (live.index, live.key) = (None, pair.public());
@@ -10981,7 +10981,7 @@ mod tests {
         with_live(|l| {
             let mut e = entry_of(&manifest(), b"another package");
             e.package.url = e.package.url.replace(R, &releases);
-            l.index = Some(StoreIndex::new(index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e] }), &releases).unwrap(), Instant::now()));
+            l.index = Some(StoreIndex::new(index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![e], ..Default::default() }), &releases).unwrap(), Instant::now()));
             l.wanted.asked = true;
         });
         take_setup(&dir, true);
@@ -11030,7 +11030,7 @@ mod tests {
     #[test]
     fn enabling_and_disabling_write_the_list_the_panel_reads() {
         let dir = std::env::temp_dir().join(format!("ft-plugins-disabled-{}", std::process::id()));
-        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![], ..Default::default() }), R).unwrap();
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
         let plugins_dir = install::folder(&dir);
         let list = plugins_dir.join(install::DISABLED);
@@ -11073,7 +11073,7 @@ mod tests {
     #[test]
     fn a_list_or_a_record_that_cannot_be_read_is_unknown_and_never_written_over() {
         let dir = std::env::temp_dir().join(format!("ft-plugins-unknown-{}", std::process::id()));
-        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![], ..Default::default() }), R).unwrap();
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
         let plugins_dir = install::folder(&dir);
         let list = plugins_dir.join(install::DISABLED);
@@ -11155,7 +11155,7 @@ mod tests {
     #[test]
     fn keywords_are_bound_to_the_mark_and_a_written_list_is_shown() {
         let dir = std::env::temp_dir().join(format!("ft-plugins-keywords-{}", std::process::id()));
-        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![], ..Default::default() }), R).unwrap();
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
         let plugins_dir = install::folder(&dir);
         let placed = install::install(&StdFs, &plugins_dir, &package::read(&package(&manifest())).unwrap(), "1").unwrap();
@@ -11230,7 +11230,7 @@ mod tests {
     #[test]
     fn a_list_written_shows_even_when_the_first_read_after_it_fails() {
         let dir = std::env::temp_dir().join(format!("ft-plugins-first-reread-{}", std::process::id()));
-        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![], ..Default::default() }), R).unwrap();
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
         install::install(&StdFs, &install::folder(&dir), &package::read(&package(&manifest())).unwrap(), "1").unwrap();
         rescan();
@@ -11248,7 +11248,7 @@ mod tests {
     #[test]
     fn an_install_of_what_the_list_does_not_have_says_so() {
         let dir = std::env::temp_dir().join(format!("ft-plugins-unlisted-{}", std::process::id()));
-        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![] }), R).unwrap();
+        let index = index::decode(&index::encode(&index::File { v: 1, generated: 0, plugins: vec![], ..Default::default() }), R).unwrap();
         LIVE.with(|l| *l.borrow_mut() = Some(live_at(&dir, R, index)));
         with_live(|l| l.record.store_allowed = true);
         assert_eq!(act(PluginsAct::Install { id: "echo".into(), version: Version::parse("0.1.0").unwrap() }).line(), text::NOT_LISTED);
@@ -11263,7 +11263,7 @@ mod tests {
         let m = manifest();
         let bytes = package(&m);
         let e = entry_of(&m, &bytes);
-        let text = index::encode(&index::File { v: 1, generated: 0, plugins: vec![e.clone()] });
+        let text = index::encode(&index::File { v: 1, generated: 0, plugins: vec![e.clone()], ..Default::default() });
         let entry = index::decode(&text, R).unwrap().plugins.remove(0);
         let mut files = HashMap::new();
         files.insert(e.package.url.clone(), (200, bytes.clone()));
@@ -11289,7 +11289,7 @@ mod tests {
         let other_bytes = package(&other);
         let mut e2 = entry_of(&other, &other_bytes);
         e2.name = "Echo".into();
-        let text = index::encode(&index::File { v: 1, generated: 0, plugins: vec![e2.clone()] });
+        let text = index::encode(&index::File { v: 1, generated: 0, plugins: vec![e2.clone()], ..Default::default() });
         let entry2 = index::decode(&text, R).unwrap().plugins.remove(0);
         let mut files2 = HashMap::new();
         files2.insert(e2.package.url.clone(), (200, other_bytes));

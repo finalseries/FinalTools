@@ -18,9 +18,11 @@ use ft_plugin_core::manifest::{self, App, English, Manifest, Plugin};
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::news::{Collection, Kind, MAX_COLLECTIONS, MAX_OWN, News};
 use crate::page::Page;
 
 pub const FORMAT: u32 = 1;
@@ -83,6 +85,12 @@ pub struct File {
     #[serde(default)]
     pub generated: u64,
     pub plugins: Vec<EntryFile>,
+    /// What is new in FinalTools itself ([`News`]), a list as written: one that is off its shape is left out by itself.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub news: Value,
+    /// Plug-ins that go together ([`Collection`]), in the same way.
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub collections: Value,
 }
 
 fn yes() -> bool {
@@ -208,10 +216,12 @@ impl Entry {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Index {
     pub generated: u64,
     pub plugins: Vec<Entry>,
+    pub news: Vec<News>,
+    pub collections: Vec<Collection>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,12 +356,27 @@ fn check_entry(e: &EntryFile, releases: &str, seen: &[Entry]) -> Result<Entry, E
         icon: e.icon.clone(),
         app: p.app,
         en: p.en,
-        // A list would be read as the fields in their order.
-        page: Some(&e.page).filter(|page| page.is_object()).and_then(|page| Page::deserialize(page).ok()).filter(|p| p.check(&|url| is_asset(releases, url)).is_ok()),
+        page: page_of(e, releases),
         url: e.package.url.clone(),
         size: e.package.size,
         sha256,
     })
+}
+
+/// What is shown of an entry's page: nothing when it breaks a rule, and no `news` when only that does.
+fn page_of(e: &EntryFile, releases: &str) -> Option<Page> {
+    let asset = |url: &str| is_asset(releases, url);
+    // A list would be read as the fields in their order.
+    let mut page = Some(&e.page).filter(|page| page.is_object()).and_then(|page| Page::deserialize(page).ok())?;
+    page.check(&asset).ok()?;
+    page.news = page.news.and_then(|news| news.held(&asset, Some(&e.version)));
+    Some(page)
+}
+
+/// The first `most` of a list that can be read and that `held` keeps.
+fn kept<T: DeserializeOwned>(list: &Value, most: usize, held: impl Fn(T) -> Option<T>) -> Vec<T> {
+    let read = |v: &Value| v.is_object().then(|| T::deserialize(v).ok())?.and_then(&held);
+    list.as_array().into_iter().flatten().filter_map(read).take(most).collect()
 }
 
 /// The whole check of an index whose signature the caller has verified (or is about to: the shape check does not
@@ -372,7 +397,10 @@ pub fn decode(text: &str, releases: &str) -> Result<Index, Refusal> {
         let entry = check_entry(e, releases, &plugins).map_err(|why| Refusal::Entry { at, id: e.id.clone(), why })?;
         plugins.push(entry);
     }
-    Ok(Index { generated: file.generated, plugins })
+    let asset = |url: &str| is_asset(releases, url);
+    let news = kept(&file.news, MAX_OWN, |n: News| n.held(&asset, None).filter(|n| n.kind == Kind::Feature));
+    let collections = kept(&file.collections, MAX_COLLECTIONS, |c: Collection| c.held(&|id| plugins.iter().any(|p| p.id == id)));
+    Ok(Index { generated: file.generated, plugins, news, collections })
 }
 
 /// The 32 bytes of a package's `sha256`: exactly 64 lower-case hexadecimal digits, as the store format writes it.
@@ -401,7 +429,7 @@ pub fn encode_signature(signature: &[u8; 64]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     const R: &str = crate::RELEASES;
@@ -427,7 +455,7 @@ mod tests {
     }
 
     fn file(plugins: Vec<EntryFile>) -> File {
-        File { v: FORMAT, generated: 1_766_100_000, plugins }
+        File { v: FORMAT, generated: 1_766_100_000, plugins, ..File::default() }
     }
 
     #[test]
@@ -589,6 +617,30 @@ mod tests {
         assert_eq!(decode(&encode(&file(vec![bad])), R), Err(Refusal::Entry { at: 0, id: "Echo".into(), why: EntryRefusal::Manifest(manifest::Refusal::Id) }));
         let twice = file(vec![entry("echo", "0.1.0"), entry("echo", "0.2.0")]);
         assert_eq!(decode(&encode(&twice), R), Err(Refusal::Entry { at: 1, id: "echo".into(), why: EntryRefusal::Repeated }));
+    }
+
+    #[test]
+    fn news_that_is_off_costs_nothing_but_itself() {
+        let at = |v: Value| serde_json::from_str::<Value>(&v.to_string().replace("https://a.example", &format!("{R}/download/store-index"))).unwrap();
+        let (new, feature) = (at(crate::news::tests::new()), at(crate::news::tests::feature()));
+        let page = |news: &Value| {
+            let page = serde_json::json!({ "summary": "一句话", "category": "media", "news": news });
+            decode(&encode(&file(vec![EntryFile { page, ..entry("echo", "0.3.0") }])), R).unwrap().plugins.remove(0).page.unwrap()
+        };
+        assert_eq!(page(&new).news.unwrap().kind, Kind::New);
+        let off = page(&feature);
+        assert_eq!((off.summary.as_str(), off.category.is_some(), off.news), ("一句话", true, None), "it is of 0.4.0, which is not listed");
+
+        let long = at(serde_json::json!({ "kind": "feature", "since": "1" }));
+        let both = |plugins: &[&str]| serde_json::json!({ "title": "一起用", "lead": "两个扩展", "background": "#000000", "ink": "light", "plugins": plugins });
+        let of = |news: Value, collections: Value| decode(&encode(&File { news, collections, ..file(vec![entry("a", "0.1.0"), entry("b", "0.1.0")]) }), R).unwrap();
+        let index = of(Value::Array(vec![new, long, feature.clone(), Value::Null, feature.clone()]), Value::Array(vec![both(&["a", "gone"]), Value::from(3), both(&["b", "gone", "a"])]));
+        assert_eq!((index.plugins.len(), index.news.len(), index.collections.len()), (2, 2, 1), "a new plug-in is not FinalTools' own");
+        assert_eq!(index.collections[0].plugins, ["b", "a"]);
+        let many = of(Value::Array(vec![feature.clone(); 7]), Value::Array(vec![both(&["a", "b"]); 6]));
+        assert_eq!((many.news.len(), many.collections.len()), (MAX_OWN, MAX_COLLECTIONS));
+        let none = of(feature, Value::from("x"));
+        assert_eq!((none.plugins.len(), none.news, none.collections), (2, vec![], vec![]), "what is no list is none");
     }
 
     #[test]
