@@ -596,6 +596,14 @@ fn only_what_changed_is_in_the_next_picture() {
     assert_eq!(changes.next(&picture), None);
 }
 
+#[test]
+fn a_film_with_too_little_in_it_is_refused() {
+    let of = |pitch, rows, size| Nv12 { data: &[0; 2], pitch, rows }.pixels(size, &mut Vec::new());
+    assert_eq!(of(2, usize::MAX / 2 + 1, (2, 1)), None);
+    assert_eq!(of(usize::MAX, 1, (usize::MAX, 1)), None);
+    assert_eq!(of(2, 1, (2, 1)), None);
+}
+
 /// SC-REQ-1149: a white screen with more pixels than fit in 32 bits stays white.
 #[test]
 fn a_large_even_picture_keeps_its_colour() {

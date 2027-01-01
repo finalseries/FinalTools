@@ -28,10 +28,10 @@ impl Nv12<'_> {
     /// The upper left part of this size. None if there is not as much.
     pub fn pixels(self, (width, height): (usize, usize), out: &mut Vec<Pixel>) -> Option<()> {
         let Self { data, pitch, rows } = self;
-        if width == 0 || height == 0 || width.next_multiple_of(2) > pitch || height > rows {
+        if width == 0 || height == 0 || width.checked_next_multiple_of(2)? > pitch || height > rows {
             return None;
         }
-        let (light, colors) = data.split_at_checked(pitch * rows)?;
+        let (light, colors) = data.split_at_checked(pitch.checked_mul(rows)?)?;
         if colors.len() < height.div_ceil(2).checked_mul(pitch)? {
             return None;
         }
@@ -199,7 +199,7 @@ impl Colors {
                 *sum += u64::from(*color);
             }
         }
-        let mut groups = vec![self.group(used.clone())];
+        let mut groups = vec![self.group(used)];
         while groups.len() < most {
             let all = groups.iter().enumerate();
             let widest = all.max_by(|a, b| a.1.gain.total_cmp(&b.1.gain));
@@ -213,15 +213,15 @@ impl Colors {
         for (n, group) in groups.iter().enumerate() {
             let mut sums = [0; 3];
             for cell in &group.cells {
-                self.index[*cell as usize] = n as u8;
-                for (sum, part) in sums.iter_mut().zip(self.sum[*cell as usize]) {
+                let cell = *cell as usize;
+                self.index[cell] = n as u8;
+                for (sum, part) in sums.iter_mut().zip(self.sum[cell]) {
                     *sum += part;
                 }
+                // For the next picture.
+                (self.count[cell], self.sum[cell]) = (0, [0; 3]);
             }
             colors.extend(sums.map(|sum| ((sum + group.pixels / 2) / group.pixels.max(1)) as u8));
-        }
-        for cell in used {
-            (self.count[cell as usize], self.sum[cell as usize]) = (0, [0; 3]);
         }
         colors
     }

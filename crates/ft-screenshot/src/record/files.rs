@@ -200,7 +200,7 @@ impl Number {
         open_for(file, FILE_READ_ATTRIBUTES).and_then(|file| Self::of_open(&file))
     }
 
-    fn of_open(file: &File) -> std::io::Result<Self> {
+    pub fn of_open(file: &File) -> std::io::Result<Self> {
         let mut of = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: an open file and a place for the answer.
         unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut of) }?;

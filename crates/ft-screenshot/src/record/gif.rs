@@ -28,7 +28,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE, ERROR_HANDLE_DISK_FULL, GENERIC_WRITE},
-    Storage::FileSystem::DELETE,
+    Storage::FileSystem::{DELETE, FILE_SHARE_READ},
 };
 
 /// Pictures that wait to be written.
@@ -167,20 +167,20 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
     let Film {
         file: film, number, ..
     } = &plan.film;
-    match (Number::of(film), number) {
-        (Err(e), _) if e.kind() == io::ErrorKind::NotFound => return Err(Unmade::Gone),
-        (Err(_), _) => return Err(Unmade::Read),
-        // Another one has its name.
-        (Ok(there), Some(number)) if there != *number => return Err(Unmade::Gone),
-        _ => (),
+    let source = hold(film, shared)?;
+    // Another one has its name.
+    if number.is_some_and(|number| Number::of_open(&source).is_ok_and(|there| there != number)) {
+        return Err(Unmade::Gone);
     }
     let folder = film.parent().ok_or(Unmade::Write)?;
     enough(folder)?;
-    // It is named and deleted through this, so no other file can take its place.
+    // Nobody else can write to it, and it is named and deleted through this, so
+    // no other file can take its place.
     let gif = create(film, folder)?;
     let written = gif.try_clone().map_err(|e| failure(&e));
     let given = written.and_then(|file| {
         make(plan, folder, file, shared)?;
+        drop(source);
         // Right before each name that is tried, for a disk can be slow. The one
         // that succeeds makes it whole: nothing that has its name is deleted, and
         // it is told that it is there.
@@ -200,6 +200,25 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
     })
 }
 
+/// As long as this is open, the film is the one that it is: others can read it,
+/// and no more.
+fn hold(film: &Path, shared: &Shared) -> Result<File, Unmade> {
+    for _ in 0..20 {
+        shared.go_on()?;
+        let read = OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(film);
+        match read {
+            Ok(film) => return Ok(film),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Unmade::Gone),
+            // A scanner can hold a new one for a moment.
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    Err(Unmade::Read)
+}
+
 fn enough(folder: &Path) -> Result<(), Unmade> {
     match files::free(folder) {
         Some(free) if free < LEAST_FREE => Err(Unmade::DiskLow),
@@ -217,6 +236,7 @@ fn create(film: &Path, folder: &Path) -> Result<File, Unmade> {
             .write(true)
             .create_new(true)
             .access_mode(GENERIC_WRITE.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0)
             .open(&path)
         {
             Ok(file) => return Ok(file),

@@ -450,6 +450,13 @@ fn the_notice_makes_one_gif_after_the_other() {
         // Hidden while something else has the screen, and back with the result.
         if n == 2 && told.making() {
             assert!(told.hide() && gif_state(&told));
+            let until = now() + 30 * SECOND;
+            while told.at_work() {
+                assert!(now() < until);
+                sleep(Duration::from_millis(5));
+            }
+            // Something can be recorded, and the end is still to be told.
+            assert!(told.making() && gif_state(&told) && told.hide());
         }
         until_made(&mut told);
         assert!(told_slot(&told, Button::Play).is_some() && !gif_state(&told));

@@ -158,6 +158,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut scrolling: Option<scroll::Scrolling> = None;
     let mut recording: Option<record::Recording> = None;
     let mut told: Option<record::Told> = None;
+    // What came of a GIF while it was hidden, if a recording began before it
+    // could be seen. It is told after that of the recording.
+    let mut untold: Vec<record::Told> = Vec::new();
     let mut leftovers = record::Leftovers::default();
     // Of the capture that is open, for a recording that comes of it.
     let mut chosen = None;
@@ -288,7 +291,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 if capture.is_some() || scrolling.is_some() || testing {
                     continue;
                 }
-                if action == Action::Record && told.as_ref().is_some_and(record::Told::making) {
+                if action == Action::Record && told.as_ref().is_some_and(record::Told::at_work) {
                     unanswered = true;
                     report(FromHelper::Notice(Notice::MakingGif));
                     continue;
@@ -389,7 +392,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         if let Some(active) = &capture {
             active
                 .making
-                .set(told.as_ref().is_some_and(record::Told::making));
+                .set(told.as_ref().is_some_and(record::Told::at_work));
             let mut result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
             if result == Ok(false) && !active.paused() {
                 result = recognition.capture(active, time, &mut notify);
@@ -468,7 +471,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     recording = None;
                     if let record::Outcome::Saved(film) = outcome {
                         match film.tell(report) {
-                            Ok(shown) => told = Some(shown),
+                            Ok(shown) => untold.extend(told.replace(shown)),
                             Err(notice) => report(FromHelper::Notice(notice)),
                         }
                     }
@@ -494,7 +497,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 }
             }
         } else {
-            told = leftovers.poll(choices);
+            told = untold.pop().or_else(|| leftovers.poll(choices));
         }
         if ended {
             if let Some(ids) = hidden.take() {
@@ -548,9 +551,8 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = recording
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
-        let state = told
-            .as_ref()
-            .map_or(state, |shown| shown.merge_state(state));
+        let notices = told.iter().chain(&untold);
+        let state = notices.fold(state, |state, shown| shown.merge_state(state));
         let state = output.merge_state(board.merge_state(state));
         // Until the host hears of a state, it takes every further press of the
         // key for a repeat. Nothing changed if no capture opened, for example.

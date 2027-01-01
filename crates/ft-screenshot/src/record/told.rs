@@ -137,9 +137,15 @@ impl Told {
         Some(told)
     }
 
-    /// A GIF is being made, so nothing can be recorded.
-    pub fn making(&self) -> bool {
+    /// What comes of a GIF is not told yet.
+    pub(super) fn making(&self) -> bool {
         matches!(self.what, What::Making { .. })
+    }
+
+    /// A GIF is being made, so nothing can be recorded. It can be over while this
+    /// is hidden.
+    pub fn at_work(&self) -> bool {
+        matches!(&self.what, What::Making { job, .. } if job.done().is_none())
     }
 
     /// The program stays for it. It is over by itself if not.
