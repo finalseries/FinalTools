@@ -2,7 +2,7 @@
 //! lost behind something. Like the pins it only records what the user wants;
 //! the board acts on it after dispatch and hands back what there is now.
 use super::{confirm, monitor_work_at_cursor, Class, Notice, Window};
-use crate::{annotate_win::gdi_text, labels::keep, platform::draw_pixels};
+use crate::{annotate_win::gdi_text, ask::DANGER, labels::keep, platform::draw_pixels};
 use ft_common::{tr, trf, wtr};
 use ft_screenshot::{
     annotate::GlyphMask,
@@ -36,7 +36,6 @@ use windows::{
 
 const CLASS: PCWSTR = w!("FinalTools.Screenshot.PinManager");
 pub(super) const GROUND: Rgb = [24, 28, 38];
-pub(super) const DANGER: Rgb = [196, 43, 48];
 
 // Logical pixels.
 const SIZE: (i32, i32) = (800, 560);

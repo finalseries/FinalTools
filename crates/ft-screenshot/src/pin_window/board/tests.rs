@@ -1,5 +1,8 @@
 use super::*;
-use crate::pin_window::{window::FAIL_UPLOAD, NATIVE_TEST};
+use crate::{
+    ask,
+    pin_window::{window::FAIL_UPLOAD, NATIVE_TEST},
+};
 use ft_screenshot::output::copy::Attempt;
 use ft_shot_core::{
     pin::{DisplayMonitor, WheelMode},
@@ -203,7 +206,7 @@ fn confirm_cancels_context_wait_and_pending_copy() {
     b.tick(0);
     assert!(b.entries[&id].copy.is_some());
     b.handle_run(Action::ClosePins, 0, false);
-    answer(&mut b, confirm::CLOSE_ALL);
+    answer(&mut b, ask::YES);
     let start = Instant::now();
     while pixels.strong_count() != 0 {
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -280,7 +283,7 @@ fn fifty_full_hd_pins_and_failed_upload() {
     // Warm class registration and native controls before measuring.
     b.create_centered(image(16, 16), None, false).unwrap();
     b.handle_run(Action::ClosePins, 0, false);
-    answer(&mut b, confirm::CLOSE_ALL);
+    answer(&mut b, ask::YES);
     let baseline = gdi();
     let mut slowest = Duration::ZERO;
     let start = Instant::now();
@@ -306,7 +309,7 @@ fn fifty_full_hd_pins_and_failed_upload() {
     let live = gdi();
     b.handle_run(Action::ClosePins, 0, false);
     let start = Instant::now();
-    answer(&mut b, confirm::CLOSE_ALL);
+    answer(&mut b, ask::YES);
     let close = start.elapsed();
     let after = gdi();
     eprintln!("50 full HD PinBoard windows: prepare {prepare:?}, create {elapsed:?}, slowest {slowest:?}, close {close:?}, GDI {baseline} -> {live} -> {after}");
@@ -485,7 +488,7 @@ fn toggle_capture_and_modeless_confirmation() {
     });
     assert_eq!((state.pins, state.hidden_pins, state.dialog), (5, 3, true));
     let mut label = [0; 64];
-    let len = unsafe { GetDlgItemTextW(h, confirm::TITLE as i32, &mut label) };
+    let len = unsafe { GetDlgItemTextW(h, ask::TITLE as i32, &mut label) };
     assert_eq!(
         String::from_utf16_lossy(&label[..len as usize]),
         "关闭全部 2 张贴图？"
@@ -527,7 +530,7 @@ fn toggle_capture_and_modeless_confirmation() {
     answer(&mut b, 2);
     assert_eq!(b.pins.total_count(), 2);
     b.handle_run(Action::ClosePins, 0, false);
-    answer(&mut b, confirm::CLOSE_ALL);
+    answer(&mut b, ask::YES);
     assert!(b.entries.is_empty());
     assert!(b.merge_state(State::default()).idle());
 }

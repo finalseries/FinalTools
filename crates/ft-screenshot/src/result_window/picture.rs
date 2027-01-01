@@ -1,12 +1,10 @@
 //! The left side of a result: the picture that was read. It is moved with the
 //! pointer and scaled with the wheel, so that a text can be compared with where
 //! it came from. The pixels are shared with the pin, if there is one.
-use super::{
-    theme::{colour, Theme},
-    Class, Notice,
-};
+use super::{Class, Notice};
 use crate::labels::keep;
 use crate::platform::draw_pixels;
+use crate::theme::{colour, Theme};
 use ft_common::{tr, wtr};
 use ft_screenshot::{
     glass::{Canvas, Rect},
@@ -648,8 +646,9 @@ unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT
 
 #[cfg(test)]
 mod tests {
-    use super::{super::theme::DARK, *};
+    use super::*;
     use crate::annotate_win::gdi_text;
+    use crate::theme::DARK;
     use ft_common::lang::{with, Lang};
 
     #[test]

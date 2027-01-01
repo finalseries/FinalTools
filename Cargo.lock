@@ -1063,6 +1063,7 @@ dependencies = [
  "ft-shot-core",
  "ft-shots-core",
  "ft-win-common",
+ "gif",
  "image",
  "windows 0.101.0",
  "windows-core 0.101.0",

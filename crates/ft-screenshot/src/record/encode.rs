@@ -11,12 +11,13 @@
 use super::files;
 use ft_shot_core::{
     notice::SaveError,
-    record::{bitrate, Rate, Refusal, HEARD, SECOND},
+    record::{bitrate, Nv12, Pixel, Rate, Refusal, HEARD, SECOND},
 };
 use std::{
     cell::Cell,
     ffi::c_void,
-    os::windows::ffi::OsStrExt,
+    fs::File,
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU32, Ordering},
@@ -28,6 +29,7 @@ use windows::{
     Win32::{
         Foundation::*,
         Media::MediaFoundation::*,
+        Storage::FileSystem::{DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE},
         System::LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
     },
 };
@@ -219,14 +221,24 @@ fn wide(path: &Path) -> Vec<u16> {
 /// Takes the name, unless there is a file already. The writer then opens the
 /// empty file again, for it can not be handed a file that is open: with a byte
 /// stream it takes every picture and fails at the end.
-fn take(path: &Path) -> Result<()> {
+///
+/// As long as the file that this gives is open, nobody else can rename or delete
+/// it, and the path that comes with it leads to it and to no other one. It gets
+/// its last name, or is deleted, through this.
+fn take(path: &Path) -> Result<(File, PathBuf)> {
     let new = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .access_mode(GENERIC_READ.0 | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
         .open(path);
-    match new {
-        Ok(_) => Ok(()),
-        Err(e) => Err(windows::core::Error::from(e).into()),
+    let new = new.map_err(windows::core::Error::from)?;
+    match files::way_to(&new) {
+        Some(way) => Ok((new, way)),
+        None => {
+            files::delete(&new);
+            Err(Error::Other)
+        }
     }
 }
 
@@ -254,6 +266,7 @@ pub struct Writer {
     calls: &'static Calls,
     writer: IMFSinkWriter,
     path: PathBuf,
+    held: File,
     film: Film,
     pictures: u32,
     /// None in a film without sound.
@@ -263,9 +276,9 @@ pub struct Writer {
 impl Writer {
     pub fn create(path: &Path, film: Film, hardware: bool) -> Result<Self> {
         let calls = library()?;
-        take(path)?;
+        let (held, path) = take(path)?;
         let start = || -> Result<(IMFSinkWriter, u32, Option<u32>)> {
-            let writer = sink(calls, path, &MFTranscodeContainerType_FMPEG4, hardware)?;
+            let writer = sink(calls, &path, &MFTranscodeContainerType_FMPEG4, hardware)?;
             // SAFETY: calls on objects of our own.
             unsafe {
                 let coded = film.media(calls, &MFVideoFormat_H264)?;
@@ -291,14 +304,15 @@ impl Writer {
             Ok((writer, pictures, sound)) => Ok(Self {
                 calls,
                 writer,
-                path: path.to_owned(),
+                path,
+                held,
                 film,
                 pictures,
                 sound,
             }),
             Err(e) => {
                 // It is new and has nothing in it.
-                let _ = std::fs::remove_file(path);
+                files::delete(&held);
                 Err(e)
             }
         }
@@ -334,6 +348,16 @@ impl Writer {
         }
     }
 
+    /// The file, without a link in the path.
+    pub fn way(&self) -> &Path {
+        &self.path
+    }
+
+    /// As [`files::largest`] says.
+    pub fn largest(&self) -> Option<u64> {
+        files::largest(&self.held)
+    }
+
     /// Bytes in the file so far.
     pub fn size(&self) -> u64 {
         // The folder does not know it before the file is closed.
@@ -341,14 +365,19 @@ impl Writer {
         file.map_or(0, |file| file.len())
     }
 
-    /// The file is closed after this, also if it fails.
-    pub fn finish(self) -> Result<()> {
+    /// The file, which nobody writes to after this, also if it fails.
+    pub fn finish(self) -> (File, Result<()>) {
         // SAFETY: the last call on an object of our own.
-        Ok(unsafe { self.writer.Finalize() }?)
+        let done = unsafe { self.writer.Finalize() };
+        (self.held, done.map_err(Error::from))
     }
 
-    /// Without what the encoder still has. The file is closed after this.
-    pub fn abandon(self) {}
+    /// There is no file after this.
+    pub fn abandon(self) {
+        let Self { writer, held, .. } = self;
+        drop(writer);
+        files::delete(&held);
+    }
 }
 
 /// Makes a film of one picture and its sound among the temporary files. Whether the encoder
@@ -367,7 +396,7 @@ pub fn probe(film: Film) -> std::result::Result<bool, Refusal> {
                 let silence = vec![0; (HEARD / 30 * FRAME) as usize];
                 writer.hear(&silence, 0, SECOND / 30)?;
             }
-            writer.finish()
+            writer.finish().1
         });
         files::remove(&path);
         done
@@ -495,22 +524,31 @@ pub fn put_in_order(
     to: &Path,
     times: &[u64],
     cancelled: impl Fn() -> bool,
-) -> Result<()> {
-    if !times.is_empty() && copy_with(from, to, times, &cancelled)? {
-        return Ok(());
+) -> Result<File> {
+    let timed = match times {
+        [] => None,
+        times => copy_with(from, to, times, &cancelled)?,
+    };
+    match timed {
+        Some(made) => Ok(made),
+        None => copy_with(from, to, &[], &cancelled)?.ok_or(Error::Other),
     }
-    copy_with(from, to, &[], &cancelled).map(|_| ())
 }
 
-/// Whether the times fit. If not, there is no new file either.
-fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool) -> Result<bool> {
+/// None if the times do not fit. Then there is no new file either.
+fn copy_with(
+    from: &Path,
+    to: &Path,
+    times: &[u64],
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<File>> {
     let reader = Reader::open(from)?;
     let calls = library()?;
-    take(to)?;
+    let (held, to) = take(to)?;
     let copy = || -> Result<bool> {
         // SAFETY: calls on objects of our own.
         unsafe {
-            let writer = sink(calls, to, &MFTranscodeContainerType_MPEG4, false)?;
+            let writer = sink(calls, &to, &MFTranscodeContainerType_MPEG4, false)?;
             let from: &[u32] = if reader.sound() {
                 &[VIDEO, AUDIO]
             } else {
@@ -574,10 +612,91 @@ fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool
         }
     };
     let done = copy();
-    if !matches!(done, Ok(true)) {
-        let _ = std::fs::remove_file(to);
+    if done != Ok(true) {
+        files::delete(&held);
     }
-    done
+    Ok(done?.then_some(held))
+}
+
+/// The pictures of a film as they are to be seen, each one after the other. Use it
+/// on one thread, with COM.
+// https://learn.microsoft.com/windows/win32/medfound/using-the-source-reader-to-process-media-data
+pub struct Pictures {
+    reader: Reader,
+    size: (u32, u32),
+}
+
+pub struct Picture {
+    pub at: u64,
+    pub lasts: u64,
+    sample: IMFSample,
+}
+
+fn sides(media: &IMFMediaType) -> Result<(u32, u32)> {
+    // SAFETY: a query on an object of our own.
+    let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }?;
+    Ok(((size >> 32) as u32, size as u32))
+}
+
+impl Pictures {
+    pub fn open(path: &Path) -> Result<Self> {
+        let reader = Reader::open(path)?;
+        let all = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+        // SAFETY: calls on objects of our own.
+        unsafe {
+            // What is not read would wait in memory otherwise.
+            reader.reader.SetStreamSelection(all, false)?;
+            reader.reader.SetStreamSelection(VIDEO, true)?;
+            let size = sides(&reader.reader.GetNativeMediaType(VIDEO, 0)?)?;
+            let calls = library()?;
+            let plain: IMFMediaType = made(|out| (calls.media_type)(out))?;
+            plain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            plain.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            reader.reader.SetCurrentMediaType(VIDEO, None, &plain)?;
+            Ok(Self { reader, size })
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub fn next(&self) -> Result<Option<Picture>> {
+        let Some((at, sample)) = self.reader.stamped(VIDEO)? else {
+            return Ok(None);
+        };
+        // SAFETY: a query on a sample of our own.
+        let lasts = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+        Ok(Some(Picture {
+            at: at.max(0) as u64,
+            lasts: lasts.max(0) as u64,
+            sample,
+        }))
+    }
+
+    /// Of the picture that was read last.
+    pub fn pixels(&self, picture: &Picture, out: &mut Vec<Pixel>) -> Result<()> {
+        // SAFETY: calls on objects of our own. Lock gives as many bytes as it
+        // says, until Unlock.
+        unsafe {
+            // The decoder can have more around it than is to be seen, which it
+            // only says with the first one.
+            let media = self.reader.reader.GetCurrentMediaType(VIDEO)?;
+            let (width, rows) = sides(&media)?;
+            let pitch = media.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(width) as i32;
+            let buffer = picture.sample.ConvertToContiguousBuffer()?;
+            let (mut bytes, mut len) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut bytes, None, Some(&mut len))?;
+            let whole = Nv12 {
+                data: std::slice::from_raw_parts(bytes, len as usize),
+                pitch: usize::try_from(pitch).unwrap_or(0),
+                rows: rows as usize,
+            };
+            let there = whole.pixels((self.size.0 as usize, self.size.1 as usize), out);
+            buffer.Unlock()?;
+            there.ok_or(Error::Other)
+        }
+    }
 }
 
 /// When each picture of a film begins and how long it lasts.
@@ -594,13 +713,13 @@ pub fn pictures(path: &Path) -> Result<Vec<(u64, u64)>> {
     Ok(all)
 }
 
-/// One picture.
+/// One picture as NV12.
 #[cfg(test)]
-type Nv12 = Vec<u8>;
+type Coded = Vec<u8>;
 
-/// The pictures as NV12, with the size they are to be shown in.
+/// All pictures, with the size they are to be shown in.
 #[cfg(test)]
-pub fn decoded(path: &Path) -> Result<((u32, u32), Vec<Nv12>)> {
+pub fn decoded(path: &Path) -> Result<((u32, u32), Vec<Coded>)> {
     let reader = Reader::open(path)?;
     let mut all = Vec::new();
     // SAFETY: calls on objects of our own. Lock gives as many bytes as it says.

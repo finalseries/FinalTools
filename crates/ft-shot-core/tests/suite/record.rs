@@ -411,3 +411,229 @@ fn a_microphone_that_gives_nothing_is_told_until_it_was_heard_once() {
     assert!(!quiet.look(at(1101), None) && !quiet.look(at(1102), Some(0.)));
     assert!(!quiet.look(at(1151), Some(0.)) && quiet.look(at(1152), Some(0.)));
 }
+
+/// SC-REQ-1146.
+#[test]
+fn a_gif_is_as_large_as_it_was_chosen_and_never_nothing() {
+    let all = |sides| GifSize::ALL.map(|size| size.of(sides));
+    assert_eq!(all((800, 600)), [(800, 600), (600, 450), (400, 300)]);
+    assert_eq!(all((802, 66)), [(802, 66), (602, 50), (401, 33)]);
+    assert_eq!(GifSize::Half.of((1, 1)), (1, 1));
+    let first = Choices::default();
+    assert_eq!((first.format, first.size, first.rate.per_second()), (Format::Mp4, GifSize::Full, 15));
+    let kept: Choices = serde_json::from_str(r#"{"format":"gif","rate":"twenty"}"#).unwrap();
+    assert_eq!((kept.format, kept.size, kept.rate), (Format::Gif, GifSize::Full, GifRate::Twenty));
+    assert_eq!(serde_json::from_str::<Choices>(&serde_json::to_string(&kept).unwrap()).unwrap(), kept);
+}
+
+/// SC-REQ-1149: as many as were chosen, each where it is in the film.
+#[test]
+fn a_gif_keeps_the_time_of_its_film() {
+    for (film, gif) in [(30, GifRate::Ten), (30, GifRate::Fifteen), (30, GifRate::Twenty), (60, GifRate::Fifteen)] {
+        for off in [-3_000_i64, 0, 3_000] {
+            let mut beat = Beat::new(gif);
+            let mut taken = Vec::new();
+            for n in 0..film * 20 {
+                let at = (n * SECOND).div_ceil(film).saturating_add_signed(off);
+                if let Some(begins) = beat.take(at) {
+                    let film = at as f64 / SECOND as f64;
+                    assert!((begins as f64 / 100. - film).abs() < 0.04, "{film} {begins}");
+                    taken.push(begins);
+                }
+            }
+            assert_eq!(taken.len() as u32, 20 * gif.per_second(), "{film} {gif:?}");
+            assert_eq!(taken[0], 0);
+            assert!(taken.windows(2).all(|two| two[1] - two[0] >= 5));
+        }
+    }
+    // Nothing is made up where the film has less.
+    let mut beat = Beat::new(GifRate::Twenty);
+    let begins: Vec<_> = (0..20).filter_map(|n| beat.take(n * SECOND / 4)).collect();
+    assert_eq!(begins, (0..20).map(|n| n * 25).collect::<Vec<_>>());
+    // After a gap each has the time it has in the film, and is there long enough.
+    let of = |ms: &[u64]| {
+        let mut beat = Beat::new(GifRate::Ten);
+        ms.iter().filter_map(|ms| beat.take(ms * SECOND / 1000)).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&[0, 367, 733, 860]), [0, 37, 70, 86]);
+    assert_eq!(of(&[0, 195, 200, 300]), [0, 20, 22, 30]);
+    assert_eq!(Beat::end(10 * SECOND + SECOND / 30, 993), 1003);
+    assert_eq!(Beat::end(SECOND, 100), 102);
+}
+
+/// SC-REQ-1150, SC-EDGE-1121.
+#[test]
+fn a_gif_is_called_as_its_film() {
+    let names = |film: &str| gif_names(film).take(2).collect::<Vec<_>>();
+    assert_eq!(names("錄屏 20260102-030405.mp4"), ["錄屏 20260102-030405.gif", "錄屏 20260102-030405 (2).gif"]);
+    assert_eq!(names("錄屏 20260102-030405 (3).mp4")[0], "錄屏 20260102-030405 (3).gif");
+    // Half of one is found again by the next helper.
+    for film in name().finished().take(3).chain(name().working().take(1)) {
+        let scratch = FilmName::of(&film).unwrap().scratch().next().unwrap();
+        assert_eq!(Left::of(&scratch), Some(Left::Scratch));
+        for gif in names(&film) {
+            assert_eq!(Left::of(&gif), None);
+        }
+    }
+    assert_eq!(FilmName::of("holiday.mp4"), None);
+}
+
+/// SC-REQ-1147, 1151.
+#[test]
+fn the_end_of_a_gif_is_told() {
+    let sizes = [0, 1, 52 << 10, 104_857, 104_858, 1 << 20, 3_355_443, 10_433_331, 10_433_332, 84 << 20];
+    let told = ["0 KB", "1 KB", "52 KB", "103 KB", "0.1 MB", "1.0 MB", "3.2 MB", "9.9 MB", "10 MB", "84 MB"];
+    assert_eq!(sizes.map(size_text), told.map(str::to_owned));
+    let of = |ended| made_text(ended, "a.gif", 3 << 20);
+    assert!(of(Ended::Finished).contains("a.gif") && of(Ended::Finished).contains("3.0 MB"));
+    assert_ne!(of(Ended::DiskLow), of(Ended::Finished));
+    let all = [Unmade::Cancelled, Unmade::DiskLow, Unmade::FileFull, Unmade::Write, Unmade::Read];
+    // Also why the recording stopped, if that is not told yet.
+    let ends = [Ended::Finished, Ended::Displays];
+    let mut texts: Vec<_> = ends.iter().flat_map(|ended| all.map(|why| why.text(*ended, "a.mp4"))).collect();
+    assert!(texts.iter().all(|text| text.contains("a.mp4")));
+    texts.sort();
+    texts.dedup();
+    assert_eq!(texts.len(), 2 * all.len());
+    assert!(making_text(42, 5 << 20).contains("42%"));
+    let both = both_text(&of(Ended::Finished), "a.mp4");
+    assert!(both.contains("a.gif") && both.contains("a.mp4"));
+}
+
+fn pixels(bgra: &[u8]) -> Vec<Pixel> {
+    bgra.as_chunks::<4>().0.iter().map(|[b, g, r, _]| [*r, *g, *b, 0]).collect()
+}
+
+/// SC-REQ-1149: the colours of the film, whatever a decoder puts beside them.
+#[test]
+fn a_picture_comes_back_from_the_film_as_it_was() {
+    let (width, height) = (6, 4);
+    let colors = [[0, 0, 0, 255], [255, 255, 255, 255], [40, 60, 220, 255], [30, 200, 40, 255], [230, 90, 20, 255], [128; 4]];
+    for color in colors {
+        let picture = color.repeat(width * height);
+        let mut film = Vec::new();
+        nv12(&picture, width, height, &mut film);
+        // With columns and rows that are not to be seen.
+        let (pitch, rows) = (16, 8);
+        let mut data = vec![77; pitch * rows * 3 / 2];
+        for y in 0..height {
+            data[y * pitch..][..width].copy_from_slice(&film[y * width..][..width]);
+        }
+        for y in 0..height / 2 {
+            data[(rows + y) * pitch..][..width].copy_from_slice(&film[(height + y) * width..][..width]);
+        }
+        let mut out = Vec::new();
+        Nv12 { data: &data, pitch, rows }.pixels((width, height), &mut out).unwrap();
+        for (now, was) in out.iter().zip(pixels(&picture)) {
+            assert!((0..3).all(|n| now[n].abs_diff(was[n]) <= 2), "{now:?} {was:?}");
+        }
+        let too_little = Nv12 { data: &data[..pitch * rows + pitch], pitch, rows };
+        assert_eq!(too_little.pixels((width, height), &mut out), None);
+        assert_eq!(Nv12 { data: &data, pitch, rows }.pixels((18, height), &mut out), None);
+    }
+}
+
+#[test]
+fn a_smaller_picture_has_the_mean_of_what_it_covers() {
+    let grey = |n: u8| [n, n, n, 0];
+    let mut out = Vec::new();
+    let picture: Vec<_> = [0, 100, 200, 100, 50, 50, 10, 30].map(grey).to_vec();
+    Scale::new((4, 2), (2, 1)).apply(&picture, &mut out);
+    assert_eq!(out, [grey(50), grey(85)]);
+    // A pixel can belong to two.
+    Scale::new((4, 1), (3, 1)).apply(&picture[..4], &mut out);
+    assert_eq!(out, [grey(25), grey(150), grey(125)]);
+    assert!(!Scale::new((4, 2), (4, 2)).changes());
+    let even = vec![[200, 7, 90, 0]; 1919 * 13];
+    for size in GifSize::ALL {
+        let (w, h) = size.of((1919, 13));
+        let (w, h) = (w as usize, h as usize);
+        Scale::new((1919, 13), (w, h)).apply(&even, &mut out);
+        assert!(out.len() == w * h && out.iter().all(|pixel| *pixel == even[0]));
+    }
+}
+
+/// Lays the parts over each other, as a program does that shows a GIF.
+fn lay(part: &Part, width: usize, shown: &mut [Pixel]) {
+    assert!(part.colors.len().is_multiple_of(3) && part.colors.len() <= 768);
+    for (row, y) in part.indices.chunks_exact(part.width).zip(part.top..) {
+        for (index, x) in row.iter().zip(part.left..) {
+            if Some(*index) != part.clear {
+                let [r, g, b] = part.colors.as_chunks::<3>().0[usize::from(*index)];
+                shown[y * width + x] = [r, g, b, 0];
+            }
+        }
+    }
+    assert_eq!(part.indices.len(), part.width * part.height);
+}
+
+#[test]
+fn only_what_changed_is_in_the_next_picture() {
+    let (width, height) = (40, 30);
+    let mut picture = vec![[250, 250, 250, 0]; width * height];
+    picture[5] = [200, 10, 10, 0];
+    let mut changes = Changes::new((width, height));
+    let mut shown = vec![[0; 4]; width * height];
+    let first = changes.next(&picture).unwrap();
+    assert_eq!((first.width, first.height, first.clear), (width, height, None));
+    lay(&first, width, &mut shown);
+    assert_eq!(shown, picture);
+    assert_eq!(changes.next(&picture), None);
+    // What an encoder does to a picture that is still.
+    let noisy: Vec<_> = picture.iter().map(|p| [p[0] - 2, p[1], p[2].saturating_sub(1), 0]).collect();
+    assert_eq!(changes.next(&noisy), None);
+    // It does not add up.
+    let worse: Vec<_> = picture.iter().map(|p| [p[0] - 4, p[1], p[2], 0]).collect();
+    assert!(changes.next(&worse).is_some());
+    let mut changes = Changes::new((width, height));
+    changes.next(&picture);
+    picture[10 * width + 7] = [1, 2, 3, 0];
+    picture[12 * width + 4] = [9, 200, 3, 0];
+    let part = changes.next(&picture).unwrap();
+    assert_eq!((part.left, part.top, part.width, part.height), (4, 10, 4, 3));
+    lay(&part, width, &mut shown);
+    assert_eq!(shown, picture);
+    assert_eq!(changes.next(&picture), None);
+}
+
+#[test]
+fn a_film_with_too_little_in_it_is_refused() {
+    let of = |pitch, rows, size| Nv12 { data: &[0; 2], pitch, rows }.pixels(size, &mut Vec::new());
+    assert_eq!(of(2, usize::MAX / 2 + 1, (2, 1)), None);
+    assert_eq!(of(usize::MAX, 1, (usize::MAX, 1)), None);
+    assert_eq!(of(2, 1, (2, 1)), None);
+}
+
+/// SC-REQ-1149: a white screen with more pixels than fit in 32 bits stays white.
+#[test]
+fn a_large_even_picture_keeps_its_colour() {
+    let (width, height) = (4_200, 4_100);
+    let part = Changes::new((width, height)).next(&vec![[255, 255, 255, 0]; width * height]).unwrap();
+    assert_eq!(part.colors, [255; 3]);
+}
+
+/// SC-REQ-1149: with more colours than there is room for, each is near.
+#[test]
+fn many_colours_become_the_nearest_few() {
+    let (width, height) = (256, 128);
+    let of = |x: usize, y: usize| [x as u8, (y * 2) as u8, (x ^ y) as u8, 0];
+    let mut picture: Vec<_> = (0..height).flat_map(|y| (0..width).map(move |x| of(x, y))).collect();
+    // A small thing with a colour of its own keeps it.
+    let small = [255, 0, 255, 0];
+    for y in 0..3 {
+        picture[y * width..][..3].fill(small);
+    }
+    let mut shown = vec![[0; 4]; width * height];
+    let part = Changes::new((width, height)).next(&picture).unwrap();
+    assert!(part.colors.len() > 240 * 3);
+    lay(&part, width, &mut shown);
+    let off = |(a, b): (&Pixel, &Pixel)| (0..3).map(|n| u64::from(a[n].abs_diff(b[n])).pow(2)).sum::<u64>();
+    let mean = shown.iter().zip(&picture).map(off).sum::<u64>() / picture.len() as u64 / 3;
+    assert!(mean < 150, "{mean}");
+    assert!(shown[0].iter().zip(small).all(|(a, b)| a.abs_diff(b) < 30), "{:?}", shown[0]);
+    // All of them, where they are few.
+    let few: Vec<_> = (0..width * height).map(|n| [(n % 16 * 16) as u8, (n % 15 * 16) as u8, 0, 0]).collect();
+    let part = Changes::new((width, height)).next(&few).unwrap();
+    lay(&part, width, &mut shown);
+    assert_eq!(shown, few);
+}
