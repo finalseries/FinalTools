@@ -50,15 +50,10 @@ use windows::Win32::UI::WindowsAndMessaging::{PostQuitMessage, SetForegroundWind
 
 use super::setup::{self, Choices, Keys};
 use super::setup_texts as said;
-use crate::base64::{decode, decoded_len};
 use crate::centre::files::{self, RANGES};
 use crate::centre::general;
 use crate::centre::guide::{CHOSEN, PLUGINS};
 use crate::snip::{self, Standing};
-
-/// The app icon at the window's 104 units on a screen of 200 %.
-const LOGO_TEXT: &[u8] = include_bytes!("../../../../assets/brand/setup-logo-208.png.b64");
-static LOGO: [u8; decoded_len(LOGO_TEXT)] = decode(LOGO_TEXT);
 
 const TICK: Duration = Duration::from_millis(100);
 /// Setup's exit code for: the files are in place, the choices of its command line are not. This window writes them.
@@ -753,7 +748,7 @@ impl SetupHost for Host {
     }
 
     fn logo(&self) -> Option<Picture> {
-        Picture::from_encoded(&LOGO)
+        crate::logo::large()
     }
 }
 
@@ -1414,7 +1409,7 @@ mod tests {
     fn a_combination_is_shown_key_by_key() {
         assert_eq!(caps("Alt+Space"), ["Alt", "Space"]);
         assert_eq!(caps("Ctrl++"), ["Ctrl", "+"]);
-        assert!(Picture::from_encoded(&LOGO).is_some());
+        assert!(crate::logo::large().is_some());
     }
 
     /// Setup writes the request and the progress with the names read here.

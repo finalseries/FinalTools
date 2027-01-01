@@ -1393,6 +1393,7 @@ mod store {
                 offline: None,
                 index: IndexNow::Ready {
                     entries: entries.into(),
+                    front: Default::default(),
                     age_secs: 0,
                     refresh_failed: None,
                 },
@@ -1408,6 +1409,7 @@ mod store {
                 own: None,
                 icons,
                 pictures: have,
+                program: env!("CARGO_PKG_VERSION"),
             });
         });
         plugins::install(PluginsHooks {
@@ -1445,10 +1447,11 @@ mod store {
                 enter(PageId::PluginStore);
                 plugins::search(&search);
             }
-            Way::Page(id) => {
-                plugins::turn_to(&id);
+            Way::Page(place) => {
+                plugins::turn_to(&place);
                 enter(PageId::PluginPage);
             }
+            Way::Update => println!("the settings would open where FinalTools is updated"),
             Way::Manage(id) => {
                 enter(PageId::PluginsInstalled);
                 plugins::choose_installed(&id);

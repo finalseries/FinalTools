@@ -27,6 +27,7 @@ use crate::text_field::{TextField, TextFieldEvent};
 use crate::theme::{Theme, GLYPH_FONT, UI_FONT};
 
 mod goods;
+mod news;
 mod offers;
 mod roster;
 mod setting;
@@ -35,6 +36,7 @@ pub(crate) mod sign;
 mod sketch;
 
 pub use goods::{Banner, Cell, Shelf, Tabs};
+pub use news::{Board, Cover, Tale, Together, Told, TOLD_SHAPE};
 pub use offers::Offer;
 pub use roster::{Entering, Member, PickRow, Roster, RosterLine, Token};
 pub use setting::{Bar, Comes, Group, Set, Setting, Sketch, Sought, Stage, View};
@@ -197,6 +199,22 @@ pub enum Item {
     /// pressed and walked as those of an [`Item::Shelf`]. With no row it shows `empty`.
     Goods { id: Id, shelves: Vec<Shelf>, empty: Vec<Item> },
     Banner(Banner),
+    /// What is new, one large card at a time.
+    Board(Board),
+    /// The same on small cards, two side by side where there is room. They are pressed and walked as an [`Item::Goods`]; those
+    /// that come into sight and go out of it are told ([`Event::Seen`]).
+    Tales { id: Id, title: String, tales: Vec<Tale> },
+    /// What a page is about, on a card that leads nowhere.
+    Opening(Box<Tale>),
+    /// Cards that lead to what goes together: a press on one is [`Event::Select`].
+    Sets { id: Id, sets: Vec<Together> },
+    /// The name of a page of the store's that no other part says, and a few words about it.
+    Name { title: String, note: String },
+    /// How something was and how it is, each under a name.
+    Change([(String, String); 2]),
+    Told { title: String, told: Vec<Told> },
+    /// What to do, one after the other.
+    Steps { title: String, steps: Vec<String> },
     /// A few facts side by side.
     Cells(Vec<Cell>),
     Hero(Hero),
@@ -224,7 +242,8 @@ impl Item {
             Item::Hero(hero) => hero.buttons.iter().collect(),
             Item::Tokens { button, .. } => button.iter().collect(),
             Item::Group(group) => group.all_buttons(),
-            Item::Banner(banner) => vec![&banner.button],
+            Item::Banner(banner) => banner.button.iter().collect(),
+            Item::Board(board) => board.all.iter().collect(),
             Item::Shelf { rows, empty, .. } if rows.is_empty() => empty.iter().flat_map(Item::all_buttons).collect(),
             Item::Goods { shelves, empty, .. } if shelves.iter().all(|s| s.rows.is_empty()) => empty.iter().flat_map(Item::all_buttons).collect(),
             Item::Goods { shelves, .. } => shelves.iter().filter_map(|s| s.more.as_ref()).collect(),
@@ -232,14 +251,16 @@ impl Item {
         }
     }
 
-    /// The number of a shelf, and its rows' keys.
-    fn wares(&self) -> Option<(Id, impl Iterator<Item = &str>)> {
-        let (id, rows, shelves): (_, &[Ware], &[Shelf]) = match self {
-            Item::Shelf { id, rows, .. } => (*id, rows, &[]),
-            Item::Goods { id, shelves, .. } => (*id, &[], shelves),
+    /// The number of a shelf or of cards, and the keys of what the keyboard goes to there.
+    fn wares(&self) -> Option<(Id, Vec<&str>)> {
+        Some(match self {
+            Item::Shelf { id, rows, .. } => (*id, rows.iter().map(|r| r.key.as_str()).collect()),
+            Item::Goods { id, shelves, .. } => (*id, shelves.iter().flat_map(|s| &s.rows).map(|r| r.key.as_str()).collect()),
+            Item::Board(board) => (board.id, board.tales.iter().take(1).map(|_| news::BOARD).collect()),
+            Item::Tales { id, tales, .. } => (*id, tales.iter().map(|t| t.key.as_str()).collect()),
+            Item::Sets { id, sets } => (*id, sets.iter().map(|s| s.key.as_str()).collect()),
             _ => return None,
-        };
-        Some((id, rows.iter().chain(shelves.iter().flat_map(|s| &s.rows)).map(|r| r.key.as_str())))
+        })
     }
 }
 
@@ -375,7 +396,7 @@ impl Scene {
 
     /// Whether shelf `id` has a row with this key.
     fn has_ware(&self, id: Id, key: &str) -> bool {
-        self.items.iter().filter_map(Item::wares).any(|(shelf, mut keys)| shelf == id && keys.any(|k| k == key))
+        self.items.iter().filter_map(Item::wares).any(|(shelf, keys)| shelf == id && keys.contains(&key))
     }
 
     /// Whether button `id` is there and can be pressed.
@@ -432,6 +453,8 @@ pub enum Event {
     Choose(Id, usize),
     /// Row `usize` of a list, a shelf, the column beside the page, or of what a page of the column lists under it.
     Select(Id, usize),
+    /// Card `usize` of an [`Item::Tales`] came into sight, or is out of it again.
+    Seen(Id, usize, bool),
     /// The button at the end of row `usize` of a shelf, the cross of a token; Delete on a row of a
     /// [`Roster`].
     Press(Id, usize),
@@ -648,6 +671,9 @@ pub struct Centre {
     rounded: bool,
     /// What the rows of [`Item::Group`]s keep.
     rows: setting::Rows,
+    /// The large card in hand, and the pictures of cards.
+    turns: news::Turns,
+    covers: news::Covers,
     /// A row of a sortable list being dragged.
     drag: Option<Dragging>,
     backdrop: Backdrop,
@@ -927,7 +953,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 let after = std::mem::take(&mut apart) || !out.is_empty();
                 out.push((after, Part::Own(at)));
             }
-            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Goods { .. } | Item::Banner(_) | Item::Cells(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } | Item::Facts { .. } => {
+            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Goods { .. } | Item::Banner(_) | Item::Board(_) | Item::Tales { .. } | Item::Opening(_) | Item::Sets { .. } | Item::Name { .. } | Item::Change(_) | Item::Told { .. } | Item::Steps { .. } | Item::Cells(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } | Item::Facts { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -981,7 +1007,10 @@ impl Centre {
         let lost = cx.on_blur(&focus, window, move |_: &mut Centre, _, _| told.event(Event::Blur(SEARCH)));
         // Another window taking the foreground during a drag: no release of it will reach this one.
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if !window.is_window_active() {
+            if window.is_window_active() {
+                // What stood still goes on.
+                cx.notify();
+            } else {
                 this.cancel_drag(window, cx);
             }
         });
@@ -1021,6 +1050,8 @@ impl Centre {
             _search_heard: [typed, got, lost],
             rounded: false,
             rows: Default::default(),
+            turns: Default::default(),
+            covers: Default::default(),
             drag: None,
             backdrop: Backdrop::default(),
             _activation: activation,
@@ -1183,7 +1214,7 @@ impl Centre {
         let logo = self.logo_for(scale);
         let (for_logo, for_chip, for_close, for_keys) = (self.host.clone(), self.host.clone(), self.host.clone(), self.host.clone());
         let keys = self.search.clone();
-        let first = scene.items.iter().filter_map(Item::wares).find_map(|(id, mut keys)| Some((id, keys.next()?)));
+        let first = scene.items.iter().filter_map(Item::wares).find_map(|(id, keys)| Some((id, *keys.first()?)));
         let first = first.map(|(id, key)| (id, self.heads_of(id, std::iter::once(key), cx)[0].clone()));
         let view = cx.entity();
         bar::row(0.0)
@@ -1969,6 +2000,14 @@ impl Centre {
                 Item::Shelf { id, rows, empty } => Some(self.shelf(*id, rows, empty, look, window, cx)),
                 Item::Goods { id, shelves, empty } => Some(self.goods(*id, shelves, empty, look, window, cx)),
                 Item::Banner(banner) => Some(self.banner(banner, look, window, cx)),
+                Item::Board(board) => Some(self.board(board, look, window, cx)),
+                Item::Tales { id, title, tales } => Some(self.tales(*id, title, tales, look, window, cx)),
+                Item::Opening(tale) => Some(self.opening(tale, look, window)),
+                Item::Sets { id, sets } => Some(self.sets(*id, sets, look, window, cx)),
+                Item::Name { title, note } => Some(Self::page_name(title, note, look)),
+                Item::Change(change) => Some(self.change(change, look, window)),
+                Item::Told { title, told } => Some(self.told(title, told, look, window, cx)),
+                Item::Steps { title, steps } => Some(self.steps(title, steps, look, window, cx)),
                 Item::Cells(cells) => Some(self.cells(cells, look, window)),
                 Item::Group(group) => Some(self.group(group, scene, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
@@ -2067,6 +2106,8 @@ impl Render for Centre {
             self.lists.clear();
             self.buttons.clear();
             self.rows.page_turned();
+            self.turns.page_turned();
+            self.covers.page_turned();
             self.follow = None;
             self.turn_to(&scene, window, cx);
         }
@@ -2123,6 +2164,7 @@ impl Render for Centre {
             children.push(div().when(apart, |d| d.pt(px(10.0))).child(made).into_any_element());
         }
         self.rows.finish_frame(window);
+        self.covers.finish_frame(window);
         self.follow = None;
         // Rows bring their own space beside them.
         let rows = scene.items.iter().any(|i| matches!(i, Item::Shelf { .. }));
@@ -2240,6 +2282,8 @@ impl Render for Centre {
                             .h_full()
                             .flex()
                             .flex_col()
+                            .relative()
+                            .child(Self::pointer(cx))
                             .children(bar)
                             .children(tabs)
                             .child(div().relative().flex_1().min_h_0().w_full().flex().child(page).child(listing::bar_of_scroll(self.scroll.clone(), &t)))
@@ -2708,7 +2752,7 @@ mod tests {
                     search: "搜索".to_string(),
                     tabs: Some(Tabs { id: TABS, options: vec!["发现".to_string(), "文件".to_string()], selected: Some(0), button: Some(Button::new(18, "R")) }),
                     items: vec![
-                        Item::Banner(Banner { pictures: vec![None; 9], name: "名".repeat(40), line: "说明".repeat(90), button: Button::new(UPDATES, "全部更新") }),
+                        Item::Banner(Banner { pictures: vec![None; 9], name: "名".repeat(40), line: "说明".repeat(90), button: Some(Button::new(UPDATES, "全部更新")) }),
                         Item::Goods { id: SHELF, shelves: self.shelves(), empty: Vec::new() },
                     ],
                     ..base

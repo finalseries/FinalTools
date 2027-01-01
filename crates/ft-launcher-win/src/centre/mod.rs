@@ -909,12 +909,13 @@ fn leads_to(way: plugins::Way) {
                 boxed();
             }
         }
-        plugins::Way::Page(id) => {
-            if !(shows(PageId::PluginPage) && plugins::go_on(&id)) {
-                plugins::turn_to(&id);
+        plugins::Way::Page(place) => {
+            if !(shows(PageId::PluginPage) && plugins::go_on(&place)) {
+                plugins::turn_to(&place);
                 switch_to(PageId::PluginPage);
             }
         }
+        plugins::Way::Update => switch_to(PageId::About),
         plugins::Way::Manage(id) => {
             switch_to(PageId::PluginsInstalled);
             if shows(PageId::PluginsInstalled) {
@@ -3200,7 +3201,7 @@ pub fn test_lines() -> String {
                 }
                 items.extend(rows.iter().map(|row| kit::text(&row.line)));
             }
-            Item::Banner(banner) => items.extend([kit::text(&banner.name), kit::note(&banner.line), kit::buttons([banner.button])]),
+            Item::Banner(banner) => items.extend([kit::text(&banner.name), kit::note(&banner.line), kit::buttons(banner.button)]),
             Item::Cells(cells) => items.extend(cells.iter().flat_map(|c| [kit::text(&c.text), kit::note(&c.note)])),
             Item::Hero(hero) => items.extend([Item::Heading(hero.name), kit::text(&hero.line), kit::note(&hero.note)]),
             Item::About { blocks, .. } => items.extend(blocks.iter().flat_map(|b| b.lines.iter().map(|l| kit::text(l)))),
@@ -3646,7 +3647,7 @@ mod tests {
             thread_local!(static ENTRIES: RefCell<Vec<ft_plugin_store::index::Entry>> = const { RefCell::new(Vec::new()) });
             ENTRIES.with(|e| *e.borrow_mut() = entries);
             shown_on(PageId::Launcher);
-            let current = || Some(plugins::PluginsNow { store_allowed: false, index: plugins::IndexNow::Ready { entries: ENTRIES.with(|e| e.borrow().clone()).into(), age_secs: 1, refresh_failed: None }, ..plugins::tests::now() });
+            let current = || Some(plugins::PluginsNow { store_allowed: false, index: plugins::IndexNow::Ready { entries: ENTRIES.with(|e| e.borrow().clone()).into(), front: Default::default(), age_secs: 1, refresh_failed: None }, ..plugins::tests::now() });
             install_plugins(plugins::PluginsHooks { current, act: |_| unreachable!(), leave: || {} });
             begin(test_current().expect("values"), PageId::PluginsInstalled);
             told(Event::Search("商店".into()));

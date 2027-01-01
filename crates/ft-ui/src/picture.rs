@@ -31,10 +31,12 @@ thread_local! {
     static DRAWN: RefCell<Vec<Drawn>> = const { RefCell::new(Vec::new()) };
 }
 
-/// A picture made smaller, by the picture it was made of and the width it was made for.
+/// A picture made smaller, by the picture it was made of and the width it was made for, and the height too where it fills
+/// its box.
 struct Drawn {
     of: Weak<RenderImage>,
     width: u32,
+    height: Option<u32>,
     made: Picture,
 }
 
@@ -108,6 +110,12 @@ impl Picture {
         Picture::decode(bytes, SENT_SIDE, SENT_BYTES, SMALL_SIDE)
     }
 
+    /// One beside a text, as tall for its width as `shape`: what is below that is cut off, and it is kept at up to
+    /// [`SMALL_SIDE`].
+    pub fn from_top(bytes: &[u8], shape: (u32, u32)) -> Option<Picture> {
+        Picture::cut(bytes, SENT_SIDE, SENT_BYTES, SMALL_SIDE, Some(shape))
+    }
+
     /// The width and height an encoded image's header says, read without decoding it: what decoding it would hold is
     /// width × height × 4 bytes. `None` for bytes that are no picture of the kinds a plug-in may send.
     pub fn sent_size(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -131,13 +139,23 @@ impl Picture {
     }
 
     fn decode(bytes: &[u8], side: u32, alloc: u64, keep: u32) -> Option<Picture> {
+        Picture::cut(bytes, side, alloc, keep, None)
+    }
+
+    fn cut(bytes: &[u8], side: u32, alloc: u64, keep: u32, shape: Option<(u32, u32)>) -> Option<Picture> {
         let mut reader = reader(bytes)?;
         let mut limits = Limits::default();
         limits.max_image_width = Some(side);
         limits.max_image_height = Some(side);
         limits.max_alloc = Some(alloc);
         reader.limits(limits);
-        let decoded = reader.decode().ok()?;
+        let mut decoded = reader.decode().ok()?;
+        if let Some((wide, high)) = shape {
+            let most = (u64::from(decoded.width()) * u64::from(high) / u64::from(wide.max(1))).max(1);
+            if most < u64::from(decoded.height()) {
+                decoded = decoded.crop_imm(0, 0, decoded.width(), most as u32);
+            }
+        }
         let fitted = if decoded.width() > keep || decoded.height() > keep { decoded.thumbnail(keep, keep) } else { decoded };
         let rgba = match fitted {
             DynamicImage::ImageRgba8(b) => b,
@@ -162,17 +180,43 @@ impl Picture {
         if width == 0 || w < width * 3 / 2 {
             return self.clone();
         }
+        self.kept((width, None), || self.shrunk(width, (h * width).div_ceil(w).max(1)))
+    }
+
+    /// The picture that fills a box of so many physical pixels, its middle alone where it has another shape: what is cut
+    /// off by the box would be cut off with its corners, which are then not round. As [`Picture::drawn_at`] otherwise.
+    pub(crate) fn filling(&self, width: u32, height: u32) -> Picture {
+        let (w, h) = self.size();
+        if width == 0 || height == 0 {
+            return self.clone();
+        }
+        // As much of it as has the shape of the box.
+        let wide = (u64::from(h) * u64::from(width)).div_ceil(u64::from(height)).clamp(1, u64::from(w)) as u32;
+        let high = (u64::from(w) * u64::from(height)).div_ceil(u64::from(width)).clamp(1, u64::from(h)) as u32;
+        if (wide, high) == (w, h) {
+            return self.drawn_at(width);
+        }
+        self.kept((width, Some(height)), || {
+            let all = RgbaImage::from_raw(w, h, self.0.as_bytes(0)?.to_vec())?;
+            let middle = image::imageops::crop_imm(&all, (w - wide) / 2, (h - high) / 2, wide, high).to_image();
+            let middle = Picture(Arc::new(RenderImage::new(vec![Frame::new(middle)])));
+            if wide < width * 3 / 2 { Some(middle) } else { middle.shrunk(width, height) }
+        })
+    }
+
+    /// The picture made for a box of this size before, or what `make` makes of it now; itself where that fails.
+    fn kept(&self, (width, height): (u32, Option<u32>), make: impl FnOnce() -> Option<Picture>) -> Picture {
         DRAWN.with(|drawn| {
             let mut drawn = drawn.borrow_mut();
             drawn.retain(|d| d.of.strong_count() > 0);
-            if let Some(d) = drawn.iter().find(|d| d.width == width && std::ptr::eq(d.of.as_ptr(), Arc::as_ptr(&self.0))) {
+            if let Some(d) = drawn.iter().find(|d| (d.width, d.height) == (width, height) && std::ptr::eq(d.of.as_ptr(), Arc::as_ptr(&self.0))) {
                 return d.made.clone();
             }
-            let Some(made) = self.shrunk(width, (h * width).div_ceil(w).max(1)) else { return self.clone() };
+            let Some(made) = make() else { return self.clone() };
             if drawn.len() >= MAX_DRAWN {
                 drawn.remove(0);
             }
-            drawn.push(Drawn { of: Arc::downgrade(&self.0), width, made: made.clone() });
+            drawn.push(Drawn { of: Arc::downgrade(&self.0), width, height, made: made.clone() });
             made
         })
     }
@@ -312,6 +356,35 @@ mod tests {
 
     /// A PNG, a JPEG, a GIF, a BMP and a WebP decode; text and an empty file do not; a picture wider than the limit
     /// comes out scaled to it.
+    /// A picture beside a text keeps its top: what is too much is cut off below, and a wide one is left as it is.
+    #[test]
+    fn a_tall_picture_is_cut_below() {
+        let made = |wide, high| {
+            let mut png = Vec::new();
+            image::RgbaImage::from_fn(wide, high, |_, y| image::Rgba([y as u8, 0, 0, 255])).write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            Picture::from_top(&png, (2, 1)).unwrap()
+        };
+        let cut = made(100, 120);
+        let pixels = cut.0.as_bytes(0).unwrap();
+        assert_eq!((cut.size(), pixels[2], pixels[pixels.len() - 2]), ((100, 50), 0, 49), "from the first line to the fiftieth");
+        assert_eq!(made(100, 20).size(), (100, 20));
+        assert_eq!(made(1_536, 2_000).size(), (SMALL_SIDE, SMALL_SIDE / 2));
+    }
+
+    /// One that fills a box has the shape of it, whichever way it has too much.
+    #[test]
+    fn a_picture_fills_a_box_of_another_shape() {
+        let made = |w: u32, h: u32| Picture::from_premultiplied_bgra(w, h, &[255; 4].repeat((w * h) as usize)).unwrap();
+        let tall = made(1_224, 900);
+        assert_eq!(tall.filling(414, 300).size(), (414, 300));
+        assert_eq!(tall.filling(414, 300), tall.filling(414, 300), "made once");
+        assert_eq!(tall.filling(1_224, 444).size(), (1_224, 444), "not made larger or smaller");
+        assert_eq!(made(300, 100).filling(100, 100).size(), (100, 100));
+        assert_eq!(made(900, 100).filling(50, 50).size(), (50, 50));
+        let fits = made(50, 50);
+        assert_eq!(fits.filling(50, 50), fits);
+    }
+
     #[test]
     fn encoded_pictures_decode_and_are_bounded() {
         let mut png = Vec::new();
