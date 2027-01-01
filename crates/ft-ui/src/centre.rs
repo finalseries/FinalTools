@@ -233,12 +233,13 @@ impl Item {
     }
 
     /// The number of a shelf, and its rows' keys.
-    fn wares(&self) -> Option<(Id, Vec<&str>)> {
-        match self {
-            Item::Shelf { id, rows, .. } => Some((*id, rows.iter().map(|r| r.key.as_str()).collect())),
-            Item::Goods { id, shelves, .. } => Some((*id, shelves.iter().flat_map(|s| &s.rows).map(|r| r.key.as_str()).collect())),
-            _ => None,
-        }
+    fn wares(&self) -> Option<(Id, impl Iterator<Item = &str>)> {
+        let (id, rows, shelves): (_, &[Ware], &[Shelf]) = match self {
+            Item::Shelf { id, rows, .. } => (*id, rows, &[]),
+            Item::Goods { id, shelves, .. } => (*id, &[], shelves),
+            _ => return None,
+        };
+        Some((id, rows.iter().chain(shelves.iter().flat_map(|s| &s.rows)).map(|r| r.key.as_str())))
     }
 }
 
@@ -374,7 +375,7 @@ impl Scene {
 
     /// Whether shelf `id` has a row with this key.
     fn has_ware(&self, id: Id, key: &str) -> bool {
-        self.items.iter().filter_map(Item::wares).any(|(shelf, keys)| shelf == id && keys.contains(&key))
+        self.items.iter().filter_map(Item::wares).any(|(shelf, mut keys)| shelf == id && keys.any(|k| k == key))
     }
 
     /// Whether button `id` is there and can be pressed.
@@ -1182,7 +1183,7 @@ impl Centre {
         let logo = self.logo_for(scale);
         let (for_logo, for_chip, for_close, for_keys) = (self.host.clone(), self.host.clone(), self.host.clone(), self.host.clone());
         let keys = self.search.clone();
-        let first = scene.items.iter().filter_map(Item::wares).find_map(|(id, keys)| Some((id, *keys.first()?)));
+        let first = scene.items.iter().filter_map(Item::wares).find_map(|(id, mut keys)| Some((id, keys.next()?)));
         let first = first.map(|(id, key)| (id, self.heads_of(id, std::iter::once(key), cx)[0].clone()));
         let view = cx.entity();
         bar::row(0.0)

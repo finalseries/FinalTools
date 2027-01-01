@@ -8907,16 +8907,22 @@ impl StorePictures {
         let icons = index.plugins.iter().filter_map(|e| Some((page(e).icon?, StorePicture::Icon)));
         let found = self.found.iter().filter_map(|id| index.plugins.iter().find(|e| e.id == *id));
         let small = found.filter_map(|e| Some((page(e).shots.into_iter().next()?.image, StorePicture::Small))).filter(|(i, _)| !self.have.contains_key(&i.sha256));
-        let mut all: VecDeque<(Image, StorePicture)> = VecDeque::new();
-        for (image, kind) in own.chain(icons).chain(small) {
-            if !all.iter().any(|(i, k)| k.key(&i.sha256) == kind.key(&image.sha256)) {
-                all.push_back((image, kind));
-            }
+        let mut keys = HashSet::new();
+        let all: VecDeque<(Image, StorePicture)> = own
+            .chain(icons)
+            .chain(small)
+            .filter(|(image, kind)| {
+                let key = kind.key(&image.sha256);
+                !self.have.contains_key(&key) && keys.insert(key)
+            })
+            .collect();
+        let mut named = HashSet::new();
+        for p in index.plugins.iter().filter_map(|e| e.page.as_ref()) {
+            named.extend(p.icon.as_ref().map(|i| i.sha256.clone()));
+            let shots = p.shots.iter().chain(p.en.iter().flat_map(|en| &en.shots));
+            named.extend(shots.flat_map(|s| [StorePicture::Shot, StorePicture::Small].map(|k| k.key(&s.image.sha256))));
         }
-        let pages = || index.plugins.iter().filter_map(|e| e.page.as_ref());
-        let shots = |p: &'_ ft_plugin_store::page::Page, sha256: &str| p.shots.iter().chain(p.en.iter().flat_map(|en| &en.shots)).any(|s| s.image.sha256 == sha256 || StorePicture::Small.key(&s.image.sha256) == sha256);
-        self.have.retain(|sha256, _| pages().any(|p| p.icon.as_ref().is_some_and(|i| i.sha256 == *sha256) || shots(p, sha256)));
-        all.retain(|(i, kind)| !self.have.contains_key(&kind.key(&i.sha256)));
+        self.have.retain(|key, _| named.contains(key));
         all
     }
 
@@ -8970,7 +8976,10 @@ const PICTURE_THREADS: usize = 4;
 
 /// A page of the store shows, that of plug-in `of` or the list ([`PluginsAct::Look`]).
 fn look(of: Option<String>) {
-    with_live(|l| l.pictures.looking = Some(of));
+    with_live(|l| {
+        l.pictures.looking = Some(of);
+        l.pictures.found.clear();
+    });
     fetch_pictures();
 }
 

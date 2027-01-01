@@ -109,9 +109,11 @@ fn listed(like: &Path, program: &[u8], releases: &str) -> (Vec<EntryFile>, Vec<(
     let mut folders = vec![like.to_path_buf()];
     while let Some(folder) = folders.pop() {
         for file in std::fs::read_dir(folder).expect("a folder").flatten() {
-            if file.path().is_dir() {
+            // What is only a link to elsewhere is neither here.
+            let Ok(kind) = file.file_type() else { continue };
+            if kind.is_dir() {
                 folders.push(file.path());
-            } else if let Ok(bytes) = std::fs::read(file.path()) {
+            } else if let Some(bytes) = kind.is_file().then(|| std::fs::read(file.path()).ok()).flatten() {
                 pictures.insert(hex::encode(&sha256(&bytes).expect("a hash")), bytes);
             }
         }

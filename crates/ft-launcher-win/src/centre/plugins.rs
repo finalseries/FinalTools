@@ -444,6 +444,8 @@ struct Live {
     /// Those whose pages led to it, the last one last, each with the number of its place; and the number of this one.
     trail: Vec<(String, u32)>,
     visit: u32,
+    /// The last number given to one: none is given twice, so that no page begins where another was left.
+    visits: u32,
     /// The install or update that waits for its confirm: the id, and the version the confirm shows, which is the one it
     /// installs.
     ask: Option<(String, Version)>,
@@ -520,7 +522,7 @@ pub fn create(id: PageId, back: bool) -> bool {
     }
     let kept = was.filter(|_| back || id == PageId::PluginPage);
     let mut live = match kept {
-        Some(l) => Live { page: id, ask: None, large: None, confirm_remove: None, trail: Vec::new(), visit: l.visit + 1, ..l },
+        Some(l) => Live { page: id, ask: None, large: None, confirm_remove: None, trail: Vec::new(), visit: l.visits + 1, visits: l.visits + 1, ..l },
         None => Live {
             page: id,
             // A step that came to nothing is said when the page is next opened; one that did what was asked shows on the
@@ -535,6 +537,7 @@ pub fn create(id: PageId, back: bool) -> bool {
             of,
             trail: Vec::new(),
             visit: 0,
+            visits: 0,
             ask: None,
             large: None,
             chosen: None,
@@ -551,7 +554,7 @@ pub fn create(id: PageId, back: bool) -> bool {
     own_at_once();
     if with_live(|l| may_connect(&l.now)).unwrap_or(false) {
         if id != PageId::PluginsInstalled {
-            act(PluginsAct::Look(with_live(|l| l.of.clone().filter(|_| id == PageId::PluginPage)).flatten()));
+            look_first(with_live(|l| l.of.clone().filter(|_| id == PageId::PluginPage)).flatten());
         }
         if with_live(|l| wants_index(id, back, &l.now)).unwrap_or(false) {
             act(PluginsAct::Renew);
@@ -583,7 +586,7 @@ fn take(l: &mut Live, now: PluginsNow) {
         IndexNow::NotFetched | IndexNow::Failed(_) => l.entries = Arc::default(),
     }
     // The list that came has none of the category shown, and so no tab for it.
-    if !l.entries.is_empty() && !tabs(l).contains(&l.tab) {
+    if matches!(now.index, IndexNow::Ready { .. }) && !tabs(l).contains(&l.tab) {
         l.tab = Tab::Front;
     }
     l.now = now;
@@ -632,10 +635,6 @@ fn settle() {
         let stands = |(id, version): &(String, Version)| !is_held(&l.now, id) && l.entries.iter().any(|e| &e.id == id && &e.version == version && verb_of(l, e).is_some());
         if l.ask.as_ref().is_some_and(|a| !stands(a)) {
             l.ask = None;
-        }
-        // A category that has nothing any more is not among the tabs.
-        if !l.entries.is_empty() && !tabs(l).contains(&l.tab) {
-            l.tab = Tab::default();
         }
         let shots = shown_entry(l).and_then(Entry::shown_page).map_or(0, |p| p.shots.len());
         l.large = l.large.filter(|at| *at < shots);
@@ -775,10 +774,9 @@ pub fn turn_to(id: &str) {
 pub(super) fn go_on(id: &str) -> bool {
     let goes = with_live(|l| {
         let from = l.of.clone().filter(|_| l.page == PageId::PluginPage)?;
-        // Each time another number: what was seen further down on the one is not where the other begins.
-        let next = l.trail.iter().map(|(_, visit)| *visit).fold(l.visit, u32::max) + 1;
         l.trail.push((from, l.visit));
-        (l.ask, l.large, l.visit, l.of) = (None, None, next, Some(id.to_string()));
+        l.visits += 1;
+        (l.ask, l.large, l.visit, l.of) = (None, None, l.visits, Some(id.to_string()));
         Some(())
     });
     if goes.flatten().is_some() {
@@ -792,8 +790,14 @@ pub(super) fn go_on(id: &str) -> bool {
 fn look_at(id: String) {
     settle();
     if with_live(|l| may_connect(&l.now)).unwrap_or(false) {
-        act(PluginsAct::Look(Some(id)));
+        look_first(Some(id));
     }
+}
+
+/// The pictures of this plug-in, or only the icons, are fetched, and no longer those of what was found before.
+fn look_first(of: Option<String>) {
+    with_live(|l| l.found.clear());
+    act(PluginsAct::Look(of));
 }
 
 /// Where the way back from a plug-in's page leads, when that is the store or another plug-in's page.
@@ -807,12 +811,13 @@ pub fn leads_back(store: bool) -> Option<String> {
     .flatten()
 }
 
-/// The plug-ins shown for what is looked for, while their first screenshots were not asked for yet.
+/// The plug-ins shown for what is looked for, while their first screenshots were not asked for yet; none of them once those
+/// asked for are no longer shown.
 pub(super) fn found_wanted() -> Option<Vec<String>> {
     with_live(|l| {
         let shown = l.page == PageId::PluginStore && is_searching(l) && may_connect(&l.now);
         let found: Vec<String> = if shown { listed_here(l).iter().map(|e| e.id.clone()).collect() } else { Vec::new() };
-        (!found.is_empty() && found != l.found).then_some(found)
+        (found != l.found).then_some(found)
     })
     .flatten()
 }
@@ -3160,6 +3165,12 @@ pub(crate) mod tests {
             refresh();
             assert_eq!((tabs_now(), names()), ((vec![text::FRONT.to_string(), text::ALL.to_string()], Some(0)), vec!["echo".to_string()]));
             assert_eq!(shelves_of(ids::STORE_LIST)[0].0, "", "one part alone has no title");
+            set(PluginsNow { index: ready(kinds()), ..now() });
+            refresh();
+            did(Event::Choose(ids::TABS, 2));
+            set(PluginsNow { index: ready(Vec::new()), ..now() });
+            refresh();
+            assert_eq!((tabs_now().1, says(text::EMPTY_STORE.s())), (Some(0), 1), "nor has an empty one");
         });
     }
 
@@ -3182,7 +3193,19 @@ pub(crate) mod tests {
             did(Event::Search("echo".into()));
             assert_eq!(wares()[0].shot, None, "it has none");
             did(Event::Search("zzz".into()));
+            assert_eq!(found_wanted(), Some(vec![]), "those asked for are no longer shown");
+            found_due();
+            assert_eq!((std::mem::take(&mut *FOUND.lock().unwrap()), found_wanted()), (vec![vec![]], None));
+            // The page of one is looked at: its own pictures alone. Back at the results the rest are asked for again.
+            did(Event::Search("f1".into()));
+            found_due();
+            enter_of("f1");
             assert_eq!(found_wanted(), None);
+            assert!(create(PageId::PluginStore, true));
+            assert_eq!(found_wanted(), Some(vec!["f1".to_string()]));
+            found_due();
+            did(Event::Choose(ids::TABS, 0));
+            assert_eq!(found_wanted(), Some(vec![]));
         });
         with_fake(PluginsNow { store_allowed: false, index: ready(kinds()), ..now() }, || {
             enter(PageId::PluginStore);
@@ -3215,7 +3238,10 @@ pub(crate) mod tests {
             assert!(step_back());
             assert_eq!(place(), first);
             assert!(!step_back(), "the store is next");
-            assert_eq!(LOOKED.lock().unwrap().iter().flatten().map(String::as_str).collect::<Vec<_>>(), ["f3", "f1", "f3", "f1"]);
+            assert!(go_on("f4"));
+            assert!(![first, second, third].contains(&place()), "it does not begin where one left before was");
+            assert!(step_back() && place() == first);
+            assert_eq!(LOOKED.lock().unwrap().iter().flatten().map(String::as_str).collect::<Vec<_>>(), ["f3", "f1", "f3", "f1", "f4", "f1"]);
             // One of them is had without leaving the page.
             did(Event::Press(ids::ALIKE, 0));
             assert_eq!(asking(), Some("安装「f2 tool」？".into()));

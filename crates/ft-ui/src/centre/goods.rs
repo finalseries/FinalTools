@@ -379,11 +379,10 @@ impl Centre {
                         .child(shared(&f.text))
                         .into_any_element()
                 }
-                None if !f.keys.is_empty() => {
-                    div().flex().flex_row().flex_wrap().justify_end().gap(px(4.0)).children(f.keys.iter().map(|k| div().max_w_full().px(px(6.0)).rounded(px(5.0)).bg(t.blank).child(shared(k)))).into_any_element()
-                }
                 None => div().text_right().child(shared(&f.text)).into_any_element(),
             };
+            let text = (!f.text.is_empty()).then_some(text);
+            let keys = (!f.keys.is_empty()).then(|| div().flex().flex_row().flex_wrap().justify_end().gap(px(4.0)).children(f.keys.iter().map(|k| div().max_w_full().px(px(6.0)).rounded(px(5.0)).bg(t.blank).child(shared(k)))));
             div()
                 .relative()
                 .w_full()
@@ -393,7 +392,7 @@ impl Centre {
                 .py(px(8.0))
                 .when(i > 0, |d| d.child(glass::hairline(&t, 0.0).top_0()))
                 .child(div().flex_none().text_color(t.secondary).child(shared(&f.name)))
-                .child(div().flex_1().min_w_0().flex().justify_end().child(text))
+                .child(div().flex_1().min_w_0().flex().flex_col().items_end().gap(px(4.0)).children(text).children(keys))
         });
         div().w_full().flex().flex_col().gap(px(4.0)).children(title).child(div().w_full().children(lines)).into_any_element()
     }
