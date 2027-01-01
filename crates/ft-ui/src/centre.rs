@@ -198,7 +198,7 @@ pub enum Item {
     Hero(Hero),
     /// Whether all is well, what is used, and where something stands between normal and unhealthy.
     Verdict(Verdict),
-    Usage(Usage),
+    Usage(Box<Usage>),
     Zones(Zones),
     /// Screenshots side by side: a press on one is [`Event::Choose`].
     Shots { id: Id, shots: Vec<Shot> },

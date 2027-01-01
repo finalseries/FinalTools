@@ -308,11 +308,6 @@ impl Course {
     pub fn ends_with(&self, did: Did) -> bool {
         self.0.last().is_some_and(|s| s.did == did)
     }
-
-    /// What was read last.
-    pub fn claimed(&self) -> Option<u64> {
-        self.0.iter().rev().find_map(|s| s.claimed)
-    }
 }
 
 /// What is left after the same thing was done several times in a row: a memory that grows each time.
@@ -817,7 +812,7 @@ mod tests {
         for at in 0..60 {
             course.push(step(10 + at, if at % 2 == 0 { Did::PanelOpened } else { Did::PanelClosed }, at));
         }
-        assert_eq!((course.0.len(), course.0[0].at, course.claimed()), (STEPS, 20, Some(59 * MB)));
+        assert_eq!((course.0.len(), course.0[0].at, course.0[STEPS - 1].claimed), (STEPS, 20, Some(59 * MB)));
         let mut other = Course::default();
         other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
         other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });

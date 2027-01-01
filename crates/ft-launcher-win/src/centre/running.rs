@@ -380,7 +380,7 @@ impl Shown {
 }
 
 enum View {
-    Part(PartNow),
+    Part(Box<PartNow>),
     Records,
     Record(Box<Shown>),
 }
@@ -670,7 +670,7 @@ impl Live {
             items.push(Item::Group(kit::noted(kit::group("", rows), &self.said)));
         }
         let unwell = unwell.into_iter().map(|p| p.part.clone()).collect();
-        items.push(Item::Usage(self.usage(None)));
+        items.push(Item::Usage(Box::new(self.usage(None))));
         let Some(moment) = self.moment() else { return };
         let mut order: Vec<usize> = (0..moment.parts.len()).collect();
         let bad = |i: usize| match moment.parts[i].state {
@@ -759,7 +759,7 @@ impl Live {
         let Some(View::Part(kept)) = self.views.last() else { return };
         let here = self.find(&kept.part).cloned();
         let is_plugin = matches!(kept.part, Part::Plugin(_));
-        let p = here.clone().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, processes: Vec::new(), runs: false, ends: false, asks: false, ..kept.clone() });
+        let p = here.clone().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, processes: Vec::new(), runs: false, ends: false, asks: false, ..PartNow::clone(kept) });
         let mut buttons: Vec<Button> = Vec::new();
         if is_plugin && here.is_some() {
             buttons.push(kit::button(ids::RESTART, text::restart()));
@@ -790,7 +790,7 @@ impl Live {
             items.push(Item::Group(kit::group("", rows)));
         }
         if here.is_some() {
-            items.push(Item::Usage(self.usage(Some(&p.part))));
+            items.push(Item::Usage(Box::new(self.usage(Some(&p.part)))));
         }
         if !p.processes.is_empty() {
             let rows = p.processes.iter().map(|(name, used)| kit::row(ids::PLAIN, name, kit::info(&bytes(*used))));
@@ -889,7 +889,7 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
             with_live(|l| {
                 let Some(part) = l.rows.get(*row) else { return };
                 let Some(p) = l.moment().and_then(|s| s.parts.iter().find(|p| p.part == *part)).cloned() else { return };
-                l.go(View::Part(p));
+                l.go(View::Part(Box::new(p)));
             });
         }
         Event::Click(ids::RECORDS) => {
@@ -967,4 +967,223 @@ pub(super) fn words() -> Vec<&'static str> {
 
 pub(super) fn title() -> &'static str {
     text::title()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ft_common::health::{Name, MB};
+
+    thread_local! {
+        static NOW: RefCell<RunningNow> = RefCell::new(RunningNow::default());
+        static ACTS: RefCell<Vec<RunningAct>> = const { RefCell::new(Vec::new()) };
+        static COPIED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+        static ANSWER: Cell<Acted> = const { Cell::new(Acted::Done) };
+    }
+
+    fn plugin(id: &str) -> Part {
+        Part::Plugin(id.into())
+    }
+
+    fn part(part: Part, mb: u64, cpu_ms: u64, state: State) -> PartNow {
+        let name = key(&part);
+        PartNow { ends: matches!(part, Part::Plugin(_)), part, name, state, used: Some(Used { memory: mb * MB, cpu: Duration::from_millis(cpu_ms) }), claimed: Some(mb * MB), ..PartNow::default() }
+    }
+
+    fn record(id: &str, at: u64) -> Record {
+        Record {
+            part: plugin(id),
+            name: Name { zh: id.into(), en: id.into() },
+            version: "1.0.0".into(),
+            app: "0.22.0".into(),
+            windows: [10, 0, 26_300, 1],
+            installed: 32 << 30,
+            at,
+            times: 1,
+            trouble: Trouble::Quit { code: Some(101), ran: 60, row: 1, sent: false },
+            alike: 1,
+            clue: None,
+            highs: Vec::new(),
+            made: None,
+            first: None,
+            processes: Vec::new(),
+            course: Vec::new(),
+        }
+    }
+
+    fn begun(now: RunningNow) {
+        NOW.with(|n| *n.borrow_mut() = now);
+        install(RunningHooks {
+            current: || NOW.with(|n| n.borrow().clone()),
+            act: |a| {
+                ACTS.with(|x| x.borrow_mut().push(a));
+                ANSWER.with(|x| x.get())
+            },
+            windows: |_| {},
+            said: |r| (r.part == plugin("echo")).then(|| "secret-原文".to_string()),
+            copy: |t| {
+                COPIED.with(|c| c.borrow_mut().push(t.to_string()));
+                true
+            },
+        });
+        enter();
+    }
+
+    fn acts() -> Vec<RunningAct> {
+        ACTS.with(|x| std::mem::take(&mut *x.borrow_mut()))
+    }
+
+    fn of<T>(find: impl Fn(Item) -> Option<T>) -> T {
+        drawn().items.into_iter().find_map(find).expect("the page has it")
+    }
+
+    fn usage() -> Usage {
+        of(|i| if let Item::Usage(u) = i { Some(*u) } else { None })
+    }
+
+    fn rows() -> Vec<(String, String)> {
+        of(|i| if let Item::Shelf { rows, .. } = i { Some(rows.into_iter().map(|w| (w.name, w.value.0)).collect()) } else { None })
+    }
+
+    fn says() -> String {
+        of(|i| if let Item::Box { text, .. } = i { Some(text) } else { None })
+    }
+
+    /// REQ-461 ①: what is wrong is said first, and how many.
+    #[test]
+    fn the_sentence_counts_what_is_wrong() {
+        let of = |states: &[State]| {
+            let v = verdict(&states.iter().map(|s| part(plugin("x"), 1, 0, *s)).collect::<Vec<_>>());
+            (v.level, v.title, v.note)
+        };
+        assert_eq!(of(&[State::Well]), (Some(Level::Info), "一切正常".into(), String::new()));
+        assert_eq!(of(&[State::High, State::Well]), (Some(Level::Warning), "有 1 项偏高".into(), String::new()));
+        assert_eq!(of(&[State::High, State::Unwell, State::Unjudged]), (Some(Level::Error), "有 1 项不健康".into(), "另有 1 项偏高。有 1 项现在不判断，原因写在各自的行里。".into()));
+    }
+
+    /// K-488, K-489: the total is the sum of the rows, what is wrong comes first and then what uses most; a moment chosen turns
+    /// all of it to that moment, and one step leads back.
+    #[test]
+    fn everything_is_of_the_moment_chosen() {
+        let now = |a, b, ms| RunningNow { parts: vec![part(Part::Main, a, ms, State::Unjudged), part(plugin("echo"), b, ms / 2, State::High)], installed: 1000 * MB, processors: 4, idle: 2, ..RunningNow::default() };
+        begun(now(100, 20, 0));
+        let start = with_live(|l| l.samples[0].at).unwrap();
+        with_live(|l| l.take(now(200, 50, 800), start + Duration::from_secs(2)));
+        with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(4)));
+        let u = usage();
+        assert_eq!((u.total.as_str(), &u.bars[..], u.chosen), ("350 MB", &[Some(343), Some(714), Some(1000)][..], None));
+        assert!(u.note.contains("35.0%"), "{}", u.note);
+        assert_eq!(u.shares.iter().map(|s| (s.colour, s.part)).collect::<Vec<_>>(), [(Some(0), 857), (Some(3), 143)]);
+        assert_eq!(rows(), [("plugin echo".to_string(), "50.0 MB".to_string()), ("main".into(), "300 MB".into())]);
+        event(&Event::Choose(ids::MINUTE, 0));
+        let u = usage();
+        assert_eq!((u.total.as_str(), u.when.as_str(), u.chosen, u.back.is_some()), ("120 MB", "4 秒前", Some(0), true));
+        assert_eq!(rows()[1].1, "100 MB");
+        event(&Event::Click(ids::NOW));
+        assert_eq!(usage().chosen, None);
+        // 800 ms of 2 s of 4 processors is a tenth; the first reading has none before it.
+        event(&Event::Choose(ids::KIND, 1));
+        let u = usage();
+        assert_eq!((u.total.as_str(), &u.bars[..]), ("15.0%", &[None, Some(1000), Some(1000)][..]));
+        assert_eq!(rows()[1].1, "10.0%");
+        assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text.contains("2 个扩展"))));
+        // The minute is 60 seconds, and begins again after a pause.
+        for s in 3..40 {
+            with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(s * 2)));
+        }
+        assert_eq!(usage().bars.len(), SAMPLES);
+        with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(200)));
+        assert_eq!(usage().bars.len(), 1);
+        leave();
+    }
+
+    /// REQ-461 ⑥: what could not be read is never a 0.
+    #[test]
+    fn what_cannot_be_read_says_so() {
+        begun(RunningNow { parts: vec![PartNow { used: None, ..part(Part::Files, 0, 0, State::Unjudged) }, part(Part::Main, 10, 0, State::Well)], ..RunningNow::default() });
+        assert_eq!(rows()[1], ("files".to_string(), "读不到".to_string()));
+        assert!(usage().note.contains("1 项读不到"));
+        leave();
+    }
+
+    /// K-498: one with a window open or at work is asked about first, with 取消 under the keyboard; any other is ended at once.
+    #[test]
+    fn ending_asks_only_where_something_could_be_lost() {
+        let now = |asks| RunningNow { parts: vec![PartNow { asks, runs: true, ..part(plugin("echo"), 20, 0, State::Unwell) }], ..RunningNow::default() };
+        begun(now(true));
+        acts();
+        drawn();
+        event(&Event::Select(ids::LIST, 0));
+        event(&Event::Click(ids::END));
+        assert!(matches!(drawn().sheet, Some(Sheet::Ask { ref title, .. }) if title.contains("结束")));
+        for no in [Event::Click(ids::CANCEL), Event::Escape(SHEET)] {
+            event(&no);
+            assert!(drawn().sheet.is_none() && acts().is_empty());
+            event(&Event::Click(ids::END));
+        }
+        event(&Event::Click(ids::DO));
+        assert_eq!(acts(), [RunningAct::End("echo".into())]);
+        NOW.with(|n| *n.borrow_mut() = now(false));
+        event(&Event::Click(ids::RESTART));
+        assert_eq!(acts(), [RunningAct::Restart("echo".into())]);
+        // From the list of what is unhealthy too; one that runs only with its panel opens in the input window.
+        assert!(step_back() && !step_back());
+        drawn();
+        ANSWER.with(|a| a.set(Acted::Opens));
+        let (_, way) = event(&Event::Click(ids::UNWELL));
+        assert_eq!(way, Some(Way::Open("echo".into())));
+        ANSWER.with(|a| a.set(Acted::Done));
+        leave();
+    }
+
+    /// K-495: what is copied is what is shown, the plug-in's own words only behind their switch, which is off each time.
+    #[test]
+    fn a_record_is_copied_as_it_is_shown() {
+        let now = RunningNow { parts: vec![part(plugin("echo"), 20, 0, State::Well)], records: vec![record("other", secs() - 120), record("echo", secs() - 60)], ..RunningNow::default() };
+        begun(now);
+        let copied = || {
+            event(&Event::Click(ids::COPY));
+            COPIED.with(|c| c.borrow_mut().pop()).expect("something is copied")
+        };
+        event(&Event::Click(ids::RECORDS));
+        drawn();
+        event(&Event::Click(ids::RECORD + 1));
+        assert!(says().contains("退出代码") && !says().contains("secret"), "{}", says());
+        assert_eq!(copied(), says());
+        event(&Event::Click(ids::SAID));
+        assert!(says().contains("secret-原文"));
+        assert_eq!(copied(), says());
+        step_back();
+        drawn();
+        event(&Event::Click(ids::RECORD + 1));
+        assert!(!says().contains("secret"));
+        step_back();
+        // The other has none, and its page is left once it is deleted.
+        drawn();
+        event(&Event::Click(ids::RECORD));
+        assert!(!drawn().items.iter().any(|i| matches!(i, Item::Group(_))));
+        acts();
+        event(&Event::Click(ids::DELETE));
+        assert!(matches!(&acts()[..], [RunningAct::Delete(r)] if r.part == plugin("other")));
+        assert_eq!(drawn().bar.map(|b| b.title), Some("异常记录".into()));
+        leave();
+    }
+
+    /// Its own page stays when it ends, and says so; only its own records are on it.
+    #[test]
+    fn the_page_of_one_that_ended_says_so() {
+        let mut now = RunningNow { parts: vec![PartNow { place: Some(Place { claimed: Some(45 * MB), limit: 10 * MB, from: "通用".into() }), ..part(plugin("echo"), 20, 0, State::Unwell) }], records: vec![record("other", secs()), record("echo", secs())], ..RunningNow::default() };
+        begun(now.clone());
+        drawn();
+        event(&Event::Select(ids::LIST, 0));
+        assert!(drawn().items.iter().any(|i| matches!(i, Item::Zones(z) if z.at == Some(1000))), "past the end is at the end");
+        assert_eq!(with_live(|l| l.listed.len()), Some(1));
+        now.parts.clear();
+        NOW.with(|n| *n.borrow_mut() = now);
+        look();
+        let Item::Hero(hero) = drawn().items.remove(0) else { panic!("the head") };
+        assert!(hero.buttons.is_empty());
+        assert_eq!(of(|i| if let Item::Verdict(v) = i { Some(v.note) } else { None }), "现在没有运行");
+        leave();
+    }
 }

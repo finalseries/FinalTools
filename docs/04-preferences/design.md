@@ -1527,3 +1527,42 @@ made two days before, was the look to follow. Every settings page is now cards o
   (`WM_APP + 0x52`): wParam 1 is a failure it goes on after, whose error text is `secret-words`; 2 ends the program with an
   access violation. The screenshot program ends at its next start after `WM_TEST_SHOT` 7 with lParam 1. In a normal build,
   a thread started from outside at an address that holds no code does the same as 2. `tests/desktop/crashes.rs` goes through them.
+
+## 20. Running status and problem reports (REQ-461 to REQ-466, SAFE-416, SAFE-417; 2027-01-01)
+
+| Part | Where | What |
+| --- | --- | --- |
+| The rules | `crates/ft-common/src/health.rs` | Pure, with its tests: the four states, what a rest is, the clue, what a record holds and its text, how many are kept |
+| Reading a process | `crates/ft-win-common/src/usage.rs` | Memory, processor time, what the memory is made of; `child.rs` has every process of a job |
+| A plug-in over its life | `crates/ft-launcher-win/src/app/plugins/watch.rs` | When it rests, what it has then, how it ended |
+| The main program, the file search, the file | `crates/ft-launcher-win/src/app/health.rs` | `health/records.json` in the data folder, and what the page is told |
+| The page | `crates/ft-launcher-win/src/centre/running.rs`, drawn in `crates/ft-ui/src/centre/usage.rs` | The list, a page for each, the records |
+
+- **Two numbers, each for its own question.** What is shown as in use is the private working set, the Task Manager's number,
+  so that the two agree. Health goes by `PrivateUsage`, which does not fall because Windows took memory away for somebody else.
+  The page of each part shows both and says why they differ.
+- **No clock runs for it.** A plug-in is judged on its own thread when its rest has lasted a minute, when the input window is
+  called, and while the page shows. The main program is read as one of its windows comes up after all of them were away for a
+  minute, before that window has taken memory. The file search is read when it says how it stands. Only the page has a timer, of
+  two seconds, and it reads nothing while the window is minimised.
+- **Everything of a plug-in counts**, as its job has it: the programs it started and that end with it.
+- **A plug-in's history goes on over its processes.** What one did before it ended by itself is in the record of the next, or
+  a failure at the start would never have a history.
+- **The minute begins with the page and goes with it.** A pause of more than ten seconds (the window was minimised) begins it
+  again: bars side by side are two seconds apart, and would say otherwise.
+- **A moment chosen is the whole page's**: the total, the shares and the list. The sentence at the top and the unhealthy ones
+  under it stay as they are now, since a button there acts now.
+- **The colours are of a part, not of its place in the list**, so that no colour changes its meaning as the list is sorted again.
+  Past seven the rest is one, 其他.
+- **Restarting one that runs only with its panel** leads to the input window with it up, as that is the only place where it runs.
+- **A record is frozen as it is opened**: how long ago things were is counted from then, so that what is read, and what is
+  copied a minute later, are the same to the letter.
+- **A plug-in's own error text** is offered with a record only if `crash.txt` was written within ten seconds of that failure.
+- **The file** is written whole and swapped in. One of a later version is never written over, until 清空日志. A single record that
+  cannot be read takes none of the others along.
+- **Limits:** 20 records, 30 days, 50 steps. The place of a failure and its calls are not there yet: the development kit has to
+  note them first, and the record says so.
+- **How K-499 is measured.** With `--state-file` the log is on. Every window is put away, and for 10 minutes the processor time
+  of the main program and of its plug-ins is read from outside at the start and at the end; no reading of use may begin in
+  between. What begins one is listed above, and none of it is a timer: `grep -n "STATUS_TIMER" crates/ft-launcher-win/src/centre/mod.rs`
+  shows the one there is, on only while the page shows.

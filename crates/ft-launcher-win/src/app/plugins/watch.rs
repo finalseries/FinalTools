@@ -338,11 +338,6 @@ impl Watch {
         let cpu = i.stop.cpu().unwrap_or_default();
         i.rest = i.rest.map(|_| Rest::new(Instant::now().checked_sub(long).unwrap(), cpu));
     }
-
-    #[cfg(test)]
-    pub(super) fn course(&self) -> Course {
-        self.inner().course.clone()
-    }
 }
 
 impl Inner {
@@ -652,6 +647,9 @@ mod tests {
             until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
             let told = troubles(&mut p);
             assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Quit { code: Some(7), sent: false, row: 1, .. }) && f.again), "{row} {told:?}");
+            // What the process before did is in it too.
+            let quit = told[0].course.with(&Course::default()).iter().filter(|s| s.did == Did::Quit).count();
+            assert_eq!(quit, row, "{told:?}");
             let stands = p.standing();
             assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: true, .. }, asks: false, .. }]), "{stands:?}");
             p.close();

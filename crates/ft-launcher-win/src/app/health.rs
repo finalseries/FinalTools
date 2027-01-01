@@ -765,3 +765,116 @@ pub(super) fn removed(id: &str) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("ft-health-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+
+        fn hub(&self) -> Hub {
+            Hub::open(&self.0, "0.22.0", now())
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn facts(id: &str, trouble: Trouble) -> Facts {
+        let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
+        let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
+        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default() }
+    }
+
+    const QUIT: Trouble = Trouble::Quit { code: Some(7), ran: 60, row: 1, sent: false };
+
+    /// REQ-464 ④: the records are there again at the next start, the same trouble as one with its count; and nobody reads the name of
+    /// another program in them (REQ-465 ③).
+    #[test]
+    fn records_outlive_the_program() {
+        let folder = Folder::new("outlive");
+        let mut hub = folder.hub();
+        hub.take(facts("echo", QUIT));
+        hub.take(facts("echo", QUIT));
+        hub.take(facts("echo", Trouble::Hung { job: None, ms: 10_000 }));
+        assert!(hub.recent("echo").is_some() && hub.recent("other").is_none());
+        let again = folder.hub();
+        assert_eq!(again.kept, hub.kept);
+        assert_eq!(again.kept.records.iter().map(|r| r.times).collect::<Vec<_>>().iter().sum::<u32>(), 3);
+        let text = again.kept.records[0].text(now());
+        assert!(text.contains("echo.exe") && !text.contains("秘密"), "{text}");
+        assert!(!text.contains(&*folder.0.to_string_lossy()));
+    }
+
+    /// A file that is damaged is as none; one of a later version stays as it is.
+    #[test]
+    fn a_file_of_a_later_version_is_not_written_over() {
+        let folder = Folder::new("later");
+        let file = folder.hub().file;
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "{ not").unwrap();
+        folder.hub().take(facts("echo", QUIT));
+        assert_eq!(folder.hub().kept.records.len(), 1);
+        let later = format!("{{\"v\":{},\"records\":[]}}", FORMAT + 1);
+        std::fs::write(&file, &later).unwrap();
+        folder.hub().take(facts("echo", QUIT));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), later);
+    }
+
+    /// K-497: a plug-in that is removed leaves its records, and only what it had at rest goes; clearing takes all of it.
+    #[test]
+    fn a_removal_keeps_the_records_and_clearing_takes_them() {
+        let folder = Folder::new("clear");
+        let mut hub = folder.hub();
+        hub.take(facts("echo", QUIT));
+        hub.kept.rested("echo", "1.0.0", 5 * MB);
+        hub.save();
+        HUB.with(|h| *h.borrow_mut() = Some(hub));
+        removed("echo");
+        let now_kept = folder.hub().kept;
+        assert!(now_kept.highs.is_empty() && now_kept.records.len() == 1);
+        assert!(count().0 == 1 && count().1 > 0);
+        assert!(clear() && clear(), "twice is fine");
+        assert_eq!((count(), folder.hub().kept), ((0, 0), Kept::default()));
+        HUB.with(|h| h.borrow_mut().take());
+    }
+
+    /// REQ-465 ④: what a plug-in wrote as it failed is offered with the record of that failure, not with a later one.
+    #[test]
+    fn its_own_words_belong_to_the_failure_they_were_written_at() {
+        let folder = Folder::new("said");
+        let mut hub = folder.hub();
+        hub.take(facts("echo", QUIT));
+        let record = hub.kept.records[0].clone();
+        HUB.with(|h| *h.borrow_mut() = Some(hub));
+        assert_eq!(said(&record), None);
+        let of = plugins::folder_of(&folder.0, "echo");
+        std::fs::create_dir_all(&of).unwrap();
+        std::fs::write(of.join(SAID), "called `unwrap`\u{1b}[0m\r\nsecret-原文\n").unwrap();
+        assert_eq!(said(&record).as_deref(), Some("called `unwrap`[0m\nsecret-原文"));
+        assert_eq!(said(&Record { at: record.at + 60, ..record }), None);
+        HUB.with(|h| h.borrow_mut().take());
+    }
+
+    /// A state is new only as it begins (REQ-464 ①).
+    #[test]
+    fn a_state_is_new_once() {
+        let mut since = None;
+        assert!(newly(&mut since, true).is_some());
+        assert_eq!(newly(&mut since, true), None);
+        assert_eq!((newly(&mut since, false), since), (None, None));
+        assert!(newly(&mut since, true).is_some());
+    }
+}
