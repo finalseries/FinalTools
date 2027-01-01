@@ -38,8 +38,6 @@ pub enum Icon {
     Cross,
     /// Two sheets, one over the other.
     Copy,
-    /// It is done.
-    Check,
     /// Around and back to where it began.
     Again,
     Pause,
@@ -269,10 +267,11 @@ fn parts(icon: Icon) -> &'static [Part] {
                 (15.6, 5.2),
             ]),
         ],
-        Icon::Check => &[Path(&[(4.8, 12.6), (9.8, 17.6), (19.4, 7.)])],
         Icon::Again => &[
-            Arc(12., 12.6, 7.6, -0.14, 0.86),
-            Path(&[(17.2, 2.9), (17., 7.8), (12.1, 7.6)]),
+            // The line runs on into the head, and the gap is after it.
+            Arc(11.8, 12.2, 7.8, 0.035, 0.826),
+            Path(&[(16.8, 6.2), (19.8, 8.7)]),
+            Path(&[(19.8, 3.9), (19.8, 8.7), (15., 8.7)]),
         ],
         Icon::Pause => &[
             Path(&[(8.8, 5.8), (8.8, 18.2)]),
