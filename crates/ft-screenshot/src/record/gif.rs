@@ -1,6 +1,6 @@
-//! A GIF from a film, on threads of its own that leave the computer to others
-//! first. One reads the pictures and makes them as small as they are to be, the
-//! other writes what changed. The film stays until the GIF is there.
+//! A GIF from a film, on two threads of its own. One reads the pictures and
+//! makes them as small as they are to be, the other writes what changed. The
+//! film stays until the GIF is there.
 use super::{
     encode::{self, Pictures},
     files,
@@ -18,25 +18,21 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
-        mpsc::{channel, sync_channel, Receiver, Sender, SyncSender},
+        mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender},
         Arc, Condvar, Mutex,
     },
-    thread::{scope, Builder},
+    thread::Builder,
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE, ERROR_HANDLE_DISK_FULL},
-    System::{
-        Com::{CoInitializeEx, COINIT_MULTITHREADED},
-        Threading::{
-            GetCurrentThread, GetCurrentThreadId, OpenThread, SetThreadPriority,
-            THREAD_PRIORITY_BELOW_NORMAL, THREAD_PRIORITY_NORMAL, THREAD_SET_INFORMATION,
-        },
-    },
+    Foundation::{ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE, ERROR_HANDLE_DISK_FULL},
+    System::Com::{CoInitializeEx, COINIT_MULTITHREADED},
 };
 
 /// Pictures that wait to be written.
 const AHEAD: usize = 2;
+/// How long it can take to see that it was cancelled.
+const LOOK: Duration = Duration::from_millis(100);
 /// As for a recording: the host gives the end of the program a second.
 const LEAVE: Duration = Duration::from_millis(850);
 
@@ -68,36 +64,6 @@ struct Shared {
     bytes: AtomicU64,
     done: Mutex<Option<Done>>,
     over: Condvar,
-    /// The threads that let others go first.
-    patient: Mutex<Vec<u32>>,
-}
-
-/// While it is there, its thread lets others go first. That is not for the end:
-/// on a computer that is busy it would take many seconds.
-struct Patient<'a>(&'a Shared);
-
-// https://learn.microsoft.com/windows/win32/api/processthreadsapi/nf-processthreadsapi-setthreadpriority
-impl<'a> Patient<'a> {
-    fn new(shared: &'a Shared) -> Self {
-        // SAFETY: only for this thread. It is made well at any priority.
-        let thread = unsafe {
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            GetCurrentThreadId()
-        };
-        lock(&shared.patient).push(thread);
-        // It was told to end before this one was known.
-        if shared.go_on().is_err() {
-            shared.hurry();
-        }
-        Self(shared)
-    }
-}
-
-impl Drop for Patient<'_> {
-    fn drop(&mut self) {
-        let this = unsafe { GetCurrentThreadId() };
-        lock(&self.0.patient).retain(|thread| *thread != this);
-    }
 }
 
 impl Shared {
@@ -108,25 +74,8 @@ impl Shared {
         }
     }
 
-    fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.hurry();
-    }
-
-    fn hurry(&self) {
-        for thread in lock(&self.patient).iter() {
-            // SAFETY: a thread of ours, which is not over while it is in there.
-            unsafe {
-                if let Ok(thread) = OpenThread(THREAD_SET_INFORMATION, false, *thread) {
-                    let _ = SetThreadPriority(thread, THREAD_PRIORITY_NORMAL);
-                    let _ = CloseHandle(thread);
-                }
-            }
-        }
-    }
-
     fn leave(&self) {
-        self.cancel();
+        self.cancelled.store(true, Ordering::Release);
         let done = lock(&self.done);
         let _ = self
             .over
@@ -148,12 +97,10 @@ impl Drop for Job {
 
 impl Job {
     pub fn start(plan: Plan) -> io::Result<Self> {
-        let shared = Arc::new(Shared::default());
+        let (plan, shared) = (Arc::new(plan), Arc::new(Shared::default()));
         let mine = shared.clone();
         Builder::new().name("shot-gif".into()).spawn(move || {
-            let patient = Patient::new(&mine);
             let done = run(&plan, &mine);
-            drop(patient);
             if let Ok((file, _)) = &done {
                 let length = plan.film.length / (ft_shot_core::record::SECOND / 1000);
                 let length = u32::try_from(length).unwrap_or(u32::MAX);
@@ -167,7 +114,7 @@ impl Job {
     }
 
     pub fn cancel(&self) {
-        self.0.cancel();
+        self.0.cancelled.store(true, Ordering::Release);
     }
 
     /// How much of the film is in it, in percent, and its bytes so far.
@@ -199,7 +146,7 @@ pub fn leave() {
     }
 }
 
-fn run(plan: &Plan, shared: &Shared) -> Done {
+fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
     let film = &plan.film.file;
     if !film.is_file() {
         return Err(Unmade::Gone);
@@ -275,26 +222,23 @@ enum Read {
     End(u64),
 }
 
-fn make(plan: &Plan, folder: &Path, file: File, shared: &Shared) -> Result<(), Unmade> {
+fn make(plan: &Arc<Plan>, folder: &Path, file: File, shared: &Arc<Shared>) -> Result<(), Unmade> {
     let (to, pictures) = sync_channel(AHEAD);
     let (back, empty) = channel();
-    scope(|threads| {
-        // What it sends with goes with it, or the other one waits for ever.
-        let read = move || {
-            let _patient = Patient::new(shared);
-            // SAFETY: once for this thread, which ends after the last object it made.
-            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-            read(plan, &to, &empty, shared)
-        };
-        let reading = Builder::new()
-            .spawn_scoped(threads, read)
-            .map_err(|_| Unmade::Read)?;
-        let written = write(plan, folder, file, pictures, &back, shared);
-        // What kept it from being read is why the other one ended.
-        let read = reading.join().unwrap_or(Err(Unmade::Read));
-        shared.go_on()?;
-        read.and(written)
-    })
+    let (film, mine) = (plan.clone(), shared.clone());
+    let reading = Builder::new().name("shot-gif-read".into()).spawn(move || {
+        // SAFETY: once for this thread, which ends after the last object it made.
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        read(&film, &to, &empty, &mine)
+    });
+    let reading = reading.map_err(|_| Unmade::Read)?;
+    let written = write(plan, folder, file, &pictures, &back, shared);
+    // A decoder can take long to begin. It changes nothing any more, so nobody
+    // waits for it.
+    shared.go_on()?;
+    drop(pictures);
+    // What kept it from being read is why the other one ended.
+    reading.join().unwrap_or(Err(Unmade::Read)).and(written)
 }
 
 fn read(
@@ -336,7 +280,7 @@ fn write(
     plan: &Plan,
     folder: &Path,
     file: File,
-    pictures: Receiver<Read>,
+    pictures: &Receiver<Read>,
     back: &Sender<Vec<Pixel>>,
     shared: &Shared,
 ) -> Result<(), Unmade> {
@@ -349,10 +293,13 @@ fn write(
     let most = files::largest(folder);
     let mut changes = Changes::new((size.0 as usize, size.1 as usize));
     let mut looked = Instant::now();
-    for read in pictures {
+    loop {
+        let read = pictures.recv_timeout(LOOK);
         shared.go_on()?;
         match read {
-            Read::Picture(begins, at, pixels) => {
+            Err(RecvTimeoutError::Timeout) => continue,
+            Err(RecvTimeoutError::Disconnected) => return Err(Unmade::Read),
+            Ok(Read::Picture(begins, at, pixels)) => {
                 if let Some(part) = changes.next(&pixels) {
                     gif.add(part, begins)?;
                 }
@@ -363,7 +310,7 @@ fn write(
                     .percent
                     .store(percent.min(99) as u32, Ordering::Relaxed);
             }
-            Read::End(over) => return gif.finish(over),
+            Ok(Read::End(over)) => return gif.finish(over),
         }
         if most.is_some_and(|most| shared.bytes.load(Ordering::Relaxed) > most) {
             return Err(Unmade::FileFull);
@@ -373,7 +320,6 @@ fn write(
             enough(folder)?;
         }
     }
-    Err(Unmade::Read)
 }
 
 struct Counted<'a> {

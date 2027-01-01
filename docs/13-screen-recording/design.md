@@ -126,8 +126,8 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **The time of a GIF goes in hundredths of a second.** Each picture begins at the hundredth next to its place in the film, and
   not one after the other, so the error does not add up. A picture that stays is written once. One that stays for more than 655
   seconds, the most the format has, goes on as a clear picture of one pixel.
-- **The threads that make a GIF let others go first** (below normal priority). When it is cancelled they get the usual priority
-  back: on a computer that was busy it took 7 seconds to stop otherwise.
+- **Two threads make a GIF, with the usual priority.** Below it they got almost nothing while other programs were busy: a GIF that
+  takes seconds took minutes. Nobody waits for the one that reads when it is cancelled: the decoder can take seconds to begin then.
 - **While a GIF is made, its name is that of a file put in order** (`（整理中）`, `.tmp`). What is left of one after a crash is
   removed with those at the next start.
 - **Recording once more starts from the running recording**: the film is thrown away, and the countdown begins with the same
@@ -175,12 +175,13 @@ What lies over the screen, on the same day, for each picture of 2560 × 1440:
 To draw a mark for the first time takes 6 ms if it is as large as the screen. With a blur over all of such a screen the film has
 fewer pictures than it should, and the bar says so. None of them shows what is below.
 
-A GIF, on 2027-01-01, from films of 15 seconds at 1920 × 1080 and 30 per second, at full size and 15 per second:
+A GIF, on 2027-01-01, from films of 15 seconds at 1920 × 1080 and 30 per second, at full size and 15 per second. Other programs
+used nearly all of the processor meanwhile:
 
 | Film | Time | Size |
 | --- | --- | --- |
-| Typing | @T1 | @S1 |
-| Scrolling through a page | @T2 | @S2 |
+| Typing | 6.0 s | 1.9 MB |
+| Scrolling through a page | 4.8 s | 22 MB |
 
 ## 4. Limits
 

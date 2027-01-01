@@ -13,7 +13,10 @@ use ft_shot_core::{
     record::{GifRate, GifSize, Part, Unmade},
     wire::State,
 };
-use std::{fs::File, time::Instant};
+use std::{
+    fs::{File, OpenOptions},
+    time::Instant,
+};
 
 const SIZE: (u32, u32) = (SMALL.width, SMALL.height);
 
@@ -178,6 +181,12 @@ fn a_gif_that_is_given_up_leaves_nothing() {
         // Within one second, but a computer that tests can be busy.
         assert!(took < Duration::from_secs(3), "{took:?}");
         assert_eq!(folder.names(), names);
+    }
+    // Nobody waited for the one that reads, and it lets go of the film on its own.
+    let until = now() + 20 * SECOND;
+    while OpenOptions::new().write(true).open(&film.file).is_err() {
+        assert!(now() < until, "the film is still held");
+        sleep(Duration::from_millis(10));
     }
     // What is no film, and what is not there.
     for (gone, why) in [(false, Unmade::Read), (true, Unmade::Gone)] {
