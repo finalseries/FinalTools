@@ -465,6 +465,64 @@ fn a_start_forgets_the_settings_of_a_plug_in_that_is_gone_and_only_then() {
     assert_eq!(record.settings("echo"), Settings { keywords: Some(vec!["kept".into()]), install: Some("4".into()), placed: Some("4 0".into()), ..Settings::default() });
 }
 
+#[test]
+fn a_large_start_keeps_pending_backups_and_preserves_reconciliation_order() {
+    let fs = Fake::failing("rename", "waiting-2.old");
+    fs.create_dir_all(&staging().join("waiting-2.old")).unwrap();
+    let mut record = Record::default();
+    let ids: Vec<_> = (0..80).map(|i| format!("tool{i:02}")).collect();
+    for id in &ids {
+        // Even a folder without a manifest still owns its settings.
+        fs.create_dir_all(&plugins().join(id)).unwrap();
+        record.plugins.insert(id.clone(), mine());
+    }
+    for id in ["waiting", "lost", "removed"] {
+        record.plugins.insert(id.into(), mine());
+    }
+    for id in ["tool79", "tool52"] {
+        fs.write(&plugins().join(id).join(MARK), b"7").unwrap();
+    }
+    let off = ["tool79", "removed", "waiting", "tool00", "lost", "tool52"];
+    fs.write(&plugins().join(DISABLED), off.join("\n").as_bytes()).unwrap();
+
+    *fs.fail_too.borrow_mut() = Some(("read", "tool79/.install"));
+    let before = record.clone();
+    let unknown = start(&fs, &plugins(), Some(&mut record));
+    assert_eq!(unknown.unknown.len(), 1);
+    assert_eq!(record, before);
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), off);
+
+    *fs.fail_too.borrow_mut() = None;
+    let started = start(&fs, &plugins(), Some(&mut record));
+    assert!(started.unknown.is_empty());
+    assert_eq!(started.cleaned.pending, ["waiting"]);
+    assert!(started.found.iter().map(|f| &f.id).eq(&ids));
+    assert_eq!(started.forgotten, ["lost", "removed"]);
+    assert_eq!(started.recorded, ["tool52", "tool79"]);
+    assert_eq!(record.settings("waiting"), mine());
+    assert_eq!(record.settings("tool79"), Settings { install: Some("7".into()), ..mine() });
+    assert_eq!(started.enabled_again, ["removed", "lost"]);
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ["tool79", "waiting", "tool00", "tool52"]);
+}
+
+#[test]
+fn a_large_disabled_list_is_reconciled_even_without_a_readable_record() {
+    let fs = Fake::default();
+    let mut ids: Vec<_> = (0..80).rev().map(|i| format!("tool{i}")).collect();
+    for id in &ids {
+        fs.create_dir_all(&plugins().join(id)).unwrap();
+    }
+    ids.push("gone".into());
+    write_disabled(&fs, &plugins(), &ids).unwrap();
+    *fs.fail.borrow_mut() = Some(("replace", "disabled.txt.tmp"));
+    assert!(start(&fs, &plugins(), None).enabled_again.is_empty());
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ids);
+
+    *fs.fail.borrow_mut() = None;
+    assert_eq!(start(&fs, &plugins(), None).enabled_again, ["gone"]);
+    assert_eq!(read_disabled(&fs, &plugins()).unwrap(), ids[..80]);
+}
+
 /// Settings of the person's own: keywords chosen.
 fn mine() -> Settings {
     Settings { keywords: Some(vec!["mine".into()]), install: None, ..Settings::default() }
