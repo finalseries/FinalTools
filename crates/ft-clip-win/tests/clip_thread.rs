@@ -358,6 +358,33 @@ isolated! {
         assert!(reopened.store.content(id).is_err());
     }
 
+    fn req_267_single_search_names_follow_the_current_record() {
+        let files = TempDir::new("files");
+        let a = files.path().join("first.txt");
+        let b = files.path().join("资料 ☆ 𠀀.xlsx");
+        let mut k = Kit::new();
+        k.copy_files("F", &[a.to_str().unwrap(), b.to_str().unwrap()]);
+        k.copy("T", vec![Fmt::Text("  a\r\n\tb  ".into())]);
+        k.copy_image("I", &picture(1, 8, 8));
+        let (f, t, i) = (k.id("F"), k.id("T"), k.id("I"));
+        let engine = k.engine();
+        let names = engine.search_names(vec![f, t, i]);
+        assert_eq!(names[0], ["first.txt", "资料 ☆ 𠀀.xlsx"]);
+        assert_eq!(names[1], ["a b"]);
+        assert!(names[2].is_empty());
+        for (id, all) in [f, t, i].into_iter().zip(names) {
+            for index in (0..=all.len()).chain([usize::MAX]) {
+                assert_eq!(engine.search_name(id, index).as_ref(), all.get(index));
+            }
+        }
+
+        // A previous successful lookup must not mask a failed read of the same record.
+        let log = ft_clip_win::store::clipboard_dir(k.data.path()).join("history.log");
+        std::fs::write(log, []).unwrap();
+        assert_eq!(engine.search_name(f, 1), None);
+        assert_eq!(engine.search_name(t, 0), None);
+    }
+
     // Read the store through search calls. A snapshot would run its own expiry check and hide a stale timer.
     fn req_233_search_reads_follow_the_clock_and_the_earliest_normal_item() {
         let mut k = Kit::set_up(|s| s.retention_days = 1);

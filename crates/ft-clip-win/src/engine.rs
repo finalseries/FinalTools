@@ -34,7 +34,7 @@ use ft_clip_core::content::{Content, FilePath, FilesBody, ImageBody, TextShape};
 use ft_clip_core::history::{file_take, Change, Clear, History, Op, Readouts, Refusal, Store, StoreFailed, Written};
 use ft_clip_core::model::{Entry, FirstCopy, ImageFacts, ItemId, Kind, Measure, Shot, SourceId, Time};
 use ft_clip_core::content::PathKind;
-use ft_clip_core::search::names::{char_count, files_row, search_names, shown, text_row, RowText};
+use ft_clip_core::search::names::{char_count, files_row, path_name, search_names, shown, text_name, text_row, RowText};
 use ft_clip_core::settings::{ClipSettings, TakeMode};
 use ft_clip_core::store::record::Cause;
 use ft_common::placement::PointPx;
@@ -391,7 +391,16 @@ impl Engine {
 
     /// Search name `name` of an item; `None` when it cannot be read.
     pub fn search_name(&self, id: ItemId, name: usize) -> Option<String> {
-        self.call(move |core| core.names_of(id).into_iter().nth(name)).flatten()
+        self.call(move |core| match core.store.kind(id)? {
+            Kind::Text => {
+                let text = core.store.text(id).ok()?;
+                (name == 0).then(|| text_name(text.units()))
+            }
+            // The index can ask once per uncached path. Read the current list, but convert only that path.
+            Kind::Files => core.store.files(id).ok()?.paths().get(name).map(|p| path_name(&p.path)),
+            Kind::Image => None,
+        })
+        .flatten()
     }
 
     /// The summaries of these items' rows, in the order given.
