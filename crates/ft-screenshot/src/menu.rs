@@ -69,6 +69,8 @@ struct Row {
     enabled: bool,
     checked: bool,
     more: bool,
+    /// It is only there between two parts.
+    line: bool,
     /// There is room for marks in this menu.
     marks: bool,
 }
@@ -111,6 +113,7 @@ impl Row {
             enabled: flags.0 & MF_GRAYED.0 == 0,
             checked: flags.0 & MF_CHECKED.0 != 0,
             more: flags.0 & MF_POPUP.0 != 0,
+            line: flags.0 & MF_SEPARATOR.0 != 0,
             marks,
         });
         row.said = MSAAMENUINFO {
@@ -132,7 +135,9 @@ impl Drop for Popup {
     }
 }
 
-struct Look {
+struct Look<'a> {
+    /// Of the menu, and of what opens from it.
+    rows: &'a [Pin<Box<Row>>],
     font: Owned<HFONT>,
     ground: Owned<HBRUSH>,
     dpi: i32,
@@ -163,11 +168,11 @@ impl<T> Menu<T> {
         let marks = (items.iter()).any(|i| matches!(i, Item::Choice { checked: true, .. }));
         for item in items {
             let (mut flags, mut id) = (MENU_ITEM_FLAGS(0), 0);
+            let mut below = None;
             let label = match item {
                 Item::Line => {
-                    let drawn = if native { flags } else { MF_OWNERDRAW };
-                    unsafe { AppendMenuW(menu, MF_SEPARATOR | drawn, 0, None) }.map_err(oom)?;
-                    continue;
+                    flags |= MF_SEPARATOR;
+                    String::new()
                 }
                 Item::Note(label) => {
                     flags |= MF_GRAYED;
@@ -194,8 +199,7 @@ impl<T> Menu<T> {
                     self.fill(sub.0, items, native)?;
                     flags |= MF_POPUP;
                     id = sub.0 .0 as usize;
-                    // It goes with the menu that it hangs on, which is next.
-                    std::mem::forget(sub);
+                    below = Some(sub);
                     label
                 }
             };
@@ -212,6 +216,8 @@ impl<T> Menu<T> {
             };
             // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-appendmenuw
             unsafe { AppendMenuW(menu, flags, id, PCWSTR(data)) }.map_err(oom)?;
+            // From here on it goes with the menu that it hangs on.
+            std::mem::forget(below);
         }
         Ok(())
     }
@@ -232,7 +238,7 @@ pub fn track<T>(
     let chosen = if native {
         show()
     } else {
-        let look = Look::new(at)?;
+        let look = Look::new(at, &menu.rows)?;
         unsafe {
             let info = MENUINFO {
                 cbSize: size_of::<MENUINFO>() as u32,
@@ -255,8 +261,8 @@ pub fn track<T>(
     Ok(chosen.and_then(|n| menu.acts.into_iter().nth(n)))
 }
 
-impl Look {
-    fn new(at: POINT) -> Result<Self, Notice> {
+impl<'a> Look<'a> {
+    fn new(at: POINT, rows: &'a [Pin<Box<Row>>]) -> Result<Self, Notice> {
         unsafe {
             let (mut dpi, mut same) = (96, 96);
             let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
@@ -266,6 +272,7 @@ impl Look {
                 return Err(Notice::OutOfMemory);
             }
             Ok(Self {
+                rows,
                 ground: Owned::new(ground),
                 font: message_font(dpi)?,
                 dpi: dpi as i32,
@@ -278,7 +285,16 @@ impl Look {
         (n * self.dpi + 48) / 96
     }
 
+    /// None for a line of another menu: what that one keeps is not ours.
+    fn row(&self, data: usize) -> Option<&Row> {
+        let mut rows = self.rows.iter().map(|r| &**r);
+        rows.find(|r| std::ptr::from_ref(*r).addr() == data)
+    }
+
     fn size(&self, row: &Row) -> (i32, i32) {
+        if row.line {
+            return (0, self.px(LINE));
+        }
         let (width, height) = self.extent(&row.label);
         let mut wide = width + self.px(2 * SIDE);
         if !row.keys.is_empty() {
@@ -308,8 +324,7 @@ impl Look {
         (r.right, r.bottom)
     }
 
-    /// Draws a line of the menu; None is one between two parts.
-    fn draw(&self, d: &DRAWITEMSTRUCT, row: Option<&Row>) {
+    fn draw(&self, d: &DRAWITEMSTRUCT, row: &Row) {
         let all = d.rcItem;
         let (width, height) = (all.right - all.left, all.bottom - all.top);
         let chosen = d.itemState.0 & ODS_SELECTED.0 != 0;
@@ -320,35 +335,29 @@ impl Look {
         };
         let (wide, high) = (width as f32, height as f32);
         let px = |n: i32| self.px(n) as f32;
-        let ink = match row {
-            Some(row) if !row.enabled => DIM,
-            _ => DARK.text,
-        };
-        match row {
-            None => {
-                let line = Rect::new(px(SIDE), (high / 2.).floor(), wide - px(2 * SIDE), px(1));
-                canvas.fill(line, 0., BORDER, 1.);
+        let ink = if row.enabled { DARK.text } else { DIM };
+        if row.line {
+            let line = Rect::new(px(SIDE), (high / 2.).floor(), wide - px(2 * SIDE), px(1));
+            canvas.fill(line, 0., BORDER, 1.);
+        } else {
+            if chosen && row.enabled {
+                let shape = Rect::new(px(4), px(1), wide - px(8), high - px(2));
+                canvas.fill(shape, px(6), WHITE, 0.12);
             }
-            Some(row) => {
-                if chosen && row.enabled {
-                    let shape = Rect::new(px(4), px(1), wide - px(8), high - px(2));
-                    canvas.fill(shape, px(6), WHITE, 0.12);
-                }
-                let mark = |x: f32| Rect::new(x, (high - px(16)) / 2., px(16), px(16));
-                if row.checked {
-                    icon(&mut canvas, Icon::Check, mark(px(SIDE - 2)), ink, 1.);
-                }
-                if row.more {
-                    let at = mark(wide - px(SIDE) - px(14));
-                    icon(&mut canvas, Icon::More, at, DARK.quiet, 1.);
-                }
+            let mark = |x: f32| Rect::new(x, (high - px(16)) / 2., px(16), px(16));
+            if row.checked {
+                icon(&mut canvas, Icon::Check, mark(px(SIDE - 2)), ink, 1.);
+            }
+            if row.more {
+                let at = mark(wide - px(SIDE) - px(14));
+                icon(&mut canvas, Icon::More, at, DARK.quiet, 1.);
             }
         }
         unsafe {
             let saved = SaveDC(d.hDC);
             let _ = OffsetViewportOrgEx(d.hDC, all.left, all.top, None);
             draw_pixels(d.hDC, width, height, &pixels);
-            if let Some(row) = row {
+            if !row.line {
                 SelectObject(d.hDC, (*self.font).into());
                 SetBkMode(d.hDC, TRANSPARENT);
                 let before = if row.marks { SIDE + MARK } else { SIDE };
@@ -400,7 +409,7 @@ fn find(rows: &[Option<&Row>], now: Option<usize>, letter: char) -> Option<(usiz
 
 /// Of the menu on which a letter was pressed.
 // https://learn.microsoft.com/en-us/windows/win32/menurc/wm-menuchar
-unsafe fn letter(menu: HMENU, letter: char) -> Option<LRESULT> {
+unsafe fn letter(look: &Look, menu: HMENU, letter: char) -> Option<LRESULT> {
     let count = GetMenuItemCount(Some(menu)).max(0) as u32;
     let rows: Vec<Option<&Row>> = (0..count)
         .map(|i| {
@@ -410,7 +419,7 @@ unsafe fn letter(menu: HMENU, letter: char) -> Option<LRESULT> {
                 ..Default::default()
             };
             GetMenuItemInfoW(menu, i, true, &mut info).ok()?;
-            (info.dwItemData as *const Row).as_ref()
+            look.row(info.dwItemData)
         })
         .collect();
     let now = (0..count).find(|&i| {
@@ -440,11 +449,9 @@ unsafe extern "system" fn owner_proc(
     match m {
         WM_MEASUREITEM => {
             let item = &mut *(l.0 as *mut MEASUREITEMSTRUCT);
-            if item.CtlType == ODT_MENU {
-                let (width, height) = match (item.itemData as *const Row).as_ref() {
-                    Some(row) => look.size(row),
-                    None => (0, look.px(LINE)),
-                };
+            let row = look.row(item.itemData);
+            if let Some(row) = row.filter(|_| item.CtlType == ODT_MENU) {
+                let (width, height) = look.size(row);
                 // Windows adds the room of a check mark by itself.
                 let mark = GetSystemMetrics(SM_CXMENUCHECK);
                 item.itemWidth = (width - mark).max(0) as u32;
@@ -454,15 +461,16 @@ unsafe extern "system" fn owner_proc(
         }
         WM_DRAWITEM => {
             let item = &*(l.0 as *const DRAWITEMSTRUCT);
-            if item.CtlType == ODT_MENU {
+            let row = look.row(item.itemData);
+            if let Some(row) = row.filter(|_| item.CtlType == ODT_MENU) {
                 look.frame();
-                look.draw(item, (item.itemData as *const Row).as_ref());
+                look.draw(item, row);
                 return LRESULT(1);
             }
         }
         WM_MENUCHAR => {
             let pressed = char::from_u32(w.0 as u32 & 0xffff);
-            if let Some(found) = pressed.and_then(|c| letter(HMENU(l.0 as *mut _), c)) {
+            if let Some(found) = pressed.and_then(|c| letter(look, HMENU(l.0 as *mut _), c)) {
                 return found;
             }
         }
@@ -478,7 +486,7 @@ unsafe extern "system" fn owner_proc(
 /// the lines; here it gets round corners and the ground of the menu.
 struct Frame(HWND);
 
-impl Look {
+impl Look<'_> {
     /// Every menu that is open has its frame, from its first line on.
     fn frame(&self) {
         unsafe extern "system" fn menu(h: HWND, found: LPARAM) -> BOOL {
@@ -650,7 +658,7 @@ mod tests {
             let h = menu.popup.0;
             let state = |i| unsafe { GetMenuState(h, i, MF_BYPOSITION) };
             assert_eq!(menu.acts, [1, 2, 3, 4, 5]);
-            assert_eq!(menu.rows.len(), if native { 0 } else { 7 });
+            assert_eq!(menu.rows.len(), if native { 0 } else { 8 });
             unsafe {
                 assert_eq!(GetMenuItemCount(Some(h)), 6);
                 assert_eq!([0, 1, 3].map(|i| GetMenuItemID(h, i)), [1, 2, 3]);
@@ -665,13 +673,26 @@ mod tests {
         }
     }
 
+    /// What another menu keeps of its lines may be anything.
+    #[test]
+    fn only_its_own_lines_are_taken_for_lines_of_the_menu() {
+        let menu = Menu::new(items(), false).unwrap();
+        let look = Look::new(POINT::default(), &menu.rows).unwrap();
+        for row in &menu.rows {
+            let at = std::ptr::from_ref(&**row);
+            assert!(look.row(at.addr()).is_some_and(|r| std::ptr::eq(r, at)));
+            assert!(look.row(at.addr() + 1).is_none());
+        }
+        assert!(look.row(0).is_none() && look.row(7).is_none());
+    }
+
     /// Dark all over, and what can not be chosen is not lit.
     #[test]
     fn a_line_is_drawn_in_our_colours() {
-        let look = Look::new(POINT::default()).unwrap();
         let menu = Menu::new(items(), false).unwrap();
+        let look = Look::new(POINT::default(), &menu.rows).unwrap();
         let (width, height) = (look.px(200), look.px(HIGH));
-        let drawn = |row: Option<&Row>, state| unsafe {
+        let drawn = |row: &Row, state| unsafe {
             let screen = GetDC(None);
             let dc = CreateCompatibleDC(Some(screen));
             let picture = Owned::new(CreateCompatibleBitmap(screen, width, 2 * height));
@@ -710,14 +731,11 @@ mod tests {
         };
         let (ground, red) = (colour(DARK.ground).0, 255);
         let none = Default::default();
-        assert_eq!(drawn(None, none), [red, ground, ground]);
-        assert_eq!(drawn(Some(&menu.rows[0]), none), [red, ground, ground]);
-        let [_, corner, lit] = drawn(Some(&menu.rows[0]), ODS_SELECTED);
+        assert_eq!(drawn(&menu.rows[2], none), [red, ground, ground]);
+        assert_eq!(drawn(&menu.rows[0], none), [red, ground, ground]);
+        let [_, corner, lit] = drawn(&menu.rows[0], ODS_SELECTED);
         assert_eq!(corner, ground);
         assert_ne!(lit, ground);
-        assert_eq!(
-            drawn(Some(&menu.rows[2]), ODS_SELECTED),
-            [red, ground, ground]
-        );
+        assert_eq!(drawn(&menu.rows[3], ODS_SELECTED), [red, ground, ground]);
     }
 }
