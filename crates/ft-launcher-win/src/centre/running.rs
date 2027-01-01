@@ -1118,7 +1118,7 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
         Event::Click(ids::DELETE) => {
             let record = with_live(|l| if let Some(View::Record(s)) = l.views.last() { Some(s.record.clone()) } else { None }).flatten();
             let Some(record) = record else { return (true, None) };
-            let acted = (hooks.act)(RunningAct::Delete(Box::new(record.clone())));
+            let acted = (hooks.act)(RunningAct::Delete(Box::new(record)));
             look();
             match acted {
                 Acted::Done => {
@@ -1162,11 +1162,12 @@ fn shown(f: impl FnOnce(&mut Shown)) {
 
 /// 重新启动 or 结束 was pressed: it is done, or asked first (REQ-463), by how the plug-in is at this moment. What was pressed was for the
 /// process that was there as the page was drawn: about another that came in its place the person is asked as well.
+/// Where it is over by itself meanwhile the page says so, and nobody wants it started for that: only what stood there as stopped is.
 fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
     let was = with_live(|l| l.processes.iter().find(|(p, _)| p == part).and_then(|(_, process)| *process)).flatten();
     look();
     let Part::Plugin(id) = part else { return None };
-    let p = with_live(|l| l.find(part).cloned()).flatten().filter(|p| again || p.ends)?;
+    let p = with_live(|l| l.find(part).cloned()).flatten().filter(|p| if p.runs { again || p.ends } else { again && was.is_none() })?;
     if p.asks || p.process.is_some() && p.process != was {
         with_live(|l| l.ask = Some(Ask::new(p, id, again)));
         super::focus_on(ids::CANCEL);
@@ -1615,6 +1616,20 @@ mod tests {
             event(&Event::Click(button));
             assert_eq!(acts(), [act], "nothing came since");
         }
+        // It was over by itself before the press was heard: nothing is started, until it is pressed for that.
+        let runs = |runs: bool| NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| (p.runs, p.process) = (runs, runs.then_some(9))));
+        for button in [ids::END, ids::RESTART] {
+            runs(true);
+            look();
+            drawn();
+            runs(false);
+            assert_eq!(event(&Event::Click(button)), (true, None));
+            assert!(drawn().sheet.is_none() && acts().is_empty(), "{button}");
+        }
+        event(&Event::Click(ids::RESTART));
+        assert_eq!(acts(), [RunningAct::Restart("echo".into())]);
+        runs(true);
+        look();
         // From the list of what is unhealthy too; one that runs only with its panel opens in the input window.
         assert!(step_back() && !step_back());
         drawn();

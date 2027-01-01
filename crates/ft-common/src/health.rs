@@ -466,11 +466,13 @@ pub struct Most {
 impl Most {
     pub fn read(&mut self, claimed: u64, at: Moment) {
         let Some(when) = at.0 else { return };
-        if self.border != at.1.border {
+        if self.border < at.1.border {
             (self.new, self.border) = (None, at.1.border);
         }
-        for most in [&mut self.all, &mut self.new] {
-            *most = Some((most.map_or(0, |(most, _)| most).max(claimed), when));
+        // One of before the border may be heard of after it.
+        let new = (self.border == at.1.border).then_some(&mut self.new);
+        for most in [Some(&mut self.all), new].into_iter().flatten() {
+            *most = Some(most.map_or((claimed, when), |(most, last)| (most.max(claimed), last.max(when))));
         }
     }
 
@@ -1386,6 +1388,11 @@ mod tests {
         assert_eq!(most.get(), Some((401, end)));
         let most = most.since(start + Duration::from_secs(2));
         assert_eq!((most.get(), most.since(end).get()), (Some((400, end)), None));
+        // Whichever is heard of first.
+        let mut most = Most::default();
+        most.read(5, at(3, Some(2)));
+        most.read(9, at(1, None));
+        assert_eq!((most.get(), most.since(start + Duration::from_secs(2)).get()), (Some((9, start + Duration::from_secs(3))), Some((5, start + Duration::from_secs(3)))));
     }
 
     #[test]

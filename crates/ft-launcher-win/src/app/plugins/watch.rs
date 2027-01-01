@@ -361,6 +361,17 @@ impl Watch {
         std::mem::take(&mut self.inner().untold)
     }
 
+    /// What is to be told of it as nobody asks it any more, which is the end of its rest too: nothing is found in between, or after by
+    /// its own thread. To be asked with the looks held.
+    fn last(&self) -> [Vec<Facts>; 2] {
+        let mut i = self.inner();
+        let untold = std::mem::take(&mut i.untold);
+        let new = self.judge_now(&mut i, true);
+        let found = self.found(&i, new);
+        i.stirs();
+        [untold, found]
+    }
+
     /// It has nothing to do just now, with its panel or a window of its own open or not. It `rests` when nobody looks at anything of
     /// it either. This is asked often: also each time it did something by itself. What came of a rest that ended so is as in
     /// [`Watch::takes`].
@@ -878,7 +889,7 @@ impl Plugins {
         // Nobody asks it for what it did not tell yet once it is none of these.
         let found = {
             let _looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
-            [watch.untold(), watch.judge()]
+            watch.last()
         };
         self.tell(found.into_iter().flat_map(looked_into));
         self.news.extend(watch.take_highest().map(|(most, at)| News::Rested(of.clone(), most, at)));
@@ -1296,6 +1307,22 @@ mod tests {
         watch(&p).inner().untold = found;
         let told = |p: &mut Plugins| p.last_news(Duration::ZERO).iter().filter(|n| matches!(n, News::Trouble(_))).count();
         assert_eq!((told(&mut p), told(&mut p)), (1, 0));
+        drop(p);
+        gone(&data);
+    }
+
+    /// What it rested is over as the window lets go of it: its own thread finds nothing after that, which nobody would hear of.
+    #[test]
+    fn nothing_is_found_once_nobody_asks_any_more() {
+        let (data, mut p) = begun("watch-let-go", "");
+        visit(&mut p, "!grow 25");
+        watch(&p).rested_for(LONG);
+        let Stage::Runs { status, .. } = &p.background.list[0].state else { panic!("it runs") };
+        let status = status.clone();
+        p.let_go_of(&status, Did::Ended);
+        assert_eq!(troubles(&mut p).len(), 1);
+        let w = &status.watch;
+        assert!(w.rested(false, &p.looks).is_none() && w.judge().is_empty() && w.untold().is_empty() && !w.seen().rests);
         drop(p);
         gone(&data);
     }
