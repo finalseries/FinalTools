@@ -275,28 +275,40 @@ pub enum Who {
 /// When a thing happened as long as the program runs, which puts things of one second in their order. It is in no file, and makes no
 /// two steps different.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Moment(Option<Instant>, u64);
+pub struct Moment(Option<Instant>, Turn);
 
-/// How often something happened around the plug-ins so far ([`Moment::around`]).
-static AROUND: Mutex<u64> = Mutex::new(0);
+/// What was before a moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Turn {
+    /// How often something happened around the plug-ins ([`Moment::around`]).
+    around: u64,
+    /// The last [`Moment::border`].
+    border: Option<Instant>,
+}
+
+static TURN: Mutex<Turn> = Mutex::new(Turn { around: 0, border: None });
 
 impl Moment {
     pub fn now() -> Moment {
-        let turn = AROUND.lock().unwrap_or_else(PoisonError::into_inner);
+        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
         Moment(Some(Instant::now()), *turn)
     }
 
     /// Now, for what happens around the plug-ins and is put between what they do later ([`Course::with`]): what one did before is not
     /// taken together with what it does after.
     pub fn around() -> Moment {
-        let mut turn = AROUND.lock().unwrap_or_else(PoisonError::into_inner);
-        *turn += 1;
+        let mut turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        turn.around += 1;
         Moment(Some(Instant::now()), *turn)
     }
 
-    /// Now, which parts what was done until then from what is done later ([`Course::since`]): no step is of both.
+    /// Now, which parts what was until then from what is later ([`Course::since`], [`Most::since`], [`Growth::since`]): nothing is counted
+    /// over it.
     pub fn border() -> Instant {
-        Moment::around().0.unwrap_or_else(Instant::now)
+        let mut turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        *turn = Turn { around: turn.around + 1, border: Some(now) };
+        now
     }
 
     /// It is known, and not after `then`.
@@ -307,7 +319,7 @@ impl Moment {
 
 impl From<Instant> for Moment {
     fn from(at: Instant) -> Moment {
-        Moment(Some(at), 0)
+        Moment(Some(at), Turn::default())
     }
 }
 
@@ -424,27 +436,34 @@ impl Course {
     }
 }
 
-/// The most something had: of each reading that none after it reached, so that what was read until a moment can be left out.
+/// The most something had, and when it was read last.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Most(Vec<(u64, Instant)>);
+pub struct Most {
+    all: Option<(u64, Instant)>,
+    /// The same of what was read since this [`Moment::border`].
+    new: Option<(u64, Instant)>,
+    border: Option<Instant>,
+}
 
 impl Most {
-    pub fn read(&mut self, claimed: u64, at: Instant) {
-        self.0.truncate(self.0.iter().rposition(|(c, _)| *c > claimed).map_or(0, |i| i + 1));
-        self.0.push((claimed, at));
-        if self.0.len() > HELD {
-            self.0.remove(1);
+    pub fn read(&mut self, claimed: u64, at: Moment) {
+        let Some(when) = at.0 else { return };
+        if self.border != at.1.border {
+            (self.new, self.border) = (None, at.1.border);
+        }
+        for most in [&mut self.all, &mut self.new] {
+            *most = Some((most.map_or(0, |(most, _)| most).max(claimed), when));
         }
     }
 
-    /// What was read after `then`.
+    /// Of what was read after `then`, the last border.
     pub fn since(&self, then: Instant) -> Most {
-        Most(self.0.iter().filter(|(_, at)| *at > then).copied().collect())
+        let new = self.new.filter(|_| self.border >= Some(then));
+        Most { all: new, new, border: self.border }
     }
 
-    /// The most, and when it was read last.
     pub fn get(&self) -> Option<(u64, Instant)> {
-        Some((self.0.first()?.0, self.0.last()?.1))
+        self.all
     }
 }
 
@@ -470,6 +489,9 @@ fn in_a_row(all: impl IntoIterator<Item = Step>) -> Vec<Step> {
 pub struct Growth {
     /// Each thing that leaves something: what it had after the last one, how many left something in a row, and how much.
     all: Vec<(Over, u64, u32, u64)>,
+    /// The same with what was done since this [`Moment::border`] alone.
+    new: Vec<(Over, u64, u32, u64)>,
+    border: Option<Instant>,
 }
 
 /// What was done over and over.
@@ -484,19 +506,35 @@ pub enum Over {
 }
 
 impl Growth {
-    /// It did `what`, and has `claimed` after it. Where that is not known, what was before says nothing of each time.
-    pub fn did(&mut self, what: Over, claimed: Option<u64>) {
-        let Some(claimed) = claimed else {
-            self.all.retain(|(of, ..)| *of != what);
-            return;
-        };
-        let Some((_, last, times, left)) = self.all.iter_mut().find(|(of, ..)| *of == what) else {
-            self.all.push((what, claimed, 0, 0));
-            return;
-        };
-        let more = claimed.saturating_sub(*last);
-        (*times, *left) = if more >= LEFT { (*times + 1, *left + more) } else { (0, 0) };
-        *last = claimed;
+    /// It did `what`, and has `claimed` after it `at` that moment. Where that is not known, what was before says nothing of each time.
+    pub fn did(&mut self, what: Over, claimed: Option<u64>, at: Moment) {
+        if self.border != at.1.border {
+            (self.new, self.border) = (self.uncounted(), at.1.border);
+        }
+        for all in [&mut self.all, &mut self.new] {
+            let Some(claimed) = claimed else {
+                all.retain(|(of, ..)| *of != what);
+                continue;
+            };
+            let Some((_, last, times, left)) = all.iter_mut().find(|(of, ..)| *of == what) else {
+                all.push((what, claimed, 0, 0));
+                continue;
+            };
+            let more = claimed.saturating_sub(*last);
+            (*times, *left) = if more >= LEFT { (*times + 1, *left + more) } else { (0, 0) };
+            *last = claimed;
+        }
+    }
+
+    /// What each had, as if nothing was done yet.
+    fn uncounted(&self) -> Vec<(Over, u64, u32, u64)> {
+        self.all.iter().map(|(what, last, ..)| (*what, *last, 0, 0)).collect()
+    }
+
+    /// With what was done after `then`, the last border, alone.
+    pub fn since(&self, then: Instant) -> Growth {
+        let all = if self.border >= Some(then) { self.new.clone() } else { self.uncounted() };
+        Growth { new: all.clone(), all, border: self.border }
     }
 
     /// The one that left most, if it did at least twice. A panel's or a window's goes before what was done in it.
@@ -1095,10 +1133,10 @@ mod tests {
         // Also where it is between two that were long ago.
         let mut often = Course::default();
         for at in 1..=HELD as u64 + 9 {
-            often.push(Step { moment: Moment(moment(at).0, u64::from(at > 1)), ..step(at, done, at) });
+            often.push(Step { moment: Moment(moment(at).0, Turn { around: u64::from(at > 1), border: None }), ..step(at, done, at) });
         }
         let mut other = Course::default();
-        other.push(Step { moment: Moment(moment(1).0, 1), ..step(1, Did::Summoned, 0) });
+        other.push(Step { moment: Moment(moment(1).0, Turn { around: 1, border: None }), ..step(1, Did::Summoned, 0) });
         let both = often.with(&other);
         assert!(often.0.len() == HELD && matches!(both[..], [Step { did: Did::Done { times: 1, .. }, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times, .. }, .. }] if times as usize == HELD + 8), "{both:?}");
         // A border is between those too, however full it is.
@@ -1114,7 +1152,7 @@ mod tests {
         often.push(now(2));
         assert!(matches!(often.since(then).with(&Course::default())[..], [Step { did: Did::Done { times: 2, ms: 2, .. }, .. }]), "{often:?}");
         let turns = [Moment::now(), Moment::around(), Moment::now()].map(|m| m.1);
-        assert!(turns[0] < turns[1] && turns[1] <= turns[2], "{turns:?}");
+        assert!(turns[0].around < turns[1].around && turns[1].around <= turns[2].around, "{turns:?}");
         let mut other = Course::default();
         other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
         other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });
@@ -1125,38 +1163,56 @@ mod tests {
 
     #[test]
     fn the_most_is_that_of_what_was_read_since() {
-        let (start, at) = (Instant::now(), Duration::from_secs);
+        let start = Instant::now();
+        // Read so many seconds after the start, after that border.
+        let at = |n, border: Option<u64>| Moment(Some(start + Duration::from_secs(n)), Turn { around: 0, border: border.map(|b| start + Duration::from_secs(b)) });
         let mut most = Most::default();
         assert_eq!(most.get(), None);
-        for (n, claimed) in [(1, 5), (2, 18), (3, 12), (4, 7), (5, 9)] {
-            most.read(claimed, start + at(n));
+        most.read(401, at(1, None));
+        assert_eq!(most.since(start + Duration::from_secs(2)).get(), None);
+        for n in 1..=400 {
+            most.read(401 - n, at(2 + n, Some(2)));
         }
-        assert_eq!(most.get(), Some((18, start + at(5))));
-        assert_eq!([1, 2, 3, 5].map(|n| most.since(start + at(n)).get().map(|(c, _)| c)), [Some(18), Some(12), Some(9), None]);
-        for n in 0..2 * HELD as u64 {
-            most.read(3 * HELD as u64 - n, start + at(9 + n));
-        }
-        assert!(most.0.len() == HELD && most.get().is_some_and(|(c, _)| c == 3 * HELD as u64));
+        let end = start + Duration::from_secs(402);
+        assert_eq!(most.get(), Some((401, end)));
+        let most = most.since(start + Duration::from_secs(2));
+        assert_eq!((most.get(), most.since(end).get()), (Some((400, end)), None));
     }
 
     #[test]
     fn what_grows_each_time_is_a_clue_once_it_did_twice() {
         let mut g = Growth::default();
         for (n, mb) in [5, 10, 15, 20].into_iter().enumerate() {
-            g.did(Over::Job(Job::Input), Some(mb * 2 * MB));
-            g.did(Over::Panel, Some(mb * MB));
+            g.did(Over::Job(Job::Input), Some(mb * 2 * MB), Moment::default());
+            g.did(Over::Panel, Some(mb * MB), Moment::default());
             let clue = g.clue();
             assert_eq!(clue.is_some(), n >= 2, "{n}");
         }
         assert_eq!(g.clue(), Some(Clue::Grows { what: Over::Panel, times: 3, each: 5 * MB }), "the panel's before what was done in it");
-        g.did(Over::Panel, Some(20 * MB));
+        g.did(Over::Panel, Some(20 * MB), Moment::default());
         assert_eq!(g.clue(), Some(Clue::Grows { what: Over::Job(Job::Input), times: 3, each: 10 * MB }), "not each time any more");
-        g.did(Over::Job(Job::Input), Some(3 * MB));
+        g.did(Over::Job(Job::Input), Some(3 * MB), Moment::default());
         assert_eq!(g.clue(), None);
         for mb in [Some(30), None, Some(50), Some(60)] {
-            g.did(Over::Window, mb.map(|mb| mb * MB));
+            g.did(Over::Window, mb.map(|mb| mb * MB), Moment::default());
         }
         assert_eq!(g.clue(), None, "only once since it could not be read");
+        // What was done since a border is counted alone, also where nobody asked for that before more was done.
+        let then = Instant::now();
+        let (before, after) = (Moment::default(), Moment(Some(then), Turn { around: 1, border: Some(then) }));
+        let mut g = Growth::default();
+        for mb in [5, 10, 15, 20] {
+            g.did(Over::Panel, Some(mb * MB), before);
+        }
+        assert_eq!(g.since(then).clue(), None);
+        for mb in [22, 24] {
+            g.did(Over::Panel, Some(mb * MB), after);
+        }
+        assert!(matches!(g.clue(), Some(Clue::Grows { times: 5, .. })));
+        let mut g = g.since(then);
+        assert_eq!(g.clue(), Some(Clue::Grows { what: Over::Panel, times: 2, each: 2 * MB }));
+        g.did(Over::Panel, Some(26 * MB), after);
+        assert!(matches!(g.clue(), Some(Clue::Grows { times: 3, .. })));
     }
 
     /// Of two things in one second the one that came first stands first, whoever did them.

@@ -419,7 +419,7 @@ impl Hub {
     fn take(&mut self, f: Facts) {
         // What was found while all was being cleared knows of what was before, which is in no record any more.
         let f = match self.cleared {
-            Some(then) if f.since.is_none_or(|since| since < then) => Facts { course: f.course.since(then), highest: f.highest.since(then), clue: None, ..f },
+            Some(then) if f.since.is_none_or(|since| since < then) => Facts { course: f.course.since(then), highest: f.highest.since(then), growth: f.growth.since(then), ..f },
             _ => f,
         };
         let of = &f.of;
@@ -439,7 +439,7 @@ impl Hub {
         let around = self.around.until(f.at);
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
         let highs = self.kept.both(&of.id, &of.version, f.at.into());
-        let record = Record { highs, clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote: f.wrote, event: f.event, at: f.when, moment: f.at.into(), ..record };
+        let record = Record { highs, clue: f.growth.clue(), made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote: f.wrote, event: f.event, at: f.when, moment: f.at.into(), ..record };
         self.note(record);
     }
 
@@ -932,7 +932,7 @@ pub(super) fn removed(id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_common::health::{Clue, Most};
+    use ft_common::health::{Clue, Growth, Most};
     use ft_plugin_core::process::last_word;
     use std::sync::Arc;
 
@@ -965,12 +965,12 @@ mod tests {
     fn facts(id: &str, trouble: Trouble) -> Facts {
         let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
-        Facts { of: Arc::new(of), trouble, event: Event::new(), highest: Most::default(), clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), since: Some(Instant::now()), at: Instant::now(), when: now(), wrote: None }
+        Facts { of: Arc::new(of), trouble, event: Event::new(), highest: Most::default(), growth: Growth::default(), made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), since: Some(Instant::now()), at: Instant::now(), when: now(), wrote: None }
     }
 
     fn most(claimed: u64) -> Most {
         let mut most = Most::default();
-        most.read(claimed, Instant::now());
+        most.read(claimed, Moment::now());
         most
     }
 
@@ -1123,18 +1123,28 @@ mod tests {
         on(|h| h.take(facts("echo", QUIT)));
         assert_eq!(count().0, 1);
         // One that was found while the files were being deleted tells only of what was after the button.
-        let (mut course, mut highest) = (Course::default(), most(90 * MB));
+        let (mut course, mut highest, mut growth) = (Course::default(), most(90 * MB), Growth::default());
+        for mb in [20, 40, 60, 5] {
+            growth.did(health::Over::Panel, Some(mb * MB), Moment::now());
+        }
+        growth.did(health::Over::Window, Some(MB), Moment::now());
+        for mb in [20, 40] {
+            growth.did(health::Over::Window, Some(mb * MB), Moment::now());
+        }
         course.push(Step::new(now(), None, Did::PanelOpened, None));
         let then = Moment::border();
         std::thread::sleep(Duration::from_millis(2));
         course.push(Step::new(now(), None, Did::PanelClosed, None));
-        highest.read(20 * MB, Instant::now());
-        let found = Facts { course, highest, since: None, clue: Some(Clue::Grows { what: health::Over::Panel, times: 3, each: 5 * MB }), ..facts("echo", QUIT) };
+        highest.read(20 * MB, Moment::now());
+        for mb in [5, 10, 15] {
+            growth.did(health::Over::Panel, Some(mb * MB), Moment::now());
+        }
+        let found = Facts { course, highest, growth, since: None, ..facts("echo", QUIT) };
         assert!(super::clear(then));
         on(|h| {
             h.take(found);
             let [r] = &h.kept.records[..] else { panic!("{:?}", h.kept) };
-            assert!(r.course.iter().map(|s| s.did).eq([Did::PanelClosed]) && r.clue.is_none());
+            assert!(r.course.iter().map(|s| s.did).eq([Did::PanelClosed]) && r.clue == Some(Clue::Grows { what: health::Over::Panel, times: 2, each: 5 * MB }), "{r:?}");
             assert_eq!(h.kept.highs["echo"][0].claimed, 20 * MB);
         });
         HUB.with(|h| h.borrow_mut().take());

@@ -9,7 +9,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ft_common::health::{self, Clue, Course, Did, Event, Growth, Job, Judged, Made, Most, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
+use ft_common::health::{self, Course, Did, Event, Growth, Job, Judged, Made, Moment, Most, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
 use ft_plugin_core::manifest::Plugin;
 use ft_plugin_core::process::last_word;
 use ft_win_common::usage::{self, Anatomy, Member, Reading};
@@ -112,7 +112,8 @@ pub(in crate::app) struct Facts {
     pub event: Event,
     /// The most it had at rest until then, where that was not told yet.
     pub highest: Most,
-    pub clue: Option<Clue>,
+    /// What grew, where its memory is the trouble.
+    pub growth: Growth,
     pub made: Option<Made>,
     pub first: Option<Made>,
     pub processes: Each,
@@ -374,7 +375,7 @@ impl Watch {
             return (false, false);
         }
         // Its time of the processor is of this moment; the rest takes longer to read.
-        let (cpu, at, clock) = (i.stop.cpu(), Instant::now(), i.clock());
+        let (cpu, at, clock) = (i.stop.cpu(), Moment::now(), i.clock());
         let Some(rest) = i.rest.as_mut() else { return (false, false) };
         let now_is = cpu.zip(sample(&i.stop.members()));
         let judged = now_is.and_then(|(cpu, (each, all))| Some((each, rest.judge(clock, all.claimed, cpu, self.of.limit())?)));
@@ -407,7 +408,7 @@ impl Watch {
     /// What it did until `then` is forgotten, and what stayed each time.
     fn forget(&self, then: Instant) {
         let mut i = self.inner();
-        (i.course, i.growth, i.highest) = (i.course.since(then), Growth::default(), i.highest.since(then));
+        (i.course, i.growth, i.highest) = (i.course.since(then), i.growth.since(then), i.highest.since(then));
         i.forgotten = Some(then);
     }
 
@@ -452,8 +453,8 @@ impl Watch {
 
     fn facts(&self, i: &Inner, trouble: Trouble, event: Event) -> Facts {
         // What grows says nothing of why it ended.
-        let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, event, highest: i.highest.clone(), clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), since: i.forgotten, at: Instant::now(), when: now(), wrote: None }
+        let growth = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clone() } else { Growth::default() };
+        Facts { of: self.of.clone(), trouble, event, highest: i.highest.clone(), growth, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), since: i.forgotten, at: Instant::now(), when: now(), wrote: None }
     }
 
     /// The most it had at rest since this was asked last.
@@ -488,8 +489,8 @@ impl Inner {
             return false;
         }
         let claimed = self.stop.claimed();
-        let at = now();
-        let mut add = |did| self.course.push(Step::new(at, None, did, claimed));
+        let (at, moment) = (now(), Moment::now());
+        let mut add = |did| self.course.push(Step { at, who: None, did, claimed, moment });
         match (self.panel, panel) {
             (false, true) => add(Did::PanelOpened),
             (true, false) => add(Did::PanelClosed),
@@ -505,13 +506,13 @@ impl Inner {
             add(Did::Done { job, times: 1, ms: since.elapsed().as_millis() as u64 });
         }
         if let Some((job, _)) = done.filter(|(job, _)| *job != Job::News) {
-            self.growth.did(Over::Job(job), claimed);
+            self.growth.did(Over::Job(job), claimed, moment);
         }
         if self.panel && !panel {
-            self.growth.did(Over::Panel, claimed);
+            self.growth.did(Over::Panel, claimed, moment);
         }
         if self.window && !window {
-            self.growth.did(Over::Window, claimed);
+            self.growth.did(Over::Window, claimed, moment);
         }
         if let Some(claimed) = claimed {
             self.memory = (claimed > 2 * limit).then(|| self.memory.unwrap_or(at));
@@ -812,6 +813,7 @@ impl Resident {
 mod tests {
     use super::super::panel_tests::{echo_program, gone, install_kind, native, temp_dir, until};
     use super::*;
+    use ft_common::health::Clue;
 
     const KEPT: &str = r#","background":true"#;
     const LONG: Duration = Duration::from_secs(61);
@@ -900,7 +902,7 @@ mod tests {
         let told: Vec<Facts> = p.last_news(Duration::from_secs(20)).into_iter().filter_map(|n| if let News::Trouble(f) = n { Some(*f) } else { None }).collect();
         let [f] = &told[..] else { panic!("{told:?}") };
         assert!(matches!(f.trouble, Trouble::Memory { claimed, limit, .. } if limit == 10 * MB && claimed > 25 * MB), "{f:?}");
-        let Some(Clue::Grows { what: Over::Panel, times, each }) = f.clue else { panic!("{:?}", f.clue) };
+        let Some(Clue::Grows { what: Over::Panel, times, each }) = f.growth.clue() else { panic!("{:?}", f.growth) };
         assert!(times >= 4 && each > 9 * MB / 2 && each < 6 * MB, "{times} {each}");
         let made = f.made.as_ref().expect("looked into");
         assert!(made.large > 25 * MB && made.threads > 0 && f.first.as_ref().is_some_and(|first| first.large < made.large), "{made:?}");
@@ -911,19 +913,18 @@ mod tests {
         // Seen again, it is no other.
         assert_eq!(later(&mut p), State::Unwell);
         // What was done until 清空日志 is in none after it, also not as more of the same.
-        let then = Instant::now();
+        // That was its most until then, and is not any more.
+        watch(&p).inner().highest.read(99 * MB, Moment::now());
+        let then = Moment::border();
         std::thread::sleep(Duration::from_millis(2));
         // What is done after that is, though it was there before this was asked for.
-        let at = Instant::now();
-        // That was its most until then, and is not any more.
-        watch(&p).inner().highest = Most::default();
-        watch(&p).inner().highest.read(99 * MB, then);
-        watch(&p).inner().highest.read(9 * MB, at);
+        watch(&p).inner().highest.read(9 * MB, Moment::now());
         watch(&p).inner().course.push(Step::new(now(), None, Did::Updated, None));
         p.forget_done(then);
-        assert_eq!(watch(&p).inner().highest.get(), Some((9 * MB, at)));
+        assert!(watch(&p).inner().highest.get().is_some_and(|(most, at)| most == 9 * MB && at > then));
+        assert_eq!(watch(&p).inner().growth.clue(), None);
         assert!(watch(&p).inner().course.with(&Course::default()).iter().map(|s| s.did).eq([Did::Updated]));
-        p.forget_done(Instant::now());
+        p.forget_done(Moment::border());
         assert_eq!(watch(&p).inner().highest.get(), None);
         assert!(watch(&p).inner().course.with(&Course::default()).is_empty());
         assert!(p.take_news().iter().all(|n| !matches!(n, News::Trouble(_))));
@@ -1109,7 +1110,7 @@ mod tests {
     fn a_failure_of_before_is_forgotten_with_the_rest() {
         let (data, mut p) = begun("watch-before", "");
         watch(&p).fails();
-        p.forget_done(Instant::now());
+        p.forget_done(Moment::border());
         let run = p.background.list[0].run;
         p.over(run, Some(Fault::Time));
         assert!(p.courses["echo"].1.with(&Course::default()).is_empty());
