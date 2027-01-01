@@ -2159,6 +2159,7 @@ impl PluginLoop {
         let mut actions = match result {
             Ok(actions) => actions,
             Err(fault) => {
+                self.status.watch.fails();
                 if self.closing {
                     log(&format!("plugin {}: stopped as it closed; {fault:?}", self.id));
                 } else {
@@ -3374,6 +3375,8 @@ impl Plugins {
             }
             return true;
         }
+        // One that has no panel came back above, and is no open one that closes either.
+        debug_assert!(!calls.status.alone);
         self.news.push(News::did(&calls.status.watch, Did::PanelOpened));
         self.open = Some(Open {
             gen,

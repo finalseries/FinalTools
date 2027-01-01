@@ -26,6 +26,8 @@ pub const KEPT: usize = 20;
 pub const KEPT_SECS: u64 = 30 * 24 * 60 * 60;
 /// The most steps a record holds (REQ-464 ②).
 pub const STEPS: usize = 50;
+/// So many are held each for itself, as one that is heard of late may have been between any two.
+const HELD: usize = 4 * STEPS;
 /// What is left after something was done is more than this, or it is none.
 const LEFT: u64 = MB / 2;
 /// The most processes a record lists.
@@ -357,25 +359,15 @@ pub struct Course(Vec<Step>);
 
 impl Course {
     /// Adds `step`. Things of one kind done one after the other are one step.
-    /// Takes `step` in where it belongs: one may be heard of late. The same thing done several times in a row is one step.
+    /// Takes `step` in where it belongs: one may be heard of late.
     pub fn push(&mut self, step: Step) {
-        let at = self.0.partition_point(|s| s.order() <= step.order());
-        let alike = |other: &Step| match (other.did, step.did) {
-            (Did::Done { job: a, times: n, ms: x }, Did::Done { job: b, times: m, ms: y }) if a == b && other.who == step.who => Some(Did::Done { job: a, times: n.saturating_add(m), ms: x.max(y) }),
-            _ => None,
-        };
-        // What it had is that of the later one.
-        if let Some(did) = at.checked_sub(1).and_then(|before| alike(&self.0[before])) {
-            self.0[at - 1] = Step { did, ..step };
-            return;
-        }
-        if let Some(did) = self.0.get(at).and_then(alike) {
-            self.0[at].did = did;
-            return;
-        }
-        self.0.insert(at, step);
-        if self.0.len() > STEPS {
-            self.0.remove(0);
+        self.0.insert(self.0.partition_point(|s| s.order() <= step.order()), step);
+        if self.0.len() > HELD {
+            let recent = self.0.split_off(HELD / 2);
+            let mut old = in_a_row(self.0.drain(..));
+            old.drain(..old.len().saturating_sub(STEPS));
+            old.extend(recent);
+            self.0 = old;
         }
     }
 
@@ -383,6 +375,7 @@ impl Course {
     pub fn with(&self, other: &Course) -> Vec<Step> {
         let mut all: Vec<Step> = self.0.iter().chain(&other.0).cloned().collect();
         all.sort_by_key(Step::order);
+        let mut all = in_a_row(all);
         all.split_off(all.len().saturating_sub(STEPS))
     }
 
@@ -395,6 +388,22 @@ impl Course {
     pub fn ends_with(&self, did: Did) -> bool {
         self.0.last().is_some_and(|s| s.did == did)
     }
+}
+
+/// The same thing done several times in a row is one step, and what it had is that of the last.
+fn in_a_row(all: impl IntoIterator<Item = Step>) -> Vec<Step> {
+    let mut out: Vec<Step> = Vec::new();
+    for mut step in all {
+        match (out.last_mut(), step.did) {
+            (Some(Step { who, did: Did::Done { job: before, times: n, ms: x }, .. }), Did::Done { job, times: m, ms: y }) if *before == job && *who == step.who => {
+                step.did = Did::Done { job, times: n.saturating_add(m), ms: y.max(*x) };
+                out.pop();
+            }
+            _ => {}
+        }
+        out.push(step);
+    }
+    out
 }
 
 /// What is left after the same thing was done several times in a row: a memory that grows each time.
@@ -834,7 +843,9 @@ impl Kept {
             new.times = old.times.saturating_add(one);
             let is_alike = new.is_alike(&old);
             new.alike = if is_alike { old.alike.saturating_add(one) } else { 1 };
-            if new.moment.0 < old.moment.0 {
+            if new.moment.0 < old.moment.0 && one == 0 {
+                new = old;
+            } else if new.moment.0 < old.moment.0 {
                 // Where it stands among those before is not known, which changes nothing where all are alike: only what is sure is said.
                 let alike = match is_alike {
                     true if old.alike == old.times => new.alike,
@@ -963,30 +974,40 @@ mod tests {
         for at in 1..=3 {
             course.push(step(at, Did::Done { job: Job::Input, times: 1, ms: 10 * (4 - at) }, at));
         }
+        let all = |course: &Course| course.with(&Course::default());
         // What it had after the last one is not what it had after the one before.
         let mut unread = course.clone();
         unread.push(Step { claimed: None, ..step(4, Did::Done { job: Job::Input, times: 1, ms: 1 }, 0) });
-        assert_eq!((unread.0.len(), unread.0[0].at, unread.0[0].claimed), (1, 4, None));
+        assert_eq!(all(&unread), [Step { claimed: None, ..step(4, Did::Done { job: Job::Input, times: 4, ms: 30 }, 0) }]);
         course.push(step(4, Did::PanelClosed, 9));
-        assert_eq!(course.0, [step(3, Did::Done { job: Job::Input, times: 3, ms: 30 }, 3), step(4, Did::PanelClosed, 9)]);
+        assert_eq!(all(&course), [step(3, Did::Done { job: Job::Input, times: 3, ms: 30 }, 3), step(4, Did::PanelClosed, 9)]);
         for at in 0..60 {
             course.push(step(10 + at, if at % 2 == 0 { Did::PanelOpened } else { Did::PanelClosed }, at));
         }
-        assert_eq!((course.0.len(), course.0[0].at, course.0[STEPS - 1].claimed), (STEPS, 20, Some(59 * MB)));
+        let full = all(&course);
+        assert_eq!((full.len(), full[0].at, full[STEPS - 1].claimed), (STEPS, 20, Some(59 * MB)));
         // One heard of late takes the place of none that happened after it.
-        let full = course.clone();
-        course.push(step(5, Did::Summoned, 0));
-        assert_eq!(course.0, full.0);
-        course.push(step(25, Did::Summoned, 0));
-        assert!(course.0.len() == STEPS && course.0[0].at == 21 && course.0.iter().any(|s| s.did == Did::Summoned));
-        let course = full;
-        // Nor is it taken for more of what came after something else.
+        let mut late = course.clone();
+        late.push(step(5, Did::Summoned, 0));
+        assert_eq!(all(&late), full);
+        late.push(step(25, Did::Summoned, 0));
+        let late = all(&late);
+        assert!(late.len() == STEPS && late[0].at == 21 && late.iter().any(|s| s.did == Did::Summoned));
+        // Nor is any taken for more of what was before or after something else, whichever is heard of first.
         let done = Did::Done { job: Job::Input, times: 1, ms: 5 };
-        let mut late = Course::default();
-        for (at, did) in [(2, Did::PanelClosed), (4, done), (1, done), (3, done)] {
-            late.push(step(at, did, at));
+        let steps = [(1, done), (2, Did::PanelClosed), (3, done), (4, done)];
+        for order in [[1, 3, 0, 2], [0, 2, 3, 1], [3, 2, 1, 0]] {
+            let mut late = Course::default();
+            order.iter().for_each(|i| late.push(step(steps[*i].0, steps[*i].1, steps[*i].0)));
+            assert_eq!(all(&late), [step(1, done, 1), step(2, Did::PanelClosed, 2), step(4, Did::Done { job: Job::Input, times: 2, ms: 5 }, 4)]);
         }
-        assert_eq!(late.0, [step(1, done, 1), step(2, Did::PanelClosed, 2), step(4, Did::Done { job: Job::Input, times: 2, ms: 5 }, 4)]);
+        // However often it is, it takes no more room.
+        let mut often = Course::default();
+        for at in 0..10 * HELD as u64 {
+            often.push(step(at, done, at));
+        }
+        assert!(often.0.len() <= HELD);
+        assert!(matches!(all(&often)[..], [Step { did: Did::Done { times, .. }, .. }] if times as usize == 10 * HELD));
         let mut other = Course::default();
         other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
         other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });
@@ -1060,6 +1081,15 @@ mod tests {
         assert_eq!(back.records.iter().map(|r| r.at).collect::<Vec<_>>(), [1, 3, 2, 4]);
         kept.take(record(quit(5), 30), 30);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].clue()), (4, 1, None));
+        // One told of again changes nothing of what came after it.
+        let mut again = Kept::default();
+        let first = record(quit(5), 1);
+        for r in [first.clone(), record(quit(101), 2), record(quit(101), 3)] {
+            again.take(r, 3);
+        }
+        let before = again.records.clone();
+        again.take(first, 4);
+        assert!(again.records == before && (before[0].times, before[0].alike) == (3, 2));
         kept.take(record(Trouble::Hung { job: Some(Job::Input), ms: 10_000 }, 40), 40);
         kept.take(Record { version: "1.1.0".into(), ..record(quit(5), 50) }, 50);
         kept.take(Record { part: Part::Main, ..record(quit(5), 60) }, 60);

@@ -64,6 +64,8 @@ struct Inner {
     /// It got as far as running, and it is over: each is told once, and no end without a start.
     ran: bool,
     over: bool,
+    /// When it failed, if it did, also by the clock, and what this program had then: the window may hear of it much later.
+    failed: Option<(Instant, u64, Option<u64>)>,
     /// It got as far as having nothing to do once.
     settled: bool,
     doing: Option<(Job, Instant)>,
@@ -282,10 +284,17 @@ impl Watch {
         if std::mem::replace(&mut i.over, true) || !i.ran {
             return None;
         }
+        let step = i.step_over(did);
         if !i.course.ends_with(Did::Quit) {
-            i.course.push(Step::new(now(), None, did, None));
+            i.course.push(Step { claimed: None, ..step.clone() });
         }
-        Some(News::did(self, did))
+        Some(News::Did(self.of(), step))
+    }
+
+    /// It failed just now.
+    pub(super) fn fails(&self) {
+        let when = (Instant::now(), now(), crate::app::health::main_claimed());
+        self.inner().failed.get_or_insert(when);
     }
 
     /// It is about to be handed `call`: what it rested until now is over, and what came of that, if it is worth a record.
@@ -428,22 +437,24 @@ impl Watch {
     pub(super) fn ended(&self, fault: &Fault, row: u32) -> Option<Facts> {
         let mut i = self.inner();
         let code = i.stop.exit_code();
-        let ran = i.started.map_or(0, |s| s.elapsed().as_secs());
+        let (at, when) = i.failed.map_or_else(|| (Instant::now(), now()), |(at, when, _)| (at, when));
+        let ran = i.started.map_or(0, |s| at.saturating_duration_since(s).as_secs());
         let trouble = match fault {
             Fault::Cancelled => return None,
-            Fault::Time => Trouble::Hung { job: i.doing.map(|(job, _)| job), ms: i.doing.map_or(0, |(_, since)| since.elapsed().as_millis() as u64) },
+            Fault::Time => Trouble::Hung { job: i.doing.map(|(job, _)| job), ms: i.doing.map_or(0, |(_, since)| at.saturating_duration_since(since).as_millis() as u64) },
             // The host ended it otherwise, and that code is the host's.
             Fault::Launch(why) => Trouble::NotStarted { code: code.filter(|_| why == "Exited"), row },
             Fault::Exited => Trouble::Quit { code, ran, row, sent: false },
             Fault::Host(_) => Trouble::Quit { code: None, ran, row, sent: true },
         };
         if i.ran {
-            i.course.push(Step::new(now(), None, Did::Quit, None));
+            let step = i.step_over(Did::Quit);
+            i.course.push(Step { claimed: None, ..step });
         }
         // One that was ended by the host wrote nothing about that.
         let itself = matches!(trouble, Trouble::Quit { sent: false, .. } | Trouble::NotStarted { code: Some(_), .. });
         let wrote = i.stop.pid().filter(|_| itself).zip(i.words.as_ref()).and_then(|(pid, words)| words.wrote(pid));
-        Some(Facts { wrote, ..self.facts(&i, trouble) })
+        Some(Facts { wrote, at, when, ..self.facts(&i, trouble) })
     }
 
     fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
@@ -471,6 +482,14 @@ impl Watch {
 }
 
 impl Inner {
+    /// That it is over, which was as it failed if it did, with what this program had then.
+    fn step_over(&self, did: Did) -> Step {
+        match self.failed {
+            Some((at, when, claimed)) => Step { moment: at.into(), ..Step::new(when, None, did, claimed) },
+            None => Step::new(now(), None, did, crate::app::health::main_claimed()),
+        }
+    }
+
     /// It rests from now on, if its time of the processor can be read; that is tried again otherwise.
     fn lies_down(&mut self) {
         self.rest = self.stop.cpu().map(|cpu| Rest::new(Instant::now(), cpu));
@@ -914,6 +933,24 @@ mod tests {
         let told = troubles(&mut p);
         let steps: Vec<Did> = told[0].course.with(&Course::default()).iter().map(|s| s.did).collect();
         assert!(steps.first() == Some(&Did::Started) && steps.last() == Some(&Did::Quit), "{steps:?}");
+        drop(p);
+        gone(&data);
+    }
+
+    /// A failure is of the moment it was noticed at, however late the window hears of it.
+    #[test]
+    fn a_failure_is_of_its_own_moment() {
+        let (data, p) = begun("watch-late", "");
+        let w = watch(&p);
+        w.inner().doing = Some((Job::Input, Instant::now()));
+        w.fails();
+        std::thread::sleep(Duration::from_millis(60));
+        let heard = Instant::now() - Duration::from_millis(50);
+        let f = w.ended(&Fault::Time, 1).unwrap();
+        assert!(f.at <= heard && matches!(f.trouble, Trouble::Hung { job: Some(Job::Input), ms } if ms < 50), "{f:?}");
+        assert!(f.course.until(f.at).ends_with(Did::Quit));
+        assert!(matches!(w.is_over(Did::Quit), Some(News::Did(_, step)) if step.moment.is_until(f.at) && step.claimed.is_some()));
+        assert!(w.is_over(Did::Ended).is_none());
         drop(p);
         gone(&data);
     }

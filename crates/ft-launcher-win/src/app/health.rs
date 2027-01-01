@@ -373,7 +373,6 @@ impl Hub {
 
     /// A record about `part` with what is the same in all of them.
     fn record(&self, part: Part, name: Name, version: String, trouble: Trouble) -> Record {
-        let highs = if let Part::Plugin(id) = &part { self.kept.both(id, &version, Moment::now()) } else { Vec::new() };
         Record {
             part,
             name,
@@ -386,7 +385,7 @@ impl Hub {
             trouble,
             alike: 1,
             clue: None,
-            highs,
+            highs: Vec::new(),
             made: None,
             first: None,
             processes: Vec::new(),

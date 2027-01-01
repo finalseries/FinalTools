@@ -101,7 +101,7 @@ fn keep(panics: &mut Vec<(String, String)>, payload: &(dyn Any + Send), place: S
 /// words.
 fn text_of(panics: &[(String, String)], payload: &(dyn Any + Send)) -> String {
     let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
-    let places = panics.iter().filter(|(s, _)| s == said).map(|(_, place)| format!("\na panic that said this was at {place}"));
+    let places = panics.iter().filter(|(s, _)| s == said).map(|(_, place)| format!("\n(a panic that said the same, this one or another, was at {place})"));
     format!("panicked:\n{said}{}", places.collect::<String>())
 }
 
@@ -425,8 +425,8 @@ mod tests {
             keep(&mut panics, &said.to_string(), place.into());
         }
         assert_eq!(panics.len(), 4);
-        assert_eq!(text_of(&panics, &"first"), "panicked:\nfirst\na panic that said this was at a.rs:1");
-        assert_eq!(text_of(&panics, &"twice".to_string()), "panicked:\ntwice\na panic that said this was at c.rs:1\na panic that said this was at d.rs:1");
+        assert_eq!(text_of(&panics, &"first"), "panicked:\nfirst\n(a panic that said the same, this one or another, was at a.rs:1)");
+        assert_eq!(text_of(&panics, &"twice".to_string()), "panicked:\ntwice\n(a panic that said the same, this one or another, was at c.rs:1)\n(a panic that said the same, this one or another, was at d.rs:1)");
         assert_eq!(text_of(&panics, &"second"), "panicked:\nsecond", "one only ends like it");
         assert!(!text_of(&panics, &7).contains(".rs"));
         let long = "x".repeat(PANIC_TEXT + 1);

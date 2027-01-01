@@ -406,6 +406,8 @@ struct Sample {
     parts: Vec<PartNow>,
     /// Of each, its share of all processors since the reading before; none where there is no such.
     shares: Vec<Option<f64>>,
+    /// The memory of the computer, as it was read then; 0 where it was not.
+    installed: u64,
     /// How many installed plug-ins did not run.
     idle: usize,
 }
@@ -447,7 +449,6 @@ struct Live {
     latest: Option<Rc<Sample>>,
     /// What was read between two of them in the last minute.
     between: Vec<Rc<Sample>>,
-    installed: u64,
     records: Vec<Record>,
     /// 0 is the memory, 1 the processor.
     kind: usize,
@@ -556,7 +557,7 @@ impl Live {
                 self.seen.push(p.part.clone());
             }
         }
-        let sample = Rc::new(Sample { at, parts: now.parts, shares, idle: now.idle });
+        let sample = Rc::new(Sample { at, parts: now.parts, shares, idle: now.idle, installed: now.installed });
         // What is read because something was pressed is no bar of its own, unless it is the first of all.
         if is_bar || self.samples.is_empty() {
             self.samples.push_back(sample.clone());
@@ -572,7 +573,7 @@ impl Live {
         if !self.samples.iter().any(|s| Some(s.at) == self.chosen) {
             self.chosen = None;
         }
-        (self.installed, self.records) = (now.installed, now.records);
+        self.records = now.records;
     }
 
     fn latest(&self) -> Option<&Sample> {
@@ -817,7 +818,7 @@ impl Live {
         let waiting = ours().filter(|i| moment.waits(*i, kind)).count();
         let missing = ours().filter(|i| moment.use_of(*i, kind).is_none() && !moment.waits(*i, kind) && !moment.parts[*i].is_stopped()).count();
         let mut note = match (kind, total) {
-            (0, Some(t)) if self.installed > 0 => text::of_memory(&percent((t * 1000.0 / self.installed as f64).round() as u32), self.installed),
+            (0, Some(t)) if moment.installed > 0 => text::of_memory(&percent((t * 1000.0 / moment.installed as f64).round() as u32), moment.installed),
             (0, _) => text::used().into(),
             _ => text::of_computer().into(),
         };
@@ -1224,7 +1225,7 @@ mod tests {
         let now = |a, b, ms| RunningNow { parts: vec![part(Part::Main, a, ms, State::Unjudged), part(plugin("echo"), b, ms / 2, State::High)], installed: 1000 * MB, processors: 4, idle: 2, ..RunningNow::default() };
         begun(now(100, 20, 0));
         let start = with_live(|l| l.samples[0].at).unwrap();
-        with_live(|l| l.take(now(200, 50, 800), start + Duration::from_secs(2), true));
+        with_live(|l| l.take(RunningNow { installed: 0, ..now(200, 50, 800) }, start + Duration::from_secs(2), true));
         with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(4), true));
         let u = usage();
         assert_eq!((u.total.as_str(), &u.bars[..], u.chosen), ("350 MB", &[Some(343), Some(714), Some(1000)][..], None));
@@ -1235,6 +1236,10 @@ mod tests {
         let u = usage();
         assert_eq!((u.total.as_str(), u.when.as_str(), u.chosen, u.back.is_some()), ("120 MB", "4 秒前", Some(0), true));
         assert_eq!(rows()[1].1, "100 MB");
+        assert!(u.note.contains("12.0%"), "{}", u.note);
+        // How much the computer has could not be read then.
+        event(&Event::Choose(ids::MINUTE, 1));
+        assert_eq!((usage().total.as_str(), usage().note.as_str()), ("250 MB", text::used()));
         event(&Event::Click(ids::NOW));
         assert_eq!(usage().chosen, None);
         // 800 ms of 2 s of 4 processors is a tenth; the first reading has none before it.
