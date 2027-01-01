@@ -1873,8 +1873,10 @@ impl PluginLoop {
             let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, stays: self.status.may_stay.then(|| self.status.stays.load(Ordering::Acquire)), before: std::mem::take(&mut self.before) };
             let started = opener(start).map(|(running, actions)| {
                 self.running = Some(running);
-                if self.back.send(Back::Did(Box::new(News::did(&self.status.watch, Did::Started)))).is_ok() {
-                    (self.wake)();
+                if let Some(news) = self.status.watch.began() {
+                    if self.back.send(Back::Did(Box::new(news))).is_ok() {
+                        (self.wake)();
+                    }
                 }
                 actions
             });
@@ -3719,12 +3721,12 @@ impl Plugins {
         self.live.store(0, Ordering::Release);
         if let Some(calls) = &open.calls {
             let leaves = stays && !grace.is_zero();
-            self.news.push(News::did(&calls.status.watch, if leaves { Did::PanelClosed } else { Did::Ended }));
             if leaves {
+                self.news.push(News::did(&calls.status.watch, Did::PanelClosed));
                 let _ = calls.send(Call::Leave);
                 return;
             }
-            self.let_go_of(&calls.status);
+            self.let_go_of(&calls.status, Did::Ended);
             self.background.forget(open.run);
             if open.run != 0 {
                 self.reset_preview(&id);

@@ -61,6 +61,9 @@ struct Inner {
     stop: Stop,
     started: Option<Instant>,
     words: Option<Words>,
+    /// It got as far as running, and it is over: each is told once, and no end without a start.
+    ran: bool,
+    over: bool,
     /// It got as far as having nothing to do once.
     settled: bool,
     doing: Option<(Job, Instant)>,
@@ -261,6 +264,30 @@ impl Watch {
         (i.stop, i.started, i.words, i.doing) = (stop.clone(), Some(now), words, Some((Job::Starting, now)));
     }
 
+    /// It started, and runs from here on.
+    pub(super) fn began(&self) -> Option<News> {
+        let mut i = self.inner();
+        if i.over {
+            return None;
+        }
+        i.ran = true;
+        let claimed = i.stop.claimed();
+        i.course.push(Step::new(now(), None, Did::Started, claimed));
+        Some(News::did(self, Did::Started))
+    }
+
+    /// It is over: as it was told to, or ([`Did::Quit`]) for a failure.
+    fn is_over(&self, did: Did) -> Option<News> {
+        let mut i = self.inner();
+        if std::mem::replace(&mut i.over, true) || !i.ran {
+            return None;
+        }
+        if !i.course.ends_with(Did::Quit) {
+            i.course.push(Step::new(now(), None, did, None));
+        }
+        Some(News::did(self, did))
+    }
+
     /// It is about to be handed `call`: what it rested until now is over, and what came of that, if it is worth a record.
     pub(super) fn takes(&self, call: &Call) -> Vec<Facts> {
         let found = looked_into(self.judge());
@@ -298,9 +325,6 @@ impl Watch {
             let at = now();
             let limit = self.of.limit();
             let mut add = |did| i.course.push(Step::new(at, None, did, claimed));
-            if !i.settled {
-                add(Did::Started);
-            }
             match (i.panel, panel) {
                 (false, true) => add(Did::PanelOpened),
                 (true, false) => add(Did::PanelClosed),
@@ -413,7 +437,7 @@ impl Watch {
             Fault::Exited => Trouble::Quit { code, ran, row, sent: false },
             Fault::Host(_) => Trouble::Quit { code: None, ran, row, sent: true },
         };
-        if !matches!(trouble, Trouble::NotStarted { .. }) {
+        if i.ran {
             i.course.push(Step::new(now(), None, Did::Quit, None));
         }
         // One that was ended by the host wrote nothing about that.
@@ -661,10 +685,9 @@ impl Plugins {
     pub(super) fn panel_ended(&mut self, fault: &Fault) {
         let Some(open) = self.open.as_ref().filter(|o| o.run == 0) else { return };
         let Some(status) = open.calls.as_ref().map(|c| c.status.clone()) else { return };
-        if let Some(facts) = status.watch.ended(fault, 1) {
-            self.news.extend([News::did(&status.watch, Did::Quit), News::Trouble(Box::new(facts))]);
-        }
-        self.let_go_of(&status);
+        let facts = status.watch.ended(fault, 1);
+        self.let_go_of(&status, if facts.is_some() { Did::Quit } else { Did::Ended });
+        self.tell(facts);
     }
 
     /// The watch of a process about to be started for `plugin`. What the one before did is taken over once it is ([`Plugins::start_loop`]).
@@ -672,17 +695,15 @@ impl Plugins {
         Watch::new(plugin, self.courses.get(&plugin.id).cloned())
     }
 
-    /// Process `status` is none the window knows from here on: what it had at rest is kept, and what it did, for a record about the
+    /// Process `status` is none the window knows from here on, for a failure or as it was told to (`did`): what it had at rest is kept, and what it did, for a record about the
     /// next one.
-    pub(super) fn let_go_of(&mut self, status: &Status) {
+    pub(super) fn let_go_of(&mut self, status: &Status, did: Did) {
         let (watch, of) = (&status.watch, &status.watch.of);
         let found = looked_into(watch.judge());
         self.tell(found);
         self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most, Instant::now())));
-        let mut course = watch.inner().course.clone();
-        if !course.ends_with(Did::Quit) {
-            course.push(Step::new(now(), None, Did::Ended, None));
-        }
+        self.news.extend(watch.is_over(did));
+        let course = watch.inner().course.clone();
         self.courses.insert(of.id.clone(), (of.version.clone(), course));
     }
 }
@@ -725,6 +746,8 @@ mod tests {
             p.poll();
             std::thread::sleep(Duration::from_millis(5));
         }
+        // What it did until then is heard of.
+        p.poll();
     }
 
     /// Its panel opens, it does `what`, and the panel closes.
@@ -860,12 +883,17 @@ mod tests {
         gone(&data);
     }
 
-    /// That it started is told once it did, and not of one that could not.
+    /// That it started is told once it did, and not of one that could not: nor does that one end.
     #[test]
     fn only_one_that_started_is_said_to_have() {
-        let started = |p: &mut Plugins| p.take_news().into_iter().filter(|n| matches!(n, News::Did(_, step) if step.did == Did::Started && step.claimed.is_some())).count();
+        let did = |p: &mut Plugins| p.take_news().into_iter().filter_map(|n| if let News::Did(_, step) = n { Some(step.did) } else { None }).collect::<Vec<_>>();
         let (data, mut p) = begun("watch-starts", "");
-        assert_eq!(started(&mut p), 1);
+        assert_eq!(did(&mut p), [Did::Started]);
+        let first = watch(&p).inner().course.with(&Course::default());
+        assert!(matches!(&first[..], [s] if s.did == Did::Started && s.claimed.is_some()), "{first:?}");
+        let _ = p.end_plugin("echo");
+        assert_eq!(did(&mut p), [Did::Ended]);
+        assert!(p.courses["echo"].1.with(&Course::default()).iter().map(|s| s.did).eq([Did::Started, Did::Ended]));
         drop(p);
         gone(&data);
         let data = temp_dir("watch-starts-not");
@@ -874,7 +902,18 @@ mod tests {
         assert!(p.open_row(0, "echo ").is_some());
         until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
         assert!(p.news.iter().any(|n| matches!(n, News::Trouble(f) if matches!(f.trouble, Trouble::NotStarted { .. }))), "{:?}", p.news);
-        assert_eq!(started(&mut p), 0);
+        assert_eq!(did(&mut p), [Did::PanelOpened]);
+        drop(p);
+        gone(&data);
+        // One that fails over the first it is handed did start.
+        let data = temp_dir("watch-starts-and-quits");
+        install_kind(&data, "echo", &std::fs::read(echo_program()).unwrap(), "");
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo !exit 7").is_some());
+        until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
+        let told = troubles(&mut p);
+        let steps: Vec<Did> = told[0].course.with(&Course::default()).iter().map(|s| s.did).collect();
+        assert!(steps.first() == Some(&Did::Started) && steps.last() == Some(&Did::Quit), "{steps:?}");
         drop(p);
         gone(&data);
     }

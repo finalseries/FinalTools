@@ -345,6 +345,10 @@ impl Step {
     pub fn new(at: u64, who: Option<Who>, did: Did, claimed: Option<u64>) -> Step {
         Step { at, who, did, claimed, moment: Moment::now() }
     }
+
+    fn order(&self) -> (Option<Instant>, u64) {
+        (self.moment.0, self.at)
+    }
 }
 
 /// The last [`STEPS`] things that happened, the oldest first.
@@ -363,16 +367,18 @@ impl Course {
                 }
             }
         }
-        if self.0.len() >= STEPS {
-            self.0.remove(0);
-        }
         self.0.push(step);
+        // One may be heard of late: what goes is the first that happened.
+        if self.0.len() > STEPS {
+            let first = self.0.iter().enumerate().min_by_key(|(_, s)| s.order()).map_or(0, |(i, _)| i);
+            self.0.remove(first);
+        }
     }
 
     /// The last [`STEPS`] of both, in the order they happened.
     pub fn with(&self, other: &Course) -> Vec<Step> {
         let mut all: Vec<Step> = self.0.iter().chain(&other.0).cloned().collect();
-        all.sort_by_key(|s| (s.moment.0, s.at));
+        all.sort_by_key(Step::order);
         all.split_off(all.len().saturating_sub(STEPS))
     }
 
@@ -957,6 +963,13 @@ mod tests {
             course.push(step(10 + at, if at % 2 == 0 { Did::PanelOpened } else { Did::PanelClosed }, at));
         }
         assert_eq!((course.0.len(), course.0[0].at, course.0[STEPS - 1].claimed), (STEPS, 20, Some(59 * MB)));
+        // One heard of late takes the place of none that happened after it.
+        let full = course.clone();
+        course.push(step(5, Did::Summoned, 0));
+        assert_eq!(course.0, full.0);
+        course.push(step(25, Did::Summoned, 0));
+        assert!(course.0.len() == STEPS && course.0[0].at == 21 && course.ends_with(Did::Summoned));
+        let course = full;
         let mut other = Course::default();
         other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
         other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });
