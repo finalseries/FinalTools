@@ -28,7 +28,7 @@ use std::{
 };
 use windows::Win32::{
     Foundation::{ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE, ERROR_HANDLE_DISK_FULL, GENERIC_WRITE},
-    Storage::FileSystem::{DELETE, FILE_SHARE_READ},
+    Storage::FileSystem::{DELETE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ},
 };
 
 /// Pictures that wait to be written.
@@ -168,9 +168,11 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
         file: film, number, ..
     } = &plan.film;
     let source = hold(film, shared)?;
-    // Another one has its name.
-    if number.is_some_and(|number| Number::of_open(&source).is_ok_and(|there| there != number)) {
-        return Err(Unmade::Gone);
+    if let Some(number) = number {
+        // Another one has its name, or a link that leads to one.
+        if Number::of_open(&source).map_err(|_| Unmade::Read)? != *number {
+            return Err(Unmade::Gone);
+        }
     }
     let folder = film.parent().ok_or(Unmade::Write)?;
     enough(folder)?;
@@ -208,6 +210,7 @@ fn hold(film: &Path, shared: &Shared) -> Result<File, Unmade> {
         let read = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
             .open(film);
         match read {
             Ok(film) => return Ok(film),
