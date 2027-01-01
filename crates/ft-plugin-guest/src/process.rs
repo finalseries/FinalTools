@@ -78,38 +78,41 @@ impl Crash {
     }
 }
 
-/// The panics of the process so far, on any thread: what each said, and where that was, if it was the same place each time. One that was
-/// caught may be thrown on later, and only what it said comes with it then.
+/// The panics of the process so far, on any thread: what each said, and where those that said it were. What the process ends with comes
+/// with its words alone: one may have been caught before, or thrown on with words that another said.
 static PANICS: Mutex<Panics> = Mutex::new(Panics(Vec::new()));
 
-struct Panics(Vec<(String, Option<String>)>);
+struct Panics(Vec<(String, Vec<String>)>);
 
 impl Panics {
-    /// The process may catch each and go on for long: all of them together are no longer than this, and one that finds no room has no place.
+    /// The process may catch each and go on for long: all of them together are no longer than this, and no more are remembered.
     const MOST: usize = 4 * CRASH_TEXT;
     /// About what one takes besides its words.
     const EACH: usize = 128;
+    /// So many places are told.
+    const PLACES: usize = 4;
 
     fn add(&mut self, payload: &(dyn Any + Send), place: Option<&Location>) {
         let Some(said) = said_by(payload) else { return };
-        let place = place.map(Location::to_string);
-        if let Some((_, was)) = self.0.iter_mut().find(|(words, _)| words == said) {
-            if *was != place {
-                *was = None;
+        let Some(place) = place.map(Location::to_string) else { return };
+        if let Some((_, places)) = self.0.iter_mut().find(|(words, _)| words == said) {
+            if places.len() < Self::PLACES && !places.contains(&place) {
+                places.push(place);
             }
         } else if said.len() + self.0.iter().map(|(words, _)| words.len() + Self::EACH).sum::<usize>() <= Self::MOST {
-            self.0.push((said.to_string(), place));
+            self.0.push((said.to_string(), vec![place]));
         }
     }
 
-    /// The error text of the panic with `payload`, which the process ends with.
+    /// The error text of the panic with `payload`, which the process ends with. Nothing tells which of those that said the same it is, or
+    /// whether it is any: all of them are told, as what they are.
     fn text_of(&self, payload: &(dyn Any + Send)) -> String {
         let Some(said) = said_by(payload) else { return "panicked with something that is no text".into() };
-        let place = self.0.iter().find(|(words, _)| words == said).and_then(|(_, place)| place.as_ref());
+        let places = self.0.iter().find(|(words, _)| words == said).map(|(_, places)| places.join(", "));
         // More is not written.
         let said = &said[..said.floor_char_boundary(CRASH_TEXT)];
-        match place {
-            Some(place) => format!("panicked at {place}:\n{said}"),
+        match places {
+            Some(places) => format!("panicked (seen so far with these words, caught or not, at {places}):\n{said}"),
             None => format!("panicked:\n{said}"),
         }
     }
@@ -428,7 +431,7 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
     }
 
-    /// Where it was is said only where every panic that said this was there: one may be caught, and thrown on after another.
+    /// Every place where a panic said this is told, as what it is: one may be caught, and thrown on after another.
     #[test]
     fn the_text_is_of_the_panic_the_process_ended_with() {
         let (here, there) = (Location::caller(), Location::caller());
@@ -437,13 +440,13 @@ mod tests {
         panics.add(&"another", Some(there));
         panics.add(&"timeout", Some(here));
         for said in [Box::new("timeout") as Box<dyn Any + Send>, Box::new(String::from("timeout"))] {
-            assert_eq!(panics.text_of(&*said), format!("panicked at {here}:\ntimeout"));
+            assert_eq!(panics.text_of(&*said), format!("panicked (seen so far with these words, caught or not, at {here}):\ntimeout"));
         }
         // The first is thrown on after one that said the same elsewhere.
         panics.add(&"timeout", Some(there));
         panics.add(&"timeout", Some(there));
-        assert_eq!(panics.text_of(&"timeout"), "panicked:\ntimeout");
-        assert_eq!(panics.text_of(&"another"), format!("panicked at {there}:\nanother"));
+        assert!(panics.text_of(&"timeout").contains(&format!("at {here}, {there}):")));
+        assert!(panics.text_of(&"another").contains(&format!("at {there}):")));
         assert_eq!(panics.text_of(&"never heard of"), "panicked:\nnever heard of");
         assert_eq!(panics.text_of(&7), "panicked with something that is no text");
         assert!(panics.text_of(&"x".repeat(2 * CRASH_TEXT)).len() < CRASH_TEXT + 20);

@@ -286,12 +286,22 @@ struct Turn {
     border: Option<Instant>,
 }
 
-static TURN: Mutex<Turn> = Mutex::new(Turn { around: 0, border: None });
+/// With the last moment there was.
+static TURN: Mutex<(Turn, Option<Instant>)> = Mutex::new((Turn { around: 0, border: None }, None));
 
 impl Moment {
+    /// Now, after `turns`. No two are the same, also where the clock did not go on between them: each is later than those before it.
+    fn after(turns: impl FnOnce(&mut Turn, Instant)) -> (Instant, Moment) {
+        let mut all = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+        let (turn, last) = &mut *all;
+        let now = last.map_or_else(Instant::now, |last| Instant::now().max(last + Duration::from_nanos(1)));
+        turns(turn, now);
+        *last = Some(now);
+        (now, Moment(Some(now), *turn))
+    }
+
     pub fn now() -> Moment {
-        let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-        Moment(Some(Instant::now()), *turn)
+        Moment::after(|_, _| {}).1
     }
 
     /// What `read` reads, with the moment of that: where a [`Moment::border`] comes meanwhile it is read again, so that both are on one
@@ -308,18 +318,13 @@ impl Moment {
     /// Now, for what happens around the plug-ins and is put between what they do later ([`Course::with`]): what one did before is not
     /// taken together with what it does after.
     pub fn around() -> Moment {
-        let mut turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-        turn.around += 1;
-        Moment(Some(Instant::now()), *turn)
+        Moment::after(|turn, _| turn.around += 1).1
     }
 
     /// Now, which parts what was until then from what is later ([`Course::since`], [`Most::since`], [`Growth::since`]): nothing is counted
     /// over it.
     pub fn border() -> Instant {
-        let mut turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
-        let now = Instant::now();
-        *turn = Turn { around: turn.around + 1, border: Some(now) };
-        now
+        Moment::after(|turn, now| *turn = Turn { around: turn.around + 1, border: Some(now) }).0
     }
 
     /// It is known, and not after `then`.
@@ -1164,6 +1169,19 @@ mod tests {
         often.push(now(1));
         often.push(now(2));
         assert!(matches!(often.since(then).with(&Course::default())[..], [Step { did: Did::Done { times: 2, ms: 2, .. }, .. }]), "{often:?}");
+        // However soon they come one after the other, they stay in that order, in whosever course each is.
+        let (mut its, mut other, mut before) = (Course::default(), Course::default(), Moment::now());
+        for n in 0..1_000 {
+            let now = Moment::now();
+            assert!(now.0 > before.0);
+            before = now;
+            its.push(Step { moment: now, ..step(1, done, n) });
+            other.push(Step { moment: Moment::around(), ..step(1, Did::Summoned, 0) });
+        }
+        let both = its.with(&other);
+        assert!(both.len() == STEPS && both.chunks(2).all(|two| matches!(two, [Step { did: Did::Done { times: 1, .. }, .. }, Step { did: Did::Summoned, .. }])), "{both:?}");
+        let (early, then, late) = (Moment::now(), Moment::border(), Moment::now());
+        assert!(early.is_until(then) && !late.is_until(then));
         // What is read while a border comes is read again after it.
         let mut reads = 0;
         let (read, at) = Moment::of(|| {

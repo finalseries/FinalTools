@@ -2252,6 +2252,8 @@ impl PluginLoop {
         }
         // It is back at work in a window: what it had closed before that no longer counts.
         if let Some(at) = actions.iter().rposition(|a| matches!(a, Action::Opened)).filter(|_| self.status.may_stay && !self.closing) {
+            let found = self.status.watch.rested(true, &self.under_way);
+            self.troubled(found);
             self.status.windows.store(true, Ordering::Release);
             self.undecided = false;
             let mut n = 0;
