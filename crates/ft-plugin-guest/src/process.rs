@@ -1,11 +1,14 @@
 //! The process ([`run`]): the thread that reads what the host says, the loop that hands it to the
 //! [`Plugin`], and the way back that any thread may use.
 
+use std::any::Any;
 use std::cell::RefCell;
+use std::convert::Infallible;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -19,6 +22,13 @@ use crate::{core, hand, Host, Plugin, Remote, Shown, Way};
 
 /// The longest error text that is written, in bytes: the host reads 16 KB, and its last line is to be among them.
 const CRASH_TEXT: usize = 12 * 1024;
+
+/// The last line of an error text the process did not end with, as far as it could say: whatever the text itself ends with, it is not taken
+/// for a [`last_word`].
+const WENT_ON: &str = "(the process went on, or did not get to say that it ended)\n";
+
+/// So many panics of a thread are remembered: of more, which one it was is not said by where it happened.
+const PANICS: usize = 16;
 
 /// [`Link::stays`] where the host never said.
 const NOT_ASKED: u8 = 2;
@@ -47,13 +57,46 @@ pub(crate) struct Link {
     /// The host's process.
     host: u32,
     quitting: Arc<AtomicBool>,
-    /// Held while an error text is written: one thread's is never mixed with another's.
-    crash: Mutex<()>,
+    crash: Crash,
+}
+
+/// The error text, `crash.txt` in the plug-in's folder, as standard error goes nowhere.
+#[derive(Debug)]
+struct Crash {
+    file: PathBuf,
+    /// Held while a text is written: one thread's is never mixed with another's. Whether what the process ends with was written: nothing
+    /// takes its place.
+    over: Mutex<bool>,
+}
+
+impl Crash {
+    /// Where the process `ends` with this, the text says so, and is written whole with that: what another thread wrote meanwhile is never
+    /// taken for it.
+    fn write(&self, why: &str, ends: bool) {
+        let end = if ends { last_word(std::process::id()) } else { WENT_ON.to_string() };
+        let mut over = self.over.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*over {
+            *over = ends;
+            let _ = std::fs::write(&self.file, format!("{}\n{end}", &why[..why.floor_char_boundary(CRASH_TEXT)]));
+        }
+    }
 }
 
 thread_local! {
-    /// What this thread panicked with last.
-    static PANIC: RefCell<String> = const { RefCell::new(String::new()) };
+    /// What this thread panicked with, and where: the first [`PANICS`] times, and once more.
+    static PANICKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The error text of the panic with `payload`, which one of the panics told of in `all` may have been: with where it happened only if it can
+/// be no other of them.
+fn text_of(payload: &(dyn Any + Send), all: &[String]) -> String {
+    let said = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    let Some(said) = said else { return "panicked with something that is no text".into() };
+    let mut its = all.iter().filter(|text| text.ends_with(said));
+    match (its.next(), its.next()) {
+        (Some(text), None) if all.len() <= PANICS => text.clone(),
+        _ => format!("panicked:\n{said}"),
+    }
 }
 
 /// The message is encoded with an empty payload. Borrow the rest of the frame from the caller.
@@ -77,17 +120,9 @@ impl Link {
     pub(crate) fn send(&self, message: &[u8], payload: &[u8]) {
         let sent = send_frame(&self.out, message, payload);
         if let Err(e) = sent.or_else(|e| if self.quitting() { Ok(()) } else { Err(e) }) {
-            self.crashed(&e.to_string(), true);
+            self.crash.write(&e.to_string(), true);
             exit(1);
         }
-    }
-
-    /// Standard error goes nowhere. Where the process `ends` with this, the text says so, and is written whole with that: what another
-    /// thread wrote meanwhile is never taken for it.
-    fn crashed(&self, why: &str, ends: bool) {
-        let end = if ends { last_word(std::process::id()) } else { String::new() };
-        let _one = self.crash.lock().unwrap_or_else(PoisonError::into_inner);
-        let _ = std::fs::write(self.data_dir.join("crash.txt"), format!("{}\n{end}", &why[..why.floor_char_boundary(CRASH_TEXT)]));
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -201,18 +236,6 @@ fn take(which: u32) -> Option<File> {
     }
 }
 
-/// Dropped as a panic leaves [`run`], which ends the process; [`exit`] drops nothing. One that the plug-in catches, or of another thread,
-/// never comes here.
-struct Leaving(Arc<Link>);
-
-impl Drop for Leaving {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
-            PANIC.with(|p| self.0.crashed(&p.borrow(), true));
-        }
-    }
-}
-
 /// The whole of a plug-in's `main`. One `P` lives as long as the process. Ends with the host: on its `Quit`, or at once,
 /// busy or not, when the pipe from it closes without one.
 ///
@@ -227,16 +250,30 @@ pub fn run<P: Plugin>() -> ! {
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
     let Some(ToProcess::Hello { data_dir, dark, language, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone(), crash: Mutex::default() });
+    let data_dir = PathBuf::from(data_dir);
+    let crash = Crash { file: data_dir.join("crash.txt"), over: Mutex::default() };
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir, dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone(), crash });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| {
         let why = info.to_string();
         // Nothing is left to come after it where a panic aborts.
-        of.crashed(&why, cfg!(panic = "abort"));
+        of.crash.write(&why, cfg!(panic = "abort"));
         // A thread that is on its way out has no place for it any more, and does not end the process.
-        let _ = PANIC.try_with(|p| *p.borrow_mut() = why);
+        let _ = PANICKED.try_with(|p| {
+            let mut all = p.borrow_mut();
+            if all.len() <= PANICS {
+                all.push(why);
+            }
+        });
     }));
-    let _leaving = Leaving(link.clone());
+    // Only a panic that nobody caught comes back from there, and the process ends with it.
+    let Err(payload) = catch_unwind(AssertUnwindSafe(|| works::<P>(&link, input, quitting)));
+    link.crash.write(&PANICKED.with(|p| text_of(&*payload, &p.borrow())), true);
+    resume_unwind(payload)
+}
+
+/// Hands the plug-in what the host says until it is over, which ends the process.
+fn works<P: Plugin>(link: &Arc<Link>, mut input: File, quitting: Arc<AtomicBool>) -> Infallible {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(Some(frame)) = read_frame(&mut input) {
@@ -357,5 +394,32 @@ mod tests {
         assert!(send_frame(&out, &wire::encode(&long, &[]), b"x").is_err());
         let written = out.into_inner().unwrap();
         assert!(written.bytes.is_empty() && written.flushed_at.is_empty());
+    }
+
+    /// What the process ends with is the last that is written, and nothing else reads like it.
+    #[test]
+    fn nothing_takes_the_place_of_what_it_ended_with() {
+        let file = std::env::temp_dir().join(format!("ft-guest-crash-{}.txt", std::process::id()));
+        let (crash, end) = (Crash { file: file.clone(), over: Mutex::default() }, last_word(std::process::id()));
+        let written = || std::fs::read_to_string(&file).unwrap();
+        crash.write(&end, false);
+        assert!(written().starts_with(&end) && !written().ends_with(&end));
+        crash.write("why", true);
+        crash.write("another thread's", false);
+        crash.write("another end", true);
+        assert_eq!(written(), format!("why\n{end}"));
+        std::fs::remove_file(&file).unwrap();
+    }
+
+    /// Where it happened is said of no other panic.
+    #[test]
+    fn the_text_is_of_the_panic_the_process_ended_with() {
+        let all: Vec<String> = ["a.rs:1:\nfirst", "b.rs:2:\nsecond", "c.rs:3:\ntwice", "d.rs:4:\ntwice"].map(String::from).into();
+        assert_eq!(text_of(&"first", &all), all[0]);
+        assert_eq!(text_of(&"second".to_string(), &all), all[1]);
+        assert_eq!(text_of(&"twice", &all), "panicked:\ntwice");
+        assert_eq!(text_of(&"of another thread", &all), "panicked:\nof another thread");
+        assert_eq!(text_of(&"first", &vec![all[0].clone(); 1].into_iter().chain(vec![String::new(); PANICS]).collect::<Vec<_>>()), "panicked:\nfirst");
+        assert!(!text_of(&7, &all).contains(".rs"));
     }
 }

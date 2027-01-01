@@ -383,6 +383,11 @@ fn a_plug_in_that_ends_on_its_own_or_panics_is_noticed() {
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
     assert!(crash.contains("asked to slip") && !crash.contains("(process "), "{crash}");
     let ends = last_word(run.host.pid());
+    // Nor does one that only reads as if.
+    run.host.input("!slip mark");
+    run.done();
+    let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
+    assert!(crash.contains(&ends) && !crash.ends_with(&ends), "{crash}");
     run.host.input("!trap");
     assert_eq!(run.ended(), End::Exited);
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
@@ -395,6 +400,14 @@ fn a_plug_in_that_ends_on_its_own_or_panics_is_noticed() {
     assert_eq!(run.ended(), End::Exited);
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
     assert!(crash.contains("asked to trap") && !crash.contains("slip") && crash.ends_with(&ends), "{crash}");
+
+    // Of several it caught, the one it ends with, and where that was.
+    let mut run = Run::open("first", Limits::default());
+    let ends = last_word(run.host.pid());
+    run.host.input("!trap first");
+    assert_eq!(run.ended(), End::Exited);
+    let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
+    assert!(crash.contains("asked to trap first") && crash.contains("lib.rs:") && !crash.contains("second") && crash.ends_with(&ends), "{crash}");
 
     // What cannot be sent is never answered: the plug-in ends instead of waiting for it.
     let mut run = Run::open("huge", Limits::default());

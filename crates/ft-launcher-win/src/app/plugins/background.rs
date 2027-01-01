@@ -591,7 +591,7 @@ impl Plugins {
         let State::Runs { calls, stop, status, .. } = state else { return None };
         status.stays.store(false, Ordering::Release);
         self.let_go_of(&status);
-        self.tell_of(News::Did(status.watch.of(), Did::Ended));
+        self.tell_of(News::did(&status.watch, Did::Ended));
         let _ = calls.send(Call::Close);
         self.stop_after(id, stop.clone(), CLOSE_GRACE);
         Some(stop)
@@ -697,7 +697,7 @@ impl Plugins {
             }
         }
         self.let_go_of(&status);
-        self.tell_of(News::Did(status.watch.of(), if facts.is_some() { Did::Quit } else { Did::Ended }));
+        self.tell_of(News::did(&status.watch, if facts.is_some() { Did::Quit } else { Did::Ended }));
         self.news.extend(facts.map(|f| News::Trouble(Box::new(f))));
         if let Some(said) = said.filter(|_| !quiet) {
             self.background.said.push(trf!("{name}：{said}", "{name}: {said}"));

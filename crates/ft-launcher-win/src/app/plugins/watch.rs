@@ -129,15 +129,15 @@ pub(in crate::app) struct Seen {
 /// The error text of a plug-in's own, written by its development kit in the folder it works in.
 pub(in crate::app) const SAID: &str = "crash.txt";
 
-/// The most of it that is read.
+/// The most it may be.
 const SAID_MOST: u64 = 16 * 1024;
 
-/// What `file` says, and by what that is known again. Nobody writes to it while it is read, or it is not read.
+/// What `file` says, and by what that is known again; of one longer than [`SAID_MOST`], the start and one byte more. Nobody writes to it while it is read, or it is not read.
 pub(in crate::app) fn words_in(file: &Path) -> std::io::Result<(Wrote, Vec<u8>)> {
     let file = std::fs::File::options().read(true).share_mode(FILE_SHARE_READ.0).open(file)?;
     let at = file.metadata()?.modified()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
     let (mut bytes, mut sum) = (Vec::new(), Sha256::new()?);
-    file.take(SAID_MOST).read_to_end(&mut bytes)?;
+    file.take(SAID_MOST + 1).read_to_end(&mut bytes)?;
     sum.add(&bytes)?;
     Ok((Wrote { at, sum: sum.finish()? }, bytes))
 }
@@ -163,11 +163,12 @@ impl Words {
     }
 
     /// What was written of the failure process `pid` ended with. A text that does not say so is none of it: it may be about an error
-    /// the plug-in went on after, or come from a development kit that did not say it yet.
+    /// the plug-in went on after, or come from a development kit that did not say it yet. Nor is one that is too long: it may go on
+    /// after what looks like its end.
     pub fn wrote(&self, pid: u32) -> Option<Wrote> {
         let at_start = self.at_start?;
         let (now, text) = words_in(&self.file).ok()?;
-        (text.ends_with(last_word(pid).as_bytes()) && at_start != Some(now)).then_some(now)
+        (text.len() as u64 <= SAID_MOST && text.ends_with(last_word(pid).as_bytes()) && at_start != Some(now)).then_some(now)
     }
 }
 
@@ -482,12 +483,19 @@ fn looked_into(found: Vec<Facts>) -> Vec<Facts> {
 /// What the window hears of the plug-ins' processes.
 #[derive(Clone, Debug)]
 pub(in crate::app) enum News {
-    /// Something a record about another part says too.
-    Did(Arc<Of>, Did),
+    /// Something a record about another part says too, as it was when it happened.
+    Did(Arc<Of>, Step),
     /// Worth a record.
     Trouble(Box<Facts>),
     /// The most it had at rest since the last of these.
     Rested(Arc<Of>, u64, Instant),
+}
+
+impl News {
+    /// The plug-in of `watch` did this just now.
+    pub(super) fn did(watch: &Watch, did: Did) -> News {
+        News::Did(watch.of(), Step::new(now(), None, did, crate::app::health::main_claimed()))
+    }
 }
 
 /// How a plug-in stands that runs, or is to.
@@ -549,6 +557,7 @@ impl Plugins {
         for back in self.results.try_iter().collect::<Vec<_>>() {
             match back {
                 Back::Troubles(troubles) => self.tell(troubles),
+                Back::Did(news) => self.tell_of(*news),
                 other => drop(self.results_to.send(other)),
             }
         }
@@ -653,7 +662,7 @@ impl Plugins {
         let Some(open) = self.open.as_ref().filter(|o| o.run == 0) else { return };
         let Some(status) = open.calls.as_ref().map(|c| c.status.clone()) else { return };
         if let Some(facts) = status.watch.ended(fault, 1) {
-            self.news.extend([News::Did(facts.of.clone(), Did::Quit), News::Trouble(Box::new(facts))]);
+            self.news.extend([News::did(&status.watch, Did::Quit), News::Trouble(Box::new(facts))]);
         }
         self.let_go_of(&status);
     }
@@ -849,6 +858,41 @@ mod tests {
         assert!(p.standing().is_empty(), "nobody starts it again");
         drop(p);
         gone(&data);
+    }
+
+    /// That it started is told once it did, and not of one that could not.
+    #[test]
+    fn only_one_that_started_is_said_to_have() {
+        let started = |p: &mut Plugins| p.take_news().into_iter().filter(|n| matches!(n, News::Did(_, step) if step.did == Did::Started && step.claimed.is_some())).count();
+        let (data, mut p) = begun("watch-starts", "");
+        assert_eq!(started(&mut p), 1);
+        drop(p);
+        gone(&data);
+        let data = temp_dir("watch-starts-not");
+        install_kind(&data, "echo", b"no program", "");
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo ").is_some());
+        until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
+        assert!(p.news.iter().any(|n| matches!(n, News::Trouble(f) if matches!(f.trouble, Trouble::NotStarted { .. }))), "{:?}", p.news);
+        assert_eq!(started(&mut p), 0);
+        drop(p);
+        gone(&data);
+    }
+
+    /// A text longer than it may be is none of the failure, also where what is read of it ends as one would.
+    #[test]
+    fn a_text_that_is_too_long_is_not_taken() {
+        let folder = temp_dir("watch-words");
+        std::fs::create_dir_all(&folder).unwrap();
+        let (words, end) = (Words::before(&folder), last_word(9));
+        let most = SAID_MOST as usize;
+        for (len, more, taken) in [(most, "", true), (most, "more", false), (most + 1, "", false)] {
+            std::fs::write(folder.join(SAID), format!("{}{end}{more}", "x".repeat(len - end.len()))).unwrap();
+            assert_eq!(words.wrote(9).is_some(), taken, "{len} {more}");
+        }
+        // One that is there already is known as any other.
+        assert!(Words::before(&folder).at_start.is_some_and(|w| w.is_some()));
+        gone(&folder);
     }
 
     /// Two that are wrong at once: what each one's memory is made of is its own.

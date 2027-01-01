@@ -439,10 +439,10 @@ impl Hub {
         plugins::folder_of(&self.data_dir, id).join(SAID)
     }
 
-    /// What went wrong with plug-in `id` not long ago.
-    fn recent(&mut self, id: &str) -> Option<(Trouble, u64)> {
+    /// What went wrong with plug-ins not long ago, one of each.
+    fn recent(&mut self) -> &[Ended] {
         self.ended.retain(|e| e.at.elapsed() < Duration::from_secs(health::TOLD));
-        self.ended.iter().find(|e| e.id == id).map(|e| (e.trouble, e.when))
+        &self.ended
     }
 }
 
@@ -475,7 +475,7 @@ fn processes(all: Vec<(Option<String>, Reading)>, own: Option<&str>) -> Vec<Proc
 // ---- what happened
 
 /// What this program and the screenshot program have for themselves.
-fn main_claimed() -> Option<u64> {
+pub(super) fn main_claimed() -> Option<u64> {
     usage::total(&[std::process::id(), shot::pid()].map(Member::of), Member::claimed)
 }
 
@@ -510,12 +510,15 @@ fn take_all(news: Vec<News>) {
     if news.is_empty() {
         return;
     }
-    let claimed = main_claimed();
     for n in news {
         match n {
-            News::Did(of, did) => {
+            News::Did(of, step) => {
                 let who = Some(if plugins::is_listed(&of.id) { Who::Listed(of.name.clone()) } else { Who::Other });
-                on(|h| h.main.push(Step::new(now(), who, did, claimed)));
+                on(|h| {
+                    if !h.cleared.is_some_and(|cleared| step.moment.is_until(cleared)) {
+                        h.main.push(Step { who, ..step });
+                    }
+                });
             }
             News::Trouble(facts) => drop(on(|h| h.take(*facts))),
             News::Rested(of, most, at) => drop(on(|h| h.rested(&of, most, at))),
@@ -759,9 +762,11 @@ fn plugin_part(of: &Of, icons: &HashMap<String, Picture>) -> PartNow {
 fn plugins_now() -> Vec<PartNow> {
     let Some((stands, icons)) = with(|a| (a.plugins.standing(), a.plugins.icons())) else { return Vec::new() };
     let at = now();
+    let ended = on(|h| h.recent().to_vec()).unwrap_or_default();
+    let of_id: HashMap<&str, &Ended> = ended.iter().map(|e| (e.id.as_str(), e)).collect();
+    let stand: HashSet<String> = stands.iter().map(|s| s.of.id.clone()).collect();
     let mut all = Vec::new();
     for s in stands {
-        let recent = on(|h| h.recent(&s.of.id)).flatten();
         let limit = s.of.limit();
         let from = if s.of.memory.is_some() { text::by_author() } else { text::common() };
         let base = PartNow { ends: true, asks: s.asks, ..plugin_part(&s.of, &icons) };
@@ -770,7 +775,7 @@ fn plugins_now() -> Vec<PartNow> {
                 let each = each_of(&members);
                 let r = sum_of(&members, &each);
                 let (state, mut why) = plugin_state(&seen, limit);
-                why.extend(recent.map(|(t, when)| text::went(&t.short(), &health::ago(at, when))));
+                why.extend(of_id.get(s.of.id.as_str()).map(|e| text::went(&e.trouble.short(), &health::ago(at, e.when))));
                 let claimed = r.map(|r| r.claimed);
                 PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
             }
@@ -781,17 +786,10 @@ fn plugins_now() -> Vec<PartNow> {
         });
     }
     // One that is not kept running and went wrong is told of for a while (REQ-462 ⑥).
-    let gone = on(|h| {
-        h.recent("");
-        h.ended.clone()
-    });
-    for Ended { id, trouble, when, .. } in gone.unwrap_or_default() {
-        if all.iter().any(|p| p.part == Part::Plugin(id.clone())) {
-            continue;
-        }
-        let Some(of) = plugins::installed_as(&id) else { continue };
+    for Ended { id, trouble, when, .. } in ended.iter().filter(|e| !stand.contains(&e.id)) {
+        let Some(of) = plugins::installed_as(id) else { continue };
         let from = if of.memory.is_some() { text::by_author() } else { text::common() };
-        all.push(PartNow { state: State::Unwell, why: vec![text::went(&trouble.short(), &health::ago(at, when))], place: Some(Place { claimed: None, limit: of.limit(), from: from.into() }), ..plugin_part(&of, &icons) });
+        all.push(PartNow { state: State::Unwell, why: vec![text::went(&trouble.short(), &health::ago(at, *when))], place: Some(Place { claimed: None, limit: of.limit(), from: from.into() }), ..plugin_part(&of, &icons) });
     }
     all
 }
@@ -928,6 +926,10 @@ mod tests {
         Facts { of: Arc::new(of), trouble, event: Event::new(), highest: 0, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), wrote: None }
     }
 
+    fn ended(hub: &mut Hub, id: &str) -> Option<Trouble> {
+        hub.recent().iter().find(|e| e.id == id).map(|e| e.trouble)
+    }
+
     const QUIT: Trouble = Trouble::Quit { code: Some(7), ran: 60, row: 1, sent: false };
 
     /// REQ-464 ④: the records are there again at the next start, the same trouble as one with its count; and nobody reads the name of
@@ -944,7 +946,7 @@ mod tests {
         hub.take(facts("echo", QUIT));
         hub.take(facts("echo", QUIT));
         hub.take(facts("echo", Trouble::Hung { job: None, ms: 10_000 }));
-        assert!(hub.recent("echo").is_some() && hub.recent("other").is_none());
+        assert!(ended(&mut hub, "echo").is_some() && ended(&mut hub, "other").is_none());
         let again = folder.hub();
         // Which one it was in this run says nothing to the next.
         hub.kept.records.iter_mut().for_each(|r| r.event = Event::default());
@@ -1086,6 +1088,28 @@ mod tests {
         HUB.with(|h| h.borrow_mut().take());
     }
 
+    /// What a plug-in did is of the moment it did it, with what this program had then, however late it is heard of.
+    #[test]
+    fn what_a_plugin_did_is_of_its_moment() {
+        let folder = Folder::new("did");
+        HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
+        let of = facts("echo", QUIT).of;
+        let step = |did| Step::new(now() - 9, None, did, Some(7 * MB));
+        let (early, opened) = (step(Did::Started), step(Did::PanelOpened));
+        std::thread::sleep(Duration::from_millis(2));
+        did(Did::Woke);
+        take_all(vec![News::Did(of.clone(), opened), News::Did(of.clone(), early.clone())]);
+        let steps = || on(|h| h.main.with(&Course::default())).unwrap();
+        let all = steps();
+        assert!(all.iter().map(|s| s.did).eq([Did::Started, Did::PanelOpened, Did::Woke]), "{all:?}");
+        assert!(all[..2].iter().all(|s| s.claimed == Some(7 * MB) && s.at <= now() - 9 && s.who == Some(Who::Other)), "{all:?}");
+        // Cleared since: it is in no record any more.
+        assert!(clear());
+        take_all(vec![News::Did(of, early)]);
+        assert!(steps().is_empty());
+        HUB.with(|h| h.borrow_mut().take());
+    }
+
     /// One that ended before another and is heard of after it is counted, and the page tells of the later one. What a plug-in had at
     /// most is known to the record about it.
     #[test]
@@ -1096,7 +1120,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(2));
         hub.take(facts("echo", Trouble::Hung { job: None, ms: 10_000 }));
         hub.take(early);
-        assert!(hub.kept.records.len() == 2 && matches!(hub.recent("echo"), Some((Trouble::Hung { .. }, _))));
+        assert!(hub.kept.records.len() == 2 && matches!(ended(&mut hub, "echo"), Some(Trouble::Hung { .. })));
         hub.kept.rested("echo", "0.9.0", 5 * MB, Moment::now());
         hub.take(Facts { highest: 30 * MB, ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) });
         let highs: Vec<u64> = hub.kept.records[0].highs.iter().map(|h| h.claimed / MB).collect();
@@ -1118,7 +1142,7 @@ mod tests {
         HUB.with(|h| *h.borrow_mut() = Some(hub));
         removed("echo");
         on(|h| h.take(late));
-        on(|h| assert!(h.kept.highs.is_empty() && h.kept.records.len() == 3 && h.recent("echo").is_none()));
+        on(|h| assert!(h.kept.highs.is_empty() && h.kept.records.len() == 3 && ended(h, "echo").is_none()));
         on(|h| h.take(Facts { highest: 40 * MB, ..facts("echo", QUIT) }));
         on(|h| assert_eq!(h.kept.highs["echo"][0].claimed, 40 * MB));
         HUB.with(|h| h.borrow_mut().take());

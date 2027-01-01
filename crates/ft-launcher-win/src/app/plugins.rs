@@ -1618,6 +1618,8 @@ enum Back {
     Due { run: u64 },
     /// A plug-in used more than it should while it rested.
     Troubles(Vec<watch::Facts>),
+    /// A plug-in did this, on its own thread.
+    Did(Box<News>),
     /// Something about the preview is to be looked at.
     Preview(preview::Moment),
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
@@ -1871,6 +1873,9 @@ impl PluginLoop {
             let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, stays: self.status.may_stay.then(|| self.status.stays.load(Ordering::Acquire)), before: std::mem::take(&mut self.before) };
             let started = opener(start).map(|(running, actions)| {
                 self.running = Some(running);
+                if self.back.send(Back::Did(Box::new(News::did(&self.status.watch, Did::Started)))).is_ok() {
+                    (self.wake)();
+                }
                 actions
             });
             self.opening = self.gen != 0;
@@ -3367,7 +3372,7 @@ impl Plugins {
             }
             return true;
         }
-        self.news.push(News::Did(calls.status.watch.of(), Did::PanelOpened));
+        self.news.push(News::did(&calls.status.watch, Did::PanelOpened));
         self.open = Some(Open {
             gen,
             index,
@@ -3457,7 +3462,6 @@ impl Plugins {
         let started = self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block));
         if started {
             self.courses.remove(&id);
-            self.news.push(News::Did(calls.status.watch.of(), Did::Started));
         }
         started.then_some((calls, stop))
     }
@@ -3715,7 +3719,7 @@ impl Plugins {
         self.live.store(0, Ordering::Release);
         if let Some(calls) = &open.calls {
             let leaves = stays && !grace.is_zero();
-            self.news.push(News::Did(calls.status.watch.of(), if leaves { Did::PanelClosed } else { Did::Ended }));
+            self.news.push(News::did(&calls.status.watch, if leaves { Did::PanelClosed } else { Did::Ended }));
             if leaves {
                 let _ = calls.send(Call::Leave);
                 return;
@@ -3957,6 +3961,10 @@ impl Plugins {
             }
             Back::Troubles(troubles) => {
                 self.tell(troubles);
+                Outcome::default()
+            }
+            Back::Did(news) => {
+                self.tell_of(*news);
                 Outcome::default()
             }
             Back::Due { run } => {
@@ -6432,11 +6440,13 @@ mod panel_tests {
         p.set_dark(true);
         turns();
         assert_eq!(*seen.lock().unwrap(), [Got::Open], "its first tree is not taken yet");
-        let back = p.results.try_recv().unwrap();
-        assert!(matches!(back, Back::Opened { .. }));
-        p.take(back);
-        turns();
-        assert_eq!(*seen.lock().unwrap(), [Got::Open], "nor is it with that it opened");
+        for of in ["started", "opened"] {
+            let back = p.results.try_recv().unwrap();
+            assert!(if of == "started" { matches!(back, Back::Did(_)) } else { matches!(back, Back::Opened { .. }) });
+            p.take(back);
+            turns();
+            assert_eq!(*seen.lock().unwrap(), [Got::Open], "nor is it with that it {of}");
+        }
         let back = p.results.try_recv().unwrap();
         p.take(back);
         turns();
