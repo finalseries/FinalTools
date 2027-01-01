@@ -260,6 +260,48 @@ fn req_1132_deleting_and_taking_it_back() {
 }
 
 #[test]
+fn bulk_restore_matches_individual_restores_in_library_order() {
+    let heads: Vec<_> = (1..=130)
+        .map(|n| {
+            let original = match n % 4 {
+                0 => Some(folder(1)),
+                1 => Some(folder(200)), // An alias of folder 1.
+                2 => Some(folder(201)), // Deleted with the folder.
+                _ => None,
+            };
+            Head {
+                trashed: (n != 4).then_some(10),
+                with_folder: n % 4 == 2,
+                ..head(n, original, 1)
+            }
+        })
+        .collect();
+    for count in [1, 63, 80] {
+        let mut folders: Vec<_> = (1..=count)
+            .map(|n| Folder {
+                id: folder(n),
+                name: n.to_string(),
+                also: vec![],
+            })
+            .collect();
+        folders[0].also.push(folder(200));
+        for size in [63, 64, 128] {
+            let mut ids: Vec<_> = (1..=size - 2).rev().map(note).collect();
+            ids.extend([note(1), note(250)]);
+            let mut bulk = Library::new(folders.clone(), heads.clone());
+            let mut single = Library::new(folders.clone(), heads.clone());
+            let expected: Vec<_> = heads
+                .iter()
+                .filter(|h| ids.contains(&h.id))
+                .flat_map(|h| single.restore(&[h.id]))
+                .collect();
+            assert_eq!(bulk.restore(&ids), expected);
+            assert_eq!(bulk.into_heads(), single.into_heads());
+        }
+    }
+}
+
+#[test]
 fn req_1133_thirty_days() {
     let mut l = library();
     l.trash(&[note(1)], 5 * DAY);
