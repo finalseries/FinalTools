@@ -52,7 +52,10 @@ impl Saved {
             report,
         };
         if self.choices.format == Format::Gif {
-            told.make(self.ended, true)?;
+            // The film is there, and is told of all the same.
+            if let Err(n) = told.make(self.ended, true) {
+                report(FromHelper::Notice(n));
+            }
         }
         told.look_at_screens();
         told.show()?;
@@ -319,10 +322,6 @@ impl Told {
             (_, Button::GifSize(size)) => self.choices.size = size,
             (_, Button::GifRate(rate)) => self.choices.rate = rate,
             (_, Button::Make) => {
-                if self.film.as_ref().is_none_or(|film| !film.file.is_file()) {
-                    (self.report)(FromHelper::Notice(Notice::GifNoFilm));
-                    return Next::Over;
-                }
                 if let Err(n) = self.make(Ended::Finished, false) {
                     (self.report)(FromHelper::Notice(n));
                 }

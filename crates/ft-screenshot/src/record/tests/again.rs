@@ -18,7 +18,10 @@ use std::{
     os::windows::fs::OpenOptionsExt,
     time::Instant,
 };
-use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows::Win32::{
+    Foundation::GENERIC_WRITE,
+    Storage::FileSystem::{DELETE, FILE_SHARE_READ},
+};
 
 const SIZE: (u32, u32) = (SMALL.width, SMALL.height);
 
@@ -47,6 +50,7 @@ fn film_of(folder: &Folder, pictures: u32, hardware: bool) -> gif::Film {
     }
     writer.finish().unwrap();
     gif::Film {
+        number: files::Number::of(&file).ok(),
         file,
         length: u64::from(pictures) * each,
         size: SIZE,
@@ -453,9 +457,17 @@ fn the_notice_makes_one_gif_after_the_other() {
         press(&mut told, Button::Gif);
     }
     fs::remove_file(&film.file).unwrap();
-    assert_eq!(press(&mut told, Button::Make), Next::Over);
+    let mut next = press(&mut told, Button::Make);
+    let until = now() + 20 * SECOND;
+    while next == Next::Stay && now() < until {
+        sleep(Duration::from_millis(5));
+        next = told.poll(false);
+    }
+    assert_eq!(next, Next::Over);
     assert_eq!(folder.names().len(), 2);
     // With nothing under way it gives way for good.
+    let told = end_of(film.clone(), mp4, here.clone()).tell(|_| ());
+    let mut told = told.unwrap();
     press(&mut told, Button::Gif);
     assert!(!told.hide());
     if capture::input_desktop() {
@@ -503,15 +515,43 @@ fn only_the_film_goes_for_its_gif() {
     assert!(told_slot(&told, Button::Gif).is_some());
     drop(held);
 
-    let own = || files::Own::of(&film.file).unwrap();
-    let first = own();
+    // Another film with its name is no film of ours.
     let away = folder.0.join("away.mp4");
     fs::rename(&film.file, &away).unwrap();
-    fs::write(&film.file, b"another one").unwrap();
-    assert!(first.remove(&film.file));
-    assert!(away.is_file() && film.file.is_file());
-    assert!(own().remove(&film.file));
-    assert!(!film.file.exists());
+    fs::copy(&away, &film.file).unwrap();
+    let names = folder.names();
+    let job = gif::Job::start(plan(&film, gif, true)).unwrap();
+    assert_eq!(wait_for(&job), Err(Unmade::Gone));
+    let own = film.number.unwrap();
+    assert!(files::remove_own(&film.file, own));
+    assert_eq!(folder.names(), names);
+    assert!(files::remove_own(&away, own));
+    assert!(!away.exists() && film.file.is_file());
+}
+
+/// SC-SAFE-01: the GIF is found whatever it is called by then, and no file is
+/// replaced.
+#[test]
+fn a_file_gets_its_name_by_itself() {
+    let folder = Folder::new("named");
+    let at = |leaf: &str| folder.0.join(leaf);
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_WRITE.0 | DELETE.0)
+        .open(at("a.tmp"))
+        .unwrap();
+    fs::rename(at("a.tmp"), at("moved.tmp")).unwrap();
+    fs::write(at("a.tmp"), b"another one").unwrap();
+    fs::write(at("a.gif"), b"there before").unwrap();
+    let names = ["a.gif", "a (2).gif"].map(str::to_owned);
+    let named = files::give_name_to(&file, &folder.0, names.into_iter());
+    assert_eq!(named, Some(at("a (2).gif")));
+    assert_eq!(fs::read(at("a.gif")).unwrap(), b"there before");
+    assert_eq!(fs::read(at("a.tmp")).unwrap(), b"another one");
+    assert!(files::delete(&file));
+    drop(file);
+    assert_eq!(folder.names().len(), 2);
 }
 
 /// SC-REQ-1146: the notice after a crash has no choices of its own.

@@ -189,7 +189,7 @@ fn film(job: &Job, tenths: u64) {
 
 fn saved(job: &Job) -> (PathBuf, Ended) {
     match wait(job, |view| view.stage.over()).stage {
-        Stage::Saved { file, ended } => (file, ended),
+        Stage::Saved { file, ended, .. } => (file, ended),
         other => panic!("{other:?}"),
     }
 }

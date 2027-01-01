@@ -123,11 +123,30 @@ pub fn give_name(
     folder: &Path,
     names: impl Iterator<Item = String>,
 ) -> Option<PathBuf> {
+    first_free(folder, names, |to| {
+        // SAFETY: two valid paths.
+        unsafe { MoveFileExW(&name(file), &name(to), MOVE_FILE_FLAGS(0)) }
+    })
+}
+
+/// The same for this very file, whatever its name is by now. It is open with
+/// the right to delete it.
+pub fn give_name_to(
+    file: &File,
+    folder: &Path,
+    names: impl Iterator<Item = String>,
+) -> Option<PathBuf> {
+    first_free(folder, names, |to| rename(file, to))
+}
+
+fn first_free(
+    folder: &Path,
+    names: impl Iterator<Item = String>,
+    give: impl Fn(&Path) -> windows::core::Result<()>,
+) -> Option<PathBuf> {
     for leaf in names.take(NAMES) {
         let to = folder.join(leaf);
-        // SAFETY: two valid paths.
-        let moved = unsafe { MoveFileExW(&name(file), &name(&to), MOVE_FILE_FLAGS(0)) };
-        match moved {
+        match give(&to) {
             Ok(()) => return Some(to),
             Err(e)
                 if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
@@ -137,6 +156,25 @@ pub fn give_name(
         }
     }
     None
+}
+
+// https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_rename_info
+fn rename(file: &File, to: &Path) -> windows::core::Result<()> {
+    let to: Vec<u16> = any_length(to).as_os_str().encode_wide().collect();
+    let long = size_of_val(&to[..]);
+    let size = size_of::<FILE_RENAME_INFO>() + long;
+    // As the structure is aligned. All zero: no file is replaced, and the name
+    // is a whole path with a null after it.
+    let mut info = vec![0_u64; size.div_ceil(8)];
+    let at = info.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    // SAFETY: there is room for the structure and the name behind it.
+    unsafe {
+        (*at).FileNameLength = long as u32;
+        let name = (&raw mut (*at).FileName).cast::<u16>();
+        name.copy_from_nonoverlapping(to.as_ptr(), to.len());
+        let file = HANDLE(file.as_raw_handle());
+        SetFileInformationByHandle(file, FileRenameInfo, at.cast(), size as u32)
+    }
 }
 
 /// One of our own files. A scanner can hold a new one for a moment.
@@ -151,32 +189,49 @@ pub fn remove(file: &Path) {
     }
 }
 
-/// One file, whatever has its name later. While this is there, no other one can
-/// get its number. It keeps nobody from doing anything with the file.
-pub struct Own(File);
+/// What tells a file from every other one on this computer, whatever it is
+/// called.
+// https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Number([u32; 5]);
 
-impl Own {
+impl Number {
     pub fn of(file: &Path) -> std::io::Result<Self> {
-        open_for(file, FILE_READ_ATTRIBUTES).map(Self)
+        open_for(file, FILE_READ_ATTRIBUTES).and_then(|file| Self::of_open(&file))
     }
 
-    /// Removes it if it is still called so. False if it is there after this.
-    pub fn remove(self, file: &Path) -> bool {
-        for _ in 0..20 {
-            match open_for(file, DELETE | FILE_READ_ATTRIBUTES) {
-                Ok(there) => match (number(&self.0), number(&there)) {
-                    (Some(own), Some(other)) if own != other => return true,
-                    (Some(_), Some(_)) if delete(&there) => return true,
-                    _ => (),
-                },
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
-                Err(_) => (),
-            }
-            // A scanner can hold a new one for a moment.
-            std::thread::sleep(Duration::from_millis(50));
-        }
-        false
+    fn of_open(file: &File) -> std::io::Result<Self> {
+        let mut of = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: an open file and a place for the answer.
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut of) }?;
+        let made = of.ftCreationTime;
+        Ok(Self([
+            of.dwVolumeSerialNumber,
+            of.nFileIndexHigh,
+            of.nFileIndexLow,
+            made.dwHighDateTime,
+            made.dwLowDateTime,
+        ]))
     }
+}
+
+/// Removes this very file if it is still called so. False if it is there after
+/// this.
+pub fn remove_own(file: &Path, own: Number) -> bool {
+    for _ in 0..20 {
+        match open_for(file, DELETE | FILE_READ_ATTRIBUTES) {
+            Ok(there) => match Number::of_open(&there) {
+                Ok(other) if other != own => return true,
+                Ok(_) if delete(&there) => return true,
+                _ => (),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => (),
+        }
+        // A scanner can hold a new one for a moment.
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 fn open_for(file: &Path, access: FILE_ACCESS_RIGHTS) -> std::io::Result<File> {
@@ -187,25 +242,9 @@ fn open_for(file: &Path, access: FILE_ACCESS_RIGHTS) -> std::io::Result<File> {
         .open(file)
 }
 
-/// What tells it from every other file on this computer.
-// https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information
-fn number(file: &File) -> Option<[u32; 5]> {
-    let mut of = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: an open file and a place for the answer.
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut of) }.ok()?;
-    let made = of.ftCreationTime;
-    Some([
-        of.dwVolumeSerialNumber,
-        of.nFileIndexHigh,
-        of.nFileIndexLow,
-        made.dwHighDateTime,
-        made.dwLowDateTime,
-    ])
-}
-
-/// It is gone when it is closed.
+/// It is gone when it is closed. It is open with the right to delete it.
 // https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info
-fn delete(file: &File) -> bool {
+pub fn delete(file: &File) -> bool {
     let gone = FILE_DISPOSITION_INFO {
         DeleteFile: true.into(),
     };

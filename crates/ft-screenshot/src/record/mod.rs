@@ -1263,8 +1263,12 @@ impl Recording {
             }
             Stage::Nothing => return Ok(Some(Outcome::Over)),
             Stage::Failed(n) => return Err(n),
-            Stage::Saved { file, ended } => {
-                let saved = self.saved(file, view.film, ended);
+            Stage::Saved {
+                file,
+                number,
+                ended,
+            } => {
+                let saved = self.saved(file, number, view.film, ended);
                 return Ok(Some(Outcome::Saved(Box::new(saved))));
             }
             Stage::Saving => {
@@ -1357,7 +1361,13 @@ impl Recording {
     }
 
     /// A film that is there, with what it takes to record the same again.
-    fn saved(&mut self, file: PathBuf, length: u64, ended: Ended) -> Saved {
+    fn saved(
+        &mut self,
+        file: PathBuf,
+        number: Option<files::Number>,
+        length: u64,
+        ended: Ended,
+    ) -> Saved {
         self.prefs = self.prefs();
         let marks = self.annotate.take().map(Annotate::into_marks);
         let mut settings = self.settings.clone();
@@ -1367,6 +1377,7 @@ impl Recording {
             region: self.strip.region,
             film: gif::Film {
                 file,
+                number,
                 length,
                 size: (self.film.width, self.film.height),
                 taken: Taken {

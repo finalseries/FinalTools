@@ -3,7 +3,8 @@
 //! film stays until the GIF is there.
 use super::{
     encode::{self, Pictures},
-    files::{self, Own},
+    files::{self, Number},
+    hear::Com,
     job::lock,
 };
 use crate::made;
@@ -15,6 +16,7 @@ use gif::{DisposalMethod, Encoder, EncodingError, Frame, Repeat};
 use std::{
     fs::{File, OpenOptions},
     io::{self, BufWriter, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
@@ -25,8 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE, ERROR_HANDLE_DISK_FULL},
-    System::Com::{CoInitializeEx, COINIT_MULTITHREADED},
+    Foundation::{ERROR_DISK_FULL, ERROR_FILE_TOO_LARGE, ERROR_HANDLE_DISK_FULL, GENERIC_WRITE},
+    Storage::FileSystem::DELETE,
 };
 
 /// Pictures that wait to be written.
@@ -40,6 +42,9 @@ const LEAVE: Duration = Duration::from_millis(850);
 #[derive(Clone, Debug)]
 pub struct Film {
     pub file: PathBuf,
+    /// From before it got its name. None if it could not be had, and then it is
+    /// never deleted.
+    pub number: Option<Number>,
     pub length: u64,
     pub size: (u32, u32),
     pub taken: Taken,
@@ -159,39 +164,39 @@ pub fn leave() {
 }
 
 fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
-    let film = &plan.film.file;
-    if !film.is_file() {
-        return Err(Unmade::Gone);
+    let Film {
+        file: film, number, ..
+    } = &plan.film;
+    match (Number::of(film), number) {
+        (Err(e), _) if e.kind() == io::ErrorKind::NotFound => return Err(Unmade::Gone),
+        (Err(_), _) => return Err(Unmade::Read),
+        // Another one has its name.
+        (Ok(there), Some(number)) if there != *number => return Err(Unmade::Gone),
+        _ => (),
     }
     let folder = film.parent().ok_or(Unmade::Write)?;
     enough(folder)?;
-    // Another file can have its name once the GIF is there.
-    let own = plan.instead.then(|| Own::of(film));
-    let (path, file) = create(film, folder)?;
-    let gif = Own::of(&path).map_err(|e| {
-        files::remove(&path);
-        failure(&e)
-    })?;
-    let given = make(plan, folder, file, shared).and_then(|()| {
+    // It is named and deleted through this, so no other file can take its place.
+    let gif = create(film, folder)?;
+    let written = gif.try_clone().map_err(|e| failure(&e));
+    let given = written.and_then(|file| {
+        make(plan, folder, file, shared)?;
         // Right before each name that is tried, for a disk can be slow. The one
         // that succeeds makes it whole: nothing that has its name is deleted, and
         // it is told that it is there.
         let names = gif_names(&files::leaf(film)).take_while(|_| shared.go_on().is_ok());
-        let name = files::give_name(&path, folder, names);
+        let name = files::give_name_to(&gif, folder, names);
         name.ok_or_else(|| shared.go_on().err().unwrap_or(Unmade::Write))
     });
-    let file = match given {
-        Ok(name) => name,
-        Err(why) => {
-            // If it can not be, the next start removes it.
-            gif.remove(&path);
-            return Err(why);
-        }
-    };
+    let file = given.inspect_err(|_| {
+        // If it can not be, the next start removes it.
+        files::delete(&gif);
+    })?;
+    let goes = || number.is_some_and(|number| files::remove_own(film, number));
     Ok(Made {
         file,
         bytes: shared.bytes.load(Ordering::Relaxed),
-        film_stays: own.is_some_and(|own| !own.is_ok_and(|own| own.remove(film))),
+        film_stays: plan.instead && !goes(),
     })
 }
 
@@ -203,13 +208,18 @@ fn enough(folder: &Path) -> Result<(), Unmade> {
 }
 
 /// Under a name that the next start knows as one of ours.
-fn create(film: &Path, folder: &Path) -> Result<(PathBuf, File), Unmade> {
+fn create(film: &Path, folder: &Path) -> Result<File, Unmade> {
     let name = FilmName::of(&files::leaf(film));
     let name = name.unwrap_or_else(|| FilmName::new(files::local_time()));
     for leaf in name.scratch().take(files::NAMES) {
         let path = folder.join(leaf);
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(file) => return Ok((path, file)),
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .access_mode(GENERIC_WRITE.0 | DELETE.0)
+            .open(&path)
+        {
+            Ok(file) => return Ok(file),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
             Err(e) => return Err(failure(&e)),
         }
@@ -250,9 +260,11 @@ fn make(plan: &Arc<Plan>, folder: &Path, file: File, shared: &Arc<Shared>) -> Re
     let (back, empty) = channel();
     let (film, mine) = (plan.clone(), shared.clone());
     let reading = Builder::new().name("shot-gif-read".into()).spawn(move || {
-        // SAFETY: once for this thread, which ends after the last object it made.
-        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-        read(&film, &to, &empty, &mine)
+        let com = Com::new();
+        match com.is_there() {
+            true => read(&film, &to, &empty, &mine),
+            false => Err(Unmade::Read),
+        }
     });
     let reading = reading.map_err(|_| Unmade::Read)?;
     let written = write(plan, folder, file, &pictures, &back, shared);
