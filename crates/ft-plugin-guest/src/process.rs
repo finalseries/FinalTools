@@ -7,7 +7,7 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::FromRawHandle;
 use std::os::windows::process::CommandExt;
-use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe, Location};
+use std::panic::{catch_unwind, AssertUnwindSafe, Location};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -272,7 +272,9 @@ pub fn run<P: Plugin>() -> ! {
     let Err(payload) = catch_unwind(AssertUnwindSafe(|| works::<P>(&link, input, quitting)));
     let why = text_of(LAST.lock().unwrap_or_else(PoisonError::into_inner).as_ref(), &*payload);
     link.crash.write(&why, true);
-    resume_unwind(payload)
+    // As the text says: whatever is around this, or on another thread, does not go on with it. The number is that of any program that
+    // panics.
+    exit(101)
 }
 
 /// Hands the plug-in what the host says until it is over, which ends the process.

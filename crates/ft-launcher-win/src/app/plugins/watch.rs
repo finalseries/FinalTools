@@ -33,12 +33,15 @@ pub(in crate::app) struct Of {
     pub program: String,
     /// The most it should have for itself at rest, in MB, where its author said so.
     pub memory: Option<u32>,
+    /// It was the store that put this installation there, as far as was known when its process was started: only such a one is called by
+    /// its name where another is told of (REQ-465 ③).
+    pub listed: bool,
 }
 
 impl Of {
     pub fn plugin(p: &Plugin) -> Of {
         let program = Path::new(&p.entry).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-        Of { id: p.id.clone(), name: Name { zh: p.name_in("zh").to_string(), en: p.name_in("en").to_string() }, version: p.version.to_string(), program, memory: p.memory }
+        Of { id: p.id.clone(), name: Name { zh: p.name_in("zh").to_string(), en: p.name_in("en").to_string() }, version: p.version.to_string(), program, memory: p.memory, listed: false }
     }
 
     /// That most, in bytes (REQ-462 ②).
@@ -246,9 +249,9 @@ fn job_of(call: &Call) -> Job {
 
 impl Watch {
     /// Of a process about to be started, after what the plug-in's earlier ones did (`before`, in which version).
-    pub(super) fn new(plugin: &Plugin, before: Option<(String, Course)>) -> Watch {
+    pub(super) fn new(plugin: &Plugin, listed: bool, before: Option<(String, Course)>) -> Watch {
         static LAST: AtomicU64 = AtomicU64::new(0);
-        let of = Of::plugin(plugin);
+        let of = Of { listed, ..Of::plugin(plugin) };
         let mut inner = Inner { forgotten: Some(Instant::now()), ..Inner::default() };
         if let Some((version, course)) = before {
             inner.course = course;
@@ -417,7 +420,7 @@ impl Watch {
         let found = {
             let mut i = self.inner();
             self.judge_now(&mut i);
-            self.found(&i, (i.memory.is_some(), i.processor.is_some()))
+            self.found(&i, (true, true))
         };
         looked_into(found)
     }
@@ -484,7 +487,8 @@ impl Watch {
 impl Inner {
     /// What it was doing is done, with its panel or a window of its own open or not now: whether anything of that is new.
     fn settles(&mut self, panel: bool, window: bool, limit: u64) -> bool {
-        let over = self.doing.take();
+        // What is read after that is none of its work.
+        let over = self.doing.take().map(|(job, since)| (job, since.elapsed()));
         if over.is_none() && panel == self.panel && window == self.window {
             return false;
         }
@@ -502,8 +506,8 @@ impl Inner {
             _ => {}
         }
         let done = over.filter(|(job, _)| !matches!(job, Job::Starting | Job::Opening | Job::Closing));
-        if let Some((job, since)) = done {
-            add(Did::Done { job, times: 1, ms: since.elapsed().as_millis() as u64 });
+        if let Some((job, took)) = done {
+            add(Did::Done { job, times: 1, ms: took.as_millis() as u64 });
         }
         if let Some((job, _)) = done.filter(|(job, _)| *job != Job::News) {
             self.growth.did(Over::Job(job), claimed, moment);
@@ -786,7 +790,7 @@ impl Plugins {
 
     /// The watch of a process about to be started for `plugin`. What the one before did is taken over once it is ([`Plugins::start_loop`]).
     pub(super) fn watch_for(&self, plugin: &Plugin) -> Watch {
-        Watch::new(plugin, self.courses.get(&plugin.id).cloned())
+        Watch::new(plugin, self.runtime.listed(&plugin.id), self.courses.get(&plugin.id).cloned())
     }
 
     /// Process `status` is none the window knows from here on, for a failure or as it was told to (`did`): what it had at rest is kept, and what it did, for a record about the

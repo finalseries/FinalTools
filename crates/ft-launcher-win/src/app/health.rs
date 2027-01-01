@@ -544,7 +544,7 @@ fn take_all(news: Vec<News>) {
     for n in news {
         match n {
             News::Did(of, step) => {
-                let who = Some(if plugins::is_listed(&of.id) { Who::Listed(of.name.clone()) } else { Who::Other });
+                let who = Some(if of.listed { Who::Listed(of.name.clone()) } else { Who::Other });
                 on(|h| {
                     if !h.cleared.is_some_and(|cleared| step.moment.is_until(cleared)) {
                         h.main.push(Step { who, ..step });
@@ -963,7 +963,7 @@ mod tests {
     }
 
     fn facts(id: &str, trouble: Trouble) -> Facts {
-        let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
+        let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None, listed: false };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
         Facts { of: Arc::new(of), trouble, event: Event::new(), highest: Most::default(), growth: Growth::default(), made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), since: Some(Instant::now()), at: Instant::now(), when: now(), wrote: None }
     }
@@ -1218,6 +1218,10 @@ mod tests {
         let all = steps();
         assert!(all.iter().map(|s| s.did).eq([Did::Started, Did::PanelOpened, Did::Woke]), "{all:?}");
         assert!(all[..2].iter().all(|s| s.claimed == Some(7 * MB) && s.at <= now() - 9 && s.who == Some(Who::Other)), "{all:?}");
+        // Its name is told where its own installation was from the store, whatever is there under its id by now.
+        let listed = Arc::new(Of { listed: true, ..(*of).clone() });
+        take_all(vec![News::Did(listed, step(Did::PanelClosed))]);
+        assert!(steps().iter().any(|s| s.did == Did::PanelClosed && s.who == Some(Who::Listed(of.name.clone()))), "{:?}", steps());
         // Cleared since: it is in no record any more.
         assert!(clear());
         take_all(vec![News::Did(of, early)]);

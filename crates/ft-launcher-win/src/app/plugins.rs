@@ -287,6 +287,10 @@ pub trait Runtime: Send {
     fn mark(&self, _id: &str) -> Option<String> {
         None
     }
+    /// Whether the store put the installation that the plug-in with this id is there.
+    fn listed(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 /// The longest the list of the plug-ins switched off may be: as long as a `plugin.json` may be (design.md, section 2).
@@ -310,6 +314,8 @@ pub struct Installed {
     plugins: Vec<Plugin>,
     /// The folder of each, as it was when it was let through.
     found: Vec<Found>,
+    /// The ids of those the store put there.
+    listed: BTreeSet<String>,
     data_dir: PathBuf,
 }
 
@@ -379,7 +385,8 @@ impl Installed {
             }
         }
         found.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-        let mut installed = Installed { limits, plugins: Vec::new(), found: Vec::new(), data_dir: data_dir.to_path_buf() };
+        let listed = found.iter().filter(|(_, f)| record.as_ref().is_some_and(|r| f.from_store(r))).map(|(_, f)| f.id.clone()).collect();
+        let mut installed = Installed { limits, plugins: Vec::new(), found: Vec::new(), listed, data_dir: data_dir.to_path_buf() };
         (installed.plugins, installed.found) = found.into_iter().unzip();
         installed
     }
@@ -485,6 +492,10 @@ impl Runtime for Installed {
         self.of(id)?.1.mark.clone()
     }
 
+    fn listed(&self, id: &str) -> bool {
+        self.listed.contains(id)
+    }
+
     fn opener(&self, id: &str) -> Option<Opener> {
         let (plugin, was) = self.of(id)?;
         let (exe, was, data_dir, limits) = (self.folder(id).join(&plugin.entry), was.clone(), self.data_dir.clone(), self.limits);
@@ -574,6 +585,9 @@ impl Runtime for Chain {
     }
     fn mark(&self, id: &str) -> Option<String> {
         self.part(id)?.mark(id)
+    }
+    fn listed(&self, id: &str) -> bool {
+        self.part(id).is_some_and(|part| part.listed(id))
     }
 }
 
@@ -5789,7 +5803,7 @@ mod panel_tests {
                 (p, f)
             })
             .unzip();
-        let installed = Installed { limits: Limits::default(), plugins, found, data_dir: PathBuf::new() };
+        let installed = Installed { limits: Limits::default(), plugins, found, listed: BTreeSet::new(), data_dir: PathBuf::new() };
         for id in ["", "A", "a", "aa", "b", "c", "d"] {
             let expected = installed.plugins.iter().zip(&installed.found).find(|(p, _)| p.id == id);
             assert_eq!(installed.of(id), expected, "{id}");
@@ -5833,6 +5847,7 @@ mod panel_tests {
         assert_eq!(installed.plugins().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["ok"]);
         assert_eq!(installed.icon("ok"), Some(icon));
         assert!(installed.opener("ok").is_some() && installed.opener("off").is_none());
+        assert!(installed.listed("ok") && !installed.listed("copied"));
         assert_eq!(read_switched_off(&root), Ok(BTreeSet::from(["off".to_string()])));
         assert!(Installed::scan(&data.join("none"), Limits::default()).plugins().is_empty(), "no plug-ins folder");
         let _ = std::fs::remove_dir_all(&data);
@@ -6635,6 +6650,7 @@ mod panel_tests {
         assert_eq!((shown(), listed()), (vec![(true, false)], 0));
         allow_shown("hand");
         assert_eq!((shown(), listed()), (vec![(true, true)], 1));
+        assert!(!Installed::scan(&data, Limits::default()).listed("hand"), "no record about another calls it by its name");
         LIVE.with(|l| *l.borrow_mut() = None);
         gone(&data);
     }
@@ -10085,11 +10101,6 @@ fn start_install(id: &str, version: Version) {
         };
         deliver(&mailbox, &cancel, hwnd, Arrived::Package(entry.id.clone(), result));
     });
-}
-
-/// Whether plug-in `id` is from the store: only such a one is called by its name where another is told of (REQ-465 ③).
-pub(super) fn is_listed(id: &str) -> bool {
-    with_live(|l| l.record_known && l.found.iter().any(|f| f.id == id && f.from_store(&l.record))).unwrap_or(false)
 }
 
 /// Plug-in `id`, if it is installed and can run.

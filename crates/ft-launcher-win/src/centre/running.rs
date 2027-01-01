@@ -581,20 +581,22 @@ impl Live {
         }
         // Over less than this a share says little.
         let before = self.samples.iter().rev().find(|s| at.saturating_duration_since(s.at) >= Duration::from_secs(1));
-        let spent: Vec<Option<(f64, Instant, Instant)>> = now.parts.iter().map(|p| {
+        let shares = now.parts.iter().map(|p| {
             let before = before?;
             let was = before.parts.iter().find(|b| b.part == p.part)?.used?;
             // One that was started again has none of its own before.
             let used = p.used.filter(|u| u.began == was.began)?;
+            let between = used.at.unwrap_or(at).saturating_duration_since(was.at.unwrap_or(before.at));
+            let over = between.as_secs_f64() * f64::from(now.processors.max(1));
             let spent = used.cpu?.checked_sub(was.cpu?)?.as_secs_f64();
-            Some((spent, was.at.unwrap_or(before.at), used.at.unwrap_or(at)))
-        }).collect();
-        // They are read one after the other: each share is of the whole time over which any was, so that all together are no more than
-        // there is.
-        let read = || spent.iter().flatten();
-        let over = read().map(|s| s.2).max().zip(read().map(|s| s.1).min()).map_or(Duration::ZERO, |(to, from)| to.saturating_duration_since(from));
-        let over = over.as_secs_f64() * f64::from(now.processors.max(1));
-        let shares = spent.iter().map(|s| s.filter(|_| over > 0.0).map(|(spent, ..)| (spent / over).min(1.0))).collect();
+            (over > 0.0).then(|| (spent / over).min(1.0))
+        });
+        let mut shares: Vec<Option<f64>> = shares.collect();
+        // They are read one after the other, each over a time of its own: all together they had no more than there is.
+        let all: f64 = shares.iter().flatten().sum();
+        if all > 1.0 {
+            shares.iter_mut().flatten().for_each(|share| *share /= all);
+        }
         // Once it is over its page shows it as it was last: it may be another version since, or called otherwise in another language.
         for view in &mut self.views {
             let View::Part(shown) = view else { continue };
@@ -679,7 +681,7 @@ impl Sample {
     /// All of those `of` holds for; none when none of them could be read.
     fn all(&self, kind: usize, of: impl Fn(&PartNow) -> bool) -> Option<f64> {
         let all = (0..self.parts.len()).filter(|i| of(&self.parts[*i])).filter_map(|i| self.use_of(i, kind)).reduce(|a, b| a + b);
-        // Windows counts that time in steps of its own.
+        // Divided, they may come to a little more than all of it.
         if kind == 1 { all.map(|share| share.min(1.0)) } else { all }
     }
 
@@ -1389,6 +1391,14 @@ mod tests {
         event(&Event::Choose(ids::KIND, 1));
         let u = usage();
         assert_eq!((u.total.as_str(), u.shares.iter().map(|s| s.part).sum::<u32>()), ("100.0%", 1000), "{u:?}");
+        // Where only one had it, that is all of it, whenever the other was read.
+        with_live(|l| {
+            l.samples.clear();
+            l.take(read((0, 0), (0, 500)), start, true);
+            l.take(read((2_000, 2_000), (0, 2_500)), start + Duration::from_millis(2_500), true);
+        });
+        let u = usage();
+        assert_eq!(u.shares.iter().map(|s| s.value.as_str()).collect::<Vec<_>>(), ["100.0%", "0.0%"], "{u:?}");
         leave();
     }
 

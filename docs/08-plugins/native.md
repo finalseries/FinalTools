@@ -320,6 +320,7 @@ event being handled is passed over, since a thread may be late with one; it no l
 place of the WebAssembly exports. `Plugin` gains `started` (once, right after `ready`), `shown`, `theme`, `language` and `quit`, which do nothing unless written. A thread reads the input,
 so a busy plug-in can ask `Host::quitting()`. `Host::remote()` gives a handle other threads may send through. What the plug-in
 prints goes nowhere instead of into the frames. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
+One that comes out of the plug-in's own functions ends the process, with 101 as its number, whatever is around `run`.
 Where the process ends with it, the last line says so, with the number of the process: the host offers the text with the record of that end and of no other. A panic the plug-in
 goes on after, on another thread or caught, leaves another last line, and nothing is written over the text the process ends with.
 A message longer than a frame may be ends the process the same way, on any thread: nobody would answer it.
