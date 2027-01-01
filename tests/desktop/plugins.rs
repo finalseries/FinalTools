@@ -306,7 +306,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(says(&m, text::SOURCE), "{m:?}");
     // The row chosen: the plug-in's page. 安装 on it asks first, and says what a plug-in can do.
     choose(&l, ids::STORE_LIST, 0);
-    query(&l, &setup, "its page", |m| headed(m, "空壳插件") && says(m, "FinalTools · 0.1.0"));
+    query(&l, &setup, "its page", |m| headed(m, "空壳插件") && says(m, text::version_of("0.1.0")) && says(m, text::try_it("shell")));
     capture(&l, "store-page");
     click(&l, ids::GET);
     let m = query(&l, &setup, "what asks first", |m| says(m, text::TRUST));
@@ -323,8 +323,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
     assert!(folder.join(manifest::FILE).is_file() && folder.join("shell.exe").is_file() && folder.join("LICENSE").is_file(), "the files under plugins/shell");
     assert!(!install::folder(&setup.data).join(install::STAGING).join("shell-").exists());
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| r.plugins.contains_key("shell"))), "plugins.json has the plug-in");
-    let came = format!("{}{}", s.line, text::try_it("shell"));
-    query(&l, &setup, "the page says it is installed, and how to open it", |m| says(m, &came));
+    query(&l, &setup, "the page says it is installed, and how to open it", |m| says(m, &s.line) && says(m, text::try_it("shell")));
     capture(&l, "store-installed");
 
     // 我的扩展: the row; 停用 then 启用; the keywords.

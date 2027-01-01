@@ -1279,6 +1279,7 @@ mod store {
                 id: id.into(),
                 line: text::downloading(name),
                 waits: false,
+                part: Some(40),
             });
         });
     }

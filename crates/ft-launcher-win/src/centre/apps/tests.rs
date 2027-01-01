@@ -24,7 +24,7 @@ fn set(f: impl FnOnce(&mut PluginsNow)) {
 fn act(a: PluginsAct) -> PluginsNow {
     ASKED.with(|asked| asked.borrow_mut().push(a.clone()));
     if let PluginsAct::Install { id, .. } = a {
-        set(|n| n.getting = vec![GettingNow { id, line: "下载".into(), waits: false }]);
+        set(|n| n.getting = vec![GettingNow { id, line: "下载".into(), waits: false, part: None }]);
     }
     if let PluginsAct::Enable(_, on) = last_asked() {
         set(|n| n.installed.iter_mut().for_each(|p| p.enabled = Some(on)));

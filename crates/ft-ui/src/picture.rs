@@ -22,6 +22,8 @@ pub const SENT_SIDE: u32 = 4_096;
 pub const SENT_BYTES: u64 = 64 * 1024 * 1024;
 /// The most pixels a screenshot of the store keeps on either side.
 pub const SHOT_SIDE: u32 = 1_920;
+/// The same of one that is shown small, of which there may be many at once.
+pub const SMALL_SIDE: u32 = 768;
 /// How many pictures are kept at the size they were last drawn at ([`Picture::drawn_at`]).
 const MAX_DRAWN: usize = 64;
 
@@ -99,6 +101,11 @@ impl Picture {
     /// at up to [`SHOT_SIDE`].
     pub fn from_shot(bytes: &[u8]) -> Option<Picture> {
         Picture::decode(bytes, SENT_SIDE, SENT_BYTES, SHOT_SIDE)
+    }
+
+    /// The same screenshot for where it is shown small: kept at up to [`SMALL_SIDE`].
+    pub fn from_small_shot(bytes: &[u8]) -> Option<Picture> {
+        Picture::decode(bytes, SENT_SIDE, SENT_BYTES, SMALL_SIDE)
     }
 
     /// The width and height an encoded image's header says, read without decoding it: what decoding it would hold is
