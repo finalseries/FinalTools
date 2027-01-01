@@ -274,8 +274,8 @@ mod text {
         tr!("上限", "Limit")
     }
 
-    pub fn now_has(claimed: Option<u64>) -> String {
-        claimed.map_or_else(|| tr!("现在不判断", "Not judged right now").into(), bytes)
+    pub fn has(claimed: Option<u64>) -> String {
+        claimed.map_or_else(|| unread().into(), bytes)
     }
 
     pub fn processes(n: usize) -> String {
@@ -610,7 +610,7 @@ pub(super) fn drawn() -> Drawn {
                     Some(View::Part(p)) => p.name.clone(),
                     _ => text::records().into(),
                 };
-                let bar = Some(Bar { back: Some((ids::BACK, from)), title: s.record.name.here().into(), picture: None });
+                let bar = Some(Bar { back: Some((ids::BACK, from)), title: text::records().into(), picture: None });
                 record_items(s, &mut items);
                 return Drawn { items, bar, comes: l.comes, sheet: l.ask.as_ref().map(asks), ..Drawn::default() };
             }
@@ -780,7 +780,7 @@ impl Live {
         }
         let mut rows = Vec::new();
         if let Some(place) = &p.place {
-            rows.push(kit::row(ids::PLAIN, text::claimed(), kit::info(&text::now_has(place.claimed))).detail(text::claimed_note()));
+            rows.push(kit::row(ids::PLAIN, text::claimed(), kit::info(&text::has(place.claimed.or(p.claimed)))).detail(text::claimed_note()));
             rows.push(kit::row(ids::PLAIN, text::limit(), kit::info(&bytes(place.limit))).detail(&place.from));
         }
         if let Some(compared) = &p.compared {
@@ -833,7 +833,7 @@ fn record_rows(all: &[Record], named: bool) -> Vec<kit::Setting> {
 }
 
 fn record_items(s: &Shown, items: &mut Vec<Item>) {
-    items.push(kit::heading(&s.record.trouble.short()));
+    items.push(kit::heading(&trf!("{}：{}", "{}: {}", s.record.name.here(), s.record.trouble.short())));
     items.push(Item::Box { text: s.text(), rows: 18 });
     if s.said.is_some() {
         items.push(Item::Group(kit::group("", [kit::row(ids::SAID, text::attach(), Set::Switch(s.attached)).detail(text::attach_note())])));
@@ -1074,7 +1074,7 @@ mod tests {
         assert_eq!((u.total.as_str(), &u.bars[..], u.chosen), ("350 MB", &[Some(343), Some(714), Some(1000)][..], None));
         assert!(u.note.contains("35.0%"), "{}", u.note);
         assert_eq!(u.shares.iter().map(|s| (s.colour, s.part)).collect::<Vec<_>>(), [(Some(0), 857), (Some(3), 143)]);
-        assert_eq!(rows(), [("plugin echo".to_string(), "50.0 MB".to_string()), ("main".into(), "300 MB".into())]);
+        assert_eq!(rows(), [("plugin echo".to_string(), "50 MB".to_string()), ("main".into(), "300 MB".into())]);
         event(&Event::Choose(ids::MINUTE, 0));
         let u = usage();
         assert_eq!((u.total.as_str(), u.when.as_str(), u.chosen, u.back.is_some()), ("120 MB", "4 秒前", Some(0), true));

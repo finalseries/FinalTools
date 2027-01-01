@@ -537,7 +537,7 @@ impl Record {
         } else {
             out.push_str(&format!("{} {}\n{windows}{memory}\n", self.name.here(), self.version));
         }
-        out.push_str(&trf!("一共 {} 次，最近一次在{}\n", "{} time(s), the last {}\n", self.times, ago(now, self.at)));
+        out.push_str(&trf!("一共 {} 次，最近一次：{}\n", "{} time(s), the last: {}\n", self.times, ago(now, self.at)));
         let none = tr!("没有", "None");
         let mut block = |title: &str, text: &str| {
             let text = text.trim_end();
@@ -572,7 +572,8 @@ impl Record {
             row(tr!("窗口与图形对象", "Windows and drawing objects"), &|m| m.objects.to_string()),
         ]
         .concat();
-        block(tr!("资源", "Resources"), &text);
+        let title = if first.is_some() && made.is_some() { tr!("资源，刚启动 → 出问题时", "Resources, just started → now") } else { tr!("资源", "Resources") };
+        block(title, &text);
         let all: Vec<String> = self.processes.iter().map(|p| trf!("{}：申请 {}，实际占用 {}", "{}: {} reserved, {} in use", p.told(), bytes(p.claimed), bytes(p.used))).collect();
         block(tr!("进程", "Processes"), &all.join("\n"));
         if self.trouble.is_end() {
@@ -617,7 +618,8 @@ fn told(s: &Step, now: u64) -> String {
 /// Bytes as MB, with one digit after the point while there are few.
 pub fn bytes(b: u64) -> String {
     let tenths = (b * 10 + MB / 2) / MB;
-    if tenths < 1000 {
+    // A limit is whole, and is said so.
+    if tenths < 1000 && !b.is_multiple_of(MB) {
         format!("{}.{} MB", tenths / 10, tenths % 10)
     } else {
         format!("{} MB", grouped((b + MB / 2) / MB))
@@ -875,7 +877,7 @@ mod tests {
         assert!(kept.rested("echo", "3.0.0", 7 * MB));
         assert_eq!(kept.both("echo"), [high("1.0.0", 5), high("3.0.0", 7)]);
         assert_eq!(kept.both("other"), []);
-        assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12.0 MB，0.7.0 最高 86.0 MB");
+        assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12 MB，0.7.0 最高 86 MB");
     }
 
     /// K-492 and K-495: what is written says all there is, and no name but those that may stand there.
@@ -898,18 +900,18 @@ mod tests {
         let text = r.text(1000);
         assert_eq!(
             text,
-            "FinalTools 异常记录\n扩展「回声」1.0.0\nFinalTools 0.22.0 · Windows 10.0.26300.1 · 内存 32 GB\n一共 1 次，最近一次在刚刚\n\n\
-【问题】\n申请了 86.0 MB，上限 10.0 MB\n10 分钟前开始超过上限的两倍\n\n\
+            "FinalTools 异常记录\n扩展「回声」1.0.0\nFinalTools 0.22.0 · Windows 10.0.26300.1 · 内存 32 GB\n一共 1 次，最近一次：刚刚\n\n\
+【问题】\n申请了 86 MB，上限 10 MB\n10 分钟前开始超过上限的两倍\n\n\
 【线索】\n每次打开再关闭面板，多留约 4.7 MB，16 次都这样\n\n\
-【和上一版比较】\n0.9.0 休息时最高 5.0 MB，1.0.0 最高 86.0 MB\n\n\
-【内存由什么组成，刚启动 → 出问题时】\n1 MB 以上的大块：5.0 MB → 80.0 MB\n小块：4.0 MB → 4.0 MB\n程序文件：1.0 MB → 1.0 MB\n其他：1.0 MB → 1.0 MB\n最大的几块：5.0 MB、4.0 MB\n\n\
-【资源】\n线程：3 → 4\n句柄：308 → 308\n窗口与图形对象：2 → 2\n\n\
-【进程】\necho.exe：申请 86.0 MB，实际占用 71.0 MB\n其他程序：申请 1.0 MB，实际占用 1.0 MB\n\n\
-【经过，最近的在前】\n10 秒前：关闭面板，之后 86.0 MB\n1 分钟前：「音乐」意外退出\n1 分钟前：一个扩展：启动，之后 1.0 MB\n"
+【和上一版比较】\n0.9.0 休息时最高 5 MB，1.0.0 最高 86 MB\n\n\
+【内存由什么组成，刚启动 → 出问题时】\n1 MB 以上的大块：5 MB → 80 MB\n小块：4 MB → 4 MB\n程序文件：1 MB → 1 MB\n其他：1 MB → 1 MB\n最大的几块：5 MB、4 MB\n\n\
+【资源，刚启动 → 出问题时】\n线程：3 → 4\n句柄：308 → 308\n窗口与图形对象：2 → 2\n\n\
+【进程】\necho.exe：申请 86 MB，实际占用 71 MB\n其他程序：申请 1 MB，实际占用 1 MB\n\n\
+【经过，最近的在前】\n10 秒前：关闭面板，之后 86 MB\n1 分钟前：「音乐」意外退出\n1 分钟前：一个扩展：启动，之后 1 MB\n"
         );
         with(Lang::En, || {
             let text = r.text(1000 + 3600);
-            assert!(text.contains("Extension “Echo” 1.0.0") && text.contains("“Music”: Quit unexpectedly") && text.contains("Another program: 1.0 MB reserved"), "{text}");
+            assert!(text.contains("Extension “Echo” 1.0.0") && text.contains("“Music”: Quit unexpectedly") && text.contains("Another program: 1 MB reserved"), "{text}");
             assert!(text.chars().all(|c| c.is_ascii() || "“”→·".contains(c)), "{text}");
         });
         let bare = record(Trouble::Quit { code: Some(0xC000_0005), ran: 7_300, row: 1, sent: false }, 1000).text(1000);
@@ -928,7 +930,7 @@ mod tests {
 
     #[test]
     fn numbers_read_as_people_say_them() {
-        assert_eq!([0, MB / 19, 99 * MB, 100 * MB, 1234 * MB].map(bytes), ["0.0 MB", "0.1 MB", "99.0 MB", "100 MB", "1,234 MB"]);
+        assert_eq!([0, MB / 19, 99 * MB, 100 * MB, 1234 * MB].map(bytes), ["0 MB", "0.1 MB", "99 MB", "100 MB", "1,234 MB"]);
         assert_eq!([0, 7, 801].map(percent), ["0.0%", "0.7%", "80.1%"]);
         assert_eq!([0, 5, 60, 7200, 90_000].map(|s| ago(100_000, 100_000 - s)), ["刚刚", "5 秒前", "1 分钟前", "2 小时前", "1 天前"]);
         assert_eq!(ago(5, 9), "刚刚", "the clock was set back");

@@ -109,6 +109,11 @@ fn card(look: &Look) -> Div {
     div().w_full().p(px(PAD)).flex().flex_col().gap(px(12.0)).rounded(px(glass::CARD_RADIUS)).raised(&look.t)
 }
 
+/// A part of a bar `high` units high, which is round where the bar ends.
+fn ends(d: Div, first: bool, last: bool, high: f32) -> Div {
+    d.when(first, |d| d.rounded_l(px(high / 2.0))).when(last, |d| d.rounded_r(px(high / 2.0)))
+}
+
 fn small(text: &str, t: &Theme) -> Div {
     div().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(text))
 }
@@ -147,7 +152,8 @@ impl Centre {
             .children(kinds.map(|k| div().flex_none().child(k)));
         let all: u32 = u.shares.iter().map(|s| s.part).sum();
         let shares = (!u.shares.is_empty()).then(|| {
-            let parts = u.shares.iter().filter(|s| s.part > 0).map(|s| div().h_full().min_w(px(3.0)).flex_basis(px(0.0)).bg(of_share(s.colour, &t)).map(|mut d| {
+            let last = u.shares.iter().filter(|s| s.part > 0).count().saturating_sub(1);
+            let parts = u.shares.iter().filter(|s| s.part > 0).enumerate().map(|(i, s)| ends(div(), i == 0, i == last, SHARES).h_full().min_w(px(3.0)).flex_basis(px(0.0)).bg(of_share(s.colour, &t)).map(|mut d| {
                 d.style().flex_grow = Some(s.part as f32 / all.max(1) as f32);
                 d
             }));
@@ -166,7 +172,7 @@ impl Centre {
                 .flex()
                 .flex_col()
                 .gap(px(8.0))
-                .child(div().debug_selector(|| "ft-usage-shares".into()).w_full().h(px(SHARES)).flex().flex_row().gap(px(APART)).rounded(px(SHARES / 2.0)).overflow_hidden().bg(t.blank).children(parts))
+                .child(div().debug_selector(|| "ft-usage-shares".into()).w_full().h(px(SHARES)).flex().flex_row().gap(px(APART)).children(parts))
                 .child(div().w_full().flex().flex_row().flex_wrap().gap_x(px(16.0)).gap_y(px(4.0)).text_size(px(NOTE)).line_height(px(NOTE_LINE)).children(named))
         });
         let back = u.back.as_ref().map(|b| div().flex_none().children(self.buttons_as(std::slice::from_ref(b), Kind::Small, look, window, cx)));
@@ -250,7 +256,7 @@ impl Centre {
         let t = look.t;
         let colours = [Level::Info, Level::Warning, Level::Error].map(|l| gauge::colour(l, &t));
         let third = |d: Div| d.flex_1().min_w_0();
-        let bar = colours.iter().map(|c| third(div()).h_full().bg(c.opacity(if z.at.is_some() { 0.85 } else { 0.3 })));
+        let bar = colours.iter().enumerate().map(|(i, c)| ends(third(div()), i == 0, i == 2, ZONES).h_full().bg(c.opacity(if z.at.is_some() { 0.85 } else { 0.3 })));
         let names = z.names.iter().map(|n| third(div()).text_center().child(cut(n)));
         let knob = z.at.map(|at| {
             let (at, zone) = (at.min(1000) as f32 / 1000.0, (at * 3 / 1000).min(2) as usize);
@@ -278,7 +284,7 @@ impl Centre {
                     .w_full()
                     .h(px(ZONES))
                     .my(px(3.0))
-                    .child(div().size_full().flex().flex_row().gap(px(APART)).rounded(px(ZONES / 2.0)).overflow_hidden().children(bar))
+                    .child(div().size_full().flex().flex_row().gap(px(APART)).children(bar))
                     .children(knob),
             )
             .child(words(div()).relative().h(px(NOTE_LINE)).child(border(1.0 / 3.0, &z.borders[0])).child(border(2.0 / 3.0, &z.borders[1])))
