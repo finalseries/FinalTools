@@ -17,7 +17,7 @@ use ft_common::health::{self, Course, Did, Event, Job, Kept, Moment, Name, Part,
 use ft_common::lang::{self, Lang};
 use ft_files_core::wire::State as Index;
 use ft_ui::picture::Picture;
-use ft_win_common::usage::{self, Reading};
+use ft_win_common::usage::{self, Member, Reading};
 
 use super::plugins::watch::{each_of, made_of, now, sample, sum_of, words_in, Each, Facts, News, Of, Seen, Standing, SAID};
 use super::*;
@@ -179,6 +179,9 @@ struct Hub {
     stood: Option<Search>,
     /// When the person cleared all this: what was found before is not written down after.
     cleared: Option<Instant>,
+    /// The same of single records, and of what a plug-in that was removed had at rest.
+    deleted: Vec<(Record, Instant)>,
+    removed: HashMap<String, Instant>,
 }
 
 thread_local! {
@@ -275,6 +278,8 @@ impl Hub {
             files_since: None,
             stood: None,
             cleared: None,
+            deleted: Vec::new(),
+            removed: HashMap::new(),
         }
     }
 
@@ -316,7 +321,18 @@ impl Hub {
         }
     }
 
+    /// Plug-in `of` had `most` at rest, which was so at `at`.
+    fn rested(&mut self, of: &Of, most: u64, at: Instant) {
+        if !self.is_over(at) && self.removed.get(&of.id).is_none_or(|removed| at > *removed) {
+            self.dirty |= self.kept.rested(&of.id, &of.version, most);
+        }
+    }
+
     fn note(&mut self, record: Record) {
+        // The person deleted the one it is of while this was looked into.
+        if self.deleted.iter().any(|(r, at)| r.same(&record) && record.moment.is_until(*at)) {
+            return;
+        }
         log(&format!("health: a record about {}", match &record.part {
             Part::Main => "the main program",
             Part::Screenshot => "the screenshot program",
@@ -365,13 +381,29 @@ impl Hub {
         }
         // The record says what the most was, this time included.
         if f.highest > 0 {
-            self.dirty |= self.kept.rested(&of.id, &of.version, f.highest);
+            self.rested(of, f.highest, f.at);
         }
         // What happened around it until then, and not what did before this was heard of.
         let around = self.around.until(f.at);
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
         let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote: f.wrote, event: f.event, at: f.when, moment: f.at.into(), ..record };
         self.note(record);
+    }
+
+    /// Deletes `record`, as the person saw it.
+    fn delete(&mut self, record: &Record) -> Acted {
+        let Some(at) = self.kept.records.iter().position(|r| r.same(record)) else { return Acted::Done };
+        if self.kept.records[at] != *record {
+            return Acted::Newer;
+        }
+        let was = self.kept.records.remove(at);
+        if !self.save() {
+            self.kept.records.insert(at, was);
+            return Acted::Failed;
+        }
+        self.deleted.retain(|(r, _)| !r.same(&was));
+        self.deleted.push((was, Instant::now()));
+        Acted::Done
     }
 
     /// Where plug-in `id` writes its own text as it fails.
@@ -415,7 +447,7 @@ fn processes(all: Vec<(Option<String>, Reading)>, own: Option<&str>) -> Vec<Proc
 
 /// What this program and the screenshot program have for themselves.
 fn main_claimed() -> Option<u64> {
-    usage::total(&[std::process::id(), shot::pid()], usage::claimed)
+    usage::total(&[std::process::id(), shot::pid()].map(Member::of), Member::claimed)
 }
 
 /// This program did this.
@@ -457,7 +489,7 @@ fn take_all(news: Vec<News>) {
                 on(|h| h.main.push(Step::new(now(), who, did, claimed)));
             }
             News::Trouble(facts) => drop(on(|h| h.take(*facts))),
-            News::Rested(of, most) => drop(on(|h| h.dirty |= h.kept.rested(&of.id, &of.version, most))),
+            News::Rested(of, most, at) => drop(on(|h| h.rested(&of, most, at))),
         }
     }
 }
@@ -486,9 +518,8 @@ pub(crate) fn windows(up: bool) {
     }
     let long = on(|h| h.away.take().is_some_and(|since| since.elapsed() >= health::RESTS)).unwrap_or(false);
     if long && !SHOT_WORKS.load(Ordering::Acquire) {
-        // The screenshot program may not run.
-        let pids: Vec<u32> = [std::process::id(), shot::pid()].into_iter().filter(|p| *p != 0).collect();
-        if let Some((each, all)) = sample(&pids) {
+        // The screenshot program may not run: then it is as one that ended.
+        if let Some((each, all)) = sample(&[std::process::id(), shot::pid()].map(Member::of)) {
             main_read(each, all.claimed);
         }
     }
@@ -572,7 +603,7 @@ pub(super) fn files_stand() {
         Health::Stopped(Why::NoFolder) => (Some(Search::Stopped), Some(Trouble::NoFolder)),
         Health::Stopped(_) => (Some(Search::Stopped), Some(Trouble::NotStarted { code: None, row: 1 })),
     };
-    let claimed = usage::claimed(FILES_PID.load(Ordering::Acquire));
+    let claimed = Member::of(FILES_PID.load(Ordering::Acquire)).claimed();
     let new = on(|h| {
         if h.stood == stood {
             return false;
@@ -604,7 +635,7 @@ fn files_read() {
     let pid = FILES_PID.load(Ordering::Acquire);
     let Some(now_is) = files::current() else { return };
     let Health::Running(s) = &now_is.health else { return };
-    let (Index::Current, Some(limit), Some((each, all))) = (s.state, files_limit(&now_is, s.names), sample(&[pid])) else { return };
+    let (Index::Current, Some(limit), Some((each, all))) = (s.state, files_limit(&now_is, s.names), sample(&[Member::of(pid)])) else { return };
     files_judge(each, all.claimed, limit);
 }
 
@@ -621,7 +652,7 @@ fn files_judge(each: Each, claimed: u64, limit: u64) -> State {
 // ---- the page
 
 fn used(r: Reading) -> Used {
-    Used { memory: r.used, cpu: Some(r.cpu), began: r.began }
+    Used { memory: r.used, cpu: Some(r.cpu), at: r.at, began: r.began }
 }
 
 /// A process's row: its name as it may be shown here, and what it has in memory.
@@ -637,7 +668,7 @@ fn main_now() -> Vec<PartNow> {
     let quiet = on(|h| h.quiet).flatten();
     let mut all = Vec::new();
     let one = |part, name: &str, pid: u32| {
-        let all = each_of(&[pid]);
+        let all = each_of(&[Member::of(pid)]);
         let r = all.first().map(|(_, r)| *r);
         PartNow { part, name: name.into(), runs: pid != 0, used: r.map(used), claimed: r.map(|r| r.claimed), processes: rows(&all), ..PartNow::default() }
     };
@@ -660,7 +691,7 @@ fn main_now() -> Vec<PartNow> {
 fn files_now() -> Option<PartNow> {
     let now_is = files::current()?;
     let pid = FILES_PID.load(Ordering::Acquire);
-    let all = if pid == 0 { Vec::new() } else { each_of(&[pid]) };
+    let all = if pid == 0 { Vec::new() } else { each_of(&[Member::of(pid)]) };
     let r = all.first().map(|(_, r)| *r);
     let none = |state, why: &str| (state, vec![why.to_string()], None);
     let (state, why, place) = match &now_is.health {
@@ -718,13 +749,13 @@ fn plugins_now() -> Vec<PartNow> {
         let from = if s.of.memory.is_some() { text::by_author() } else { text::common() };
         let base = PartNow { ends: true, asks: s.asks, ..plugin_part(&s.of, &icons) };
         all.push(match s.stage {
-            Standing::Runs { seen, pids, cpu } => {
-                let each = each_of(&pids);
-                let r = sum_of(&pids, &each);
+            Standing::Runs { seen, members, cpu } => {
+                let each = each_of(&members);
+                let r = sum_of(&members, &each);
                 let (state, mut why) = plugin_state(&seen, limit);
                 why.extend(recent.map(|(t, when)| text::went(&t.short(), &health::ago(at, when))));
                 let claimed = r.map(|r| r.claimed);
-                PartNow { state, why, runs: true, used: r.map(|r| Used { cpu, ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
+                PartNow { state, why, runs: true, used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
             }
             Standing::Failed { trouble, at: when, waits } => {
                 let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });
@@ -793,16 +824,8 @@ fn act(act: RunningAct) -> Acted {
             }
         }
         RunningAct::Delete(record) => {
-            let gone = on(|h| {
-            let before = h.kept.records.clone();
-            h.kept.records.retain(|r| !r.same(&record));
-            let saved = h.save();
-            if !saved {
-                h.kept.records = before;
-            }
-            saved
-            });
-            if gone == Some(true) { Acted::Done } else { Acted::Failed }
+            take_news();
+            on(|h| h.delete(&record)).unwrap_or(Acted::Failed)
         }
     }
 }
@@ -845,6 +868,7 @@ pub(super) fn clear() -> bool {
 pub(super) fn removed(id: &str) {
     on(|h| {
         h.ended.retain(|e| e.id != id);
+        h.removed.insert(id.to_string(), Instant::now());
         if h.kept.highs.remove(id).is_some() {
             h.save();
         }
@@ -968,7 +992,7 @@ mod tests {
         HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
         did(Did::Woke);
         let trouble = Trouble::Memory { claimed: 110 * MB, limit: MAIN, since: now() };
-        look_into(Part::Main, trouble, each_of(&[std::process::id()]));
+        look_into(Part::Main, trouble, each_of(&[Member::of(std::process::id())]));
         did(Did::Summoned);
         end();
         let kept = folder.hub().kept;
@@ -1009,6 +1033,21 @@ mod tests {
         hub.take(Facts { highest: 30 * MB, ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) });
         let highs: Vec<u64> = hub.kept.records[0].highs.iter().map(|h| h.claimed / MB).collect();
         assert_eq!(highs, [5, 30]);
+        // Nor does what is heard of after it bring back what was deleted, or what one that was removed had.
+        let late = facts("echo", QUIT);
+        let seen = hub.kept.records.iter().find(|r| matches!(r.trouble, Trouble::Quit { .. })).unwrap().clone();
+        assert!(hub.delete(&Record { times: 9, ..seen.clone() }) == Acted::Newer && hub.kept.records.len() == 3);
+        assert!(hub.delete(&seen) == Acted::Done && hub.delete(&seen) == Acted::Done);
+        hub.take(late);
+        assert_eq!(hub.kept.records.len(), 2);
+        let late = Facts { highest: 40 * MB, ..facts("echo", QUIT) };
+        HUB.with(|h| *h.borrow_mut() = Some(hub));
+        removed("echo");
+        on(|h| h.take(late));
+        on(|h| assert!(h.kept.highs.is_empty() && h.kept.records.len() == 3));
+        on(|h| h.take(Facts { highest: 40 * MB, ..facts("echo", QUIT) }));
+        on(|h| assert_eq!(h.kept.highs["echo"][0].claimed, 40 * MB));
+        HUB.with(|h| h.borrow_mut().take());
     }
 
     /// REQ-465 ④: what a plug-in wrote as it failed is offered with the record of that failure, not with a later one.

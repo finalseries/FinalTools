@@ -16,6 +16,7 @@ use ft_plugin_core::settings::Value;
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::Event;
 use ft_plugin_host::{Action, Dropped, End, Ender, Host, Launch, Limits, Record, Step};
+use ft_win_common::usage::Member;
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use super::{preview, Hosted, Running, Wake};
@@ -115,8 +116,8 @@ impl Stop {
         self.started(Ender::cpu)
     }
 
-    /// The numbers of its processes, its own first.
-    pub fn members(&self) -> Vec<u32> {
+    /// Its processes, its own first.
+    pub fn members(&self) -> Vec<Member> {
         self.started(|e| Some(e.members())).unwrap_or_default()
     }
 

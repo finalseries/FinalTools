@@ -4,7 +4,8 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{SetLastError, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0};
@@ -22,6 +23,8 @@ pub struct Reading {
     /// When it started, as Windows counts: another process with its number has another.
     pub began: u64,
     pub pid: u32,
+    /// When `cpu` was read.
+    pub at: Option<Instant>,
 }
 
 /// What a process's own memory is made of, in bytes, and how much of other things it holds.
@@ -50,6 +53,7 @@ pub const LARGE: u64 = 1 << 20;
 pub const LARGEST: usize = 5;
 
 /// A process that is there, by its number.
+#[derive(Debug)]
 struct Open(OwnedHandle);
 
 impl Open {
@@ -136,26 +140,55 @@ fn span(t: FILETIME) -> Duration {
 /// What [`Open::in_memory`] asks of a process.
 const COUNTS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(PROCESS_QUERY_INFORMATION.0 | PROCESS_VM_READ.0);
 
-/// What process `pid` uses; none when it is gone or may not be asked.
-pub fn read(pid: u32) -> Option<Reading> {
-    Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?.read(pid)
+/// A process somebody named by its number, which is nobody else's while this is held.
+#[derive(Clone, Debug)]
+pub struct Member {
+    pid: u32,
+    /// None where it may not be asked, or was gone already.
+    process: Option<Arc<Open>>,
 }
 
-impl Open {
-    /// The process is `pid`, whose number is nobody else's while this is held.
-    fn read(&self, pid: u32) -> Option<Reading> {
-        let (claimed, used) = self.memory()?;
+impl Member {
+    pub fn of(pid: u32) -> Member {
+        Member { pid, process: Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION).map(Arc::new) }
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// Whether it ended. One that only may not be asked is there.
+    pub fn is_gone(&self) -> bool {
+        self.process.as_ref().map_or_else(|| is_gone(self.pid), |p| p.is_over())
+    }
+
+    /// 申请的内存 alone, which takes less than [`Member::read`].
+    pub fn claimed(&self) -> Option<u64> {
+        let process = self.process.as_ref()?;
+        let claimed = process.memory()?.0;
+        (!process.is_over()).then_some(claimed)
+    }
+
+    /// The program it runs and its folder, where that is told.
+    pub fn program(&self) -> Option<PathBuf> {
+        program(self.process.as_ref()?)
+    }
+
+    /// What it uses; none when it is gone or may not be asked.
+    pub fn read(&self) -> Option<Reading> {
+        let (pid, process) = (self.pid, self.process.as_ref()?);
+        let (claimed, used) = process.memory()?;
         let used = match used {
             Some(used) => used,
             None => Open::new(pid, COUNTS)?.in_memory()?,
         };
-        let (began, cpu) = self.times()?;
-        (!self.is_over()).then_some(Reading { claimed, used, cpu, began, pid })
+        let ((began, cpu), at) = (process.times()?, Some(Instant::now()));
+        (!process.is_over()).then_some(Reading { claimed, used, cpu, began, pid, at })
     }
 }
 
 /// Whether no process `pid` runs any more. One that only may not be asked is there.
-pub fn is_gone(pid: u32) -> bool {
+fn is_gone(pid: u32) -> bool {
     if pid == 0 {
         return true;
     }
@@ -168,30 +201,16 @@ pub fn is_gone(pid: u32) -> bool {
 
 /// What `read` says of all these processes together. One that ended meanwhile counts for nothing; one that runs and cannot be read
 /// leaves the sum unknown, and so does there being none.
-pub fn total(pids: &[u32], read: impl Fn(u32) -> Option<u64>) -> Option<u64> {
+pub fn total(all: &[Member], read: impl Fn(&Member) -> Option<u64>) -> Option<u64> {
     let mut sum = None;
-    for pid in pids {
-        match read(*pid) {
+    for one in all {
+        match read(one) {
             Some(bytes) => sum = Some(sum.unwrap_or(0) + bytes),
-            None if is_gone(*pid) => {}
+            None if one.is_gone() => {}
             None => return None,
         }
     }
     sum
-}
-
-/// 申请的内存 of process `pid` alone, which takes less than [`read`].
-pub fn claimed(pid: u32) -> Option<u64> {
-    let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    let claimed = process.memory()?.0;
-    (!process.is_over()).then_some(claimed)
-}
-
-/// [`read`], with the program it runs and its folder where that is told: both of one process, whoever gets its number later.
-pub fn read_named(pid: u32) -> Option<(Option<PathBuf>, Reading)> {
-    let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    let reading = process.read(pid)?;
-    Some((program(&process), reading))
 }
 
 fn program(process: &Open) -> Option<PathBuf> {
@@ -333,8 +352,24 @@ pub fn processors() -> u32 {
     unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1)
 }
 
+/// The processes in `job`.
+pub(crate) fn members(job: HANDLE) -> io::Result<Vec<Member>> {
+    use windows::Win32::System::JobObjects::IsProcessInJob;
+    let is_in = |m: &Member| {
+        // One that may not be asked is taken at its number.
+        let Some(process) = &m.process else { return true };
+        let mut inside = windows::core::BOOL(1);
+        // SAFETY: both handles are owned throughout the call, which writes one answer.
+        // https://learn.microsoft.com/en-us/windows/win32/api/jobapi/nf-jobapi-isprocessinjob
+        let told = unsafe { IsProcessInJob(process.handle(), Some(job), &mut inside) };
+        told.is_err() || inside.as_bool()
+    };
+    // One that ended since may have left its number to another that is not in it.
+    Ok(numbers(job)?.into_iter().map(Member::of).filter(is_in).collect())
+}
+
 /// The numbers of the processes in `job`.
-pub(crate) fn members(job: HANDLE) -> io::Result<Vec<u32>> {
+fn numbers(job: HANDLE) -> io::Result<Vec<u32>> {
     use windows::Win32::Foundation::ERROR_MORE_DATA;
     use windows::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
     // Two numbers of four bytes, how many there are and how many follow, then those.
@@ -369,10 +404,17 @@ pub(crate) fn job_time(job: HANDLE) -> io::Result<Duration> {
 mod tests {
     use super::*;
     use std::sync::{Mutex, PoisonError};
-    use std::time::Instant;
 
     /// They measure the one process they run in: one after the other.
     static ALONE: Mutex<()> = Mutex::new(());
+
+    fn read(pid: u32) -> Option<Reading> {
+        Member::of(pid).read()
+    }
+
+    fn claimed(pid: u32) -> Option<u64> {
+        Member::of(pid).claimed()
+    }
 
     #[test]
     fn this_process_tells_what_it_uses() {
@@ -394,8 +436,7 @@ mod tests {
         }
         assert!(before.pid == pid && before.began > 0 && read(pid).unwrap().began == before.began);
         assert_eq!((read(0), claimed(0)), (None, None));
-        let (program, named) = read_named(pid).unwrap();
-        assert!(program.unwrap().is_absolute() && named.began == before.began);
+        assert!(Member::of(pid).program().unwrap().is_absolute());
         assert!(installed().unwrap() > 1 << 29 && processors() >= 1);
     }
 
@@ -436,10 +477,11 @@ mod tests {
         assert!(!is_gone(own) && is_gone(over) && is_gone(0));
         assert_eq!((read(over), claimed(over)), (None, None));
         assert!(anatomy(over, 0).is_none());
-        let only = |pid| (pid == own).then_some(5);
-        assert_eq!(total(&[own, over, 0], only), Some(5));
-        assert_eq!(total(&[own], |_| None), None);
-        assert_eq!((total(&[over], only), total(&[], only)), (None, None));
+        let only = |m: &Member| (m.pid() == own).then_some(5);
+        let sum = |pids: &[u32], read: &dyn Fn(&Member) -> Option<u64>| total(&pids.iter().map(|p| Member::of(*p)).collect::<Vec<_>>(), read);
+        assert_eq!(sum(&[own, over, 0], &only), Some(5));
+        assert_eq!(sum(&[own], &|_| None), None);
+        assert_eq!((sum(&[over], &only), sum(&[], &only)), (None, None));
     }
 
     /// What a program wrote to in its own file's memory is its alone, also once that is closed to writing again.

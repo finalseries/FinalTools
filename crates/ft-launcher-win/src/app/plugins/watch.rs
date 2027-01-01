@@ -11,7 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ft_common::health::{self, Clue, Course, Did, Event, Growth, Job, Judged, Made, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
 use ft_plugin_core::manifest::Plugin;
-use ft_win_common::usage::{self, Anatomy, Reading};
+use ft_win_common::usage::{self, Anatomy, Member, Reading};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 use super::background::{Resident, State as Stage};
@@ -157,7 +157,7 @@ impl Words {
     pub fn wrote(&self) -> Option<Wrote> {
         let before = self.1?;
         let (now, _) = words_in(&self.0).ok()?;
-        before.is_none_or(|b| b.at != now.at).then_some(now)
+        (before != Some(now)).then_some(now)
     }
 }
 
@@ -184,21 +184,21 @@ pub(in crate::app) fn made_of(each: &[(Option<String>, Reading)]) -> Option<Made
 /// Processes as they were read, with the file names of their programs.
 pub(in crate::app) type Each = Vec<(Option<String>, Reading)>;
 
-pub(in crate::app) fn each_of(pids: &[u32]) -> Each {
-    let name = |program: PathBuf| Some(program.file_name()?.to_string_lossy().into_owned());
-    pids.iter().filter_map(|pid| usage::read_named(*pid)).map(|(program, r)| (program.and_then(name), r)).collect()
+pub(in crate::app) fn each_of(all: &[Member]) -> Each {
+    let name = |m: &Member| Some(m.program()?.file_name()?.to_string_lossy().into_owned());
+    all.iter().filter_map(|m| Some((name(m), m.read()?))).collect()
 }
 
 /// These processes, each and as one; none when one of them cannot be read.
-pub(in crate::app) fn sample(pids: &[u32]) -> Option<(Each, Reading)> {
-    let each = each_of(pids);
-    let all = sum_of(pids, &each)?;
-    Some((each, all))
+pub(in crate::app) fn sample(all: &[Member]) -> Option<(Each, Reading)> {
+    let each = each_of(all);
+    let sum = sum_of(all, &each)?;
+    Some((each, sum))
 }
 
 /// All of these processes as one, of which `each` was read: none when one that runs is missing. The time it began is the first's.
-pub(in crate::app) fn sum_of(pids: &[u32], each: &[(Option<String>, Reading)]) -> Option<Reading> {
-    if pids.iter().any(|pid| each.iter().all(|(_, r)| r.pid != *pid) && !usage::is_gone(*pid)) {
+pub(in crate::app) fn sum_of(all: &[Member], each: &[(Option<String>, Reading)]) -> Option<Reading> {
+    if all.iter().any(|m| each.iter().all(|(_, r)| r.pid != m.pid()) && !m.is_gone()) {
         return None;
     }
     each.iter().map(|(_, r)| *r).reduce(|a, b| Reading { claimed: a.claimed + b.claimed, used: a.used + b.used, cpu: a.cpu + b.cpu, ..a })
@@ -268,7 +268,7 @@ impl Watch {
         }
     }
 
-    fn members(&self) -> Vec<u32> {
+    fn members(&self) -> Vec<Member> {
         self.inner().stop.members()
     }
 
@@ -303,16 +303,16 @@ impl Watch {
             if let Some((job, since)) = done {
                 add(Did::Done { job, times: 1, ms: since.elapsed().as_millis() as u64 });
             }
+            if let Some((job, _)) = done.filter(|(job, _)| *job != Job::News) {
+                i.growth.did(Over::Job(job), claimed);
+            }
+            if i.panel && !panel {
+                i.growth.did(Over::Panel, claimed);
+            }
+            if i.window && !window {
+                i.growth.did(Over::Window, claimed);
+            }
             if let Some(claimed) = claimed {
-                if let Some((job, _)) = done.filter(|(job, _)| *job != Job::News) {
-                    i.growth.did(Over::Job(job), claimed);
-                }
-                if i.panel && !panel {
-                    i.growth.did(Over::Panel, claimed);
-                }
-                if i.window && !window {
-                    i.growth.did(Over::Window, claimed);
-                }
                 i.memory = (claimed > 2 * limit).then(|| i.memory.unwrap_or(at));
             }
             (i.panel, i.window) = (panel, window);
@@ -369,7 +369,7 @@ impl Watch {
     /// What it did is forgotten, and what stayed each time.
     fn forget(&self) {
         let mut i = self.inner();
-        (i.course, i.growth) = Default::default();
+        (i.course, i.growth, i.highest) = Default::default();
     }
 
     /// What is wrong with it just now, whether or not that was told (REQ-464 ①, before it is restarted).
@@ -471,7 +471,7 @@ pub(in crate::app) enum News {
     /// Worth a record.
     Trouble(Box<Facts>),
     /// The most it had at rest since the last of these.
-    Rested(Arc<Of>, u64),
+    Rested(Arc<Of>, u64, Instant),
 }
 
 /// How a plug-in stands that runs, or is to.
@@ -485,7 +485,7 @@ pub(in crate::app) struct Stand {
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Standing {
-    Runs { seen: Seen, pids: Vec<u32>, cpu: Option<Duration> },
+    Runs { seen: Seen, members: Vec<Member>, cpu: Option<(Duration, Instant)> },
     /// It went wrong then, and is started again in a moment if it `waits`.
     Failed { trouble: Trouble, at: u64, waits: bool },
 }
@@ -547,7 +547,7 @@ impl Plugins {
             if !new.is_empty() {
                 found.push(new);
             }
-            rested.extend(watch.take_highest().map(|most| News::Rested(watch.of.clone(), most)));
+            rested.extend(watch.take_highest().map(|most| News::Rested(watch.of.clone(), most, Instant::now())));
         }
         self.news.extend(rested);
         if found.is_empty() {
@@ -573,7 +573,7 @@ impl Plugins {
         let open = self.open_plugin().map(|p| &p.id);
         let runs = |watch: &Watch, stop: &Stop, plugin: &Plugin, rests: bool| {
             let asks = plugin.close_first || open == Some(&plugin.id) || !rests;
-            Stand { of: watch.of.clone(), stage: Standing::Runs { seen: watch.seen(), pids: stop.members(), cpu: stop.cpu() }, asks }
+            Stand { of: watch.of.clone(), stage: Standing::Runs { seen: watch.seen(), members: stop.members(), cpu: stop.cpu().map(|cpu| (cpu, Instant::now())) }, asks }
         };
         let kept = self.background.list.iter().filter_map(|r| match &r.state {
             Stage::Runs { status, stop, .. } => Some(runs(&status.watch, stop, &r.plugin, status.is_idle() && !status.windows.load(Ordering::Acquire))),
@@ -634,7 +634,7 @@ impl Plugins {
         let (watch, of) = (&status.watch, &status.watch.of);
         let found = watch.judge();
         self.news.extend(found.into_iter().map(|f| News::Trouble(Box::new(f))));
-        self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most)));
+        self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most, Instant::now())));
         let mut course = watch.inner().course.clone();
         if !course.ends_with(Did::Quit) {
             course.push(Step::new(now(), None, Did::Ended, None));
@@ -753,7 +753,9 @@ mod tests {
         // Seen again, it is no other.
         assert_eq!(later(&mut p), State::Unwell);
         // What was done until 清空日志 is in none after it, also not as more of the same.
+        watch(&p).inner().highest = 99 * MB;
         p.forget_done();
+        assert_eq!(watch(&p).inner().highest, 0);
         assert!(watch(&p).inner().course.with(&Course::default()).is_empty());
         assert!(p.take_news().iter().all(|n| !matches!(n, News::Trouble(_))));
         // Before it is started again what it was is written once more, as the same.
@@ -828,7 +830,7 @@ mod tests {
         visit(&mut p, "!grow 8");
         watch(&p).rested_for(LONG);
         let _ = p.end_plugin("echo");
-        let most: Vec<u64> = p.take_news().into_iter().filter_map(|n| if let News::Rested(of, most) = n { (of.version == "0.1.0").then_some(most) } else { None }).collect();
+        let most: Vec<u64> = p.take_news().into_iter().filter_map(|n| if let News::Rested(of, most, _) = n { (of.version == "0.1.0").then_some(most) } else { None }).collect();
         assert!(matches!(most[..], [m] if m > 8 * MB), "{most:?}");
         drop(p);
         gone(&data);

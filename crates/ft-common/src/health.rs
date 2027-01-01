@@ -276,6 +276,11 @@ impl Moment {
     pub fn now() -> Moment {
         Instant::now().into()
     }
+
+    /// It is known, and not after `then`.
+    pub fn is_until(self, then: Instant) -> bool {
+        self.0.is_some_and(|at| at <= then)
+    }
 }
 
 impl From<Instant> for Moment {
@@ -392,8 +397,12 @@ pub enum Over {
 }
 
 impl Growth {
-    /// It did `what`, and has `claimed` after it.
-    pub fn did(&mut self, what: Over, claimed: u64) {
+    /// It did `what`, and has `claimed` after it. Where that is not known, what was before says nothing of each time.
+    pub fn did(&mut self, what: Over, claimed: Option<u64>) {
+        let Some(claimed) = claimed else {
+            self.all.retain(|(of, ..)| *of != what);
+            return;
+        };
         let Some((_, last, times, left)) = self.all.iter_mut().find(|(of, ..)| *of == what) else {
             self.all.push((what, claimed, 0, 0));
             return;
@@ -923,16 +932,20 @@ mod tests {
     fn what_grows_each_time_is_a_clue_once_it_did_twice() {
         let mut g = Growth::default();
         for (n, mb) in [5, 10, 15, 20].into_iter().enumerate() {
-            g.did(Over::Job(Job::Input), mb * 2 * MB);
-            g.did(Over::Panel, mb * MB);
+            g.did(Over::Job(Job::Input), Some(mb * 2 * MB));
+            g.did(Over::Panel, Some(mb * MB));
             let clue = g.clue();
             assert_eq!(clue.is_some(), n >= 2, "{n}");
         }
         assert_eq!(g.clue(), Some(Clue::Grows { what: Over::Panel, times: 3, each: 5 * MB }), "the panel's before what was done in it");
-        g.did(Over::Panel, 20 * MB);
+        g.did(Over::Panel, Some(20 * MB));
         assert_eq!(g.clue(), Some(Clue::Grows { what: Over::Job(Job::Input), times: 3, each: 10 * MB }), "not each time any more");
-        g.did(Over::Job(Job::Input), 3 * MB);
+        g.did(Over::Job(Job::Input), Some(3 * MB));
         assert_eq!(g.clue(), None);
+        for mb in [Some(30), None, Some(50), Some(60)] {
+            g.did(Over::Window, mb.map(|mb| mb * MB));
+        }
+        assert_eq!(g.clue(), None, "only once since it could not be read");
     }
 
     /// Of two things in one second the one that came first stands first, whoever did them.

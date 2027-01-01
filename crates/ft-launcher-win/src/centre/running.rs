@@ -33,6 +33,8 @@ pub struct Used {
     pub memory: u64,
     /// None where it could not be read.
     pub cpu: Option<Duration>,
+    /// When that was read; with all the rest where this does not say.
+    pub at: Option<Instant>,
     /// When that was: one that was started again has another.
     pub began: u64,
 }
@@ -122,6 +124,8 @@ pub enum RunningAct {
 pub enum Acted {
     Done,
     Failed,
+    /// What was to be deleted is not any more what the person saw.
+    Newer,
     /// It runs only while the input window has it up: that is where it is started.
     Opens,
 }
@@ -359,6 +363,10 @@ mod text {
         tr!("没有删除成功，请再试一次。", "Could not delete. Try again.")
     }
 
+    pub fn newer() -> &'static str {
+        tr!("刚才又有新的情况，记录已经更新。请看过再删除。", "Something new happened just now, and the report was updated. Look at it before deleting it.")
+    }
+
     pub fn not_started() -> &'static str {
         tr!("没有启动成功。", "It could not be started.")
     }
@@ -392,7 +400,8 @@ struct Shown {
     said: Option<String>,
     attached: bool,
     copied: Option<bool>,
-    stuck: bool,
+    /// Why it is not deleted.
+    stuck: Option<Acted>,
 }
 
 impl Shown {
@@ -497,9 +506,10 @@ impl Live {
         let shares = now.parts.iter().map(|p| {
             let before = before?;
             let was = before.parts.iter().find(|b| b.part == p.part)?.used?;
-            let over = at.saturating_duration_since(before.at).as_secs_f64() * f64::from(now.processors.max(1));
             // One that was started again has none of its own before.
             let used = p.used.filter(|u| u.began == was.began)?;
+            let between = used.at.unwrap_or(at).saturating_duration_since(was.at.unwrap_or(before.at));
+            let over = between.as_secs_f64() * f64::from(now.processors.max(1));
             let spent = used.cpu?.checked_sub(was.cpu?)?.as_secs_f64();
             (over > 0.0).then(|| (spent / over).min(1.0))
         });
@@ -914,10 +924,12 @@ fn record_items(s: &Shown, items: &mut Vec<Item>) {
     items.push(kit::buttons([kit::strong_if(ids::COPY, if s.copied == Some(true) { text::copied() } else { text::copy() }, true), kit::button(ids::DELETE, text::delete())]));
     items.push(kit::warn(if s.copied == Some(false) {
         text::not_copied()
-    } else if s.stuck {
-        text::not_deleted()
     } else {
-        ""
+        match s.stuck {
+            Some(Acted::Newer) => text::newer(),
+            Some(_) => text::not_deleted(),
+            None => "",
+        }
     }));
 }
 
@@ -976,18 +988,23 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
             let text = with_live(|l| if let Some(View::Record(s)) = l.views.last() { Some(s.text()) } else { None }).flatten();
             if let Some(text) = text {
                 let copied = (hooks.copy)(&text);
-                shown(|s| (s.copied, s.stuck) = (Some(copied), false));
+                shown(|s| (s.copied, s.stuck) = (Some(copied), None));
             }
         }
         Event::Click(ids::SAID) => shown(|s| (s.attached, s.copied) = (!s.attached, None)),
         Event::Click(ids::DELETE) => {
             let record = with_live(|l| if let Some(View::Record(s)) = l.views.last() { Some(s.record.clone()) } else { None }).flatten();
             let Some(record) = record else { return (true, None) };
-            if (hooks.act)(RunningAct::Delete(Box::new(record))) == Acted::Done {
-                step_back();
-                look();
-            } else {
-                shown(|s| (s.copied, s.stuck) = (None, true));
+            let acted = (hooks.act)(RunningAct::Delete(Box::new(record.clone())));
+            look();
+            match acted {
+                Acted::Done => drop(step_back()),
+                Acted::Newer => {
+                    let newer = with_live(|l| l.records.iter().find(|r| r.same(&record)).cloned()).flatten();
+                    let newer = newer.map(|r| opened(hooks, r));
+                    shown(|s| *s = Shown { stuck: Some(acted), ..newer.unwrap_or_else(|| s.clone()) });
+                }
+                _ => shown(|s| (s.copied, s.stuck) = (None, Some(acted))),
             }
         }
         Event::Click(id) if *id >= ids::UNWELL => {
@@ -996,13 +1013,19 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
         }
         Event::Click(id) if (ids::RECORD..ids::RECORD + health::KEPT as Id).contains(id) => {
             let Some(record) = with_live(|l| l.listed.get((id - ids::RECORD) as usize).cloned()).flatten() else { return (true, None) };
-            // Nothing is written by one that hung.
-            let said = if matches!(record.trouble, Trouble::Quit { .. } | Trouble::NotStarted { .. }) { (hooks.said)(&record) } else { None };
-            with_live(|l| l.go(View::Record(Box::new(Shown { record, at: secs(), said, attached: false, copied: None, stuck: false }))));
+            let shown = opened(hooks, record);
+            with_live(|l| l.go(View::Record(Box::new(shown))));
         }
         _ => return (false, None),
     }
     (true, None)
+}
+
+/// `record` as it is opened.
+fn opened(hooks: RunningHooks, record: Record) -> Shown {
+    // Nothing is written by one that hung.
+    let said = if matches!(record.trouble, Trouble::Quit { .. } | Trouble::NotStarted { .. }) { (hooks.said)(&record) } else { None };
+    Shown { record, at: secs(), said, attached: false, copied: None, stuck: None }
 }
 
 fn shown(f: impl FnOnce(&mut Shown)) {
@@ -1060,7 +1083,7 @@ mod tests {
 
     fn part(part: Part, mb: u64, cpu_ms: u64, state: State) -> PartNow {
         let name = key(&part);
-        PartNow { ends: matches!(part, Part::Plugin(_)), part, name, state, used: Some(Used { memory: mb * MB, cpu: Some(Duration::from_millis(cpu_ms)), began: 1 }), claimed: Some(mb * MB), ..PartNow::default() }
+        PartNow { ends: matches!(part, Part::Plugin(_)), part, name, state, used: Some(Used { memory: mb * MB, cpu: Some(Duration::from_millis(cpu_ms)), at: None, began: 1 }), claimed: Some(mb * MB), ..PartNow::default() }
     }
 
     fn record(id: &str, at: u64) -> Record {
@@ -1355,6 +1378,14 @@ mod tests {
         event(&Event::Click(ids::DELETE));
         assert!(matches!(&acts()[..], [RunningAct::Delete(r)] if r.part == plugin("other")));
         assert_eq!(drawn().bar.map(|b| b.title), Some("异常记录".into()));
+        // One that is another by now is shown as it is, and is there still.
+        event(&Event::Click(ids::RECORD + 1));
+        NOW.with(|n| n.borrow_mut().records.iter_mut().for_each(|r| r.times = 7));
+        ANSWER.with(|a| a.set(Acted::Newer));
+        event(&Event::Click(ids::DELETE));
+        assert!(says().contains("一共 7 次"), "{}", says());
+        assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::newer())));
+        ANSWER.with(|a| a.set(Acted::Done));
         leave();
     }
 

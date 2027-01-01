@@ -400,8 +400,8 @@ impl Job {
         }
     }
 
-    /// The numbers of the processes in it now; none when Windows does not say.
-    pub fn members(&self) -> Vec<u32> {
+    /// The processes in it now, each held; none when Windows does not say.
+    pub fn members(&self) -> Vec<crate::usage::Member> {
         crate::usage::members(HANDLE(self.0.as_raw_handle())).unwrap_or_default()
     }
 
@@ -461,7 +461,7 @@ mod tests {
             assert!(t.elapsed() < Duration::from_secs(10), "{:?}", job.members());
             std::thread::sleep(Duration::from_millis(5));
         }
-        assert!(job.members().contains(&child.process.id()));
+        assert!(job.members().iter().any(|m| m.pid() == child.process.id()));
         job.end().unwrap();
         wait(&child.process);
         assert!(job.cpu().is_some(), "also once all are gone");
