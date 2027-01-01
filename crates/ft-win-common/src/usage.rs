@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject};
+use windows::Win32::Foundation::{SetLastError, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{GetGuiResources, OpenProcess, GET_GUI_RESOURCES_FLAGS, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject};
 
 /// What one process uses at a moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,14 +138,20 @@ const COUNTS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(PROCESS_QUERY_INFORM
 
 /// What process `pid` uses; none when it is gone or may not be asked.
 pub fn read(pid: u32) -> Option<Reading> {
-    let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    let (claimed, used) = process.memory()?;
-    let used = match used {
-        Some(used) => used,
-        None => Open::new(pid, COUNTS)?.in_memory()?,
-    };
-    let (began, cpu) = process.times()?;
-    (!process.is_over()).then_some(Reading { claimed, used, cpu, began, pid })
+    Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?.read(pid)
+}
+
+impl Open {
+    /// The process is `pid`, whose number is nobody else's while this is held.
+    fn read(&self, pid: u32) -> Option<Reading> {
+        let (claimed, used) = self.memory()?;
+        let used = match used {
+            Some(used) => used,
+            None => Open::new(pid, COUNTS)?.in_memory()?,
+        };
+        let (began, cpu) = self.times()?;
+        (!self.is_over()).then_some(Reading { claimed, used, cpu, began, pid })
+    }
 }
 
 /// Whether no process `pid` runs any more. One that only may not be asked is there.
@@ -183,9 +189,8 @@ pub fn claimed(pid: u32) -> Option<u64> {
 
 /// [`read`], with the program it runs and its folder where that is told: both of one process, whoever gets its number later.
 pub fn read_named(pid: u32) -> Option<(Option<PathBuf>, Reading)> {
-    // While this is held the number is nobody else's.
     let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    let reading = read(pid)?;
+    let reading = process.read(pid)?;
     Some((program(&process), reading))
 }
 
@@ -232,7 +237,7 @@ fn own_pages(process: &Open, base: usize, size: usize, written: bool) -> Option<
 /// seen.
 fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
     use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
-    use windows::Win32::System::Threading::{GetGuiResources, GetProcessHandleCount, GR_GDIOBJECTS, GR_USEROBJECTS};
+    use windows::Win32::System::Threading::{GetProcessHandleCount, GR_GDIOBJECTS, GR_USEROBJECTS};
     let (mut blocks, mut code) = (Vec::<(usize, u64)>::new(), 0u64);
     let (mut at, mut region) = (0usize, MEMORY_BASIC_INFORMATION::default());
     loop {
@@ -270,14 +275,24 @@ fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
     sizes.retain(|s| *s >= LARGE);
     sizes.truncate(LARGEST);
     let mut handles = 0;
-    // SAFETY: the handle is owned throughout the calls, of which one writes one number.
-    // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguiresources
-    let objects = unsafe {
-        GetProcessHandleCount(process.handle(), &mut handles).map_err(drop)?;
-        GetGuiResources(process.handle(), GR_GDIOBJECTS) + GetGuiResources(process.handle(), GR_USEROBJECTS)
-    };
+    // SAFETY: the handle is owned throughout the call, which writes one number.
+    unsafe { GetProcessHandleCount(process.handle(), &mut handles) }.map_err(drop)?;
+    let objects = objects(process, GR_GDIOBJECTS)? + objects(process, GR_USEROBJECTS)?;
     let (claimed, _) = process.memory().ok_or(())?;
     Ok(claimed.checked_sub(large + small + code).map(|other| Anatomy { large, small, code, other, largest: sizes, threads: 0, handles, objects }))
+}
+
+/// How many of these things it holds to draw with or to show. Having none is told from not being told. `process` was opened with
+/// the right this needs; a program that never came near a window, started without a console, is then answered with the error below.
+fn objects(process: &Open, kind: GET_GUI_RESOURCES_FLAGS) -> Result<u32, ()> {
+    // SAFETY: the handle is owned throughout the call; the last error is this thread's own.
+    // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguiresources
+    let (all, error) = unsafe {
+        SetLastError(ERROR_SUCCESS);
+        (GetGuiResources(process.handle(), kind), io::Error::last_os_error())
+    };
+    let none = [ERROR_SUCCESS, ERROR_INVALID_PARAMETER].map(|e| Some(e.0 as i32));
+    if all == 0 && !none.contains(&error.raw_os_error()) { Err(()) } else { Ok(all) }
 }
 
 /// How many threads process `pid` has.
@@ -391,6 +406,22 @@ mod tests {
         let (_, Some(says)) = process.memory().unwrap() else { return };
         let counted = process.in_memory().unwrap();
         assert!(says.abs_diff(counted) < 24 << 20, "{says} and {counted}");
+    }
+
+    /// A program without a window has none of what one is drawn with, and that is no failure, with a console or without.
+    #[test]
+    fn having_nothing_to_draw_with_is_told() {
+        use std::os::windows::process::CommandExt;
+        use std::process::{Command, Stdio};
+        use windows::Win32::System::Threading::DETACHED_PROCESS;
+        for flags in [0, DETACHED_PROCESS.0] {
+            let mut other = Command::new("cmd").args(["/c", "set /p x="]).stdin(Stdio::piped()).stdout(Stdio::null()).creation_flags(flags).spawn().unwrap();
+            let pid = other.id();
+            let found = anatomy(pid, read(pid).unwrap().began);
+            drop(other.stdin.take());
+            other.wait().unwrap();
+            assert!(found.as_ref().is_some_and(|a| a.threads > 0 && a.objects == 0), "{flags} {found:?}");
+        }
     }
 
     /// One that cannot be read is not left out of a sum, unless it is over.

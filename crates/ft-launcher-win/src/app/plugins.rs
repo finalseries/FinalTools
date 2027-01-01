@@ -1857,7 +1857,7 @@ impl PluginLoop {
                 let _ = looks.as_ref().map(|l| l.send(Call::Look));
             });
             let app = self.service();
-            self.status.watch.starts(&self.stop);
+            self.status.watch.starts(&self.stop, self.keeper.as_ref().map(Keeper::works_in));
             let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, stays: self.status.may_stay.then(|| self.status.stays.load(Ordering::Acquire)), before: std::mem::take(&mut self.before) };
             let started = opener(start).map(|(running, actions)| {
                 self.running = Some(running);

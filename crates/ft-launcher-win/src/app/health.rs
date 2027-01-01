@@ -12,7 +12,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use ft_common::health::{self, Course, Did, Job, Kept, Moment, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
 use ft_common::lang::{self, Lang};
@@ -20,7 +20,7 @@ use ft_files_core::wire::State as Index;
 use ft_ui::picture::Picture;
 use ft_win_common::usage::{self, Reading};
 
-use super::plugins::watch::{each_of, made_of, now, sample, sum_of, Each, Facts, News, Of, Seen, Standing};
+use super::plugins::watch::{each_of, made_of, now, sample, sum_of, written, Each, Facts, News, Of, Seen, Standing, SAID};
 use super::*;
 use crate::centre::running::{Acted, PartNow, Place, RunningAct, RunningHooks, RunningNow, Used};
 use crate::files::{Health, Why};
@@ -34,8 +34,7 @@ const READS: u64 = 4 * 1024 * 1024;
 const MAIN: u64 = 50 * MB;
 /// What a look into a program's memory found waits in [`FOUND`].
 pub(super) const WM_HEALTH: u32 = WM_APP + 0x44;
-/// The error text of a plug-in's own, written by its development kit, and the most of it that is shown.
-const SAID: &str = "crash.txt";
+/// The most of a plug-in's own error text that is shown.
 const SAID_MOST: u64 = 16 * 1024;
 
 mod text {
@@ -148,6 +147,15 @@ mod text {
     }
 }
 
+/// A plug-in that ended, for what, and when: also by the clock, which may be set back.
+#[derive(Clone)]
+struct Ended {
+    id: String,
+    trouble: Trouble,
+    at: Instant,
+    when: u64,
+}
+
 struct Hub {
     file: PathBuf,
     data_dir: PathBuf,
@@ -162,7 +170,7 @@ struct Hub {
     around: Course,
     search: Course,
     /// What went wrong with plug-ins that ended, for a while.
-    ended: Vec<(String, Trouble, u64)>,
+    ended: Vec<Ended>,
     /// Since when no window of this program shows.
     away: Option<Instant>,
     /// What this program had then, and when that was read.
@@ -350,18 +358,16 @@ impl Hub {
     fn take(&mut self, f: Facts) {
         let of = &f.of;
         if f.trouble.is_end() {
-            self.ended.retain(|(id, ..)| *id != of.id);
-            self.ended.push((of.id.clone(), f.trouble, f.when));
+            self.ended.retain(|e| e.id != of.id);
+            self.ended.push(Ended { id: of.id.clone(), trouble: f.trouble, at: f.at, when: f.when });
         }
         if self.is_over(f.at) {
             return;
         }
-        // What it wrote while it ran, if nobody wrote since: a later text is a later failure's.
-        let wrote = f.ran.and_then(|(began, over)| written(&self.said_in(&of.id)).filter(|w| (nanos(began)..=nanos(over)).contains(w)));
         // What happened around it until then, and not what did before this was heard of.
         let around = self.around.until(f.at);
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
-        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote, at: f.when, moment: f.at.into(), ..record };
+        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote: f.wrote, at: f.when, moment: f.at.into(), ..record };
         self.note(record, f.again);
     }
 
@@ -372,19 +378,9 @@ impl Hub {
 
     /// What went wrong with plug-in `id` not long ago.
     fn recent(&mut self, id: &str) -> Option<(Trouble, u64)> {
-        let at = now();
-        self.ended.retain(|(.., when)| at.saturating_sub(*when) < health::TOLD);
-        self.ended.iter().find(|(of, ..)| of == id).map(|(_, t, when)| (*t, *when))
+        self.ended.retain(|e| e.at.elapsed() < Duration::from_secs(health::TOLD));
+        self.ended.iter().find(|e| e.id == id).map(|e| (e.trouble, e.when))
     }
-}
-
-fn nanos(t: SystemTime) -> u64 {
-    t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
-}
-
-/// When `file` was written last.
-fn written(file: &Path) -> Option<u64> {
-    Some(nanos(std::fs::metadata(file).ok()?.modified().ok()?))
 }
 
 /// What the file holds; none there is nothing kept. One that a later version wrote, or that is larger than any of this one's, is
@@ -738,7 +734,7 @@ fn plugins_now() -> Vec<PartNow> {
         h.recent("");
         h.ended.clone()
     });
-    for (id, trouble, when) in gone.unwrap_or_default() {
+    for Ended { id, trouble, when, .. } in gone.unwrap_or_default() {
         if all.iter().any(|p| p.part == Part::Plugin(id.clone())) {
             continue;
         }
@@ -769,7 +765,7 @@ fn said(record: &Record) -> Option<String> {
     let wrote = record.wrote?;
     // Nobody writes to it while it is read, or it is not read.
     let file = std::fs::File::options().read(true).share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0).open(on(|h| h.said_in(id))?).ok()?;
-    if nanos(file.metadata().ok()?.modified().ok()?) != wrote {
+    if written(file.metadata()) != Some(wrote) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -784,7 +780,7 @@ fn act(act: RunningAct) -> Acted {
         RunningAct::End(id) => {
             unwell(&id);
             gui::end_plugin(&id);
-            on(|h| h.ended.retain(|(of, ..)| *of != id));
+            on(|h| h.ended.retain(|e| e.id != id));
             take_news();
             Acted::Done
         }
@@ -851,7 +847,7 @@ pub(super) fn clear() -> bool {
 /// Plug-in `id` was removed: what it had at rest is forgotten; its records stay (REQ-464 ④).
 pub(super) fn removed(id: &str) {
     on(|h| {
-        h.ended.retain(|(of, ..)| of != id);
+        h.ended.retain(|e| e.id != id);
         if h.kept.highs.remove(id).is_some() {
             h.save();
         }
@@ -887,7 +883,7 @@ mod tests {
     fn facts(id: &str, trouble: Trouble) -> Facts {
         let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
-        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), ran: None }
+        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), wrote: None }
     }
 
     const QUIT: Trouble = Trouble::Quit { code: Some(7), ran: 60, row: 1, sent: false };
@@ -1006,29 +1002,34 @@ mod tests {
         HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
         let of = plugins::folder_of(&folder.0, "echo");
         std::fs::create_dir_all(&of).unwrap();
-        let second = std::time::Duration::from_secs(1);
-        // It ran from so many seconds ago until so many ago.
-        let failed = |from: u32, to: u32| {
-            let at = |ago: u32| SystemTime::now() - second * ago;
+        // It runs, and wrote this much of a text as it failed.
+        let failed = |text: Option<&str>| {
+            let words = super::super::plugins::watch::Words::before(&of);
+            if let Some(text) = text {
+                std::thread::sleep(Duration::from_millis(20));
+                std::fs::write(of.join(SAID), text).unwrap();
+            }
             on(|h| {
-                h.take(Facts { ran: Some((at(from), at(to))), ..facts("echo", QUIT) });
+                h.take(Facts { wrote: words.wrote(), ..facts("echo", QUIT) });
                 h.kept.records[0].clone()
             })
             .unwrap()
         };
-        assert_eq!(said(&failed(9, 0)), None, "it wrote nothing");
-        std::fs::write(of.join(SAID), "called `unwrap`\u{1b}[0m\r\nsecret-原文\n").unwrap();
-        let first = failed(9, 0);
+        assert_eq!(said(&failed(None)), None, "it wrote nothing");
+        let first = failed(Some("called `unwrap`\u{1b}[0m\r\nsecret-原文\n"));
         assert_eq!(said(&first).as_deref(), Some("called `unwrap`[0m\nsecret-原文"));
         let writes = std::fs::File::options().append(true).open(of.join(SAID)).unwrap();
         assert_eq!(said(&first), None, "somebody is writing to it");
         drop(writes);
-        std::fs::File::options().write(true).open(of.join(SAID)).unwrap().set_modified(SystemTime::now() - second * 5).unwrap();
+        // One after it that wrote nothing has not the text of the one before, also where the clock was set back meanwhile.
+        for ahead in [0, 3600] {
+            let file = std::fs::File::options().write(true).open(of.join(SAID)).unwrap();
+            file.set_modified(std::time::SystemTime::now() + Duration::from_secs(ahead)).unwrap();
+            drop(file);
+            assert_eq!(said(&failed(None)), None, "{ahead}");
+        }
+        assert_eq!(said(&failed(Some("again"))).as_deref(), Some("again"));
         assert_eq!(said(&first), None, "another text");
-        // One right after it that wrote nothing has not the text of the one before, nor the other way round.
-        assert_eq!(said(&failed(4, 3)), None);
-        assert_eq!(said(&failed(9, 7)), None);
-        assert!(said(&failed(9, 4)).is_some());
         HUB.with(|h| h.borrow_mut().take());
     }
 

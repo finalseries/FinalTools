@@ -324,7 +324,7 @@ impl Course {
             if let Did::Done { job: before, times: so_far, ms: longest } = last.did {
                 if before == job && last.who == step.who {
                     last.did = Did::Done { job, times: so_far.saturating_add(times), ms: longest.max(ms) };
-                    (last.at, last.moment, last.claimed) = (step.at, step.moment, step.claimed.or(last.claimed));
+                    (last.at, last.moment, last.claimed) = (step.at, step.moment, step.claimed);
                     return;
                 }
             }
@@ -570,11 +570,6 @@ impl Record {
         }
     }
 
-    /// By which the later of two is known.
-    fn order(&self) -> (Option<Instant>, u64) {
-        (self.moment.0, self.at)
-    }
-
     /// Whether it happened the same way, as [`Record::alike`] counts it.
     fn is_alike(&self, other: &Record) -> bool {
         match (self.trouble, other.trouble) {
@@ -756,9 +751,11 @@ impl Kept {
             let old = self.records.remove(at);
             let one = u32::from(again);
             new.times = old.times.saturating_add(one);
-            new.alike = if new.is_alike(&old) { old.alike.saturating_add(one) } else { 1 };
-            if new.order() < old.order() {
-                new = Record { times: new.times, alike: if new.is_alike(&old) { new.alike } else { old.alike }, ..old };
+            let is_alike = new.is_alike(&old);
+            new.alike = if is_alike { old.alike.saturating_add(one) } else { 1 };
+            if new.moment.0 < old.moment.0 {
+                // Where it stands among those before is not known: only what is sure is said.
+                new = Record { times: new.times, alike: if is_alike { old.alike } else { 1 }, ..old };
             }
         }
         self.records.insert(0, new);
@@ -769,7 +766,8 @@ impl Kept {
     pub fn tidy(&mut self, now: u64) -> bool {
         let before = self.records.len();
         self.records.retain(|r| now.saturating_sub(r.at) <= KEPT_SECS);
-        self.records.sort_by_key(|r| std::cmp::Reverse(r.order()));
+        // Those from the file stay as they stood there, after all that were seen since.
+        self.records.sort_by_key(|r| std::cmp::Reverse(r.moment.0));
         self.records.truncate(KEPT);
         self.records.len() != before
     }
@@ -812,6 +810,12 @@ mod tests {
         Step { at, who: None, did, claimed: Some(mb * MB), moment: Moment::default() }
     }
 
+    /// So many seconds after a first moment.
+    fn moment(at: u64) -> Moment {
+        static FIRST: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        (*FIRST.get_or_init(Instant::now) + SECOND * at as u32).into()
+    }
+
     fn record(trouble: Trouble, at: u64) -> Record {
         Record {
             part: Part::Plugin("echo".into()),
@@ -831,7 +835,7 @@ mod tests {
             processes: Vec::new(),
             course: Vec::new(),
             wrote: None,
-            moment: Moment::default(),
+            moment: moment(at),
         }
     }
 
@@ -874,6 +878,10 @@ mod tests {
         for at in 1..=3 {
             course.push(step(at, Did::Done { job: Job::Input, times: 1, ms: 10 * (4 - at) }, at));
         }
+        // What it had after the last one is not what it had after the one before.
+        let mut unread = course.clone();
+        unread.push(Step { claimed: None, ..step(4, Did::Done { job: Job::Input, times: 1, ms: 1 }, 0) });
+        assert_eq!((unread.0.len(), unread.0[0].at, unread.0[0].claimed), (1, 4, None));
         course.push(step(4, Did::PanelClosed, 9));
         assert_eq!(course.0, [step(3, Did::Done { job: Job::Input, times: 3, ms: 30 }, 3), step(4, Did::PanelClosed, 9)]);
         for at in 0..60 {
@@ -928,11 +936,23 @@ mod tests {
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at), (2, 2, 21));
         // One that happened before, and was looked into for longer, is counted and takes nobody's place.
         kept.take(Record { app: "late".into(), ..record(quit(101), 15) }, true, 22);
-        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at, kept.records[0].app.as_str()), (3, 3, 21, "0.22.0"));
+        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at, kept.records[0].app.as_str()), (3, 2, 21, "0.22.0"));
+        // One that was otherwise may have been between those.
+        let mut between = kept.clone();
+        between.take(record(quit(5), 15), true, 22);
+        assert_eq!((between.records[0].times, between.records[0].alike, between.records[0].at), (4, 1, 21));
         // The clock was set back since: what this run of the program saw later is later.
         let mut back = kept.clone();
-        back.take(Record { moment: Moment::now(), ..record(quit(9), 4) }, true, 4);
+        back.take(Record { moment: moment(23), ..record(quit(9), 4) }, true, 4);
         assert_eq!((back.records[0].trouble, back.records[0].at, back.records[0].times), (quit(9), 4, 4));
+        // So it is once they come from the file, which has no more than the clock's time.
+        back.take(Record { at: 2, moment: moment(24), ..record(Trouble::Hung { job: None, ms: 1 }, 2) }, true, 4);
+        back.take(Record { at: 3, version: "1.1.0".into(), moment: moment(25), ..record(quit(9), 3) }, true, 4);
+        back.records.iter_mut().for_each(|r| r.moment = Moment::default());
+        let mut back = back.checked(4);
+        assert_eq!(back.records.iter().map(|r| r.at).collect::<Vec<_>>(), [3, 2, 4]);
+        back.take(Record { at: 1, version: "1.2.0".into(), ..record(quit(9), 1) }, true, 4);
+        assert_eq!(back.records.iter().map(|r| r.at).collect::<Vec<_>>(), [1, 3, 2, 4]);
         kept.take(record(quit(5), 30), true, 30);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].clue()), (4, 1, None));
         kept.take(record(Trouble::Hung { job: Some(Job::Input), ms: 10_000 }, 40), true, 40);

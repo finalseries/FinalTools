@@ -417,6 +417,8 @@ struct Live {
     samples: VecDeque<Rc<Sample>>,
     /// What was read last, which may be between two of those.
     latest: Option<Rc<Sample>>,
+    /// What was read between two of them in the last minute.
+    between: Vec<Rc<Sample>>,
     installed: u64,
     records: Vec<Record>,
     /// 0 is the memory, 1 the processor.
@@ -471,7 +473,7 @@ pub(super) fn leave() {
 
 /// The names and reasons that were read are in the other language: they are read again.
 pub(super) fn language_changed() {
-    if with_live(|l| (l.samples.clear(), l.latest = None)).is_some() {
+    if with_live(|l| (l.samples.clear(), l.between.clear(), l.latest = None)).is_some() {
         look();
     }
 }
@@ -487,6 +489,7 @@ impl Live {
     fn take(&mut self, now: RunningNow, at: Instant) {
         if self.samples.back().is_some_and(|s| at.saturating_duration_since(s.at) > PAUSE) {
             self.samples.clear();
+            self.between.clear();
         }
         // Over less than this a share says little.
         let before = self.samples.iter().rev().find(|s| at.saturating_duration_since(s.at) >= Duration::from_secs(1));
@@ -500,6 +503,13 @@ impl Live {
             (over > 0.0).then(|| (spent / over).min(1.0))
         });
         let shares = shares.collect();
+        // It may be called otherwise since, in another language.
+        for view in &mut self.views {
+            let View::Part(shown) = view else { continue };
+            if let Some(p) = now.parts.iter().find(|p| p.part == shown.part) {
+                shown.name.clone_from(&p.name);
+            }
+        }
         for p in &now.parts {
             if !self.seen.contains(&p.part) {
                 self.seen.push(p.part.clone());
@@ -509,7 +519,10 @@ impl Live {
         // What is read because something was pressed is no bar of its own.
         if self.samples.back().is_none_or(|s| at.saturating_duration_since(s.at) >= STEP) {
             self.samples.push_back(sample.clone());
+        } else {
+            self.between.push(sample.clone());
         }
+        self.between.retain(|s| at.saturating_duration_since(s.at) <= MINUTE);
         self.latest = Some(sample);
         while self.samples.len() > SAMPLES || self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) > MINUTE) {
             self.samples.pop_front();
@@ -780,7 +793,8 @@ impl Live {
             }
         }
         let all: Vec<Option<f64>> = self.samples.iter().map(|s| s.all(kind, of)).collect();
-        let peak = all.iter().flatten().copied().reduce(f64::max);
+        let between = self.between.iter().filter_map(|s| s.all(kind, of));
+        let peak = all.iter().flatten().copied().chain(between).reduce(f64::max);
         let most = peak.unwrap_or(0.0);
         let chosen = self.chosen.and_then(|at| self.samples.iter().position(|s| s.at == at));
         let since = self.latest().map_or(0, |l| l.at.saturating_duration_since(moment.at).as_secs_f64().round() as u64);
@@ -843,7 +857,7 @@ impl Live {
             items.push(Item::Group(kit::group("", rows)));
         }
         // One that ended has its part of the minute still.
-        if here.is_some() || self.samples.iter().any(|s| s.parts.iter().any(|then| then.part == p.part)) {
+        if here.is_some() || self.samples.iter().chain(&self.between).any(|s| s.parts.iter().any(|then| then.part == p.part)) {
             items.push(Item::Usage(Box::new(self.usage(Some(&p.part)))));
         }
         // They are of the moment the numbers over them are of.
@@ -1204,6 +1218,14 @@ mod tests {
         assert_eq!((usage().total.as_str(), named()), ("5 MB", vec!["5.exe".to_string()]));
         event(&Event::Choose(ids::MINUTE, 0));
         assert_eq!((usage().total.as_str(), named()), ("12 MB", vec!["5.exe".to_string(), "7.exe".into()]));
+        // The most is of all that was read, also between two bars, and only for a minute. It goes by the name it has now.
+        with_live(|l| {
+            let more = now(&[20]);
+            let echo = PartNow { name: "Echo".into(), ..more.parts[0].clone() };
+            l.take(RunningNow { parts: vec![echo], ..more }, start + Duration::from_millis(2400));
+        });
+        assert_eq!((usage().peak.as_str(), usage().bars), ("最近 1 分钟，最高 20 MB", vec![Some(600), Some(250)]));
+        assert_eq!(drawn().bar.map(|b| b.title).as_deref(), Some("Echo"));
         // It ended between two bars: what it had is still to be seen, and the last bar is not now.
         with_live(|l| l.take(RunningNow::default(), start + Duration::from_millis(2500)));
         assert_eq!((usage().total.as_str(), usage().back.is_some(), named().len()), ("12 MB", true, 2));

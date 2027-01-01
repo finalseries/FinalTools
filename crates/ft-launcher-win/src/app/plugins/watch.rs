@@ -4,6 +4,7 @@
 //! Nothing here has a clock of its own. One that rests is judged when its rest ends, when the input window comes up and while the
 //! page shows, which is enough to say how it was: what it has at rest stays what it is until it does something.
 
+use std::fs::Metadata;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -53,8 +54,7 @@ pub(super) struct Watch {
 struct Inner {
     stop: Stop,
     started: Option<Instant>,
-    /// The same by the clock files go by.
-    began: Option<SystemTime>,
+    words: Option<Words>,
     /// It got as far as having nothing to do once.
     settled: bool,
     doing: Option<(Job, Instant)>,
@@ -101,8 +101,8 @@ pub(in crate::app) struct Facts {
     /// When this was found, also in seconds since 1970.
     pub at: Instant,
     pub when: u64,
-    /// From when to when it ran, once it is over.
-    pub ran: Option<(SystemTime, SystemTime)>,
+    /// When it wrote a text of its own as it failed ([`written`]), if it did.
+    pub wrote: Option<u64>,
 }
 
 /// What the page shows of a process that runs.
@@ -115,6 +115,30 @@ pub(in crate::app) struct Seen {
     pub window: bool,
     /// It rested long enough, and what it uses could not be read.
     pub unread: bool,
+}
+
+/// The error text of a plug-in's own, written by its development kit in the folder it works in.
+pub(in crate::app) const SAID: &str = "crash.txt";
+
+/// When a file with these properties was written last.
+pub(in crate::app) fn written(file: std::io::Result<Metadata>) -> Option<u64> {
+    Some(file.ok()?.modified().ok()?.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64))
+}
+
+/// The text a plug-in may write as it fails, and when that was written before it was started: what is there unchanged is an earlier
+/// one's, whatever the clock was set to.
+pub(in crate::app) struct Words(PathBuf, Option<u64>);
+
+impl Words {
+    pub fn before(folder: &Path) -> Words {
+        let file = folder.join(SAID);
+        let then = written(std::fs::metadata(&file));
+        Words(file, then)
+    }
+
+    pub fn wrote(&self) -> Option<u64> {
+        written(std::fs::metadata(&self.0)).filter(|now| Some(*now) != self.1)
+    }
 }
 
 fn made(a: Anatomy) -> Made {
@@ -199,10 +223,10 @@ impl Watch {
     }
 
     /// Its process is being started; `stop` is the way to it.
-    pub(super) fn starts(&self, stop: &Stop) {
-        let now = Instant::now();
+    pub(super) fn starts(&self, stop: &Stop, works_in: Option<PathBuf>) {
+        let (now, words) = (Instant::now(), works_in.map(|folder| Words::before(&folder)));
         let mut i = self.inner();
-        (i.stop, i.started, i.began, i.doing) = (stop.clone(), Some(now), Some(SystemTime::now()), Some((Job::Starting, now)));
+        (i.stop, i.started, i.words, i.doing) = (stop.clone(), Some(now), words, Some((Job::Starting, now)));
     }
 
     /// It is about to be handed `call`: what it rested until now is over, and what came of that, if it is worth a record.
@@ -293,7 +317,10 @@ impl Watch {
             i.lies_down();
         }
         let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(at)) else { return Vec::new() };
+        // Reading takes a moment too, in which it may have worked.
+        let reads = Instant::now();
         let now_is = sample(&i.stop.members()).zip(i.stop.cpu());
+        let at = at + reads.elapsed();
         let judged = now_is.and_then(|((each, all), cpu)| Some((each, rest.judge(at, all.claimed, cpu, self.of.limit())?)));
         let (each, judged) = judged.unzip();
         // What it was before says nothing of now.
@@ -302,7 +329,7 @@ impl Watch {
         i.highest = i.highest.max(judged.claimed);
         let then = now();
         i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
-        i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(health::RESTS.as_secs())));
+        i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(judged.over.as_secs())));
         let bad = (i.memory.is_some(), i.processor.is_some());
         let new = (bad.0 && !i.told.0, bad.1 && !i.told.1);
         i.told = bad;
@@ -348,14 +375,14 @@ impl Watch {
         if let Some(did) = did {
             i.course.push(Step::new(now(), None, did, None));
         }
-        let ran = i.began.map(|began| (began, SystemTime::now()));
-        Some(Facts { ran, ..self.facts(&i, trouble) })
+        let wrote = i.words.as_ref().and_then(Words::wrote);
+        Some(Facts { wrote, ..self.facts(&i, trouble) })
     }
 
     fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), ran: None }
+        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), wrote: None }
     }
 
     /// The most it had at rest since this was asked last.
