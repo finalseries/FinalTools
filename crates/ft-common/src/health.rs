@@ -1131,8 +1131,9 @@ impl Kept {
         all.sort_by_key(|h| h.moment.0);
         let newest = all.last().map_or(at, |h| h.moment);
         all.iter_mut().for_each(|h| h.settle(newest));
-        let settled = all.iter().take_while(|h| is_settled(h.moment, newest)).count().max(all.len().saturating_sub(MOST));
-        all.drain(..settled.min(all.len().saturating_sub(2)));
+        // Of those that are settled the last two may still be the ones before what is heard of late.
+        let settled = all.iter().take_while(|h| is_settled(h.moment, newest)).count().saturating_sub(2).max(all.len().saturating_sub(MOST));
+        all.drain(..settled);
         let mut changes = last_two(all) != last_two(&before);
         for i in 0..self.records.len() {
             let r = &self.records[i];
@@ -1553,7 +1554,7 @@ mod tests {
             kept.rested("echo", "a", 20 * MB, moment(10));
             assert_eq!(kept.both("echo", "0", moment(11))[0], high("a", 50));
             kept.rested("echo", "d", MB, moment(1_000));
-            assert_eq!((kept.highs["echo"].len(), kept.highs["echo"][1].version.as_str()), (2, "d"));
+            assert_eq!(kept.highs["echo"].iter().map(|h| h.version.as_str()).collect::<Vec<_>>(), ["18", "19", "d"]);
         }
         // One that is heard of late is known for what came after it.
         kept.rested("echo", "2.0.0", 50 * MB, moment(3));
@@ -1581,6 +1582,12 @@ mod tests {
             kept.rested("echo", version, mb * MB, moment(at));
         }
         assert_eq!(kept.both("echo", "c", moment(4)), [high("a", 50), high("c", 30)]);
+        // One that was there long before is still the version before for what is heard of late.
+        let mut kept = Kept::default();
+        for (version, mb, at) in [("a", 5, 1), ("b", 30, 700), ("c", 9, 701)] {
+            kept.rested("echo", version, mb * MB, moment(at));
+        }
+        assert_eq!(kept.both("echo", "b", moment(700)), [high("a", 5), high("b", 30)]);
         // A record is there before what was read until then is heard of: it says the same.
         let mut kept = Kept::default();
         kept.rested("echo", "1.0.0", 30 * MB, moment(3));

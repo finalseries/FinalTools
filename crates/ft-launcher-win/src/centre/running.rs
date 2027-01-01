@@ -488,6 +488,8 @@ struct Live {
     rows: Vec<PartNow>,
     /// And its bars: another reading may come before one of them is pressed.
     bars: Vec<Instant>,
+    /// And which process each of those had that were there ([`PartNow::process`]).
+    processes: Vec<(Part, Option<u64>)>,
     unwell: Vec<Part>,
     listed: Vec<Record>,
 }
@@ -584,14 +586,15 @@ impl Live {
             self.samples.clear();
             self.between.clear();
         }
-        // Over less than this a share says little.
-        let before = self.samples.iter().rev().find(|s| at.saturating_duration_since(s.at) >= Duration::from_secs(1));
         let shares = now.parts.iter().map(|p| {
-            let before = before?;
-            let was = before.parts.iter().find(|b| b.part == p.part)?.used?;
+            let used = p.used?;
+            let used_at = used.at.unwrap_or(at);
+            let of = |s: &Sample| s.parts.iter().find(|b| b.part == p.part).and_then(|b| b.used);
+            // Over less than this a share says little. Each was read at a time of its own, however long the others took.
+            let (was, was_at) = self.samples.iter().rev().map(|s| (of(s), of(s).and_then(|u| u.at).unwrap_or(s.at))).find(|(_, was_at)| used_at.saturating_duration_since(*was_at) >= Duration::from_secs(1))?;
             // One that was started again has none of its own before.
-            let used = p.used.filter(|u| u.began == was.began)?;
-            let between = used.at.unwrap_or(at).saturating_duration_since(was.at.unwrap_or(before.at));
+            let was = was.filter(|was| was.began == used.began)?;
+            let between = used_at.saturating_duration_since(was_at);
             let over = between.as_secs_f64() * f64::from(now.processors.max(1));
             let spent = used.cpu?.checked_sub(was.cpu?)?.as_secs_f64();
             (over > 0.0).then(|| (spent / over).min(1.0))
@@ -770,6 +773,7 @@ pub(super) fn drawn() -> Drawn {
     with_live(|l| {
         let mut items = Vec::new();
         l.bars = l.samples.iter().map(|s| s.at).collect();
+        l.processes = l.latest().map_or_else(Vec::new, |now| now.parts.iter().map(|p| (p.part.clone(), p.process)).collect());
         let (back, title, picture) = match l.views.last() {
             None => (None, String::new(), None),
             Some(View::Part(p)) => (Some(text::title()), p.name.clone(), p.picture.clone()),
@@ -1154,12 +1158,14 @@ fn shown(f: impl FnOnce(&mut Shown)) {
     });
 }
 
-/// 重新启动 or 结束 was pressed: it is done, or asked first (REQ-463), by how the plug-in is at this moment.
+/// 重新启动 or 结束 was pressed: it is done, or asked first (REQ-463), by how the plug-in is at this moment. What was pressed was for the
+/// process that was there as the page was drawn: about another that came in its place the person is asked as well.
 fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
+    let was = with_live(|l| l.processes.iter().find(|(p, _)| p == part).and_then(|(_, process)| *process)).flatten();
     look();
     let Part::Plugin(id) = part else { return None };
     let p = with_live(|l| l.find(part).cloned()).flatten().filter(|p| again || p.ends)?;
-    if p.asks {
+    if p.asks || p.process.is_some() && p.process != was {
         with_live(|l| l.ask = Some(Ask::new(p, id, again)));
         super::focus_on(ids::CANCEL);
         return None;
@@ -1346,6 +1352,25 @@ mod tests {
         assert_eq!(with_live(|l| l.chosen), Some(None));
         with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(200), true));
         assert_eq!(usage().bars.len(), 1);
+        leave();
+    }
+
+    /// Each was read at a time of its own: where the others took long, that is none of the time its share is over.
+    #[test]
+    fn a_share_is_over_the_time_between_its_own_readings() {
+        let start = Instant::now();
+        let read = |ms, at: u64| RunningNow { parts: vec![PartNow { used: Some(Used { memory: MB, cpu: Some(Duration::from_millis(ms)), at: Some(start + Duration::from_millis(at)), began: 1 }), ..part(plugin("echo"), 1, 0, State::Well) }], processors: 1, ..RunningNow::default() };
+        begun(read(0, 2_000));
+        event(&Event::Choose(ids::KIND, 1));
+        let take = |ms, at, read_at| {
+            with_live(|l| l.take(read(ms, read_at), start + Duration::from_millis(at), true));
+            usage().total
+        };
+        with_live(|l| l.samples.clear());
+        take(0, 2_000, 2_000);
+        assert_eq!(take(50, 4_000, 2_050), text::reading(), "a full one, but for a moment");
+        assert_eq!(take(550, 6_000, 3_000), "55.0%");
+        assert_eq!(usage().peak, text::peak("55.0%"));
         leave();
     }
 
@@ -1564,8 +1589,21 @@ mod tests {
             look();
         }
         NOW.with(|n| *n.borrow_mut() = now(false));
+        drawn();
         event(&Event::Click(ids::RESTART));
         assert_eq!(acts(), [RunningAct::Restart("echo".into())]);
+        // Another came in its place before the press was heard: that is asked about, though it has nothing to lose.
+        for (button, act) in [(ids::END, RunningAct::End("echo".into())), (ids::RESTART, RunningAct::Restart("echo".into()))] {
+            drawn();
+            NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| p.process = Some(p.process.unwrap_or(0) + 1)));
+            event(&Event::Click(button));
+            assert!(says(text::ask_anew()) && acts().is_empty());
+            event(&Event::Click(ids::DO));
+            assert_eq!(acts(), std::slice::from_ref(&act));
+            drawn();
+            event(&Event::Click(button));
+            assert_eq!(acts(), [act], "nothing came since");
+        }
         // From the list of what is unhealthy too; one that runs only with its panel opens in the input window.
         assert!(step_back() && !step_back());
         drawn();
