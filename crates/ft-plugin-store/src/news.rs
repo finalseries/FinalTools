@@ -10,7 +10,7 @@ use std::borrow::Cow;
 use serde::de::{Error, IgnoredAny};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::page::{Image, MAX_SHOT, Refusal, is_day, object, part, parts, word};
+use crate::page::{Image, MAX_SHOT, Refusal, filled, given_part, is_day, part, parts, word};
 
 /// How wide a text may be: an ASCII character counts half, any other one.
 pub const MAX_CLAUSE: usize = 8;
@@ -76,20 +76,20 @@ pub struct News {
     pub lead: String,
     #[serde(deserialize_with = "part")]
     pub cover: Cover,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<String>,
     #[serde(default, deserialize_with = "parts", skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<Section>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "String::is_empty")]
     pub before: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "String::is_empty")]
     pub now: String,
     /// What has to be there first.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "String::is_empty")]
     pub requires: String,
-    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "given_part", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
 }
 
@@ -108,7 +108,7 @@ pub struct Cover {
 pub struct Section {
     pub title: String,
     pub text: String,
-    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "given_part", skip_serializing_if = "Option::is_none")]
     pub image: Option<Image>,
 }
 
@@ -119,17 +119,17 @@ pub struct English {
     pub lead: String,
     #[serde(default, skip_serializing)]
     cover: NotHere,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<String>,
     #[serde(default, deserialize_with = "parts", skip_serializing_if = "Vec::is_empty")]
     pub sections: Vec<SectionText>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "Vec::is_empty")]
     pub steps: Vec<String>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "String::is_empty")]
     pub before: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "String::is_empty")]
     pub now: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    #[serde(default, deserialize_with = "filled", skip_serializing_if = "String::is_empty")]
     pub requires: String,
 }
 
@@ -163,7 +163,7 @@ pub struct Collection {
     pub ink: Ink,
     /// Their ids.
     pub plugins: Vec<String>,
-    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "given_part", skip_serializing_if = "Option::is_none")]
     pub en: Option<CollectionEnglish>,
 }
 
@@ -410,16 +410,21 @@ pub(crate) mod tests {
             ("/sections/0/title", wide(14), wide(15), "news.sections"),
             ("/sections/0/text", wide(80), wide(81), "news.sections"),
             ("/sections/0/image/sha256", json!("ab".repeat(32)), json!("AB".repeat(32)), "news.sections"),
-            ("/sections", json!([{ "title": "一", "text": "二" }]), json!([]), "news.sections"),
+            ("/sections", json!([{ "title": "一", "text": "二" }]), json!(vec![json!({ "title": "一", "text": "二" }); 5]), "news.sections"),
             ("/steps/0", wide(30), wide(31), "news.steps"),
             ("/steps", json!(["一", "二", "三"]), json!(["一"]), "news.steps"),
             ("/before", wide(40), wide(41), "news.before"),
-            ("/before", json!("一"), json!(""), "news.before"),
             ("/now", wide(40), wide(41), "news.now"),
-            ("/requires", json!(""), wide(61), "news.requires"),
+            ("/requires", wide(60), wide(61), "news.requires"),
         ] {
             assert_eq!(of(feature(), at, good), Ok(()), "{at}");
             assert_eq!(of(feature(), at, bad.clone()), Err(part), "{at} {bad}");
+        }
+        for at in ["before", "now", "sections", "requires"] {
+            let mut v = feature();
+            v.as_object_mut().unwrap().remove(at);
+            let held = read(v).check(&asset, None).map_err(|r| r.0);
+            assert_eq!(held, match at { "requires" => Ok(()), "sections" => Err("news.sections"), _ => Err("news.before") }, "without {at}");
         }
         assert_eq!(of(feature(), "/cover/ink", json!("dark")), Err("news.cover"), "dark words on a dark colour");
         assert_eq!(of(feature(), "/kind", json!("new")), Err("news.kind"), "what is new has nothing it changed");
@@ -439,9 +444,12 @@ pub(crate) mod tests {
         assert!(!of("/en/lead", json!("")));
         assert!(!of("/en/points", json!(["a", "b"])));
         assert!(!of("/en/sections/0/text", json!("x".repeat(321))));
-        assert!(!of("/en/sections", json!([])));
-        assert!(!of("/en/before", json!("")), "the Chinese says it");
-        assert!(!of("/requires", json!("")), "the Chinese does not say it");
+        for (at, why) in [("/en/sections", "the Chinese says it"), ("/en/before", "the same"), ("/requires", "the Chinese does not say it")] {
+            let mut v = feature();
+            let (holder, field) = at.rsplit_once('/').unwrap();
+            v.pointer_mut(holder).unwrap().as_object_mut().unwrap().remove(field);
+            assert_eq!(read(v).held(&asset, None).expect("the card stays").en, None, "{at}: {why}");
+        }
     }
 
     #[test]
@@ -451,6 +459,16 @@ pub(crate) mod tests {
             let mut v = feature();
             *v.pointer_mut(at).unwrap() = to;
             assert!(serde_json::from_value::<News>(v).is_err(), "{at}");
+        }
+        for at in ["/points", "/sections", "/steps", "/before", "/now", "/requires", "/en", "/sections/0/image"] {
+            for holder in ["", "/en"] {
+                for empty in [json!(null), json!(""), json!([])] {
+                    let mut v = feature();
+                    let Some(part) = v.pointer_mut(&format!("{holder}{at}")) else { continue };
+                    *part = empty.clone();
+                    assert!(serde_json::from_value::<News>(v).is_err(), "{holder}{at} {empty}");
+                }
+            }
         }
         let mut covered = feature();
         covered["en"]["cover"] = cover();
@@ -493,10 +511,13 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_collections_ink_is_a_word() {
+    fn a_collections_parts_have_their_shape() {
         let of = |ink: Value| serde_json::from_value::<Collection>(json!({ "title": "一", "lead": "二", "background": "#000000", "ink": ink, "plugins": ["a", "b"] }));
         assert_eq!(of(json!("light")).unwrap().check(), Ok(()));
         assert!(of(json!({ "light": null })).is_err());
+        let with = |en: Value| serde_json::from_value::<Collection>(json!({ "title": "一", "lead": "二", "background": "#000000", "ink": "light", "plugins": ["a", "b"], "en": en }));
+        assert!(with(json!({ "title": "a", "lead": "b" })).is_ok());
+        assert!(with(json!(null)).is_err());
     }
 
     #[test]

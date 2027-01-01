@@ -114,17 +114,25 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Part<T> {
     }
 }
 
+/// A list of such parts that is there to hold some.
 pub(crate) fn parts<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Vec<T>, D::Error> {
-    Ok(Vec::<Part<T>>::deserialize(from)?.into_iter().map(|p| p.0).collect())
+    let list = Vec::<Part<T>>::deserialize(from)?;
+    if list.is_empty() { Err(D::Error::custom("empty")) } else { Ok(list.into_iter().map(|p| p.0).collect()) }
+}
+
+/// A text or a list that is there to say something: empty is what stands for one that is not there.
+pub(crate) fn filled<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default + PartialEq>(from: D) -> Result<T, D::Error> {
+    let said = T::deserialize(from)?;
+    if said == T::default() { Err(D::Error::custom("empty")) } else { Ok(said) }
 }
 
 /// Such a part, or one that is not there.
-pub(crate) fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
+fn object<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
     Ok(Option::<Part<T>>::deserialize(from)?.map(|p| p.0))
 }
 
 /// Such a part where null is not one that is not there.
-fn given_part<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn given_part<'de, D: Deserializer<'de>, T: Deserialize<'de>>(from: D) -> Result<Option<T>, D::Error> {
     part(from).map(Some)
 }
 
