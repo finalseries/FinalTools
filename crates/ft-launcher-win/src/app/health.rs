@@ -8,18 +8,19 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use ft_common::health::{self, Course, Did, Job, Kept, Made, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
+use ft_common::health::{self, Course, Did, Job, Kept, Moment, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
 use ft_common::lang::{self, Lang};
 use ft_files_core::wire::State as Index;
 use ft_ui::picture::Picture;
 use ft_win_common::usage::{self, Reading};
 
-use super::plugins::watch::{each_of, made_of, now, sum_of, Facts, News, Of, Seen, Standing};
+use super::plugins::watch::{each_of, made_of, now, sample, sum_of, Each, Facts, News, Of, Seen, Standing};
 use super::*;
 use crate::centre::running::{Acted, PartNow, Place, RunningAct, RunningHooks, RunningNow, Used};
 use crate::files::{Health, Why};
@@ -182,8 +183,6 @@ thread_local! {
 /// What was found in a program's memory, for the window's thread, with the record as it was when that was looked for.
 struct Found {
     record: Record,
-    made: Option<Made>,
-    processes: Vec<(Option<String>, Reading)>,
     /// When it was looked for.
     at: Instant,
 }
@@ -344,6 +343,7 @@ impl Hub {
             processes: Vec::new(),
             course: Vec::new(),
             wrote: None,
+            moment: Moment::now(),
         }
     }
 
@@ -361,7 +361,7 @@ impl Hub {
         // What happened around it until then, and not what did before this was heard of.
         let around = self.around.until(f.at);
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
-        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote, at: f.when, ..record };
+        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote, at: f.when, moment: f.at.into(), ..record };
         self.note(record, f.again);
     }
 
@@ -487,19 +487,21 @@ pub(crate) fn windows(up: bool) {
     }
     let long = on(|h| h.away.take().is_some_and(|since| since.elapsed() >= health::RESTS)).unwrap_or(false);
     if long && !SHOT_WORKS.load(Ordering::Acquire) {
-        if let Some(claimed) = main_claimed() {
-            main_read(claimed);
+        // The screenshot program may not run.
+        let pids: Vec<u32> = [std::process::id(), shot::pid()].into_iter().filter(|p| *p != 0).collect();
+        if let Some((each, all)) = sample(&pids) {
+            main_read(each, all.claimed);
         }
     }
 }
 
-fn main_read(claimed: u64) {
+fn main_read(each: Each, claimed: u64) {
     let new = on(|h| {
         h.quiet = Some((claimed, now()));
         newly(&mut h.main_since, health::of_memory(claimed, MAIN) == State::Unwell)
     });
     if let Some(since) = new.flatten() {
-        look_into(Part::Main, Trouble::Memory { claimed, limit: MAIN, since }, [std::process::id(), shot::pid()].into_iter().filter(|p| *p != 0).collect());
+        look_into(Part::Main, Trouble::Memory { claimed, limit: MAIN, since }, each);
     }
 }
 
@@ -509,8 +511,8 @@ fn newly(since: &mut Option<u64>, bad: bool) -> Option<u64> {
     if before.is_none() { *since } else { None }
 }
 
-/// Looks into the memory of these processes beside the window, for a record.
-fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
+/// Looks into the memory of these processes, by which the trouble was found, beside the window, for a record.
+fn look_into(part: Part, trouble: Trouble, each: Each) {
     let (hwnd, at) = (handles().hwnd.0 as isize, Instant::now());
     // What happens from here on is no part of it.
     let record = on(|h| {
@@ -519,16 +521,14 @@ fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
             _ => (both(text::main), &h.main),
         };
         let course = course.with(&Course::default());
-        Record { course, ..h.record(part, name, h.version.clone(), trouble) }
+        Record { course, processes: processes(each.clone(), None), ..h.record(part, name, h.version.clone(), trouble) }
     });
     let Some(record) = record else { return };
     let plain = record.clone();
     let (looks, looked) = mpsc::channel::<()>();
     let before = LOOKS.lock().unwrap_or_else(PoisonError::into_inner).replace(looked);
-    let each = each_of(&pids);
-    let whole = sum_of(&pids, &each).is_some();
     let thread = std::thread::Builder::new().name("health-look".into()).spawn(move || {
-        let found = Found { record, made: if whole { made_of(&each) } else { None }, processes: each, at };
+        let found = Found { record: Record { made: made_of(&each), ..record }, at };
         if let Some(before) = before {
             let _ = before.recv();
         }
@@ -547,7 +547,7 @@ pub(super) fn arrived() {
     for f in std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner)) {
         on(|h| {
             if !h.is_over(f.at) {
-                h.note(Record { made: f.made, processes: processes(f.processes, None), ..f.record }, true);
+                h.note(f.record, true);
             }
         });
     }
@@ -605,16 +605,16 @@ fn files_read() {
     let pid = FILES_PID.load(Ordering::Acquire);
     let Some(now_is) = files::current() else { return };
     let Health::Running(s) = &now_is.health else { return };
-    let (Index::Current, Some(limit), Some(claimed)) = (s.state, files_limit(&now_is, s.names), usage::claimed(pid)) else { return };
-    files_judge(claimed, limit, pid);
+    let (Index::Current, Some(limit), Some((each, all))) = (s.state, files_limit(&now_is, s.names), sample(&[pid])) else { return };
+    files_judge(each, all.claimed, limit);
 }
 
 /// The file search has `claimed`: a record is made where that is newly too much.
-fn files_judge(claimed: u64, limit: u64, pid: u32) -> State {
+fn files_judge(each: Each, claimed: u64, limit: u64) -> State {
     let state = health::of_memory(claimed, limit);
     let new = on(|h| newly(&mut h.files_since, state == State::Unwell)).flatten();
     if let Some(since) = new {
-        look_into(Part::Files, Trouble::Memory { claimed, limit, since }, vec![pid]);
+        look_into(Part::Files, Trouble::Memory { claimed, limit, since }, each);
     }
     state
 }
@@ -678,7 +678,7 @@ fn files_now() -> Option<PartNow> {
                 (Index::CatchingUp, ..) => (State::Unjudged, vec![text::catching_up().into()], place(None)),
                 (Index::Current, Some(r), Some(place)) => {
                     // What the page says of it is what is written down.
-                    let state = files_judge(r.claimed, place.limit, pid);
+                    let state = files_judge(all.clone(), r.claimed, place.limit);
                     (state, memory_why(state, r.claimed, place.limit).into_iter().collect(), Some(place))
                 }
                 (Index::Current, _, place) => (State::Unjudged, vec![text::unread().to_string()], place),
@@ -767,7 +767,8 @@ fn current() -> RunningNow {
 fn said(record: &Record) -> Option<String> {
     let Part::Plugin(id) = &record.part else { return None };
     let wrote = record.wrote?;
-    let file = std::fs::File::open(on(|h| h.said_in(id))?).ok()?;
+    // Nobody writes to it while it is read, or it is not read.
+    let file = std::fs::File::options().read(true).share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0).open(on(|h| h.said_in(id))?).ok()?;
     if nanos(file.metadata().ok()?.modified().ok()?) != wrote {
         return None;
     }
@@ -886,7 +887,7 @@ mod tests {
     fn facts(id: &str, trouble: Trouble) -> Facts {
         let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
-        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], whole: true, course: Course::default(), at: Instant::now(), when: now(), ran: None }
+        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), ran: None }
     }
 
     const QUIT: Trouble = Trouble::Quit { code: Some(7), ran: 60, row: 1, sent: false };
@@ -972,7 +973,7 @@ mod tests {
         HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
         did(Did::Woke);
         let trouble = Trouble::Memory { claimed: 110 * MB, limit: MAIN, since: now() };
-        look_into(Part::Main, trouble, vec![std::process::id()]);
+        look_into(Part::Main, trouble, each_of(&[std::process::id()]));
         did(Did::Summoned);
         end();
         let kept = folder.hub().kept;
@@ -1019,6 +1020,9 @@ mod tests {
         std::fs::write(of.join(SAID), "called `unwrap`\u{1b}[0m\r\nsecret-原文\n").unwrap();
         let first = failed(9, 0);
         assert_eq!(said(&first).as_deref(), Some("called `unwrap`[0m\nsecret-原文"));
+        let writes = std::fs::File::options().append(true).open(of.join(SAID)).unwrap();
+        assert_eq!(said(&first), None, "somebody is writing to it");
+        drop(writes);
         std::fs::File::options().write(true).open(of.join(SAID)).unwrap().set_modified(SystemTime::now() - second * 5).unwrap();
         assert_eq!(said(&first), None, "another text");
         // One right after it that wrote nothing has not the text of the one before, nor the other way round.

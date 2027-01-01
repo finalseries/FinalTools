@@ -65,13 +65,14 @@ pub fn of_memory(claimed: u64, limit: u64) -> State {
 
 /// The share of one processor that `spent` in `over` is, in thousandths, and what that is for one that rests.
 pub fn of_processor(spent: Duration, over: Duration) -> (State, u32) {
-    let share = (spent.as_micros() * 1000 / over.as_micros().max(1)).min(u32::MAX.into()) as u32;
-    let state = match share {
-        ..=100 => State::Well,
-        101..=500 => State::High,
+    let (spent, over) = (spent.as_nanos(), over.as_nanos().max(1));
+    // What is shown is rounded down; what is just past a border is past it.
+    let state = match spent {
+        s if s * 10 <= over => State::Well,
+        s if s * 2 <= over => State::High,
         _ => State::Unwell,
     };
-    (state, share)
+    (state, (spent * 1000 / over).min(u32::MAX.into()) as u32)
 }
 
 /// One that has nothing to do, since a moment.
@@ -270,6 +271,18 @@ pub enum Who {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Moment(Option<Instant>);
 
+impl Moment {
+    pub fn now() -> Moment {
+        Instant::now().into()
+    }
+}
+
+impl From<Instant> for Moment {
+    fn from(at: Instant) -> Moment {
+        Moment(Some(at))
+    }
+}
+
 impl PartialEq for Moment {
     fn eq(&self, _: &Moment) -> bool {
         true
@@ -296,7 +309,7 @@ pub struct Step {
 impl Step {
     /// What happens now, which is `at` by the clock.
     pub fn new(at: u64, who: Option<Who>, did: Did, claimed: Option<u64>) -> Step {
-        Step { at, who, did, claimed, moment: Moment(Some(Instant::now())) }
+        Step { at, who, did, claimed, moment: Moment::now() }
     }
 }
 
@@ -420,7 +433,7 @@ pub enum Trouble {
 
 impl Trouble {
     /// Whether both are of one kind, and so one record (REQ-464 ④).
-    fn same(&self, other: &Trouble) -> bool {
+    pub fn same(&self, other: &Trouble) -> bool {
         std::mem::discriminant(self) == std::mem::discriminant(other)
     }
 
@@ -533,6 +546,9 @@ pub struct Record {
     /// It is not told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<u64>,
+    /// What the program did not see happen itself, since it started, is from before all it did see, whatever the clock was set to.
+    #[serde(skip)]
+    pub moment: Moment,
 }
 
 impl Record {
@@ -552,6 +568,11 @@ impl Record {
             Trouble::Quit { code: Some(_), .. } | Trouble::NotStarted { code: Some(_), .. } if times >= 2 => Some(trf!("最近 {times} 次的退出代码都一样", "The last {times} times it ended with the same code")),
             _ => None,
         }
+    }
+
+    /// By which the later of two is known.
+    fn order(&self) -> (Option<Instant>, u64) {
+        (self.moment.0, self.at)
     }
 
     /// Whether it happened the same way, as [`Record::alike`] counts it.
@@ -736,7 +757,7 @@ impl Kept {
             let one = u32::from(again);
             new.times = old.times.saturating_add(one);
             new.alike = if new.is_alike(&old) { old.alike.saturating_add(one) } else { 1 };
-            if new.at < old.at {
+            if new.order() < old.order() {
                 new = Record { times: new.times, alike: if new.is_alike(&old) { new.alike } else { old.alike }, ..old };
             }
         }
@@ -748,7 +769,7 @@ impl Kept {
     pub fn tidy(&mut self, now: u64) -> bool {
         let before = self.records.len();
         self.records.retain(|r| now.saturating_sub(r.at) <= KEPT_SECS);
-        self.records.sort_by_key(|r| std::cmp::Reverse(r.at));
+        self.records.sort_by_key(|r| std::cmp::Reverse(r.order()));
         self.records.truncate(KEPT);
         self.records.len() != before
     }
@@ -810,6 +831,7 @@ mod tests {
             processes: Vec::new(),
             course: Vec::new(),
             wrote: None,
+            moment: Moment::default(),
         }
     }
 
@@ -907,6 +929,10 @@ mod tests {
         // One that happened before, and was looked into for longer, is counted and takes nobody's place.
         kept.take(Record { app: "late".into(), ..record(quit(101), 15) }, true, 22);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at, kept.records[0].app.as_str()), (3, 3, 21, "0.22.0"));
+        // The clock was set back since: what this run of the program saw later is later.
+        let mut back = kept.clone();
+        back.take(Record { moment: Moment::now(), ..record(quit(9), 4) }, true, 4);
+        assert_eq!((back.records[0].trouble, back.records[0].at, back.records[0].times), (quit(9), 4, 4));
         kept.take(record(quit(5), 30), true, 30);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].clue()), (4, 1, None));
         kept.take(record(Trouble::Hung { job: Some(Job::Input), ms: 10_000 }, 40), true, 40);

@@ -64,6 +64,8 @@ struct Inner {
     rests: bool,
     rest: Option<Rest>,
     judged: Option<Judged>,
+    /// The processes it was judged by.
+    each: Each,
     unread: bool,
     /// Since when its memory and its share of the processor are more than twice what they should be.
     memory: Option<u64>,
@@ -94,9 +96,7 @@ pub(in crate::app) struct Facts {
     pub clue: Option<Clue>,
     pub made: Option<Made>,
     pub first: Option<Made>,
-    pub processes: Vec<(Option<String>, Reading)>,
-    /// None of them is missing.
-    pub whole: bool,
+    pub processes: Each,
     pub course: Course,
     /// When this was found, also in seconds since 1970.
     pub at: Instant,
@@ -137,10 +137,19 @@ pub(in crate::app) fn made_of(each: &[(Option<String>, Reading)]) -> Option<Made
     together(all?.into_iter())
 }
 
-/// Each of these processes with the file name of its program.
-pub(in crate::app) fn each_of(pids: &[u32]) -> Vec<(Option<String>, Reading)> {
-    let name = |pid| Some(usage::program(pid)?.file_name()?.to_string_lossy().into_owned());
-    pids.iter().filter_map(|pid| Some((name(*pid), usage::read(*pid)?))).collect()
+/// Processes as they were read, with the file names of their programs.
+pub(in crate::app) type Each = Vec<(Option<String>, Reading)>;
+
+pub(in crate::app) fn each_of(pids: &[u32]) -> Each {
+    let name = |program: PathBuf| Some(program.file_name()?.to_string_lossy().into_owned());
+    pids.iter().filter_map(|pid| usage::read_named(*pid)).map(|(program, r)| (program.and_then(name), r)).collect()
+}
+
+/// These processes, each and as one; none when one of them cannot be read.
+pub(in crate::app) fn sample(pids: &[u32]) -> Option<(Each, Reading)> {
+    let each = each_of(pids);
+    let all = sum_of(pids, &each)?;
+    Some((each, all))
 }
 
 /// All of these processes as one, of which `each` was read: none when one that runs is missing. The time it began is the first's.
@@ -208,12 +217,25 @@ impl Watch {
     /// It has nothing to do just now, with its panel or a window of its own open or not. It `rests` when nobody looks at anything of
     /// it either. This is asked often: also each time it did something by itself.
     pub(super) fn idles(&self, panel: bool, window: bool, rests: bool) {
+        if self.idles_now(panel, window, rests) {
+            // This takes a moment, for which nobody waits who asks how it is.
+            let first = sample(&self.members()).and_then(|(each, _)| made_of(&each));
+            self.inner().first = first;
+        }
+    }
+
+    fn members(&self) -> Vec<u32> {
+        self.inner().stop.members()
+    }
+
+    /// Whether this is the first time.
+    fn idles_now(&self, panel: bool, window: bool, rests: bool) -> bool {
         let mut i = self.inner();
         let i = &mut *i;
         let over = i.doing.take();
         let changed = over.is_some() || panel != i.panel || window != i.window;
         if !changed && rests == i.rests {
-            return;
+            return false;
         }
         let claimed = i.stop.claimed();
         if changed {
@@ -251,12 +273,7 @@ impl Watch {
             }
             (i.panel, i.window) = (panel, window);
         }
-        if !i.settled {
-            i.settled = true;
-            let pids = i.stop.members();
-            let each = each_of(&pids);
-            i.first = sum_of(&pids, &each).and_then(|_| made_of(&each));
-        }
+        let first = !std::mem::replace(&mut i.settled, true);
         if !rests {
             i.stirs();
         } else if !i.rests {
@@ -264,6 +281,7 @@ impl Watch {
             (i.told, i.processor) = ((false, false), None);
             i.lies_down();
         }
+        first
     }
 
     /// Judges it, if it rests long enough. What is newly wrong comes back for a record, as it is at this moment; its memory is still
@@ -275,9 +293,11 @@ impl Watch {
             i.lies_down();
         }
         let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(at)) else { return Vec::new() };
-        let judged = i.stop.claimed().zip(i.stop.cpu()).and_then(|(claimed, cpu)| rest.judge(at, claimed, cpu, self.of.limit()));
+        let now_is = sample(&i.stop.members()).zip(i.stop.cpu());
+        let judged = now_is.and_then(|((each, all), cpu)| Some((each, rest.judge(at, all.claimed, cpu, self.of.limit())?)));
+        let (each, judged) = judged.unzip();
         // What it was before says nothing of now.
-        (i.judged, i.unread) = (judged, judged.is_none());
+        (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
         let Some(judged) = judged else { return Vec::new() };
         i.highest = i.highest.max(judged.claimed);
         let then = now();
@@ -290,13 +310,7 @@ impl Watch {
     }
 
     fn found(&self, i: &Inner, troubles: Vec<Trouble>) -> Vec<Facts> {
-        if troubles.is_empty() {
-            return Vec::new();
-        }
-        let pids = i.stop.members();
-        let processes = each_of(&pids);
-        let whole = sum_of(&pids, &processes).is_some();
-        troubles.into_iter().map(|t| Facts { processes: processes.clone(), whole, ..self.facts(i, t) }).collect()
+        troubles.into_iter().map(|t| Facts { processes: i.each.clone(), ..self.facts(i, t) }).collect()
     }
 
     /// What it did is forgotten, and what stayed each time.
@@ -307,18 +321,13 @@ impl Watch {
 
     /// What is wrong with it just now, whether or not that was told (REQ-464 ①, before it is restarted).
     fn unwell(&self) -> Vec<Facts> {
-        let found = {
-            let mut i = self.inner();
-            let i = &mut *i;
-            let bad = if i.judged.is_some() { (i.memory.is_some(), i.processor.is_some()) } else { (false, false) };
-            let told = i.told;
-            i.told = (told.0 || bad.0, told.1 || bad.1);
-            let all = self.found(i, i.troubles(bad, self.of.limit())).into_iter().map(|f| {
-                let again = !if matches!(f.trouble, Trouble::Memory { .. }) { told.0 } else { told.1 };
-                Facts { again, ..f }
-            });
-            all.collect::<Vec<_>>()
+        let mut found = self.judge(Instant::now());
+        let told = {
+            let i = self.inner();
+            self.found(&i, i.troubles((i.memory.is_some(), i.processor.is_some()), self.of.limit()))
         };
+        let more = told.into_iter().filter(|f| !found.iter().any(|n| n.trouble.same(&f.trouble))).collect::<Vec<_>>();
+        found.extend(more.into_iter().map(|f| Facts { again: false, ..f }));
         looked_into(found)
     }
 
@@ -346,7 +355,7 @@ impl Watch {
     fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), whole: false, course: i.course.clone(), at: Instant::now(), when: now(), ran: None }
+        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), ran: None }
     }
 
     /// The most it had at rest since this was asked last.
@@ -376,6 +385,7 @@ impl Inner {
 
     fn stirs(&mut self) {
         (self.rests, self.rest, self.judged, self.unread) = (false, None, None, false);
+        self.each.clear();
     }
 
     fn troubles(&self, (memory, processor): (bool, bool), limit: u64) -> Vec<Trouble> {
@@ -396,7 +406,7 @@ impl Inner {
 fn looked_into(found: Vec<Facts>) -> Vec<Facts> {
     // All of them are of one moment, and of the same processes.
     let Some(f) = found.first() else { return found };
-    let made = if f.whole { made_of(&f.processes) } else { None };
+    let made = made_of(&f.processes);
     found.into_iter().map(|f| Facts { made: made.clone(), ..f }).collect()
 }
 

@@ -842,11 +842,12 @@ impl Live {
         if !rows.is_empty() {
             items.push(Item::Group(kit::group("", rows)));
         }
-        if here.is_some() {
+        // One that ended has its part of the minute still.
+        if here.is_some() || self.samples.iter().any(|s| s.parts.iter().any(|then| then.part == p.part)) {
             items.push(Item::Usage(Box::new(self.usage(Some(&p.part)))));
         }
         // They are of the moment the numbers over them are of.
-        let then = self.moment().and_then(|m| m.parts.iter().find(|then| then.part == p.part)).filter(|_| here.is_some());
+        let then = self.moment().and_then(|m| m.parts.iter().find(|then| then.part == p.part));
         if let Some(processes) = then.map(|then| &then.processes).filter(|all| !all.is_empty()) {
             let rows = processes.iter().map(|(name, used)| kit::row(ids::PLAIN, name, kit::info(&bytes(*used))));
             items.push(Item::Group(kit::group(&text::processes(processes.len()), rows)));
@@ -934,8 +935,8 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
             with_live(|l| l.kind = *kind);
         }
         Event::Choose(ids::MINUTE, at) => {
-            // The newest is now, which goes on.
-            with_live(|l| l.chosen = l.samples.get(*at).map(|s| s.at).filter(|_| at + 1 < l.samples.len()));
+            // What was read last is now, which goes on. That may be later than the last bar.
+            with_live(|l| l.chosen = l.samples.get(*at).map(|s| s.at).filter(|at| l.latest().is_none_or(|now| now.at != *at)));
         }
         Event::Click(ids::NOW) => {
             with_live(|l| l.chosen = None);
@@ -1064,6 +1065,7 @@ mod tests {
             processes: Vec::new(),
             course: Vec::new(),
             wrote: None,
+            moment: Default::default(),
         }
     }
 
@@ -1202,6 +1204,13 @@ mod tests {
         assert_eq!((usage().total.as_str(), named()), ("5 MB", vec!["5.exe".to_string()]));
         event(&Event::Choose(ids::MINUTE, 0));
         assert_eq!((usage().total.as_str(), named()), ("12 MB", vec!["5.exe".to_string(), "7.exe".into()]));
+        // It ended between two bars: what it had is still to be seen, and the last bar is not now.
+        with_live(|l| l.take(RunningNow::default(), start + Duration::from_millis(2500)));
+        assert_eq!((usage().total.as_str(), usage().back.is_some(), named().len()), ("12 MB", true, 2));
+        event(&Event::Click(ids::NOW));
+        assert_eq!((usage().total.as_str(), named().len()), ("没有运行", 0));
+        event(&Event::Choose(ids::MINUTE, 1));
+        assert_eq!((usage().total.as_str(), usage().chosen), ("5 MB", Some(1)));
         leave();
     }
 

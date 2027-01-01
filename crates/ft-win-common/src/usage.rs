@@ -181,11 +181,17 @@ pub fn claimed(pid: u32) -> Option<u64> {
     (!process.is_over()).then_some(claimed)
 }
 
-/// The program process `pid` runs, with its folder.
-pub fn program(pid: u32) -> Option<PathBuf> {
+/// [`read`], with the program it runs and its folder where that is told: both of one process, whoever gets its number later.
+pub fn read_named(pid: u32) -> Option<(Option<PathBuf>, Reading)> {
+    // While this is held the number is nobody else's.
+    let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let reading = read(pid)?;
+    Some((program(&process), reading))
+}
+
+fn program(process: &Open) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
-    let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
     let mut text = vec![0u16; 1 << 15];
     let mut length = text.len() as u32;
     // SAFETY: the handle is owned throughout the call, which writes no more than `length` characters.
@@ -203,7 +209,8 @@ pub fn anatomy(pid: u32, began: u64) -> Option<Anatomy> {
     }
     // It goes on meanwhile: what does not add up is looked at again.
     let found = (0..3).find_map(|_| parts(&process).transpose()).and_then(Result::ok)?;
-    (!process.is_over()).then(|| Anatomy { threads: threads(pid), ..found })
+    let threads = threads(pid)?;
+    (!process.is_over()).then_some(Anatomy { threads, ..found })
 }
 
 /// How much of this memory of a program file is the process's alone: what it wrote to, unless the file has that part for all who use
@@ -273,24 +280,24 @@ fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
     Ok(claimed.checked_sub(large + small + code).map(|other| Anatomy { large, small, code, other, largest: sizes, threads: 0, handles, objects }))
 }
 
-/// How many threads process `pid` has; 0 when that is not told.
-fn threads(pid: u32) -> u32 {
+/// How many threads process `pid` has.
+fn threads(pid: u32) -> Option<u32> {
     use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
     // SAFETY: the handle is owned at once and throughout the calls; the structure says its size, as they ask for.
     // https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot
     unsafe {
-        let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
+        let all = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
         let all = OwnedHandle::from_raw_handle(all.0);
         let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
         let mut more = Process32FirstW(HANDLE(all.as_raw_handle()), &mut entry).is_ok();
         while more {
             if entry.th32ProcessID == pid {
-                return entry.cntThreads;
+                return Some(entry.cntThreads);
             }
             more = Process32NextW(HANDLE(all.as_raw_handle()), &mut entry).is_ok();
         }
     }
-    0
+    None
 }
 
 /// The memory this computer has for programs, in bytes, as the Task Manager counts it.
@@ -371,7 +378,8 @@ mod tests {
         }
         assert!(before.pid == pid && before.began > 0 && read(pid).unwrap().began == before.began);
         assert_eq!((read(0), claimed(0)), (None, None));
-        assert!(program(pid).unwrap().is_absolute());
+        let (program, named) = read_named(pid).unwrap();
+        assert!(program.unwrap().is_absolute() && named.began == before.began);
         assert!(installed().unwrap() > 1 << 29 && processors() >= 1);
     }
 
