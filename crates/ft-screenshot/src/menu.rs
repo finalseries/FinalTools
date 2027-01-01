@@ -1,0 +1,723 @@
+//! The popup menus of the screenshot tool, in the look of its windows. Windows
+//! shows and runs them; the lines, and the frame around them, are drawn here.
+//! In a high contrast theme they stay as Windows draws them.
+use crate::{
+    platform::draw_pixels,
+    result_window::message_font,
+    theme::{colour, Theme, DARK},
+};
+use ft_screenshot::glass::{icon, Canvas, Icon, Rect, Rgb, WHITE};
+use ft_shot_core::notice::Notice;
+use std::{cell::RefCell, pin::Pin};
+use windows::{
+    core::{Owned, BOOL, PCWSTR, PWSTR},
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+        Graphics::{Dwm::*, Gdi::*},
+        System::Threading::GetCurrentThreadId,
+        UI::{
+            Accessibility::{MSAAMENUINFO, MSAA_MENU_SIG},
+            Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_NOACCEL, ODS_SELECTED, ODT_MENU},
+            HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+/// One line of a menu. In a label an ampersand marks the key that chooses it,
+/// and a tab goes before the keys that do the same without the menu.
+pub enum Item<T> {
+    Line,
+    /// Nothing to choose, only to read.
+    Note(String),
+    Choice {
+        label: String,
+        act: T,
+        checked: bool,
+        enabled: bool,
+    },
+    Sub(String, Vec<Self>),
+}
+
+/// In logical units: beside a text, above and below it, and a line at least.
+const SIDE: i32 = 14;
+const ABOVE: i32 = 7;
+const HIGH: i32 = 32;
+const LINE: i32 = 9;
+const WIDE: i32 = 150;
+/// Before the texts when one of them is checked, and after one that opens more.
+const MARK: i32 = 24;
+/// Between a text and its keys.
+const GAP: i32 = 28;
+const BORDER: Rgb = [58, 65, 82];
+/// What can not be chosen.
+const DIM: Rgb = [112, 119, 134];
+
+/// What Windows keeps of a line. What a screen reader is told comes first.
+// https://learn.microsoft.com/en-us/windows/win32/api/oleacc/ns-oleacc-msaamenuinfo
+#[repr(C)]
+struct Row {
+    said: MSAAMENUINFO,
+    /// Ends with a zero.
+    text: Vec<u16>,
+    /// With its ampersands.
+    label: Vec<u16>,
+    keys: Vec<u16>,
+    /// What chooses it: the letter that is marked, or else its first one.
+    letter: (Option<char>, bool),
+    enabled: bool,
+    checked: bool,
+    more: bool,
+    /// There is room for marks in this menu.
+    marks: bool,
+}
+
+/// Without the marks, and the letter that has one.
+fn plain(label: &str) -> (String, Option<char>) {
+    let (mut text, mut letter) = (String::new(), None);
+    let mut chars = label.chars();
+    while let Some(c) = chars.next() {
+        let c = match c {
+            '&' => match chars.next() {
+                Some('&') => '&',
+                Some(c) => {
+                    letter = Some(c);
+                    c
+                }
+                None => break,
+            },
+            c => c,
+        };
+        text.push(c);
+    }
+    (text, letter)
+}
+
+fn lower(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+impl Row {
+    fn new(text: &str, flags: MENU_ITEM_FLAGS, marks: bool) -> Pin<Box<Self>> {
+        let (label, keys) = text.split_once('\t').unwrap_or((text, ""));
+        let (said, letter) = plain(label);
+        let mut row = Box::new(Self {
+            said: MSAAMENUINFO::default(),
+            text: said.encode_utf16().chain([0]).collect(),
+            label: label.encode_utf16().collect(),
+            keys: keys.encode_utf16().collect(),
+            letter: (letter.or(said.chars().next()).map(lower), letter.is_some()),
+            enabled: flags.0 & MF_GRAYED.0 == 0,
+            checked: flags.0 & MF_CHECKED.0 != 0,
+            more: flags.0 & MF_POPUP.0 != 0,
+            marks,
+        });
+        row.said = MSAAMENUINFO {
+            dwMSAASignature: MSAA_MENU_SIG as u32,
+            cchWText: row.text.len() as u32 - 1,
+            pszWText: PWSTR(row.text.as_mut_ptr()),
+        };
+        row.into()
+    }
+}
+
+struct Popup(HMENU);
+
+impl Drop for Popup {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.0);
+        }
+    }
+}
+
+struct Look {
+    font: Owned<HFONT>,
+    ground: Owned<HBRUSH>,
+    dpi: i32,
+    /// The menu and what opens from it.
+    frames: RefCell<Vec<Frame>>,
+}
+
+/// The commands count from one, in the order of `acts`.
+struct Menu<T> {
+    /// Before the rows it points to.
+    popup: Popup,
+    acts: Vec<T>,
+    rows: Vec<Pin<Box<Row>>>,
+}
+
+impl<T> Menu<T> {
+    /// Windows draws the menu if it is `native`.
+    fn new(items: Vec<Item<T>>, native: bool) -> Result<Self, Notice> {
+        let popup = Popup(unsafe { CreatePopupMenu() }.map_err(|_| Notice::OutOfMemory)?);
+        let (acts, rows) = (Vec::new(), Vec::new());
+        let mut menu = Self { popup, acts, rows };
+        menu.fill(menu.popup.0, items, native)?;
+        Ok(menu)
+    }
+
+    fn fill(&mut self, menu: HMENU, items: Vec<Item<T>>, native: bool) -> Result<(), Notice> {
+        let oom = |_| Notice::OutOfMemory;
+        let marks = (items.iter()).any(|i| matches!(i, Item::Choice { checked: true, .. }));
+        for item in items {
+            let (mut flags, mut id) = (MENU_ITEM_FLAGS(0), 0);
+            let label = match item {
+                Item::Line => {
+                    let drawn = if native { flags } else { MF_OWNERDRAW };
+                    unsafe { AppendMenuW(menu, MF_SEPARATOR | drawn, 0, None) }.map_err(oom)?;
+                    continue;
+                }
+                Item::Note(label) => {
+                    flags |= MF_GRAYED;
+                    label
+                }
+                Item::Choice {
+                    label,
+                    act,
+                    checked,
+                    enabled,
+                } => {
+                    self.acts.push(act);
+                    id = self.acts.len();
+                    if checked {
+                        flags |= MF_CHECKED;
+                    }
+                    if !enabled {
+                        flags |= MF_GRAYED;
+                    }
+                    label
+                }
+                Item::Sub(label, items) => {
+                    let sub = Popup(unsafe { CreatePopupMenu() }.map_err(oom)?);
+                    self.fill(sub.0, items, native)?;
+                    flags |= MF_POPUP;
+                    id = sub.0 .0 as usize;
+                    // It goes with the menu that it hangs on, which is next.
+                    std::mem::forget(sub);
+                    label
+                }
+            };
+            let text: Vec<u16>;
+            let data = if native {
+                text = label.encode_utf16().chain([0]).collect();
+                text.as_ptr()
+            } else {
+                let row = Row::new(&label, flags, marks);
+                let at = std::ptr::from_ref(&*row).cast();
+                self.rows.push(row);
+                flags |= MF_OWNERDRAW;
+                at
+            };
+            // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-appendmenuw
+            unsafe { AppendMenuW(menu, flags, id, PCWSTR(data)) }.map_err(oom)?;
+        }
+        Ok(())
+    }
+}
+
+/// Shows a menu and waits for what is chosen.
+// https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackpopupmenuex
+pub fn track<T>(
+    owner: HWND,
+    at: POINT,
+    flags: TRACK_POPUP_MENU_FLAGS,
+    items: Vec<Item<T>>,
+) -> Result<Option<T>, Notice> {
+    let native = Theme::now().plain;
+    let menu = Menu::new(items, native)?;
+    let flags = (flags | TPM_RETURNCMD).0;
+    let show = || unsafe { TrackPopupMenuEx(menu.popup.0, flags, at.x, at.y, owner, None).0 };
+    let chosen = if native {
+        show()
+    } else {
+        let look = Look::new(at)?;
+        unsafe {
+            let info = MENUINFO {
+                cbSize: size_of::<MENUINFO>() as u32,
+                fMask: MIM_BACKGROUND | MIM_APPLYTOSUBMENUS,
+                hbrBack: *look.ground,
+                ..Default::default()
+            };
+            let _ = SetMenuInfo(menu.popup.0, &info);
+            let data = std::ptr::from_ref(&look) as usize;
+            if !SetWindowSubclass(owner, Some(owner_proc), SUBCLASS, data).as_bool() {
+                return Err(Notice::OutOfMemory);
+            }
+        }
+        let chosen = show();
+        // The owner may have gone with the menu open.
+        let _ = unsafe { RemoveWindowSubclass(owner, Some(owner_proc), SUBCLASS) };
+        chosen
+    };
+    let chosen = usize::try_from(chosen).ok().and_then(|n| n.checked_sub(1));
+    Ok(chosen.and_then(|n| menu.acts.into_iter().nth(n)))
+}
+
+impl Look {
+    fn new(at: POINT) -> Result<Self, Notice> {
+        unsafe {
+            let (mut dpi, mut same) = (96, 96);
+            let monitor = MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST);
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+            let ground = CreateSolidBrush(colour(DARK.ground));
+            if ground.is_invalid() {
+                return Err(Notice::OutOfMemory);
+            }
+            Ok(Self {
+                ground: Owned::new(ground),
+                font: message_font(dpi)?,
+                dpi: dpi as i32,
+                frames: RefCell::default(),
+            })
+        }
+    }
+
+    fn px(&self, n: i32) -> i32 {
+        (n * self.dpi + 48) / 96
+    }
+
+    fn size(&self, row: &Row) -> (i32, i32) {
+        let (width, height) = self.extent(&row.label);
+        let mut wide = width + self.px(2 * SIDE);
+        if !row.keys.is_empty() {
+            wide += self.px(GAP) + self.extent(&row.keys).0;
+        }
+        if row.marks {
+            wide += self.px(MARK);
+        }
+        if row.more {
+            wide += self.px(MARK);
+        }
+        (
+            wide.max(self.px(WIDE)),
+            (height + self.px(2 * ABOVE)).max(self.px(HIGH)),
+        )
+    }
+
+    fn extent(&self, text: &[u16]) -> (i32, i32) {
+        let (mut text, mut r) = (text.to_vec(), RECT::default());
+        unsafe {
+            let dc = GetDC(None);
+            let old = SelectObject(dc, (*self.font).into());
+            DrawTextW(dc, &mut text, &mut r, DT_SINGLELINE | DT_CALCRECT);
+            SelectObject(dc, old);
+            ReleaseDC(None, dc);
+        }
+        (r.right, r.bottom)
+    }
+
+    /// Draws a line of the menu; None is one between two parts.
+    fn draw(&self, d: &DRAWITEMSTRUCT, row: Option<&Row>) {
+        let all = d.rcItem;
+        let (width, height) = (all.right - all.left, all.bottom - all.top);
+        let chosen = d.itemState.0 & ODS_SELECTED.0 != 0;
+        let [r, g, b] = DARK.ground;
+        let mut pixels = [b, g, r, 255].repeat((width.max(0) * height.max(0)) as usize);
+        let Some(mut canvas) = Canvas::new(width as usize, height as usize, &mut pixels) else {
+            return;
+        };
+        let (wide, high) = (width as f32, height as f32);
+        let px = |n: i32| self.px(n) as f32;
+        let ink = match row {
+            Some(row) if !row.enabled => DIM,
+            _ => DARK.text,
+        };
+        match row {
+            None => {
+                let line = Rect::new(px(SIDE), (high / 2.).floor(), wide - px(2 * SIDE), px(1));
+                canvas.fill(line, 0., BORDER, 1.);
+            }
+            Some(row) => {
+                if chosen && row.enabled {
+                    let shape = Rect::new(px(4), px(1), wide - px(8), high - px(2));
+                    canvas.fill(shape, px(6), WHITE, 0.12);
+                }
+                let mark = |x: f32| Rect::new(x, (high - px(16)) / 2., px(16), px(16));
+                if row.checked {
+                    icon(&mut canvas, Icon::Check, mark(px(SIDE - 2)), ink, 1.);
+                }
+                if row.more {
+                    let at = mark(wide - px(SIDE) - px(14));
+                    icon(&mut canvas, Icon::More, at, DARK.quiet, 1.);
+                }
+            }
+        }
+        unsafe {
+            let saved = SaveDC(d.hDC);
+            let _ = OffsetViewportOrgEx(d.hDC, all.left, all.top, None);
+            draw_pixels(d.hDC, width, height, &pixels);
+            if let Some(row) = row {
+                SelectObject(d.hDC, (*self.font).into());
+                SetBkMode(d.hDC, TRANSPARENT);
+                let before = if row.marks { SIDE + MARK } else { SIDE };
+                let mut at = RECT {
+                    left: self.px(before),
+                    top: 0,
+                    right: width - self.px(SIDE),
+                    bottom: height,
+                };
+                let flags = DT_SINGLELINE | DT_VCENTER;
+                // Windows says when the letters are to be marked.
+                let hidden = if d.itemState.0 & ODS_NOACCEL.0 != 0 {
+                    DT_HIDEPREFIX
+                } else {
+                    DRAW_TEXT_FORMAT(0)
+                };
+                SetTextColor(d.hDC, colour(ink));
+                DrawTextW(d.hDC, &mut row.label.clone(), &mut at, flags | hidden);
+                if !row.keys.is_empty() {
+                    SetTextColor(d.hDC, colour(if row.enabled { DARK.quiet } else { DIM }));
+                    let flags = flags | DT_RIGHT | DT_NOPREFIX;
+                    DrawTextW(d.hDC, &mut row.keys.clone(), &mut at, flags);
+                }
+            }
+            let _ = RestoreDC(d.hDC, saved);
+            // Windows would draw an arrow of its own over this.
+            ExcludeClipRect(d.hDC, all.left, all.top, all.right, all.bottom);
+        }
+    }
+}
+
+/// The line of a menu that a letter chooses, and whether it is done at once:
+/// else the next one with this letter is only gone to.
+fn find(rows: &[Option<&Row>], now: Option<usize>, letter: char) -> Option<(usize, bool)> {
+    let of = |marked: bool| {
+        let fits = move |r: &Row| r.enabled && r.letter == (Some(lower(letter)), marked);
+        (rows.iter().enumerate()).filter_map(move |(i, r)| r.filter(|r| fits(r)).map(|_| i))
+    };
+    let marked: Vec<usize> = of(true).collect();
+    let found = if marked.is_empty() {
+        of(false).collect()
+    } else {
+        marked
+    };
+    let next = found.iter().find(|&&i| now.is_none_or(|now| i > now));
+    let first = next.or(found.first())?;
+    Some((*first, found.len() == 1))
+}
+
+/// Of the menu on which a letter was pressed.
+// https://learn.microsoft.com/en-us/windows/win32/menurc/wm-menuchar
+unsafe fn letter(menu: HMENU, letter: char) -> Option<LRESULT> {
+    let count = GetMenuItemCount(Some(menu)).max(0) as u32;
+    let rows: Vec<Option<&Row>> = (0..count)
+        .map(|i| {
+            let mut info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_DATA,
+                ..Default::default()
+            };
+            GetMenuItemInfoW(menu, i, true, &mut info).ok()?;
+            (info.dwItemData as *const Row).as_ref()
+        })
+        .collect();
+    let now = (0..count).find(|&i| {
+        let state = GetMenuState(menu, i, MF_BYPOSITION);
+        state != u32::MAX && state & MF_HILITE.0 != 0
+    });
+    let (at, done) = find(&rows, now.map(|i| i as usize), letter)?;
+    let what = if done { MNC_EXECUTE } else { MNC_SELECT };
+    Some(LRESULT((what << 16) as isize | at as isize))
+}
+
+const SUBCLASS: usize = 0x4d65_6e75;
+
+/// On the window that the menu belongs to, while it is open.
+// https://learn.microsoft.com/en-us/windows/win32/controls/wm-drawitem
+// https://learn.microsoft.com/en-us/windows/win32/controls/wm-measureitem
+unsafe extern "system" fn owner_proc(
+    h: HWND,
+    m: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _id: usize,
+    look: usize,
+) -> LRESULT {
+    // SAFETY: the look, and the rows of its menu, outlive the subclass.
+    let look = &*(look as *const Look);
+    match m {
+        WM_MEASUREITEM => {
+            let item = &mut *(l.0 as *mut MEASUREITEMSTRUCT);
+            if item.CtlType == ODT_MENU {
+                let (width, height) = match (item.itemData as *const Row).as_ref() {
+                    Some(row) => look.size(row),
+                    None => (0, look.px(LINE)),
+                };
+                // Windows adds the room of a check mark by itself.
+                let mark = GetSystemMetrics(SM_CXMENUCHECK);
+                item.itemWidth = (width - mark).max(0) as u32;
+                item.itemHeight = height as u32;
+                return LRESULT(1);
+            }
+        }
+        WM_DRAWITEM => {
+            let item = &*(l.0 as *const DRAWITEMSTRUCT);
+            if item.CtlType == ODT_MENU {
+                look.frame();
+                look.draw(item, (item.itemData as *const Row).as_ref());
+                return LRESULT(1);
+            }
+        }
+        WM_MENUCHAR => {
+            let pressed = char::from_u32(w.0 as u32 & 0xffff);
+            if let Some(found) = pressed.and_then(|c| letter(HMENU(l.0 as *mut _), c)) {
+                return found;
+            }
+        }
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(h, Some(owner_proc), SUBCLASS);
+        }
+        _ => (),
+    }
+    DefSubclassProc(h, m, w, l)
+}
+
+/// The window of an open menu. Windows makes it and draws a light edge around
+/// the lines; here it gets round corners and the ground of the menu.
+struct Frame(HWND);
+
+impl Look {
+    /// Every menu that is open has its frame, from its first line on.
+    fn frame(&self) {
+        unsafe extern "system" fn menu(h: HWND, found: LPARAM) -> BOOL {
+            let mut name = [0; 16];
+            let len = GetClassNameW(h, &mut name) as usize;
+            // The system's class of every popup menu.
+            if String::from_utf16_lossy(&name[..len]) == "#32768" {
+                (*(found.0 as *mut Vec<HWND>)).push(h);
+            }
+            true.into()
+        }
+        let mut open: Vec<HWND> = Vec::new();
+        unsafe {
+            let to = LPARAM(&raw mut open as isize);
+            let _ = EnumThreadWindows(GetCurrentThreadId(), Some(menu), to);
+        }
+        let mut frames = self.frames.borrow_mut();
+        for h in open {
+            if !frames.iter().any(|f| f.0 == h) {
+                frames.extend(Frame::new(h));
+            }
+        }
+    }
+}
+
+/// Whether this Windows took it.
+fn set<T>(h: HWND, what: DWMWINDOWATTRIBUTE, value: &T) -> bool {
+    let size = size_of::<T>() as u32;
+    unsafe { DwmSetWindowAttribute(h, what, std::ptr::from_ref(value).cast(), size) }.is_ok()
+}
+
+impl Frame {
+    fn new(h: HWND) -> Option<Self> {
+        // Before Windows 11 it has no round corners, and the border is drawn here.
+        set(h, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUND);
+        let border = !set(h, DWMWA_BORDER_COLOR, &colour(BORDER).0);
+        unsafe {
+            if !SetWindowSubclass(h, Some(frame_proc), SUBCLASS, border as usize).as_bool() {
+                return None;
+            }
+            // Windows drew its edge before the first line.
+            let dc = GetWindowDC(Some(h));
+            edge(h, dc, border);
+            ReleaseDC(Some(h), dc);
+        }
+        Some(Self(h))
+    }
+}
+
+impl Drop for Frame {
+    /// Windows may use it again, for another menu.
+    fn drop(&mut self) {
+        unsafe {
+            if !IsWindow(Some(self.0)).as_bool() {
+                return;
+            }
+            let _ = RemoveWindowSubclass(self.0, Some(frame_proc), SUBCLASS);
+        }
+        set(self.0, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_DEFAULT);
+        set(self.0, DWMWA_BORDER_COLOR, &DWMWA_COLOR_DEFAULT);
+    }
+}
+
+unsafe extern "system" fn frame_proc(
+    h: HWND,
+    m: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _id: usize,
+    border: usize,
+) -> LRESULT {
+    let done = DefSubclassProc(h, m, w, l);
+    match m {
+        WM_NCPAINT => {
+            let dc = GetWindowDC(Some(h));
+            edge(h, dc, border != 0);
+            ReleaseDC(Some(h), dc);
+        }
+        // While it fades in.
+        WM_PRINT => edge(h, HDC(w.0 as *mut _), border != 0),
+        WM_NCDESTROY => {
+            let _ = RemoveWindowSubclass(h, Some(frame_proc), SUBCLASS);
+        }
+        _ => (),
+    }
+    done
+}
+
+/// All around the lines, on a device context of the whole window.
+unsafe fn edge(h: HWND, dc: HDC, border: bool) {
+    let (mut all, mut lines, mut corner) = (RECT::default(), RECT::default(), POINT::default());
+    if dc.is_invalid()
+        || GetWindowRect(h, &mut all).is_err()
+        || GetClientRect(h, &mut lines).is_err()
+        || !ClientToScreen(h, &mut corner).as_bool()
+    {
+        return;
+    }
+    let (x, y) = (corner.x - all.left, corner.y - all.top);
+    let window = RECT {
+        left: 0,
+        top: 0,
+        right: all.right - all.left,
+        bottom: all.bottom - all.top,
+    };
+    let saved = SaveDC(dc);
+    ExcludeClipRect(dc, x, y, x + lines.right, y + lines.bottom);
+    DARK.fill(dc, &window, DARK.ground);
+    if border {
+        SetDCBrushColor(dc, colour(BORDER));
+        FrameRect(dc, &window, HBRUSH(GetStockObject(DC_BRUSH).0));
+    }
+    let _ = RestoreDC(dc, saved);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(label: &str, act: u8) -> Item<u8> {
+        Item::Choice {
+            label: label.into(),
+            act,
+            checked: act == 2,
+            enabled: act != 3,
+        }
+    }
+
+    fn items() -> Vec<Item<u8>> {
+        vec![
+            item("A && &B\tCtrl+B", 1),
+            item("Checked", 2),
+            Item::Line,
+            item("Off", 3),
+            Item::Sub("More".into(), vec![item("Copy", 4), item("Cut", 5)]),
+            Item::Note("Note".into()),
+        ]
+    }
+
+    #[test]
+    fn the_keys_of_a_menu_still_work() {
+        let menu = Menu::new(items(), false).unwrap();
+        let of = |label: &str| {
+            let row = |r: &&Pin<Box<Row>>| String::from_utf16_lossy(&r.text).starts_with(label);
+            menu.rows.iter().find(row).map(|r| &**r)
+        };
+        let first = of("A & B").unwrap();
+        // A screen reader is told neither the mark nor the keys.
+        assert_eq!(unsafe { first.said.pszWText.to_string() }.unwrap(), "A & B");
+        assert_eq!(first.said.cchWText, 5);
+        assert_eq!(String::from_utf16_lossy(&first.keys), "Ctrl+B");
+        let (copy, cut) = (of("Copy"), of("Cut"));
+        let rows = [Some(first), None, of("Off"), copy, cut, of("Note")];
+        assert_eq!(find(&rows, None, 'B'), Some((0, true)));
+        // Not by its first letter: another one is marked.
+        assert_eq!(find(&rows, None, 'a'), None);
+        assert_eq!(find(&rows, None, 'o'), None);
+        assert_eq!(find(&rows, None, 'n'), None);
+        // Two of them: one after the other, and around.
+        assert_eq!(find(&rows, None, 'c'), Some((3, false)));
+        assert_eq!(find(&rows, Some(3), 'c'), Some((4, false)));
+        assert_eq!(find(&rows, Some(4), 'c'), Some((3, false)));
+    }
+
+    #[test]
+    fn a_menu_has_the_same_lines_who_ever_draws_it() {
+        for native in [false, true] {
+            let menu = Menu::new(items(), native).unwrap();
+            let h = menu.popup.0;
+            let state = |i| unsafe { GetMenuState(h, i, MF_BYPOSITION) };
+            assert_eq!(menu.acts, [1, 2, 3, 4, 5]);
+            assert_eq!(menu.rows.len(), if native { 0 } else { 7 });
+            unsafe {
+                assert_eq!(GetMenuItemCount(Some(h)), 6);
+                assert_eq!([0, 1, 3].map(|i| GetMenuItemID(h, i)), [1, 2, 3]);
+                let sub = GetSubMenu(h, 4);
+                assert_eq!([0, 1].map(|i| GetMenuItemID(sub, i)), [4, 5]);
+            }
+            assert_eq!(state(0) & (MF_GRAYED | MF_CHECKED).0, 0);
+            assert_ne!(state(1) & MF_CHECKED.0, 0);
+            assert_ne!(state(2) & MF_SEPARATOR.0, 0);
+            assert_ne!(state(3) & MF_GRAYED.0, 0);
+            assert_ne!(state(5) & MF_GRAYED.0, 0);
+        }
+    }
+
+    /// Dark all over, and what can not be chosen is not lit.
+    #[test]
+    fn a_line_is_drawn_in_our_colours() {
+        let look = Look::new(POINT::default()).unwrap();
+        let menu = Menu::new(items(), false).unwrap();
+        let (width, height) = (look.px(200), look.px(HIGH));
+        let drawn = |row: Option<&Row>, state| unsafe {
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let picture = Owned::new(CreateCompatibleBitmap(screen, width, 2 * height));
+            let old = SelectObject(dc, (*picture).into());
+            let d = DRAWITEMSTRUCT {
+                CtlType: ODT_MENU,
+                itemState: state,
+                hDC: dc,
+                rcItem: RECT {
+                    left: 0,
+                    top: height,
+                    right: width,
+                    bottom: 2 * height,
+                },
+                ..Default::default()
+            };
+            look.draw(&d, row);
+            // What comes after it does not reach the line.
+            let all = RECT {
+                right: width,
+                bottom: 2 * height,
+                ..Default::default()
+            };
+            DARK.fill(dc, &all, [255, 0, 0]);
+            SelectClipRgn(dc, None);
+            let of = |x, y| GetPixel(dc, x, y).0;
+            let seen = [
+                of(width / 2, height / 2),
+                of(0, height),
+                of(width - look.px(20), height + look.px(4)),
+            ];
+            SelectObject(dc, old);
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            seen
+        };
+        let (ground, red) = (colour(DARK.ground).0, 255);
+        let none = Default::default();
+        assert_eq!(drawn(None, none), [red, ground, ground]);
+        assert_eq!(drawn(Some(&menu.rows[0]), none), [red, ground, ground]);
+        let [_, corner, lit] = drawn(Some(&menu.rows[0]), ODS_SELECTED);
+        assert_eq!(corner, ground);
+        assert_ne!(lit, ground);
+        assert_eq!(
+            drawn(Some(&menu.rows[2]), ODS_SELECTED),
+            [red, ground, ground]
+        );
+    }
+}

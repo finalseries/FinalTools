@@ -5,16 +5,14 @@ use super::{
     window::{terminated, Event, State},
     Notice,
 };
+use crate::menu::{self, Item};
 use ft_common::{tr, trf};
 use ft_shot_core::ocr::{Copy, Find, Layout, Page, TextSize, Tidy};
 use std::ops::Range;
-use windows::{
-    core::PCWSTR,
-    Win32::{
-        Foundation::{HWND, RECT},
-        Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE},
-        UI::{Controls::*, WindowsAndMessaging::*},
-    },
+use windows::Win32::{
+    Foundation::{HWND, POINT, RECT},
+    Globalization::{LCMapStringEx, LCMAP_SIMPLIFIED_CHINESE, LCMAP_TRADITIONAL_CHINESE},
+    UI::{Controls::*, WindowsAndMessaging::*},
 };
 
 /// How many finds of each kind the menu lists.
@@ -72,26 +70,14 @@ pub(super) enum Act {
     KeepLanguage,
 }
 
-/// One line of a menu.
-pub(super) enum Entry {
-    Line,
-    /// Nothing to choose, only to read.
-    Note(String),
-    Item {
-        label: String,
-        act: Act,
-        checked: bool,
-        enabled: bool,
-    },
-    Sub(String, Vec<Entry>),
-}
+pub(super) type Entry = Item<Act>;
 
 fn item(label: impl Into<String>, act: Act) -> Entry {
     marked(label, act, false)
 }
 
 fn marked(label: impl Into<String>, act: Act, checked: bool) -> Entry {
-    Entry::Item {
+    Entry::Choice {
         label: label.into(),
         act,
         checked,
@@ -128,55 +114,6 @@ fn script(text: &[u16], traditional: bool) -> Option<Vec<u16>> {
     out.try_reserve_exact(len).ok()?;
     out.resize(len, 0);
     (map(Some(&mut out)) as usize == len && out != text).then_some(out)
-}
-
-struct Popup(HMENU);
-
-impl Drop for Popup {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyMenu(self.0);
-        }
-    }
-}
-
-/// The commands count from one, in the order of `acts`.
-fn build(entries: Vec<Entry>, acts: &mut Vec<Act>) -> Result<Popup, Notice> {
-    let oom = |_| Notice::OutOfMemory;
-    let menu = Popup(unsafe { CreatePopupMenu() }.map_err(oom)?);
-    let add = |flags, id, label: &str| {
-        let label: Vec<u16> = label.encode_utf16().chain([0]).collect();
-        unsafe { AppendMenuW(menu.0, flags, id, PCWSTR(label.as_ptr())) }.map_err(oom)
-    };
-    for entry in entries {
-        match entry {
-            Entry::Line => add(MF_SEPARATOR, 0, "")?,
-            Entry::Note(label) => add(MF_STRING | MF_GRAYED, 0, &label)?,
-            Entry::Item {
-                label,
-                act,
-                checked,
-                enabled,
-            } => {
-                acts.push(act);
-                let mut flags = MF_STRING;
-                if checked {
-                    flags |= MF_CHECKED;
-                }
-                if !enabled {
-                    flags |= MF_GRAYED;
-                }
-                add(flags, acts.len(), &label)?;
-            }
-            Entry::Sub(label, entries) => {
-                let sub = build(entries, acts)?;
-                add(MF_POPUP, sub.0 .0 as usize, &label)?;
-                // It goes with the menu that it hangs on.
-                std::mem::forget(sub);
-            }
-        }
-    }
-    Ok(menu)
 }
 
 impl State {
@@ -239,7 +176,7 @@ impl State {
                     tidy(Tidy::Upper),
                     tidy(Tidy::Lower),
                     Entry::Line,
-                    Entry::Item {
+                    Entry::Choice {
                         label: tr!("撤销\tCtrl+Z", "Undo\tCtrl+Z").into(),
                         act: Act::Undo,
                         checked: false,
@@ -278,7 +215,7 @@ impl State {
                         TextSize::ALL.map(size).into(),
                     ),
                     Entry::Line,
-                    Entry::Item {
+                    Entry::Choice {
                         label: trf!(
                             "以后都用这个版面：{}",
                             "Always Use This Layout: {}",
@@ -288,7 +225,7 @@ impl State {
                         checked: layout == prefs.layout,
                         enabled: layout != prefs.layout,
                     },
-                    Entry::Item {
+                    Entry::Choice {
                         label: trf!(
                             "以后都用这个语言：{language}",
                             "Always Use This Language: {language}"
@@ -342,7 +279,6 @@ impl State {
     }
 
     /// Shows the menu of a tool below its button and does what was chosen.
-    // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackpopupmenuex
     pub(super) fn open_menu(&self, tool: Tool, button: HWND) -> Result<(), Notice> {
         // What is listed has to be in the text.
         if tool == Tool::Find && !self.settled() {
@@ -350,16 +286,14 @@ impl State {
         }
         self.settle();
         let before = self.document.borrow().revision();
-        let mut acts = Vec::new();
-        let menu = build(self.entries(tool), &mut acts)?;
         let mut r = RECT::default();
-        let chosen = unsafe {
-            GetWindowRect(button, &mut r).map_err(|_| Notice::OutOfMemory)?;
-            let flags = (TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN).0;
-            TrackPopupMenuEx(menu.0, flags, r.left, r.bottom, self.frame, None).0
+        unsafe { GetWindowRect(button, &mut r) }.map_err(|_| Notice::OutOfMemory)?;
+        let at = POINT {
+            x: r.left,
+            y: r.bottom,
         };
-        let chosen = usize::try_from(chosen).ok().and_then(|n| n.checked_sub(1));
-        if let Some(act) = chosen.and_then(|n| acts.into_iter().nth(n)) {
+        let flags = TPM_LEFTALIGN | TPM_TOPALIGN;
+        if let Some(act) = menu::track(self.frame, at, flags, self.entries(tool))? {
             self.settle();
             // The picture may have been read again while the menu was open.
             let moved = self.document.borrow().revision() != before;
