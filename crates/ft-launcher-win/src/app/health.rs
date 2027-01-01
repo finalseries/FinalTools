@@ -257,7 +257,7 @@ impl Hub {
                 // An id names a folder. What is none takes no place among those that are kept.
                 kept.records.retain(|r| !matches!(&r.part, Part::Plugin(id) if !is_id(id)));
                 kept.highs.retain(|id, _| is_id(id));
-                let kept = kept.checked(at);
+                let kept = kept.checked(at, |id| plugins::program_of(data_dir, id));
                 let dirty = kept != held;
                 (kept, false, dirty)
             }
@@ -930,6 +930,11 @@ mod tests {
     #[test]
     fn records_outlive_the_program() {
         let folder = Folder::new("outlive");
+        // The name of its own program is the one its folder says.
+        let of = folder.0.join("plugins").join("echo");
+        std::fs::create_dir_all(&of).unwrap();
+        std::fs::write(of.join("plugin.json"), r#"{"api":2,"id":"echo","name":"Echo","version":"1.0.0","author":"t","keywords":["echo"],"entry":"echo.exe"}"#).unwrap();
+        std::fs::write(of.join("echo.exe"), b"MZ").unwrap();
         let mut hub = folder.hub();
         hub.take(facts("echo", QUIT));
         hub.take(facts("echo", QUIT));
@@ -944,6 +949,9 @@ mod tests {
         let text = again.kept.records[0].text(now());
         assert!(text.contains("echo.exe") && !text.contains("秘密"), "{text}");
         assert!(!text.contains(&*folder.0.to_string_lossy()));
+        std::fs::remove_dir_all(&of).unwrap();
+        let text = folder.hub().kept.records[0].text(now());
+        assert!(text.contains("它自己的程序：") && !text.contains("echo.exe"), "it was removed: {text}");
     }
 
     /// A record names no folder but a plug-in's own, whatever was written into the file.

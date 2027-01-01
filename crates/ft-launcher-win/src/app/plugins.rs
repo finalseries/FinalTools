@@ -395,6 +395,11 @@ impl Installed {
     }
 }
 
+/// What the program of plug-in `id` is called, as its folder says it.
+pub fn program_of(data_dir: &Path, id: &str) -> Option<String> {
+    Some(install::look(&StdFs, &install::folder(data_dir), id)?.plugin.ok()?.entry)
+}
+
 /// The keywords the person chose for plug-in `id` on the 我的扩展 page, when its settings belong to the installation
 /// on disk (they name its mark, `install`) and pass the store's check of keywords again; none when they are the
 /// manifest's or another installation's, or do not pass.

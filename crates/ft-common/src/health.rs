@@ -531,6 +531,9 @@ pub struct Made {
 pub struct Process {
     /// None for one whose name is not told ([`Process::new`]).
     pub name: Option<String>,
+    /// It is the plug-in's own program, which is said also where its name is not.
+    #[serde(default)]
+    pub own: bool,
     pub claimed: u64,
     pub used: u64,
 }
@@ -540,25 +543,18 @@ impl Process {
     /// for everybody (REQ-465 ③).
     pub fn new(name: &str, own: Option<&str>, claimed: u64, used: u64) -> Process {
         let own = own.filter(|o| o.eq_ignore_ascii_case(name) && !name.contains(char::is_control));
-        Process { name: own.or_else(|| known(name)).map(str::to_string), claimed, used }
+        Process { name: own.or_else(|| known(name)).map(str::to_string), own: own.is_some(), claimed, used }
     }
 
-    /// Those of one record of `part`, as a file had them: no name but those [`Process::new`] keeps. The plug-in's own, which is the
-    /// same for all of them, is the name of a program, and no path.
-    fn check(all: &mut [Process], part: &Part) {
-        let is_program = |n: &str| n.len() <= 255 && n.to_ascii_lowercase().ends_with(".exe") && !n.contains(|c: char| c.is_control() || "\\/:*?\"<>|".contains(c));
-        let mut own = None;
-        for p in all {
-            let Some(name) = p.name.take() else { continue };
-            if own.is_none() && matches!(part, Part::Plugin(_)) && known(&name).is_none() && is_program(&name) {
-                own = Some(name.clone());
-            }
-            *p = Process::new(&name, own.as_deref(), p.claimed, p.used);
-        }
+    /// As a file had it: it has no name but one [`Process::new`] keeps. `program` is the plug-in's own as its folder says it now.
+    fn checked(&self, part: &Part, program: Option<&str>) -> Process {
+        let own = self.own && matches!(part, Part::Plugin(_));
+        let named = Process::new(self.name.as_deref().unwrap_or_default(), program, self.claimed, self.used);
+        Process { own: own || named.own, ..named }
     }
 
     fn told(&self) -> &str {
-        self.name.as_deref().unwrap_or(tr!("其他程序", "Another program"))
+        self.name.as_deref().unwrap_or(if self.own { tr!("它自己的程序", "Its own program") } else { tr!("其他程序", "Another program") })
     }
 }
 
@@ -790,10 +786,17 @@ pub struct Kept {
 }
 
 impl Kept {
-    /// What a file held, with what this program never wrote left out.
-    pub fn checked(mut self, now: u64) -> Kept {
+    /// What a file held, with what this program never wrote left out. `program` says what the program of a plug-in is called.
+    pub fn checked(mut self, now: u64, program: impl Fn(&str) -> Option<String>) -> Kept {
         self.records.retain(Record::is_sound);
-        self.records.iter_mut().for_each(|r| Process::check(&mut r.processes, &r.part));
+        for r in &mut self.records {
+            let asks = r.processes.iter().any(|p| p.name.as_ref().is_some_and(|n| known(n).is_none()));
+            let program = match &r.part {
+                Part::Plugin(id) if asks => program(id),
+                _ => None,
+            };
+            r.processes = r.processes.iter().map(|p| p.checked(&r.part, program.as_deref())).collect();
+        }
         self.highs.retain(|id, all| all.len() <= 2 && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(char::is_control)));
         while self.highs.len() > PLUGINS {
             self.highs.pop_last();
@@ -841,8 +844,11 @@ impl Kept {
     }
 
     /// Plug-in `id`, in this version, had `claimed` at rest at `at`; whether that changes anything. Of the versions the two that were
-    /// seen last are kept, in the order they were, whatever is heard of first.
+    /// seen last are kept, in the order they were, whatever is heard of first. Of more plug-ins than [`PLUGINS`] nothing is kept.
     pub fn rested(&mut self, id: &str, version: &str, claimed: u64, at: Moment) -> bool {
+        if self.highs.len() >= PLUGINS && !self.highs.contains_key(id) {
+            return false;
+        }
         let all = self.highs.entry(id.to_string()).or_default();
         let before = all.clone();
         match all.iter_mut().find(|h| h.version == version) {
@@ -1016,7 +1022,7 @@ mod tests {
         back.take(Record { at: 2, moment: moment(24), ..record(Trouble::Hung { job: None, ms: 1 }, 2) }, 4);
         back.take(Record { at: 3, version: "1.1.0".into(), moment: moment(25), ..record(quit(9), 3) }, 4);
         back.records.iter_mut().for_each(|r| r.moment = Moment::default());
-        let mut back = back.checked(4);
+        let mut back = back.checked(4, |_| None);
         assert_eq!(back.records.iter().map(|r| r.at).collect::<Vec<_>>(), [3, 2, 4]);
         back.take(Record { at: 1, version: "1.2.0".into(), ..record(quit(9), 1) }, 4);
         assert_eq!(back.records.iter().map(|r| r.at).collect::<Vec<_>>(), [1, 3, 2, 4]);
@@ -1125,21 +1131,27 @@ mod tests {
     #[test]
     fn what_this_program_never_wrote_is_not_read() {
         let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default() }])]), ..Kept::default() };
-        assert_eq!(good.clone().checked(5), good);
-        let text = |r: Record| Kept { records: vec![r], ..Kept::default() }.checked(5).records.len();
+        assert_eq!(good.clone().checked(5, |_| None), good);
+        let text = |r: Record| Kept { records: vec![r], ..Kept::default() }.checked(5, |_| None).records.len();
         let highs = |n| vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default() }; n];
         assert_eq!([2, 3].map(|n| text(Record { highs: highs(n), ..record(quit(1), 5) })), [1, 0]);
         let many = Kept { highs: (0..2 * PLUGINS).map(|n| (format!("p{n}"), highs(1))).collect(), ..Kept::default() };
-        assert_eq!(many.checked(5).highs.len(), PLUGINS);
+        let mut many = many.checked(5, |_| None);
+        assert_eq!(many.highs.len(), PLUGINS);
+        // One more is not taken, and the next start has all that are there.
+        assert!(!many.rested("zz", "1.0.0", MB, moment(1)) && many.rested("p0", "1.0.0", MB, moment(1)));
+        assert_eq!(many.clone().checked(5, |_| None).highs, many.highs);
         // Of the names of processes only those that may be told are taken from it.
         let named = |part, names: &[&str]| {
-            let processes = names.iter().map(|n| Process { name: Some(n.to_string()), claimed: MB, used: MB }).collect();
-            let kept = Kept { records: vec![Record { part, processes, ..record(quit(1), 5) }], ..Kept::default() }.checked(5);
-            kept.records[0].processes.iter().map(|p| p.name.clone().unwrap_or_default()).collect::<Vec<_>>()
+            let processes = names.iter().map(|n| Process { name: Some(n.to_string()), own: *n == "my.txt", claimed: MB, used: MB }).collect();
+            let kept = Kept { records: vec![Record { part, processes, ..record(quit(1), 5) }], ..Kept::default() }.checked(5, |id| (id == "echo").then(|| "echo.exe".to_string()));
+            kept.records[0].processes.iter().map(|p| p.told().to_string()).collect::<Vec<_>>()
         };
-        let names = ["C:\\Users\\me\\echo.exe", "me/echo.exe", "my.txt", "echo.exe", "ECHO.exe", "other.exe", "FinalTools.exe"];
-        assert_eq!(named(Part::Plugin("echo".into()), &names), ["", "", "", "echo.exe", "echo.exe", "", "finaltools.exe"]);
-        assert_eq!(named(Part::Main, &names), ["", "", "", "", "", "", "finaltools.exe"]);
+        let names = ["C:\\Users\\me\\echo.exe", "other.exe", "my.txt", "echo.exe", "ECHO.exe", "FinalTools.exe"];
+        let others = ["其他程序"; 5];
+        assert_eq!(named(Part::Plugin("echo".into()), &names), ["其他程序", "其他程序", "它自己的程序", "echo.exe", "echo.exe", "finaltools.exe"]);
+        assert_eq!(named(Part::Plugin("gone".into()), &names)[..], [&others[..2], &["它自己的程序"], &others[..2], &["finaltools.exe"]].concat());
+        assert_eq!(named(Part::Main, &names)[..], [&others[..], &["finaltools.exe"]].concat());
         assert_eq!(text(Record { name: Name { zh: "a\n【问题】".into(), en: "a".into() }, ..record(quit(1), 5) }), 0);
         assert_eq!(text(Record { version: "1".repeat(65), ..record(quit(1), 5) }), 0);
         assert_eq!(text(Record { course: vec![step(1, Did::Woke, 1); STEPS + 1], ..record(quit(1), 5) }), 0);

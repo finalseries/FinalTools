@@ -1558,6 +1558,7 @@ made two days before, was the look to follow. Every settings page is now cards o
 - **A record is frozen as it is opened**: how long ago things were is counted from then, so that what is read, and what is
   copied a minute later, are the same to the letter.
 - **A plug-in's own error text** is offered with a record only if `crash.txt` was written in the last three seconds before the process ended by itself, with the code its development kit ends with after writing such a text (that of a panic after a panic, 1 after a message that could not be sent): a text from earlier is about something it went on after. When it was written and a digest of it are noted in the record (and not shown), and the text is offered only while the file still has both.
+- **The name of a plug-in's own program** is read from its folder again as the records are loaded; a name in the file that is neither that nor on the list is not taken. Once the plug-in is removed its records say 它自己的程序.
 - **The file** is written whole and swapped in. One of a later version, or larger than any of this one's, is never written over, until 清空日志. What was being looked into at 清空日志 is not written after it. A single record that
   cannot be read takes none of the others along.
 - **Limits:** 20 records, 30 days, 50 steps. The place of a failure and its calls are not there yet: the development kit has to

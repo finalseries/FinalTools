@@ -454,6 +454,8 @@ struct Live {
     seen: Vec<Part>,
     /// What the rows of the last picture stand for.
     rows: Vec<Part>,
+    /// And its bars: another reading may come before one of them is pressed.
+    bars: Vec<Instant>,
     unwell: Vec<Part>,
     listed: Vec<Record>,
 }
@@ -688,6 +690,7 @@ pub(super) fn place() -> u32 {
 pub(super) fn drawn() -> Drawn {
     with_live(|l| {
         let mut items = Vec::new();
+        l.bars = l.samples.iter().map(|s| s.at).collect();
         let (back, title, picture) = match l.views.last() {
             None => (None, String::new(), None),
             Some(View::Part(p)) => (Some(text::title()), p.name.clone(), p.picture.clone()),
@@ -996,7 +999,7 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
         }
         Event::Choose(ids::MINUTE, at) => {
             // What was read last is now, which goes on. That may be later than the last bar, and is then the one after it.
-            with_live(|l| l.chosen = l.samples.get(*at).map(|s| s.at).filter(|at| l.latest().is_none_or(|now| now.at != *at)));
+            with_live(|l| l.chosen = l.bars.get(*at).copied().filter(|at| l.samples.iter().any(|s| s.at == *at) && l.latest().is_none_or(|now| now.at != *at)));
         }
         Event::Click(ids::NOW) => {
             with_live(|l| l.chosen = None);
@@ -1236,6 +1239,13 @@ mod tests {
             with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(s * 2), true));
         }
         assert_eq!(usage().bars.len(), SAMPLES);
+        // One more comes before the press on a bar is heard: it is the bar that was pressed, or none once that is over.
+        drawn();
+        with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(80), true));
+        event(&Event::Choose(ids::MINUTE, 1));
+        assert_eq!(with_live(|l| l.chosen), Some(Some(start + Duration::from_secs(22))));
+        event(&Event::Choose(ids::MINUTE, 0));
+        assert_eq!(with_live(|l| l.chosen), Some(None));
         with_live(|l| l.take(now(300, 50, 1600), start + Duration::from_secs(200), true));
         assert_eq!(usage().bars.len(), 1);
         leave();

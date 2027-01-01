@@ -349,11 +349,16 @@ impl Watch {
     /// to be looked into ([`looked_into`]).
     pub(super) fn judge(&self) -> Vec<Facts> {
         let mut i = self.inner();
-        let i = &mut *i;
+        let new = self.judge_now(&mut i);
+        self.found(&i, new)
+    }
+
+    /// The judgement itself: whether its memory and its time of the processor are newly wrong.
+    fn judge_now(&self, i: &mut Inner) -> (bool, bool) {
         if i.rests && i.rest.is_none() {
             i.lies_down();
         }
-        let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(Instant::now())) else { return Vec::new() };
+        let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(Instant::now())) else { return (false, false) };
         // Its time of the processor is of this moment; the rest takes longer to read.
         let (cpu, at) = (i.stop.cpu(), Instant::now());
         let now_is = cpu.zip(sample(&i.stop.members()));
@@ -361,7 +366,7 @@ impl Watch {
         let (each, judged) = judged.unzip();
         // What it was before says nothing of now.
         (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
-        let Some(judged) = judged else { return Vec::new() };
+        let Some(judged) = judged else { return (false, false) };
         i.highest = i.highest.max(judged.claimed);
         let then = now();
         i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
@@ -375,12 +380,13 @@ impl Watch {
         if new.1 {
             i.events.1 = Event::new();
         }
-        self.found(i, i.troubles(new, self.of.limit()))
+        new
     }
 
-    fn found(&self, i: &Inner, troubles: Vec<Trouble>) -> Vec<Facts> {
+    /// Of the two that are wrong, those of `which`.
+    fn found(&self, i: &Inner, which: (bool, bool)) -> Vec<Facts> {
         let event = |t: &Trouble| if matches!(t, Trouble::Memory { .. }) { &i.events.0 } else { &i.events.1 };
-        troubles.into_iter().map(|t| Facts { processes: i.each.clone(), event: event(&t).clone(), ..self.facts(i, t) }).collect()
+        i.troubles(which, self.of.limit()).into_iter().map(|t| Facts { processes: i.each.clone(), event: event(&t).clone(), ..self.facts(i, t) }).collect()
     }
 
     /// What it did is forgotten, and what stayed each time.
@@ -391,13 +397,11 @@ impl Watch {
 
     /// What is wrong with it just now, whether or not that was told (REQ-464 ①, before it is restarted).
     fn unwell(&self) -> Vec<Facts> {
-        let mut found = self.judge();
-        let told = {
-            let i = self.inner();
-            self.found(&i, i.troubles((i.memory.is_some(), i.processor.is_some()), self.of.limit()))
+        let found = {
+            let mut i = self.inner();
+            self.judge_now(&mut i);
+            self.found(&i, (i.memory.is_some(), i.processor.is_some()))
         };
-        let more = told.into_iter().filter(|f| !found.iter().any(|n| n.trouble.same(&f.trouble))).collect::<Vec<_>>();
-        found.extend(more);
         looked_into(found)
     }
 
