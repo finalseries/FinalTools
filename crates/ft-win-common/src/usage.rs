@@ -194,25 +194,30 @@ pub fn program(pid: u32) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_wide(text.get(..length as usize)?).into())
 }
 
-/// What the memory of process `pid` is made of, which takes up to some tens of milliseconds; none where not all of it was seen.
-pub fn anatomy(pid: u32) -> Option<Anatomy> {
+/// What the memory of process `pid` is made of, which takes up to some tens of milliseconds; none where not all of it was seen, or
+/// where that is no longer the one that [`Reading::began`] then.
+pub fn anatomy(pid: u32, began: u64) -> Option<Anatomy> {
     let process = Open::new(pid, PROCESS_QUERY_INFORMATION)?;
+    if process.times()?.0 != began {
+        return None;
+    }
     // It goes on meanwhile: what does not add up is looked at again.
     let found = (0..3).find_map(|_| parts(&process).transpose()).and_then(Result::ok)?;
     (!process.is_over()).then(|| Anatomy { threads: threads(pid), ..found })
 }
 
-/// How much of this memory of a program file, a page of which was written to, is the process's alone: a file may have parts that all
-/// who use it write to together.
-fn own_pages(process: &Open, base: usize, size: usize) -> Option<u64> {
+/// How much of this memory of a program file is the process's alone: what it wrote to, unless the file has that part for all who use
+/// it to write to together. What is in memory says it for sure; of what is not, only what is `written` to now is counted.
+fn own_pages(process: &Open, base: usize, size: usize, written: bool) -> Option<u64> {
     use windows::Win32::System::ProcessStatus::{QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
     let mut pages: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (base..base + size).step_by(PAGE).map(|at| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: at as *mut _, ..Default::default() }).collect();
     // SAFETY: the handle is owned throughout the call, which fills in the list it is given, told by its size in bytes. Each answer is
-    // also one number, in which bit 15 says that others may have the page too, whether it is in memory or not.
+    // also one number, in which bit 0 says that the page is in memory, and bit 15, either way, that others may have it too.
     // https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-psapi_working_set_ex_block
     unsafe {
         QueryWorkingSetEx(process.handle(), pages.as_mut_ptr().cast(), size_of_val(&pages[..]) as u32).ok()?;
-        Some((pages.iter().filter(|p| p.VirtualAttributes.Flags & (1 << 15) == 0).count() * PAGE) as u64)
+        let is_own = |p: &&PSAPI_WORKING_SET_EX_INFORMATION| p.VirtualAttributes.Flags & (1 << 15) == 0 && (written || p.VirtualAttributes.Flags & 1 != 0);
+        Some((pages.iter().filter(is_own).count() * PAGE) as u64)
     }
 }
 
@@ -242,8 +247,10 @@ fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
                     Some((_, bytes)) => *bytes += size as u64,
                     None => blocks.push((base, size as u64)),
                 }
-            } else if region.Type == MEM_IMAGE && [PAGE_READWRITE, PAGE_EXECUTE_READWRITE].contains(&region.Protect) {
-                code += own_pages(process, region.BaseAddress as usize, size).ok_or(())?;
+            } else if region.Type == MEM_IMAGE {
+                // What was written to may be closed to writing again.
+                let written = [PAGE_READWRITE, PAGE_EXECUTE_READWRITE].contains(&region.Protect);
+                code += own_pages(process, region.BaseAddress as usize, size, written).ok_or(())?;
             }
         }
         let Some(next) = (region.BaseAddress as usize).checked_add(size).filter(|next| *next > at) else { break };
@@ -388,20 +395,48 @@ mod tests {
         let over = other.id();
         assert!(!is_gone(own) && is_gone(over) && is_gone(0));
         assert_eq!((read(over), claimed(over)), (None, None));
-        assert!(anatomy(over).is_none());
+        assert!(anatomy(over, 0).is_none());
         let only = |pid| (pid == own).then_some(5);
         assert_eq!(total(&[own, over, 0], only), Some(5));
         assert_eq!(total(&[own], |_| None), None);
         assert_eq!((total(&[over], only), total(&[], only)), (None, None));
     }
 
+    /// What a program wrote to in its own file's memory is its alone, also once that is closed to writing again.
+    #[test]
+    fn what_was_written_to_in_a_program_file_counts() {
+        use windows::Win32::System::Memory::{VirtualProtect, PAGE_PROTECTION_FLAGS, PAGE_READONLY};
+        const SIZE: usize = 4 << 20;
+        static mut BLOCK: [u8; SIZE] = [1; SIZE];
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let pid = std::process::id();
+        let began = read(pid).unwrap().began;
+        let code = || anatomy(pid, began).unwrap().code;
+        let at = &raw mut BLOCK as *mut u8;
+        let before = code();
+        // SAFETY: the block is this test's alone, and is writable again before anybody else could write to its pages' ends.
+        unsafe {
+            (0..SIZE).step_by(PAGE).for_each(|i| at.add(i).write_volatile(2));
+            let written = code();
+            let (from, size) = (at.add(PAGE), SIZE - 2 * PAGE);
+            let mut was = PAGE_PROTECTION_FLAGS::default();
+            VirtualProtect(from.cast(), size, PAGE_READONLY, &mut was).unwrap();
+            let closed = code();
+            VirtualProtect(from.cast(), size, was, &mut was).unwrap();
+            assert!(written >= before + (SIZE - (64 << 10)) as u64 && written < before + 2 * SIZE as u64, "{before} {written}");
+            assert!(closed.abs_diff(written) < 256 << 10, "{written} {closed}");
+        }
+    }
+
     #[test]
     fn a_large_block_is_told_from_the_small_ones() {
         let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let pid = std::process::id();
-        let before = anatomy(pid).unwrap();
+        let began = read(pid).unwrap().began;
+        assert!(anatomy(pid, began + 1).is_none(), "another process that got its number");
+        let before = anatomy(pid, began).unwrap();
         let block = vec![1u8; 96 << 20];
-        let after = anatomy(pid).unwrap();
+        let after = anatomy(pid, began).unwrap();
         assert!(after.large >= before.large + (90 << 20), "{before:?} {after:?}");
         assert!(after.largest[0] >= 96 << 20 && after.largest.len() <= LARGEST && after.largest.is_sorted_by(|a, b| a >= b));
         assert!(after.threads >= 1 && after.handles > 0 && after.code > 0);

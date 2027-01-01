@@ -845,9 +845,11 @@ impl Live {
         if here.is_some() {
             items.push(Item::Usage(Box::new(self.usage(Some(&p.part)))));
         }
-        if !p.processes.is_empty() {
-            let rows = p.processes.iter().map(|(name, used)| kit::row(ids::PLAIN, name, kit::info(&bytes(*used))));
-            items.push(Item::Group(kit::group(&text::processes(p.processes.len()), rows)));
+        // They are of the moment the numbers over them are of.
+        let then = self.moment().and_then(|m| m.parts.iter().find(|then| then.part == p.part)).filter(|_| here.is_some());
+        if let Some(processes) = then.map(|then| &then.processes).filter(|all| !all.is_empty()) {
+            let rows = processes.iter().map(|(name, used)| kit::row(ids::PLAIN, name, kit::info(&bytes(*used))));
+            items.push(Item::Group(kit::group(&text::processes(processes.len()), rows)));
         }
         let listed: Vec<Record> = self.records.iter().filter(|r| r.part == p.part).cloned().collect();
         if !listed.is_empty() {
@@ -1184,6 +1186,22 @@ mod tests {
         assert!(idle());
         event(&Event::Choose(ids::MINUTE, 1));
         assert!(!idle());
+        leave();
+    }
+
+    /// On a part's own page the processes are those of the moment chosen, as the number over them is.
+    #[test]
+    fn the_processes_are_of_the_moment_chosen() {
+        let now = |all: &[u64]| RunningNow { parts: vec![PartNow { processes: all.iter().map(|mb| (format!("{mb}.exe"), mb * MB)).collect(), ..part(plugin("echo"), all.iter().sum(), 0, State::Well) }], ..RunningNow::default() };
+        begun(now(&[5, 7]));
+        let start = with_live(|l| l.samples[0].at).unwrap();
+        with_live(|l| l.take(now(&[5]), start + Duration::from_secs(2)));
+        drawn();
+        event(&Event::Select(ids::LIST, 0));
+        let named = || drawn().items.iter().flat_map(|i| if let Item::Group(g) = i { g.rows.iter().map(|r| r.title.clone()).collect() } else { Vec::new() }).filter(|t| t.ends_with(".exe")).collect::<Vec<_>>();
+        assert_eq!((usage().total.as_str(), named()), ("5 MB", vec!["5.exe".to_string()]));
+        event(&Event::Choose(ids::MINUTE, 0));
+        assert_eq!((usage().total.as_str(), named()), ("12 MB", vec!["5.exe".to_string(), "7.exe".into()]));
         leave();
     }
 

@@ -203,6 +203,8 @@ pub enum Search {
     Building,
     CatchingUp,
     Current,
+    /// It runs, and can't use the folder for its index.
+    NoFolder,
     Stopped,
 }
 
@@ -247,6 +249,7 @@ impl Did {
             Did::Files(Search::Building) => tr!("文件搜索：正在建立索引", "File search: building the index").into(),
             Did::Files(Search::CatchingUp) => tr!("文件搜索：正在补上变动", "File search: catching up").into(),
             Did::Files(Search::Current) => tr!("文件搜索：已是最新", "File search: up to date").into(),
+            Did::Files(Search::NoFolder) => tr!("文件搜索：存放索引的文件夹不能使用", "File search: the folder for its index can’t be used").into(),
             Did::Files(Search::Stopped) => tr!("文件搜索：停止", "File search: stopped").into(),
         }
     }
@@ -262,6 +265,19 @@ pub enum Who {
     Other,
 }
 
+/// When a thing happened as long as the program runs, which puts things of one second in their order. It is in no file, and makes no
+/// two steps different.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Moment(Option<Instant>);
+
+impl PartialEq for Moment {
+    fn eq(&self, _: &Moment) -> bool {
+        true
+    }
+}
+
+impl Eq for Moment {}
+
 /// One thing that happened.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Step {
@@ -273,6 +289,15 @@ pub struct Step {
     /// 申请的内存 after it, where that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claimed: Option<u64>,
+    #[serde(skip)]
+    pub moment: Moment,
+}
+
+impl Step {
+    /// What happens now, which is `at` by the clock.
+    pub fn new(at: u64, who: Option<Who>, did: Did, claimed: Option<u64>) -> Step {
+        Step { at, who, did, claimed, moment: Moment(Some(Instant::now())) }
+    }
 }
 
 /// The last [`STEPS`] things that happened, the oldest first.
@@ -286,7 +311,7 @@ impl Course {
             if let Did::Done { job: before, times: so_far, ms: longest } = last.did {
                 if before == job && last.who == step.who {
                     last.did = Did::Done { job, times: so_far.saturating_add(times), ms: longest.max(ms) };
-                    (last.at, last.claimed) = (step.at, step.claimed.or(last.claimed));
+                    (last.at, last.moment, last.claimed) = (step.at, step.moment, step.claimed.or(last.claimed));
                     return;
                 }
             }
@@ -300,8 +325,13 @@ impl Course {
     /// The last [`STEPS`] of both, in the order they happened.
     pub fn with(&self, other: &Course) -> Vec<Step> {
         let mut all: Vec<Step> = self.0.iter().chain(&other.0).cloned().collect();
-        all.sort_by_key(|s| s.at);
+        all.sort_by_key(|s| (s.moment.0, s.at));
         all.split_off(all.len().saturating_sub(STEPS))
+    }
+
+    /// What happened until `then`.
+    pub fn until(&self, then: Instant) -> Course {
+        Course(self.0.iter().filter(|s| s.moment.0.is_none_or(|at| at <= then)).cloned().collect())
     }
 
     /// Whether that was the last thing that happened.
@@ -723,7 +753,7 @@ impl Kept {
         self.records.len() != before
     }
 
-    /// Plug-in `id`, in this version, had `claimed` at rest; whether that is worth keeping. Another version than the last one puts
+    /// Plug-in `id`, in this version, had `claimed` at rest; whether that is the most so far. Another version than the last one puts
     /// that in the place of the one before.
     pub fn rested(&mut self, id: &str, version: &str, claimed: u64) -> bool {
         let all = self.highs.entry(id.to_string()).or_default();
@@ -739,8 +769,7 @@ impl Kept {
             }
             return true;
         }
-        // What goes up and down a little is not written each time.
-        let Some(h) = all.last_mut().filter(|h| claimed.saturating_sub(h.claimed) >= MB / 4) else { return false };
+        let Some(h) = all.last_mut().filter(|h| claimed > h.claimed) else { return false };
         h.claimed = claimed;
         true
     }
@@ -759,7 +788,7 @@ mod tests {
     const SECOND: Duration = Duration::from_secs(1);
 
     fn step(at: u64, did: Did, mb: u64) -> Step {
-        Step { at, who: None, did, claimed: Some(mb * MB) }
+        Step { at, who: None, did, claimed: Some(mb * MB), moment: Moment::default() }
     }
 
     fn record(trouble: Trouble, at: u64) -> Record {
@@ -853,6 +882,18 @@ mod tests {
         assert_eq!(g.clue(), None);
     }
 
+    /// Of two things in one second the one that came first stands first, whoever did them.
+    #[test]
+    fn things_of_one_second_keep_their_order() {
+        let (mut own, mut around) = (Course::default(), Course::default());
+        around.push(Step::new(5, None, Did::Summoned, None));
+        let between = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        own.push(Step::new(5, None, Did::Quit, None));
+        assert!(own.with(&around).iter().map(|s| s.did).eq([Did::Summoned, Did::Quit]));
+        assert!(own.until(between).with(&around.until(between)).iter().map(|s| s.did).eq([Did::Summoned]));
+    }
+
     #[test]
     fn records_of_one_kind_are_one_and_the_latest_counts() {
         let mut kept = Kept::default();
@@ -889,7 +930,7 @@ mod tests {
     #[test]
     fn the_most_at_rest_is_kept_of_this_version_and_the_one_before() {
         let mut kept = Kept::default();
-        assert!(kept.rested("echo", "1.0.0", 5 * MB) && !kept.rested("echo", "1.0.0", 3 * MB) && !kept.rested("echo", "1.0.0", 5 * MB + 1));
+        assert!(kept.rested("echo", "1.0.0", 5 * MB) && !kept.rested("echo", "1.0.0", 3 * MB) && !kept.rested("echo", "1.0.0", 5 * MB));
         assert_eq!(kept.both("echo", "1.0.0"), []);
         assert!(kept.rested("echo", "2.0.0", 30 * MB));
         let high = |v: &str, mb: u64| High { version: v.into(), claimed: mb * MB };

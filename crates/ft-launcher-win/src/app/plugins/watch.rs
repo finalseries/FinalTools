@@ -60,6 +60,8 @@ struct Inner {
     doing: Option<(Job, Instant)>,
     panel: bool,
     window: bool,
+    /// Nobody looks at anything of it, and it has nothing to do: since when, once its time of the processor could be read.
+    rests: bool,
     rest: Option<Rest>,
     judged: Option<Judged>,
     unread: bool,
@@ -93,6 +95,8 @@ pub(in crate::app) struct Facts {
     pub made: Option<Made>,
     pub first: Option<Made>,
     pub processes: Vec<(Option<String>, Reading)>,
+    /// None of them is missing.
+    pub whole: bool,
     pub course: Course,
     /// When this was found, also in seconds since 1970.
     pub at: Instant,
@@ -127,17 +131,10 @@ fn together(all: impl Iterator<Item = Made>) -> Option<Made> {
     })
 }
 
-/// What the memory of these processes is made of; none when one that runs could not be looked into.
-pub(in crate::app) fn made_of(pids: &[u32]) -> Option<Made> {
-    let mut all = Vec::new();
-    for pid in pids {
-        match usage::anatomy(*pid) {
-            Some(a) => all.push(made(a)),
-            None if usage::is_gone(*pid) => {}
-            None => return None,
-        }
-    }
-    together(all.into_iter())
+/// What the memory of these processes, as they were read, is made of; none when one of them could not be looked into.
+pub(in crate::app) fn made_of(each: &[(Option<String>, Reading)]) -> Option<Made> {
+    let all: Option<Vec<Made>> = each.iter().map(|(_, r)| usage::anatomy(r.pid, r.began).map(made)).collect();
+    together(all?.into_iter())
 }
 
 /// Each of these processes with the file name of its program.
@@ -178,7 +175,7 @@ impl Watch {
         if let Some((version, course)) = before {
             inner.course = course;
             if version != of.version {
-                inner.course.push(Step { at: now(), who: None, did: Did::Updated, claimed: None });
+                inner.course.push(Step::new(now(), None, Did::Updated, None));
             }
         }
         Watch { of: Arc::new(of), inner: Mutex::new(inner) }
@@ -201,9 +198,9 @@ impl Watch {
 
     /// It is about to be handed `call`: what it rested until now is over, and what came of that, if it is worth a record.
     pub(super) fn takes(&self, call: &Call) -> Vec<Facts> {
-        let found = looked_into(self.judge(Instant::now()), || self.members());
+        let found = looked_into(self.judge(Instant::now()));
         let mut i = self.inner();
-        (i.rest, i.judged, i.unread) = (None, None, false);
+        i.stirs();
         i.doing = Some((job_of(call), Instant::now()));
         found
     }
@@ -215,14 +212,14 @@ impl Watch {
         let i = &mut *i;
         let over = i.doing.take();
         let changed = over.is_some() || panel != i.panel || window != i.window;
-        if !changed && rests == i.rest.is_some() {
+        if !changed && rests == i.rests {
             return;
         }
         let claimed = i.stop.claimed();
         if changed {
             let at = now();
             let limit = self.of.limit();
-            let mut add = |did| i.course.push(Step { at, who: None, did, claimed });
+            let mut add = |did| i.course.push(Step::new(at, None, did, claimed));
             if !i.settled {
                 add(Did::Started);
             }
@@ -256,13 +253,16 @@ impl Watch {
         }
         if !i.settled {
             i.settled = true;
-            i.first = made_of(&i.stop.members());
+            let pids = i.stop.members();
+            let each = each_of(&pids);
+            i.first = sum_of(&pids, &each).and_then(|_| made_of(&each));
         }
         if !rests {
-            (i.rest, i.judged, i.unread) = (None, None, false);
-        } else if i.rest.is_none() {
-            i.rest = i.stop.cpu().map(|cpu| Rest::new(Instant::now(), cpu));
+            i.stirs();
+        } else if !i.rests {
+            i.rests = true;
             (i.told, i.processor) = ((false, false), None);
+            i.lies_down();
         }
     }
 
@@ -271,6 +271,9 @@ impl Watch {
     pub(super) fn judge(&self, at: Instant) -> Vec<Facts> {
         let mut i = self.inner();
         let i = &mut *i;
+        if i.rests && i.rest.is_none() {
+            i.lies_down();
+        }
         let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(at)) else { return Vec::new() };
         let judged = i.stop.claimed().zip(i.stop.cpu()).and_then(|(claimed, cpu)| rest.judge(at, claimed, cpu, self.of.limit()));
         // What it was before says nothing of now.
@@ -290,12 +293,10 @@ impl Watch {
         if troubles.is_empty() {
             return Vec::new();
         }
-        let processes = each_of(&i.stop.members());
-        troubles.into_iter().map(|t| Facts { processes: processes.clone(), ..self.facts(i, t) }).collect()
-    }
-
-    fn members(&self) -> Vec<u32> {
-        self.inner().stop.members()
+        let pids = i.stop.members();
+        let processes = each_of(&pids);
+        let whole = sum_of(&pids, &processes).is_some();
+        troubles.into_iter().map(|t| Facts { processes: processes.clone(), whole, ..self.facts(i, t) }).collect()
     }
 
     /// What it did is forgotten, and what stayed each time.
@@ -318,7 +319,7 @@ impl Watch {
             });
             all.collect::<Vec<_>>()
         };
-        looked_into(found, || self.members())
+        looked_into(found)
     }
 
     /// It ended for `fault`, the `row`th time in a row.
@@ -336,7 +337,7 @@ impl Watch {
         };
         let did = if matches!(trouble, Trouble::NotStarted { .. }) { None } else { Some(Did::Quit) };
         if let Some(did) = did {
-            i.course.push(Step { at: now(), who: None, did, claimed: None });
+            i.course.push(Step::new(now(), None, did, None));
         }
         let ran = i.began.map(|began| (began, SystemTime::now()));
         Some(Facts { ran, ..self.facts(&i, trouble) })
@@ -345,7 +346,7 @@ impl Watch {
     fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), when: now(), ran: None }
+        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), whole: false, course: i.course.clone(), at: Instant::now(), when: now(), ran: None }
     }
 
     /// The most it had at rest since this was asked last.
@@ -355,7 +356,7 @@ impl Watch {
 
     fn seen(&self) -> Seen {
         let i = self.inner();
-        Seen { judged: i.judged, rests: i.rest.is_some(), doing: i.doing.map(|(job, _)| job), panel: i.panel, window: i.window, unread: i.unread }
+        Seen { judged: i.judged, rests: i.rests, doing: i.doing.map(|(job, _)| job), panel: i.panel, window: i.window, unread: i.unread }
     }
 
     #[cfg(test)]
@@ -367,6 +368,16 @@ impl Watch {
 }
 
 impl Inner {
+    /// It rests from now on, if its time of the processor can be read; that is tried again otherwise.
+    fn lies_down(&mut self) {
+        self.rest = self.stop.cpu().map(|cpu| Rest::new(Instant::now(), cpu));
+        self.unread = self.rest.is_none();
+    }
+
+    fn stirs(&mut self) {
+        (self.rests, self.rest, self.judged, self.unread) = (false, None, None, false);
+    }
+
     fn troubles(&self, (memory, processor): (bool, bool), limit: u64) -> Vec<Trouble> {
         let Some(judged) = self.judged else { return Vec::new() };
         let mut all = Vec::new();
@@ -382,11 +393,10 @@ impl Inner {
 
 /// The same with what the memory of its processes is made of. This takes a moment, and nobody is to wait for it who only asks how the
 /// plug-in is.
-fn looked_into(found: Vec<Facts>, pids: impl FnOnce() -> Vec<u32>) -> Vec<Facts> {
-    if found.is_empty() {
-        return found;
-    }
-    let made = made_of(&pids());
+fn looked_into(found: Vec<Facts>) -> Vec<Facts> {
+    // All of them are of one moment, and of the same processes.
+    let Some(f) = found.first() else { return found };
+    let made = if f.whole { made_of(&f.processes) } else { None };
     found.into_iter().map(|f| Facts { made: made.clone(), ..f }).collect()
 }
 
@@ -473,7 +483,7 @@ impl Plugins {
         for (watch, _) in self.watches() {
             let new = watch.judge(now);
             if !new.is_empty() {
-                found.push((new, watch.members()));
+                found.push(new);
             }
             rested.extend(watch.take_highest().map(|most| News::Rested(watch.of.clone(), most)));
         }
@@ -486,7 +496,7 @@ impl Plugins {
         self.looks.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
         self.looks.push(looked);
         self.runner.run("plugin health".into(), move |_| {
-            let troubles: Vec<Facts> = std::mem::take(&mut found).into_iter().flat_map(|(new, pids)| looked_into(new, || pids)).collect();
+            let troubles: Vec<Facts> = std::mem::take(&mut found).into_iter().flat_map(looked_into).collect();
             if !troubles.is_empty() && back.send(Back::Troubles(troubles)).is_ok() {
                 wake();
             }
@@ -565,7 +575,7 @@ impl Plugins {
         self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most)));
         let mut course = watch.inner().course.clone();
         if !course.ends_with(Did::Quit) {
-            course.push(Step { at: now(), who: None, did: Did::Ended, claimed: None });
+            course.push(Step::new(now(), None, Did::Ended, None));
         }
         self.courses.insert(of.id.clone(), (of.version.clone(), course));
     }
@@ -726,6 +736,25 @@ mod tests {
         let told = troubles(&mut p);
         assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Hung { job: Some(Job::Input | Job::Opening), ms } if ms >= 1_000)), "{told:?}");
         assert!(p.standing().is_empty(), "nobody starts it again");
+        drop(p);
+        gone(&data);
+    }
+
+    /// One whose time of the processor could not be read as it began to rest is not left unjudged for good.
+    #[test]
+    fn a_rest_that_could_not_be_measured_is_begun_again() {
+        let (data, mut p) = begun("watch-unread", "");
+        {
+            let mut i = watch(&p).inner();
+            let stop = std::mem::take(&mut i.stop);
+            i.lies_down();
+            assert!(i.unread && i.rest.is_none() && i.rests);
+            i.stop = stop;
+        }
+        p.judge();
+        let seen = watch(&p).seen();
+        assert!(seen.rests && !seen.unread && seen.judged.is_none(), "{seen:?}");
+        assert_eq!(later(&mut p), State::Well);
         drop(p);
         gone(&data);
     }

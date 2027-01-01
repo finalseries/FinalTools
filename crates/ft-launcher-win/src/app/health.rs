@@ -6,7 +6,7 @@
 //! them while the page shows. The records are in one file in the data folder; one that cannot be written changes nothing else.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -154,11 +154,11 @@ struct Hub {
     kept: Kept,
     /// The file is of a later version, or could not be read: nothing is written over it.
     unread: bool,
-    /// The most some had at rest is not in the file yet.
+    /// The most some had at rest is not in the file yet: it is written with the next record, or as the program ends.
     dirty: bool,
     /// What happened, for a record of this program; what of it a plug-in's says too; and for one of the file search.
     main: Course,
-    around: VecDeque<(Instant, Step)>,
+    around: Course,
     search: Course,
     /// What went wrong with plug-ins that ended, for a while.
     ended: Vec<(String, Trouble, u64)>,
@@ -189,8 +189,8 @@ struct Found {
 }
 
 static FOUND: Mutex<Vec<Found>> = Mutex::new(Vec::new());
-/// The looks under way: each ends with its own.
-static LOOKS: Mutex<Vec<mpsc::Receiver<()>>> = Mutex::new(Vec::new());
+/// The last look under way, which ends with this. Each waits for the one before it: what was found first is told first.
+static LOOKS: Mutex<Option<mpsc::Receiver<()>>> = Mutex::new(None);
 /// How long the program's end waits for them, which take some tens of milliseconds.
 const LOOKS_WAIT: Duration = Duration::from_millis(500);
 /// The screenshot program is at something that takes memory for a while.
@@ -229,12 +229,15 @@ pub(super) fn start(data_dir: &Path, version: &str) {
 pub(super) fn end() {
     let until = Instant::now() + LOOKS_WAIT;
     take_all(with(|a| a.plugins.last_news(LOOKS_WAIT)).unwrap_or_default());
-    for look in std::mem::take(&mut *LOOKS.lock().unwrap_or_else(PoisonError::into_inner)) {
+    if let Some(last) = LOOKS.lock().unwrap_or_else(PoisonError::into_inner).take() {
         // Nothing is ever sent: it ends with the look.
-        let _ = look.recv_timeout(until.saturating_duration_since(Instant::now()));
+        let _ = last.recv_timeout(until.saturating_duration_since(Instant::now()));
     }
     arrived();
-    on(Hub::tidy);
+    on(|h| {
+        h.tidy();
+        h.keep();
+    });
 }
 
 impl Hub {
@@ -259,7 +262,7 @@ impl Hub {
             unread,
             dirty,
             main: Course::default(),
-            around: VecDeque::new(),
+            around: Course::default(),
             search: Course::default(),
             ended: Vec::new(),
             away: Some(Instant::now()),
@@ -304,8 +307,9 @@ impl Hub {
 
     /// What grew too old while the program ran leaves the file too.
     fn tidy(&mut self) {
-        self.dirty |= self.kept.tidy(now());
-        self.keep();
+        if self.kept.tidy(now()) {
+            self.save();
+        }
     }
 
     fn note(&mut self, record: Record, again: bool) {
@@ -355,8 +359,7 @@ impl Hub {
         // What it wrote while it ran, if nobody wrote since: a later text is a later failure's.
         let wrote = f.ran.and_then(|(began, over)| written(&self.said_in(&of.id)).filter(|w| (nanos(began)..=nanos(over)).contains(w)));
         // What happened around it until then, and not what did before this was heard of.
-        let mut around = Course::default();
-        self.around.iter().filter(|(at, _)| *at <= f.at).for_each(|(_, step)| around.push(step.clone()));
+        let around = self.around.until(f.at);
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
         let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote, at: f.when, ..record };
         self.note(record, f.again);
@@ -420,12 +423,9 @@ fn main_claimed() -> Option<u64> {
 pub(super) fn did(did: Did) {
     let claimed = main_claimed();
     on(|h| {
-        let step = Step { at: now(), who: None, did, claimed };
+        let step = Step::new(now(), None, did, claimed);
         if matches!(did, Did::Summoned | Did::CentreOpened | Did::CentreLeft | Did::Woke) {
-            if h.around.len() >= health::STEPS {
-                h.around.pop_front();
-            }
-            h.around.push_back((Instant::now(), Step { claimed: None, ..step.clone() }));
+            h.around.push(Step { claimed: None, ..step.clone() });
         }
         h.main.push(step);
     });
@@ -455,7 +455,7 @@ fn take_all(news: Vec<News>) {
         match n {
             News::Did(of, did) => {
                 let who = Some(if plugins::is_listed(&of.id) { Who::Listed(of.name.clone()) } else { Who::Other });
-                on(|h| h.main.push(Step { at: now(), who, did, claimed }));
+                on(|h| h.main.push(Step::new(now(), who, did, claimed)));
             }
             News::Trouble(facts) => drop(on(|h| h.take(*facts))),
             News::Rested(of, most) => drop(on(|h| h.dirty |= h.kept.rested(&of.id, &of.version, most))),
@@ -524,30 +524,27 @@ fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
     let Some(record) = record else { return };
     let plain = record.clone();
     let (looks, looked) = mpsc::channel::<()>();
+    let before = LOOKS.lock().unwrap_or_else(PoisonError::into_inner).replace(looked);
+    let each = each_of(&pids);
+    let whole = sum_of(&pids, &each).is_some();
     let thread = std::thread::Builder::new().name("health-look".into()).spawn(move || {
-        let found = Found { record, made: made_of(&pids), processes: each_of(&pids), at };
+        let found = Found { record, made: if whole { made_of(&each) } else { None }, processes: each, at };
+        if let Some(before) = before {
+            let _ = before.recv();
+        }
         FOUND.lock().unwrap_or_else(PoisonError::into_inner).push(found);
         post_to(hwnd, WM_HEALTH);
         drop(looks);
     });
-    match thread {
-        Ok(_) => {
-            let mut all = LOOKS.lock().unwrap_or_else(PoisonError::into_inner);
-            all.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
-            all.push(looked);
-        }
-        Err(_) => {
-            log("health: a program could not be looked into");
-            on(|h| h.note(plain, true));
-        }
+    if thread.is_err() {
+        log("health: a program could not be looked into");
+        on(|h| h.note(plain, true));
     }
 }
 
 /// [`WM_HEALTH`]
 pub(super) fn arrived() {
-    let mut all = std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner));
-    all.sort_by_key(|f| f.at);
-    for f in all {
+    for f in std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner)) {
         on(|h| {
             if !h.is_over(f.at) {
                 h.note(Record { made: f.made, processes: processes(f.processes, None), ..f.record }, true);
@@ -569,7 +566,7 @@ pub(super) fn files_stand() {
             Index::Building => (Some(Search::Building), None),
             Index::CatchingUp => (Some(Search::CatchingUp), None),
             Index::Current => (Some(Search::Current), None),
-            Index::NoFolder => (Some(Search::Stopped), Some(Trouble::NoFolder)),
+            Index::NoFolder => (Some(Search::NoFolder), Some(Trouble::NoFolder)),
         },
         // That it ended by itself is a crash record, if it is any (REQ-464 ①).
         Health::Stopped(Why::Ended) => (Some(Search::Stopped), None),
@@ -583,7 +580,7 @@ pub(super) fn files_stand() {
         }
         h.stood = stood;
         if let Some(s) = stood {
-            let step = Step { at: now(), who: None, did: Did::Files(s), claimed };
+            let step = Step::new(now(), None, Did::Files(s), claimed);
             h.main.push(Step { claimed: None, ..step.clone() });
             h.search.push(step);
         }
@@ -609,10 +606,17 @@ fn files_read() {
     let Some(now_is) = files::current() else { return };
     let Health::Running(s) = &now_is.health else { return };
     let (Index::Current, Some(limit), Some(claimed)) = (s.state, files_limit(&now_is, s.names), usage::claimed(pid)) else { return };
-    let new = on(|h| newly(&mut h.files_since, health::of_memory(claimed, limit) == State::Unwell)).flatten();
+    files_judge(claimed, limit, pid);
+}
+
+/// The file search has `claimed`: a record is made where that is newly too much.
+fn files_judge(claimed: u64, limit: u64, pid: u32) -> State {
+    let state = health::of_memory(claimed, limit);
+    let new = on(|h| newly(&mut h.files_since, state == State::Unwell)).flatten();
     if let Some(since) = new {
         look_into(Part::Files, Trouble::Memory { claimed, limit, since }, vec![pid]);
     }
+    state
 }
 
 // ---- the page
@@ -673,7 +677,8 @@ fn files_now() -> Option<PartNow> {
                 (Index::Building, ..) => (State::Unjudged, vec![text::building().into()], place(None)),
                 (Index::CatchingUp, ..) => (State::Unjudged, vec![text::catching_up().into()], place(None)),
                 (Index::Current, Some(r), Some(place)) => {
-                    let state = health::of_memory(r.claimed, place.limit);
+                    // What the page says of it is what is written down.
+                    let state = files_judge(r.claimed, place.limit, pid);
                     (state, memory_why(state, r.claimed, place.limit).into_iter().collect(), Some(place))
                 }
                 (Index::Current, _, place) => (State::Unjudged, vec![text::unread().to_string()], place),
@@ -720,7 +725,7 @@ fn plugins_now() -> Vec<PartNow> {
                 let (state, mut why) = plugin_state(&seen, limit);
                 why.extend(recent.map(|(t, when)| text::went(&t.short(), &health::ago(at, when))));
                 let claimed = r.map(|r| r.claimed);
-                PartNow { state, why, runs: true, used: r.map(|r| Used { cpu: cpu.unwrap_or(r.cpu), ..used(r) }), claimed, place: Some(Place { claimed: claimed.filter(|_| seen.judged.is_some()), limit, from: from.into() }), processes: rows(&each), ..base }
+                PartNow { state, why, runs: true, used: r.map(|r| Used { cpu: cpu.unwrap_or(r.cpu), ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
             }
             Standing::Failed { trouble, at: when, waits } => {
                 let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });
@@ -748,7 +753,6 @@ fn plugins_now() -> Vec<PartNow> {
 fn current() -> RunningNow {
     with(|a| a.plugins.judge());
     take_news();
-    files_read();
     let plugins = plugins_now();
     let idle = plugins::installed_ids().iter().filter(|id| !plugins.iter().any(|p| p.part == Part::Plugin((*id).clone()))).count();
     let parts = main_now().into_iter().chain(files_now()).chain(plugins).collect();
@@ -882,7 +886,7 @@ mod tests {
     fn facts(id: &str, trouble: Trouble) -> Facts {
         let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
-        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), ran: None }
+        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], whole: true, course: Course::default(), at: Instant::now(), when: now(), ran: None }
     }
 
     const QUIT: Trouble = Trouble::Quit { code: Some(7), ran: 60, row: 1, sent: false };
