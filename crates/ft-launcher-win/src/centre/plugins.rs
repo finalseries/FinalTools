@@ -1136,7 +1136,8 @@ fn behind(l: &Live, list: Id, at: usize) -> Option<Place> {
     Some(match on_card(l, list, at) {
         Some(Card { entry: None, news }) => Place::Own(news.title.clone()),
         Some(Card { entry: Some(e), news }) if news.kind == Kind::Feature => Place::Story(e.id.clone()),
-        _ => on_list(l, list, at)?.id.clone().into(),
+        Some(Card { entry: Some(e), .. }) => e.id.clone().into(),
+        None => on_list(l, list, at)?.id.clone().into(),
     })
 }
 
@@ -1453,10 +1454,11 @@ pub fn leads(event: &Event) -> Option<Way> {
             (_, Event::Select(list, row)) => behind(l, *list, *row).map(Way::Page),
             (PageId::PluginStore, Event::Enter(SEARCH)) if is_searching(l) => listed_here(l).first().map(|e| Way::Page(e.id.clone().into())),
             (_, Event::Press(list, row)) => {
-                if on_card(l, *list, *row).is_some_and(|c| c.entry.is_none() && is_to_come(l, c.news)) {
+                let card = on_card(l, *list, *row);
+                if card.is_some_and(|c| c.entry.is_none() && is_to_come(l, c.news)) {
                     return Some(Way::Update);
                 }
-                let e = on_list(l, *list, *row).filter(|e| verb_of(l, e).is_none())?;
+                let e = card.map_or_else(|| on_list(l, *list, *row), |c| c.entry).filter(|e| verb_of(l, e).is_none())?;
                 let p = installed_of(&l.now, &e.id)?;
                 Some(if p.opens() { Way::Open(e.id.clone()) } else { Way::Manage(e.id.clone()) })
             }

@@ -10776,9 +10776,10 @@ mod tests {
         assert_eq!(p.show_new(new(&["n3", "n1"])), 0, "there are threads enough");
         assert_eq!(waiting(&p), ["n3", "ia", "ib"]);
         assert!(p.take(&stop, key("n1"), picture()) && p.have.contains_key(&key("n1")));
-        assert!(!p.take(&stop, key("n3"), None));
+        let (image, ..) = next_picture(&p.round).unwrap();
+        assert!(image.url.ends_with("n3.png") && !p.take(&stop, key("n3"), None));
         p.show_new(new(&["n3", "n2"]));
-        assert_eq!((waiting(&p), p.have.len()), (vec!["n2".to_string(), "n3".into(), "ia".into(), "ib".into()], 0), "the first is let go");
+        assert_eq!((waiting(&p), p.have.len()), (vec!["n2".to_string(), "ia".into(), "ib".into()], 0), "the first is let go");
         // One that shows no more by the time it comes is not kept.
         let (image, ..) = next_picture(&p.round).unwrap();
         p.show_new(Vec::new());

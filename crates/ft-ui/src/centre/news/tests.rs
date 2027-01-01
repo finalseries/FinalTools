@@ -253,6 +253,12 @@ fn the_next_card_comes_when_nobody_is_at_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     later(&view, &mut cx, 5_000);
     assert_eq!(host.told(), [Event::Choose(BOARD_ID, 0)], "and it goes on");
+    // The last shows where the list became shorter, and after it comes the first.
+    host.many.set(2);
+    host.shown.set(4);
+    redraw(&view, &mut cx);
+    later(&view, &mut cx, 5_000);
+    assert_eq!(host.told(), [Event::Choose(BOARD_ID, 0)]);
     host.many.set(1);
     redraw(&view, &mut cx);
     stays(&mut cx, "there is no other");

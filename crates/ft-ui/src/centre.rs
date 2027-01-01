@@ -252,13 +252,13 @@ impl Item {
     }
 
     /// The number of a shelf or of cards, and the keys of what the keyboard goes to there.
-    fn wares(&self) -> Option<(Id, Vec<&str>)> {
+    fn wares(&self) -> Option<(Id, Box<dyn Iterator<Item = &str> + '_>)> {
         Some(match self {
-            Item::Shelf { id, rows, .. } => (*id, rows.iter().map(|r| r.key.as_str()).collect()),
-            Item::Goods { id, shelves, .. } => (*id, shelves.iter().flat_map(|s| &s.rows).map(|r| r.key.as_str()).collect()),
-            Item::Board(board) => (board.id, board.tales.iter().take(1).map(|_| news::BOARD).collect()),
-            Item::Tales { id, tales, .. } => (*id, tales.iter().map(|t| t.key.as_str()).collect()),
-            Item::Sets { id, sets } => (*id, sets.iter().map(|s| s.key.as_str()).collect()),
+            Item::Shelf { id, rows, .. } => (*id, Box::new(rows.iter().map(|r| r.key.as_str()))),
+            Item::Goods { id, shelves, .. } => (*id, Box::new(shelves.iter().flat_map(|s| &s.rows).map(|r| r.key.as_str()))),
+            Item::Board(board) => (board.id, Box::new(board.tales.iter().take(1).map(|_| news::BOARD))),
+            Item::Tales { id, tales, .. } => (*id, Box::new(tales.iter().map(|t| t.key.as_str()))),
+            Item::Sets { id, sets } => (*id, Box::new(sets.iter().map(|s| s.key.as_str()))),
             _ => return None,
         })
     }
@@ -396,7 +396,7 @@ impl Scene {
 
     /// Whether shelf `id` has a row with this key.
     fn has_ware(&self, id: Id, key: &str) -> bool {
-        self.items.iter().filter_map(Item::wares).any(|(shelf, keys)| shelf == id && keys.contains(&key))
+        self.items.iter().filter_map(Item::wares).any(|(shelf, mut keys)| shelf == id && keys.any(|k| k == key))
     }
 
     /// Whether button `id` is there and can be pressed.
@@ -1214,7 +1214,7 @@ impl Centre {
         let logo = self.logo_for(scale);
         let (for_logo, for_chip, for_close, for_keys) = (self.host.clone(), self.host.clone(), self.host.clone(), self.host.clone());
         let keys = self.search.clone();
-        let first = scene.items.iter().filter_map(Item::wares).find_map(|(id, keys)| Some((id, *keys.first()?)));
+        let first = scene.items.iter().filter_map(Item::wares).find_map(|(id, mut keys)| Some((id, keys.next()?)));
         let first = first.map(|(id, key)| (id, self.heads_of(id, std::iter::once(key), cx)[0].clone()));
         let view = cx.entity();
         bar::row(0.0)

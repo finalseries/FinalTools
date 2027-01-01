@@ -484,7 +484,9 @@ impl Centre {
         let in_sight = seen.contains(&place.center());
         let at_it = self.turns.over || self.turns.within.as_ref().is_some_and(|f| f.contains_focused(window, cx));
         if in_sight && !at_it && scene.sheet.is_none() {
-            self.host.event(Event::Choose(board.id, (board.shown + 1) % board.tales.len()));
+            // As it is drawn: a list that became shorter shows its last.
+            let (many, at) = (board.tales.len(), board.shown.min(board.tales.len() - 1));
+            self.host.event(Event::Choose(board.id, (at + 1) % many));
         }
         self.wait(window, cx);
     }
@@ -568,7 +570,7 @@ impl Centre {
             .child(div().flex_1().min_w_0().text_size(px(15.0)).line_height(px(21.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(shared(&tale.title)))
             .children(tale.end.as_ref().map(|act| self.act(id, i, act, t.mark, look)));
         let followed = self.follow.as_ref().is_some_and(|(of, key)| *of == id && *key == tale.key);
-        pressable(("ft-tale", (id as usize) << 8 | i), look, move |_| host.event(Event::Select(id, i)))
+        pressable(("ft-tale", (id as usize) << 32 | i), look, move |_| host.event(Event::Select(id, i)))
             .debug_selector(move || format!("ft-tale-{id}-{i}"))
             .track_focus(&heads[i].1)
             .on_key_down(Self::walks(id, i, many, columns, heads, cx))

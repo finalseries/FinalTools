@@ -205,7 +205,7 @@ impl Centre {
     pub(super) fn beyond(view: &Entity<Self>, id: Id, down: bool, window: &mut Window, cx: &mut App) {
         view.update(cx, |this, cx| {
             let scene = this.host.scene();
-            let lists: Vec<(Id, Vec<&str>)> = scene.items.iter().filter_map(Item::wares).filter(|(_, keys)| !keys.is_empty()).collect();
+            let lists: Vec<(Id, Vec<&str>)> = scene.items.iter().filter_map(Item::wares).map(|(id, keys)| (id, keys.collect::<Vec<_>>())).filter(|(_, keys)| !keys.is_empty()).collect();
             let Some(at) = lists.iter().position(|(list, _)| *list == id) else { return };
             let to = if down { lists.get(at + 1).and_then(|(list, keys)| Some((*list, *keys.first()?))) } else { at.checked_sub(1).and_then(|at| Some((lists[at].0, *lists[at].1.last()?))) };
             if let Some((list, key)) = to {
