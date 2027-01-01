@@ -433,6 +433,11 @@ impl Watch {
         Some(Facts { wrote, at, when, ..self.facts(&i, trouble, Event::new()) })
     }
 
+    /// How long it ran since `then`, which is until it failed if it did.
+    pub(super) fn ran_since(&self, then: Instant) -> Duration {
+        self.inner().failed.map_or_else(Instant::now, |(at, ..)| at).saturating_duration_since(then)
+    }
+
     fn facts(&self, i: &Inner, trouble: Trouble, event: Event) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
@@ -1035,9 +1040,21 @@ mod tests {
         assert!(f.course.until(f.at).ends_with(Did::Quit));
         assert!(matches!(w.is_over(Did::Quit), Some(News::Did(_, step)) if step.moment.is_until(f.at) && step.claimed.is_some()));
         assert!(w.is_over(Did::Ended).is_none());
+        let at = f.at;
         // The page says the same of it as its record.
         p.background.list[0].went_wrong(Some(&Facts { when: 5, ..f }));
         assert_eq!(p.background.list[0].trouble.map(|(_, when)| when), Some(5));
+        // It had not run for long enough by then to count anew, though it has by now.
+        let r = &mut p.background.list[0];
+        r.crashes = 1;
+        if let Stage::Runs { since, .. } = &mut r.state {
+            *since = (at + Duration::from_millis(20)).checked_sub(background::RAN_WELL).expect("the machine has run for ten minutes");
+            assert!(since.elapsed() > background::RAN_WELL);
+        }
+        let run = r.run;
+        p.news.clear();
+        p.over(run, Some(Fault::Time));
+        assert_eq!(p.background.list[0].crashes, 2);
         drop(p);
         gone(&data);
     }

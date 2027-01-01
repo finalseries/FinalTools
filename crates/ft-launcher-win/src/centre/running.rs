@@ -404,9 +404,9 @@ pub struct Ask {
 }
 
 impl Ask {
-    /// `p` is not what was asked about: it was started again meanwhile.
+    /// `p` is not what was asked about: it was started again meanwhile, or got something to lose.
     fn is_of_another(&self, p: &PartNow) -> bool {
-        p.process != self.process
+        p.process != self.process || p.asks && !self.asks
     }
 
     fn new(p: PartNow, id: &str, again: bool) -> Ask {
@@ -525,8 +525,14 @@ pub(super) fn language_changed() {
         l.latest = None;
         // What was copied of a record is not what it says now.
         for view in &mut l.views {
-            if let View::Record(s) = view {
-                s.copied = None;
+            match view {
+                View::Record(s) => s.copied = None,
+                // One that is over is not read again: what is only known in the other language is left out.
+                View::Part(p) => {
+                    p.compared = None;
+                    p.place.iter_mut().for_each(|place| place.from.clear());
+                }
+                View::Records => {}
             }
         }
     };
@@ -1124,8 +1130,8 @@ fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
     ends(hooks, id.clone(), again)
 }
 
-/// What `ask` asked was agreed to, which holds for the process it was asked about: nothing is done to one that was started in its
-/// place meanwhile, and the person is asked about that one.
+/// What `ask` asked was agreed to, which holds for the process it was asked about, as it was: nothing is done to one that was started in
+/// its place or got to work meanwhile, and the person is asked about that.
 fn agreed(hooks: RunningHooks, ask: Ask) -> Option<Way> {
     look();
     // It is over by itself, which the page says: there is nothing to end, and nobody wants it started for that.
@@ -1457,6 +1463,10 @@ mod tests {
         NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| (p.process, p.asks, p.name) = (Some(5), false, "another".into())));
         event(&Event::Click(ids::DO));
         assert!(says(text::ask_anew()) && acts().is_empty());
+        // That it has by now is said before anything is done.
+        NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| p.asks = true));
+        event(&Event::Click(ids::DO));
+        assert!(says(text::ask_note()) && acts().is_empty());
         assert!(matches!(drawn().sheet, Some(Sheet::Ask { ref title, .. }) if title.contains("another")));
         event(&Event::Click(ids::DO));
         assert_eq!(acts(), [RunningAct::End("echo".into())]);
@@ -1564,6 +1574,11 @@ mod tests {
         assert_eq!(of(|i| if let Item::Verdict(v) = i { Some(v.note) } else { None }), "现在没有运行");
         assert_eq!(of(|i| if let Item::Zones(z) = i { Some(z.at) } else { None }), None, "what it had is over");
         assert!(!drawn().items.iter().any(|i| matches!(i, Item::Group(g) if g.rows.iter().any(|r| r.title == text::claimed()))));
+        // Nobody reads it again in another language: nothing of the one before is left.
+        let from = || drawn().items.iter().any(|i| matches!(i, Item::Group(g) if g.rows.iter().any(|r| r.title == text::limit() && r.detail == "通用")));
+        assert!(from());
+        language_changed();
+        assert!(!from());
         leave();
     }
 }

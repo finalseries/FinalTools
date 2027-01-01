@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -275,11 +275,23 @@ pub enum Who {
 /// When a thing happened as long as the program runs, which puts things of one second in their order. It is in no file, and makes no
 /// two steps different.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Moment(Option<Instant>);
+pub struct Moment(Option<Instant>, u64);
+
+/// How often something happened around the plug-ins so far ([`Moment::around`]).
+static AROUND: Mutex<u64> = Mutex::new(0);
 
 impl Moment {
     pub fn now() -> Moment {
-        Instant::now().into()
+        let turn = AROUND.lock().unwrap_or_else(PoisonError::into_inner);
+        Moment(Some(Instant::now()), *turn)
+    }
+
+    /// Now, for what happens around the plug-ins and is put between what they do later ([`Course::with`]): what one did before is not
+    /// taken together with what it does after.
+    pub fn around() -> Moment {
+        let mut turn = AROUND.lock().unwrap_or_else(PoisonError::into_inner);
+        *turn += 1;
+        Moment(Some(Instant::now()), *turn)
     }
 
     /// It is known, and not after `then`.
@@ -290,7 +302,7 @@ impl Moment {
 
 impl From<Instant> for Moment {
     fn from(at: Instant) -> Moment {
-        Moment(Some(at))
+        Moment(Some(at), 0)
     }
 }
 
@@ -370,13 +382,14 @@ pub struct Course(Vec<Step>);
 
 impl Course {
     /// Takes `step` in where it belongs: one may be heard of late. Where there are too many the first two that are the same thing done
-    /// become one; only where there are none the first of all goes.
+    /// become one, if nothing happened around them in between; only where there are none the first of all goes.
     pub fn push(&mut self, step: Step) {
         self.0.insert(self.0.partition_point(|s| s.order() <= step.order()), step);
         if self.0.len() > HELD {
             let joined = (1..self.0.len()).find(|i| {
                 let (before, rest) = self.0.split_at_mut(*i);
-                rest[0].joins(&before[i - 1])
+                let before = &before[i - 1];
+                rest[0].moment.1 == before.moment.1 && rest[0].joins(before)
             });
             self.0.remove(joined.map_or(0, |i| i - 1));
         }
@@ -390,7 +403,7 @@ impl Course {
         all.split_off(all.len().saturating_sub(STEPS))
     }
 
-    /// What happened until `then`.
+    /// What happened until `then`. It is for the courses of FinalTools' own, in which nothing is done so often that several are one step.
     pub fn until(&self, then: Instant) -> Course {
         Course(self.0.iter().filter(|s| s.moment.0.is_none_or(|at| at <= then)).cloned().collect())
     }
@@ -861,7 +874,9 @@ impl Kept {
             new.times = old.times.saturating_add(one);
             let is_alike = new.is_alike(&old);
             new.alike = if is_alike { old.alike.saturating_add(one) } else { 1 };
-            if new.moment.0 < old.moment.0 && one == 0 {
+            // The same told of again, and without what was found in its memory.
+            let says_less = new.event == old.event && new.made.is_none() && old.made.is_some();
+            if says_less || new.moment.0 < old.moment.0 && one == 0 {
                 new = old;
             } else if new.moment.0 < old.moment.0 {
                 // Where it stands among those before is not known, which changes nothing where all are alike: only what is sure is said.
@@ -896,7 +911,7 @@ impl Kept {
         let all = self.highs.entry(id.to_string()).or_default();
         let before = all.clone();
         match all.iter_mut().find(|h| h.version == version) {
-            Some(h) => (h.claimed, h.moment) = (h.claimed.max(claimed), Moment(h.moment.0.max(at.0))),
+            Some(h) => (h.claimed, h.moment) = (h.claimed.max(claimed), if h.moment.0 < at.0 { at } else { h.moment }),
             None => all.push(High { version: version.to_string(), claimed, moment: at }),
         }
         // Those from the file stay as they stood there, before all that were seen since.
@@ -1036,6 +1051,17 @@ mod tests {
         other.push(step(last - 50, Did::Summoned, 0));
         let both = often.with(&other);
         assert!(matches!(both[2..], [Step { did: Did::Done { .. }, claimed: Some(_), at: before, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times: 50, .. }, .. }] if before == last - 50), "{both:?}");
+        // Also where it is between two that were long ago.
+        let mut often = Course::default();
+        for at in 1..=HELD as u64 + 9 {
+            often.push(Step { moment: Moment(moment(at).0, u64::from(at > 1)), ..step(at, done, at) });
+        }
+        let mut other = Course::default();
+        other.push(Step { moment: Moment(moment(1).0, 1), ..step(1, Did::Summoned, 0) });
+        let both = often.with(&other);
+        assert!(often.0.len() == HELD && matches!(both[..], [Step { did: Did::Done { times: 1, .. }, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times, .. }, .. }] if times as usize == HELD + 8), "{both:?}");
+        let turns = [Moment::now(), Moment::around(), Moment::now()].map(|m| m.1);
+        assert!(turns[0] < turns[1] && turns[1] <= turns[2], "{turns:?}");
         let mut other = Course::default();
         other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
         other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });

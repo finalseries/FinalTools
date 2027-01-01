@@ -509,8 +509,9 @@ pub(super) fn main_claimed() -> Option<u64> {
 pub(super) fn did(did: Did) {
     let claimed = main_claimed();
     on(|h| {
-        let step = Step::new(now(), None, did, claimed);
-        if matches!(did, Did::Summoned | Did::CentreOpened | Did::CentreLeft | Did::Woke) {
+        let is_around = matches!(did, Did::Summoned | Did::CentreOpened | Did::CentreLeft | Did::Woke);
+        let step = Step { moment: if is_around { Moment::around() } else { Moment::now() }, ..Step::new(now(), None, did, claimed) };
+        if is_around {
             h.around.push(Step { claimed: None, ..step.clone() });
         }
         h.main.push(step);
@@ -617,8 +618,8 @@ fn look_into(part: Part, trouble: Trouble, each: Each) {
     let thread = std::thread::Builder::new().name("health-look".into()).spawn(move || {
         let found = Found { record: Record { made: made_of(&each), ..record }, at };
         FOUND.lock().unwrap_or_else(PoisonError::into_inner).push(found);
-        post_to(hwnd, WM_HEALTH);
         drop(looks);
+        post_to(hwnd, WM_HEALTH);
     });
     if thread.is_err() {
         log("health: a program could not be looked into");
@@ -1104,7 +1105,7 @@ mod tests {
         let trouble = Trouble::Memory { claimed: 110 * MB, limit: MAIN, since: now() };
         look_into(Part::Main, trouble, each_of(&[Member::of(std::process::id())]));
         did(Did::Summoned);
-        end();
+        ends(Duration::from_secs(20));
         let kept = folder.hub().kept;
         let [r] = &kept.records[..] else { panic!("{kept:?}") };
         assert!(r.part == Part::Main && r.trouble == trouble && r.made.is_some() && r.processes.len() == 1, "{r:?}");
@@ -1119,6 +1120,9 @@ mod tests {
         assert_eq!(times(), [(2, false)]);
         drop(looks);
         found().note();
+        assert_eq!(times(), [(2, true)]);
+        // Nor does it take that away again, where it was heard of before the look was known to be over.
+        Found { record: Record { made: None, ..plain.clone() }, at: Instant::now() }.note();
         assert_eq!(times(), [(2, true)]);
         // A plug-in's is of its moment too, though it is heard of later.
         std::thread::sleep(Duration::from_millis(2));

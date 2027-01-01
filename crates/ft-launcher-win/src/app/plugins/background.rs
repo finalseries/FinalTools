@@ -13,7 +13,7 @@ use crate::centre::plugins::OwnPage;
 /// How long after each crash in a row a plug-in is started again. After one more it is left until the person starts it.
 const RESTART_AFTER: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(10), Duration::from_secs(60)];
 /// One that ran this long before a crash starts the count anew.
-const RAN_WELL: Duration = Duration::from_secs(10 * 60);
+pub(super) const RAN_WELL: Duration = Duration::from_secs(10 * 60);
 /// It crashed once more than that.
 pub const LEFT_STOPPED: Text = Text::new("多次意外退出，已停止运行。再次打开它会重新启动", "It quit unexpectedly several times and was stopped. Open it to start it again");
 
@@ -71,7 +71,7 @@ pub(super) struct Resident {
     /// The person chose it, and is waiting for its window.
     chosen: bool,
     /// In a row, the ones it was started again after.
-    crashes: usize,
+    pub(super) crashes: usize,
     /// What it shows in the input row while it runs.
     gauges: Vec<Gauge>,
     /// And over the input window.
@@ -675,7 +675,7 @@ impl Plugins {
             _ => EXITED,
         });
         // That counts as the first again.
-        if why.is_some() && since.elapsed() >= RAN_WELL {
+        if why.is_some() && status.watch.ran_since(since) >= RAN_WELL {
             r.crashes = 0;
         }
         let facts = why.as_ref().and_then(|f| status.watch.ended(f, r.crashes as u32 + 1));
