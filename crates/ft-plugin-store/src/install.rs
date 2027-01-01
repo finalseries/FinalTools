@@ -787,8 +787,22 @@ pub fn start(fs: &dyn Fs, plugins: &Path, record: Option<&mut Record>) -> Starte
             known = false;
         }
     }
-    let here = |id: &str| found.iter().any(|f| f.id == id) || cleaned.pending.iter().any(|p| p == id);
     if known {
+        // Share the membership check between the record and disabled.txt. Only build an index
+        // when both the list and the number of lookups are large enough to warrant it.
+        let ids = || found.iter().map(|f| f.id.as_str()).chain(cleaned.pending.iter().map(String::as_str));
+        let mut index = None;
+        let mut lookups = 0usize;
+        let mut here = |id: &str| {
+            lookups += 1;
+            if lookups == 32 && found.len() + cleaned.pending.len() >= 64 {
+                index = Some(ids().collect::<HashSet<_>>());
+            }
+            match &index {
+                Some(set) => set.contains(id),
+                None => ids().any(|other| other == id),
+            }
+        };
         if let Some(record) = record {
             started.forgotten = record.plugins.keys().filter(|id| !here(id)).cloned().collect();
             for id in &started.forgotten {

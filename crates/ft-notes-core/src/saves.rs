@@ -108,9 +108,21 @@ impl Saves {
         }
     }
 
+    /// After a folder deletion, only the folders file may be waiting while all the notes
+    /// are being written. Avoid scanning those notes again after each completion.
+    fn can_skip_scan(&self) -> bool {
+        match self.files.len() - self.writing {
+            0 => true,
+            1 if !self.before_folders.is_empty() => {
+                self.files.get(&File::Folders).is_some_and(|s| !s.writing)
+            }
+            _ => false,
+        }
+    }
+
     /// The files to write now. Each stays out of here until [`Saves::done`].
     pub fn take(&mut self, now: u64) -> Vec<File> {
-        if self.writing == self.files.len() {
+        if self.can_skip_scan() {
             return Vec::new();
         }
         let is_due = |file, state| self.due(file, state).is_some_and(|t| t <= now);
@@ -128,7 +140,7 @@ impl Saves {
 
     /// When [`Saves::take`] has something next.
     pub fn next(&self) -> Option<u64> {
-        if self.writing == self.files.len() {
+        if self.can_skip_scan() {
             return None;
         }
         self.files.iter().filter_map(|(f, s)| self.due(*f, s)).min()
@@ -203,6 +215,7 @@ mod tests {
                 }
             }
         }
+        assert_eq!(saves.can_skip_scan(), due.is_empty() && next.is_none());
         assert_eq!(saves.take(now), due);
         assert_eq!(saves.next(), next);
     }
@@ -238,6 +251,35 @@ mod tests {
         saves.done(a, true, 10 + RETRY);
         pump(&mut saves, 10 + RETRY);
         assert!(saves.all_saved());
+    }
+
+    #[test]
+    fn blocked_folders_do_not_hide_a_pending_note() {
+        let mut saves = Saves::default();
+        let id = NoteId([1; 16]);
+        let note = File::Note(id);
+        saves.changed_at_once(note, 0);
+        saves.folders_after(&[id]);
+        pump(&mut saves, 0); // No folders file yet.
+        saves.changed_at_once(File::Folders, 1);
+        pump(&mut saves, 1); // Only the blocked folders file is waiting.
+        saves.changed(note, 2);
+        saves.done(note, true, 3);
+        pump(&mut saves, 3);
+        assert_eq!(saves.next(), Some(2 + PAUSE));
+        pump(&mut saves, 2 + PAUSE);
+        saves.done(note, true, 3 + PAUSE);
+        assert_eq!(saves.take(3 + PAUSE), [File::Folders]);
+
+        // Another deletion while the previous folders write is still in progress.
+        saves.changed_at_once(note, 4 + PAUSE);
+        saves.folders_after(&[id]);
+        saves.changed_at_once(File::Folders, 4 + PAUSE);
+        pump(&mut saves, 4 + PAUSE);
+        saves.done(File::Folders, true, 5 + PAUSE);
+        pump(&mut saves, 5 + PAUSE);
+        saves.done(note, true, 6 + PAUSE);
+        assert_eq!(saves.take(6 + PAUSE), [File::Folders]);
     }
 
     #[test]
