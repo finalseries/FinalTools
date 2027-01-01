@@ -32,6 +32,7 @@ pub mod plugins;
 pub mod screenshot;
 pub mod shots;
 pub mod quiet;
+pub mod running;
 pub mod row_icons;
 
 use std::cell::{Cell, RefCell};
@@ -100,6 +101,8 @@ const OWN_KEYS: Slot = Slot::Plugin(u8::MAX);
 const RUNNING_EVERY_MS: u32 = 2000;
 /// The timer of what is measured on 外观 ([`cost`]), on until it is done.
 const COST_TIMER: usize = 0x4654_434F;
+/// Has everything 运行状态 shows read again.
+const STATUS_TIMER: usize = 0x4654_5354;
 
 /// The account's threads found something.
 const WM_CENTRE_ACCOUNT: u32 = WM_APP + 32;
@@ -511,6 +514,14 @@ fn on_message(msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             }
             Some(LRESULT(0))
         }
+        WM_TIMER if wp.0 == STATUS_TIMER => {
+            // Nothing is read for a window that is not to be seen (REQ-461 ⑥). SAFETY: a plain query.
+            if shows(PageId::Running) && !hwnd().is_some_and(|w| unsafe { IsIconic(w) }.as_bool()) {
+                running::look();
+                dirty();
+            }
+            Some(LRESULT(0))
+        }
         WM_TIMER if wp.0 == COST_TIMER => {
             if cost::look() {
                 watch(COST_TIMER, cost::EVERY_MS, false);
@@ -641,7 +652,7 @@ fn on_told(told: Told) {
             close_asked();
         }
         Told::Ui(Event::Leave) => {
-            if page == PageId::PluginsInstalled && plugins::step_back() {
+            if (page == PageId::PluginsInstalled && plugins::step_back()) || (page == PageId::Running && running::step_back()) {
                 return;
             }
             if let Some((up, _)) = TRAIL.with(|t| t.borrow().last().copied()) {
@@ -842,6 +853,11 @@ fn page_event(page: PageId, event: &Event) {
             guide::GuideSaid::Page(id) => switch_to(id),
             guide::GuideSaid::TakeBack => hotkeys_switch(|now| HotkeysSwitch::TakeBack(!now.take_back)),
             guide::GuideSaid::Done => dirty(),
+        },
+        PageId::Running => match running::event(event) {
+            (_, Some(way)) => leads_to(way),
+            (false, None) if matches!(event, Event::Escape(_)) => on_told(Told::Ui(Event::Leave)),
+            _ => dirty(),
         },
         PageId::Apps => match apps::event(event) {
             (_, Some(way)) => leads_to(way),
@@ -1045,6 +1061,10 @@ fn build_scene() -> Scene {
             drawn = apps::drawn(app.as_ref());
             items = std::mem::take(&mut drawn.items);
         }
+        PageId::Running => {
+            drawn = running::drawn();
+            items = std::mem::take(&mut drawn.items);
+        }
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => {
             let own = Some(OWN_KEYS);
             drawn = plugins::drawn(recording == own, said.filter(|(slot, _)| Some(*slot) == own).map(|(_, text)| text));
@@ -1061,7 +1081,11 @@ fn build_scene() -> Scene {
     // These say themselves what they are about.
     let named = !page.is_store() && page != PageId::Commands && drawn.bar.as_ref().is_none_or(|b| b.back.is_none());
     // 我的扩展 has a place for each plug-in, and for each page of its settings.
-    let place = if page == PageId::PluginsInstalled { plugins::place() << 16 } else { 0 };
+    let place = match page {
+        PageId::PluginsInstalled => plugins::place() << 16,
+        PageId::Running => running::place() << 16,
+        _ => 0,
+    };
     Scene {
         chip: chip.to_string(),
         back: page == PageId::PluginPage,
@@ -1124,6 +1148,7 @@ fn listed(id: PageId) -> bool {
     match id {
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
+        PageId::Running => running::installed(),
         PageId::Guide => GUIDE.with(|g| g.get().is_some()),
         PageId::Apps => apps::installed() && plugins::installed(),
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => plugins::installed(),
@@ -1474,6 +1499,9 @@ pub fn open(entry: Entry, page: Option<PageId>, look: Look, hooks: Hooks, opened
         }
     }
     set_frame(hwnd);
+    if !was_open {
+        running::windows(true);
+    }
     OPEN.with(|o| o.set(true));
     crate::app::pictures_again();
     // SAFETY: showing, restoring and activating our own window.
@@ -1565,6 +1593,7 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         PageId::Commands => commands::installed(),
         PageId::Launcher | PageId::Account => true,
         PageId::Screenshot => screenshot::installed(),
+        PageId::Running => running::installed(),
         PageId::Guide => hotkeys.is_some(),
         PageId::Apps => apps::installed() && plugins::installed(),
         PageId::PluginStore | PageId::PluginPage | PageId::PluginsInstalled => plugins::create(id, visit.is_some()),
@@ -1642,7 +1671,12 @@ fn enter_page(id: PageId, now: Current, visit: Option<u32>) -> bool {
         | PageId::PluginsInstalled => {}
         PageId::Account => account::enter(),
         PageId::Apps => apps::enter(),
+        PageId::Running => running::enter(),
     }
+    if id != PageId::Running {
+        running::leave();
+    }
+    watch(STATUS_TIMER, running::EVERY_MS, id == PageId::Running);
     if on_hotkeys(id) {
         hotkeys_retry();
     }
@@ -1766,6 +1800,8 @@ fn hide_now() {
     more::forget();
     plugins::leave();
     apps::leave();
+    running::leave();
+    watch(STATUS_TIMER, running::EVERY_MS, false);
     guide_watch(false);
     measure_no_more();
     own_forget();
@@ -1790,6 +1826,7 @@ fn hide_now() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+    running::windows(false);
     crate::app::pictures_again();
 }
 
@@ -1856,6 +1893,7 @@ pub fn language_changed() {
     commands::language_changed();
     screenshot::language_changed();
     apps::language_changed();
+    running::language_changed();
     plugins::language_changed();
     more::language_changed();
     dirty();

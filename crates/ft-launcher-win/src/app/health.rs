@@ -1,0 +1,767 @@
+//! 运行状态 (04-preferences' REQ-461 to REQ-466): what the program, the programs that come with it and the plug-ins use, whether
+//! that is as it should be, and the 异常记录.
+//!
+//! Nothing here has a clock of its own. The main program is measured as one of its windows comes up after all of them were away
+//! for a minute, the file search when it says how it stands, the plug-ins on their own threads ([`plugins::watch`]), and all of
+//! them while the page shows. The records are in one file in the data folder; one that cannot be written changes nothing else.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, PoisonError};
+use std::time::Instant;
+
+use ft_common::health::{self, Course, Did, Job, Kept, Made, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
+use ft_common::lang::{self, Lang};
+use ft_files_core::wire::State as Index;
+use ft_ui::picture::Picture;
+use ft_win_common::usage::{self, Reading};
+
+use super::plugins::watch::{each_of, made_of, now, Facts, News, Of, Seen, Standing};
+use super::*;
+use crate::centre::running::{Acted, PartNow, Place, RunningAct, RunningHooks, RunningNow, Used};
+use crate::files::{Health, Why};
+
+const FOLDER: &str = "health";
+const FILE: &str = "records.json";
+const FORMAT: u32 = 1;
+/// More than this in the file is not read.
+const READS: u64 = 4 * 1024 * 1024;
+/// The most the main program and the screenshot program may have for themselves together, with every window away (01's PERF-07).
+const MAIN: u64 = 50 * MB;
+/// What a look into a program's memory found waits in [`FOUND`].
+pub(super) const WM_HEALTH: u32 = WM_APP + 0x44;
+/// The error text of a plug-in's own, written by its development kit, and the most of it that is shown.
+const SAID: &str = "crash.txt";
+const SAID_MOST: u64 = 16 * 1024;
+/// It is written right before the process ends, and that is noticed within this, in seconds.
+const SAID_WITHIN: u64 = 10;
+
+mod text {
+    use ft_common::health::{bytes, Job};
+    use ft_common::{tr, trf};
+
+    pub fn main() -> &'static str {
+        tr!("主程序", "FinalTools")
+    }
+
+    pub fn screenshot() -> &'static str {
+        tr!("截图程序", "Screenshot program")
+    }
+
+    pub fn files() -> &'static str {
+        tr!("文件搜索程序", "File search program")
+    }
+
+    pub fn starts() -> &'static str {
+        tr!("刚启动，休息满 1 分钟后再判断", "It just started. It is judged after resting for a minute")
+    }
+
+    pub fn soon() -> &'static str {
+        tr!("刚用完，休息满 1 分钟后再判断", "It was just in use. It is judged after resting for a minute")
+    }
+
+    pub fn panel() -> &'static str {
+        tr!("面板开着，关闭后再判断", "Its panel is open. It is judged once that is closed")
+    }
+
+    pub fn window() -> &'static str {
+        tr!("窗口开着，关闭后再判断", "Its window is open. It is judged once that is closed")
+    }
+
+    pub fn works(job: Job) -> String {
+        trf!("正在处理{}", "Working on {}", job.name())
+    }
+
+    pub fn too_much(claimed: u64, limit: u64, twice: bool) -> String {
+        let (claimed, limit) = (bytes(claimed), bytes(limit));
+        if twice {
+            trf!("申请了 {claimed} 内存，超过上限 {limit} 的两倍", "It reserved {claimed} of memory, more than twice the limit of {limit}")
+        } else {
+            trf!("申请了 {claimed} 内存，超过上限 {limit}", "It reserved {claimed} of memory, more than the limit of {limit}")
+        }
+    }
+
+    pub fn busy(share: &str) -> String {
+        trf!("休息时用了一个处理器核心的 {share}", "It used {share} of one processor core at rest")
+    }
+
+    pub fn again() -> &'static str {
+        tr!("，马上会再启动", ", and will be started again in a moment")
+    }
+
+    pub fn went(short: &str, ago: &str) -> String {
+        trf!("{ago}：{short}", "{ago}: {short}")
+    }
+
+    pub fn main_waits() -> &'static str {
+        tr!("等所有窗口都收起满 1 分钟后再判断，打开这一页本身也要用内存", "It is judged after all its windows were closed for a minute, as this page uses memory too")
+    }
+
+    pub fn main_was(ago: &str) -> String {
+        trf!("{ago}，窗口都收起时读到的，和截图程序合在一起算", "Read {ago} with all windows closed, together with the screenshot program")
+    }
+
+    pub fn with_main() -> &'static str {
+        tr!("和主程序合在一起判断", "Judged together with FinalTools itself")
+    }
+
+    pub fn building() -> &'static str {
+        tr!("正在建立索引", "It is building the index")
+    }
+
+    pub fn catching_up() -> &'static str {
+        tr!("正在补上变动", "It is catching up with changes")
+    }
+
+    pub fn stopped() -> &'static str {
+        tr!("已经停止，稍后会再试", "It stopped, and is tried again later")
+    }
+
+    pub fn not_started() -> &'static str {
+        tr!("没有启动成功，稍后会再试", "It could not start, and is tried again later")
+    }
+
+    pub fn no_folder() -> &'static str {
+        tr!("存放索引的文件夹不能使用", "The folder for its index can’t be used")
+    }
+
+    pub fn by_author() -> &'static str {
+        tr!("作者写的", "set by its author")
+    }
+
+    pub fn common() -> &'static str {
+        tr!("作者没有写，所以用通用的", "the common one, as its author set none")
+    }
+
+    pub fn of_main() -> &'static str {
+        tr!("本程序的规定，截图程序算在内", "set for FinalTools, with the screenshot program")
+    }
+
+    pub fn of_files(names: u64) -> String {
+        trf!("按 {names} 个文件和文件夹算出来的", "worked out from {names} files and folders")
+    }
+}
+
+struct Hub {
+    file: PathBuf,
+    data_dir: PathBuf,
+    version: String,
+    kept: Kept,
+    /// The file is of a later version, or could not be read: nothing is written over it.
+    unread: bool,
+    /// The most some had at rest is not in the file yet.
+    dirty: bool,
+    /// What happened, for a record of this program; what of it a plug-in's says too; and for one of the file search.
+    main: Course,
+    around: Course,
+    search: Course,
+    /// What went wrong with plug-ins that ended, for a while.
+    ended: Vec<(String, Trouble, u64)>,
+    /// Since when no window of this program shows.
+    away: Option<Instant>,
+    /// What this program had then, and when that was read.
+    quiet: Option<(u64, u64)>,
+    /// Since when it and the file search have more than twice what they should.
+    main_since: Option<u64>,
+    files_since: Option<u64>,
+    /// How the file search stood last.
+    stood: Option<Search>,
+}
+
+thread_local! {
+    static HUB: RefCell<Option<Hub>> = const { RefCell::new(None) };
+}
+
+/// What was found in a program's memory, for the window's thread.
+struct Found {
+    part: Part,
+    trouble: Trouble,
+    made: Option<Made>,
+    processes: Vec<(Option<String>, Reading)>,
+}
+
+static FOUND: Mutex<Vec<Found>> = Mutex::new(Vec::new());
+/// The screenshot program is at something that takes memory for a while.
+static SHOT_WORKS: AtomicBool = AtomicBool::new(false);
+static FILES_PID: AtomicU32 = AtomicU32::new(0);
+
+/// Told by the screenshot program's keeper.
+pub(crate) fn shot_works(on: bool) {
+    SHOT_WORKS.store(on, Ordering::Release);
+}
+
+/// The number of the file search's process while it runs, 0 otherwise.
+pub(crate) fn files_run(pid: u32) {
+    FILES_PID.store(pid, Ordering::Release);
+}
+
+/// The process `pid` of the file search is over.
+pub(crate) fn files_over(pid: u32) {
+    let _ = FILES_PID.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+}
+
+fn on<R>(f: impl FnOnce(&mut Hub) -> R) -> Option<R> {
+    HUB.with(|h| h.borrow_mut().as_mut().map(f))
+}
+
+pub(super) fn start(data_dir: &Path, version: &str) {
+    let hub = Hub::open(data_dir, version, now());
+    log(&format!("health: {} record(s) kept", hub.kept.records.len()));
+    HUB.with(|h| *h.borrow_mut() = Some(hub));
+    crate::centre::running::install(RunningHooks { current, act, windows: centre, said, copy: pr9::copy });
+    did(Did::Started);
+}
+
+/// The program ends: what is not in the file yet is written.
+pub(super) fn end() {
+    take_news();
+    on(|h| h.keep());
+}
+
+impl Hub {
+    fn open(data_dir: &Path, version: &str, at: u64) -> Hub {
+        let file = data_dir.join(FOLDER).join(FILE);
+        let (kept, unread) = match read(&file) {
+            Ok(kept) => (kept.checked(at), false),
+            Err(e) => {
+                log(&format!("health: the records could not be read ({:?})", e.kind()));
+                (Kept::default(), true)
+            }
+        };
+        Hub {
+            file,
+            data_dir: data_dir.to_path_buf(),
+            version: version.to_string(),
+            kept,
+            unread,
+            dirty: false,
+            main: Course::default(),
+            around: Course::default(),
+            search: Course::default(),
+            ended: Vec::new(),
+            away: Some(Instant::now()),
+            quiet: None,
+            main_since: None,
+            files_since: None,
+            stood: None,
+        }
+    }
+
+    fn save(&mut self) -> bool {
+        if self.unread {
+            return false;
+        }
+        let done = if self.kept == Kept::default() {
+            match std::fs::remove_file(&self.file) {
+                Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            let text = serde_json::json!({ "v": FORMAT, "records": self.kept.records, "highs": self.kept.highs }).to_string();
+            std::fs::create_dir_all(self.file.parent().unwrap_or(&self.file)).and_then(|()| ft_win_common::files::write_replace(&self.file, &text))
+        };
+        if let Err(e) = &done {
+            log(&format!("health: the records could not be written ({:?})", e.kind()));
+        }
+        self.dirty = done.is_err();
+        done.is_ok()
+    }
+
+    fn keep(&mut self) {
+        if self.dirty {
+            self.save();
+        }
+    }
+
+    fn note(&mut self, record: Record, again: bool) {
+        log(&format!("health: a record about {}", match &record.part {
+            Part::Main => "the main program",
+            Part::Screenshot => "the screenshot program",
+            Part::Files => "the file search",
+            Part::Plugin(id) => id,
+        }));
+        self.kept.take(record, again, now());
+        self.save();
+    }
+
+    /// A record about `part` with what is the same in all of them.
+    fn record(&self, part: Part, name: Name, version: String, trouble: Trouble) -> Record {
+        let highs = if let Part::Plugin(id) = &part { self.kept.both(id) } else { Vec::new() };
+        Record {
+            part,
+            name,
+            version,
+            app: self.version.clone(),
+            windows: pr9::windows_version(),
+            installed: usage::installed().unwrap_or(0),
+            at: now(),
+            times: 1,
+            trouble,
+            alike: 1,
+            clue: None,
+            highs,
+            made: None,
+            first: None,
+            processes: Vec::new(),
+            course: Vec::new(),
+        }
+    }
+
+    fn take(&mut self, f: Facts) {
+        let of = &f.of;
+        if f.trouble.is_end() {
+            self.ended.retain(|(id, ..)| *id != of.id);
+            self.ended.push((of.id.clone(), f.trouble, now()));
+        }
+        let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
+        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&self.around), ..record };
+        self.note(record, f.again);
+    }
+
+    /// What went wrong with plug-in `id` not long ago.
+    fn recent(&mut self, id: &str) -> Option<(Trouble, u64)> {
+        let at = now();
+        self.ended.retain(|(.., when)| at.saturating_sub(*when) < health::TOLD);
+        self.ended.iter().find(|(of, ..)| of == id).map(|(_, t, when)| (*t, *when))
+    }
+}
+
+/// What the file holds; none there is nothing kept. One that is no record of this program's is an error of its own kind when a
+/// later version wrote it, and nothing otherwise.
+fn read(file: &Path) -> std::io::Result<Kept> {
+    let mut bytes = Vec::new();
+    match std::fs::File::open(file) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Kept::default()),
+        Err(e) => return Err(e),
+        Ok(f) => f.take(READS + 1).read_to_end(&mut bytes)?,
+    };
+    if bytes.len() as u64 > READS {
+        return Ok(Kept::default());
+    }
+    let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Kept::default()) };
+    if all["v"].as_u64().is_none_or(|v| v > FORMAT.into()) {
+        return Err(ErrorKind::Unsupported.into());
+    }
+    // One by one: a broken one takes none of the others along.
+    let records = all["records"].as_array().into_iter().flatten().filter_map(|r| serde_json::from_value(r.clone()).ok()).collect();
+    Ok(Kept { records, highs: serde_json::from_value(all["highs"].clone()).unwrap_or_default() })
+}
+
+fn processes(all: Vec<(Option<String>, Reading)>, own: Option<&str>) -> Vec<Process> {
+    all.into_iter().map(|(name, r)| Process::new(name.as_deref().unwrap_or_default(), own, r.claimed, r.used)).collect()
+}
+
+// ---- what happened
+
+/// What this program and the screenshot program have for themselves.
+fn main_claimed() -> Option<u64> {
+    let own = usage::claimed(std::process::id())?;
+    Some(own + usage::claimed(shot::pid()).unwrap_or(0))
+}
+
+/// This program did this.
+pub(super) fn did(did: Did) {
+    let claimed = main_claimed();
+    on(|h| {
+        let step = Step { at: now(), who: None, did, claimed };
+        if matches!(did, Did::Summoned | Did::CentreOpened | Did::CentreLeft | Did::Woke) {
+            h.around.push(Step { claimed: None, ..step.clone() });
+        }
+        h.main.push(step);
+    });
+}
+
+/// The person called the input window.
+pub(super) fn called() {
+    did(Did::Summoned);
+    with(|a| a.plugins.judge());
+    take_news();
+}
+
+/// What the plug-ins' processes did and came to since the last time.
+pub(super) fn take_news() {
+    if HUB.with(|h| h.borrow().is_none()) {
+        return;
+    }
+    let news = with(|a| a.plugins.take_news()).unwrap_or_default();
+    if news.is_empty() {
+        return;
+    }
+    let claimed = main_claimed();
+    for n in news {
+        match n {
+            News::Did(of, did) => {
+                let who = Some(if plugins::is_listed(&of.id) { Who::Listed(of.name.clone()) } else { Who::Other });
+                on(|h| h.main.push(Step { at: now(), who, did, claimed }));
+            }
+            News::Trouble(facts) => drop(on(|h| h.take(*facts))),
+            News::Rested(of, most) => drop(on(|h| h.dirty |= h.kept.rested(&of.id, &of.version, most))),
+        }
+    }
+}
+
+/// The management centre comes up (`true`), or has just gone.
+fn centre(up: bool) {
+    windows(up);
+    did(if up { Did::CentreOpened } else { Did::CentreLeft });
+}
+
+/// A window of this program comes up (`true`), or has just gone.
+pub(crate) fn windows(up: bool) {
+    let away = || {
+        let h = handles();
+        // SAFETY: plain queries of our own windows.
+        let shows = |w: HWND| !w.is_invalid() && unsafe { IsWindowVisible(w) }.as_bool();
+        !shows(h.input) && !shows(h.history) && !notes::is_open() && settings::open_window().is_none()
+    };
+    if !up {
+        on(|h| {
+            if h.away.is_none() && away() {
+                h.away = Some(Instant::now());
+            }
+        });
+        return;
+    }
+    let long = on(|h| h.away.take().is_some_and(|since| since.elapsed() >= health::RESTS)).unwrap_or(false);
+    if long && !SHOT_WORKS.load(Ordering::Acquire) {
+        if let Some(claimed) = main_claimed() {
+            main_read(claimed);
+        }
+    }
+}
+
+fn main_read(claimed: u64) {
+    let new = on(|h| {
+        h.quiet = Some((claimed, now()));
+        newly(&mut h.main_since, health::of_memory(claimed, MAIN) == State::Unwell)
+    });
+    if let Some(since) = new.flatten() {
+        look_into(Part::Main, Trouble::Memory { claimed, limit: MAIN, since }, [std::process::id(), shot::pid()].into_iter().filter(|p| *p != 0).collect());
+    }
+}
+
+/// Keeps since when it is `bad`; that moment when it was not before.
+fn newly(since: &mut Option<u64>, bad: bool) -> Option<u64> {
+    let before = std::mem::replace(since, if bad { since.or_else(|| Some(now())) } else { None });
+    if before.is_none() { *since } else { None }
+}
+
+/// Looks into the memory of these processes beside the window, for a record.
+fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
+    let hwnd = handles().hwnd.0 as isize;
+    let looks = std::thread::Builder::new().name("health-look".into()).spawn(move || {
+        let found = Found { part, trouble, made: made_of(&pids), processes: each_of(&pids) };
+        FOUND.lock().unwrap_or_else(PoisonError::into_inner).push(found);
+        post_to(hwnd, WM_HEALTH);
+    });
+    if looks.is_err() {
+        log("health: a program could not be looked into");
+    }
+}
+
+/// [`WM_HEALTH`]
+pub(super) fn arrived() {
+    for f in std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner)) {
+        on(|h| {
+            let (name, course) = match f.part {
+                Part::Files => (both(text::files), h.search.clone()),
+                _ => (both(text::main), h.main.clone()),
+            };
+            let record = h.record(f.part, name, h.version.clone(), f.trouble);
+            h.note(Record { made: f.made, processes: processes(f.processes, None), course: course.with(&Course::default()), ..record }, true);
+        });
+    }
+}
+
+fn both(text: fn() -> &'static str) -> Name {
+    Name { zh: lang::with(Lang::Zh, text).to_string(), en: lang::with(Lang::En, text).to_string() }
+}
+
+/// How the file search stands changed.
+pub(super) fn files_stand() {
+    let Some(now_is) = files::current() else { return };
+    let (stood, bad) = match &now_is.health {
+        Health::Off | Health::Starting => (None, None),
+        Health::Running(s) => match s.state {
+            Index::Building => (Some(Search::Building), None),
+            Index::CatchingUp => (Some(Search::CatchingUp), None),
+            Index::Current => (Some(Search::Current), None),
+            Index::NoFolder => (Some(Search::Stopped), Some(())),
+        },
+        // That it ended by itself is a crash record, if it is any (REQ-464 ①).
+        Health::Stopped(Why::Ended) => (Some(Search::Stopped), None),
+        Health::Stopped(_) => (Some(Search::Stopped), Some(())),
+    };
+    let claimed = usage::claimed(FILES_PID.load(Ordering::Acquire));
+    let new = on(|h| {
+        if h.stood == stood {
+            return false;
+        }
+        h.stood = stood;
+        if let Some(s) = stood {
+            let step = Step { at: now(), who: None, did: Did::Files(s), claimed };
+            h.main.push(Step { claimed: None, ..step.clone() });
+            h.search.push(step);
+        }
+        if stood != Some(Search::Current) {
+            h.files_since = None;
+        }
+        true
+    });
+    if new == Some(true) && bad.is_some() {
+        look_into(Part::Files, Trouble::NotStarted { code: None, row: 1 }, Vec::new());
+    }
+    files_read();
+}
+
+/// What the file search may have at most, for so many names.
+fn files_limit(now: &settings::FilesNow, names: u64) -> Option<u64> {
+    Some(now.choice.wanted()?.tier.most(names))
+}
+
+/// Judges the file search, if it is up to date, by what it has now.
+fn files_read() {
+    let pid = FILES_PID.load(Ordering::Acquire);
+    let Some(now_is) = files::current() else { return };
+    let Health::Running(s) = &now_is.health else { return };
+    let (Index::Current, Some(limit), Some(claimed)) = (s.state, files_limit(&now_is, s.names), usage::claimed(pid)) else { return };
+    let new = on(|h| newly(&mut h.files_since, health::of_memory(claimed, limit) == State::Unwell)).flatten();
+    if let Some(since) = new {
+        look_into(Part::Files, Trouble::Memory { claimed, limit, since }, vec![pid]);
+    }
+}
+
+// ---- the page
+
+fn sum(all: &[Reading]) -> Option<Reading> {
+    all.iter().copied().reduce(|a, b| Reading { claimed: a.claimed + b.claimed, used: a.used + b.used, cpu: a.cpu + b.cpu })
+}
+
+/// A process's row: its name as it may be shown here, and what it has in memory.
+fn rows(all: &[(Option<String>, Reading)]) -> Vec<(String, u64)> {
+    all.iter().map(|(name, r)| (name.clone().unwrap_or_else(|| tr!("读不到名称", "Name not available").into()), r.used)).collect()
+}
+
+fn memory_why(state: State, claimed: u64, limit: u64) -> Option<String> {
+    (state > State::Well).then(|| text::too_much(claimed, limit, state == State::Unwell))
+}
+
+fn main_now() -> Vec<PartNow> {
+    let quiet = on(|h| h.quiet).flatten();
+    let mut all = Vec::new();
+    let one = |part, name: &str, pid: u32| {
+        let all = each_of(&[pid]);
+        let r = all.first().map(|(_, r)| *r);
+        PartNow { part, name: name.into(), used: r.map(|r| Used { memory: r.used, cpu: r.cpu }), claimed: r.map(|r| r.claimed), processes: rows(&all), ..PartNow::default() }
+    };
+    let main = one(Part::Main, text::main(), std::process::id());
+    let (state, why, place) = match quiet {
+        None => (State::Unjudged, vec![text::main_waits().to_string()], None),
+        Some((claimed, at)) => {
+            let state = health::of_memory(claimed, MAIN);
+            (state, memory_why(state, claimed, MAIN).into_iter().chain([text::main_was(&health::ago(now(), at))]).collect(), Some(claimed))
+        }
+    };
+    all.push(PartNow { state, why, place: Some(Place { claimed: place, limit: MAIN, from: text::of_main().into() }), ..main });
+    let pid = shot::pid();
+    if pid != 0 {
+        all.push(PartNow { why: vec![text::with_main().into()], ..one(Part::Screenshot, text::screenshot(), pid) });
+    }
+    all
+}
+
+fn files_now() -> Option<PartNow> {
+    let now_is = files::current()?;
+    let pid = FILES_PID.load(Ordering::Acquire);
+    let all = if pid == 0 { Vec::new() } else { each_of(&[pid]) };
+    let r = all.first().map(|(_, r)| *r);
+    let none = |state, why: &str| (state, vec![why.to_string()], None);
+    let (state, why, place) = match &now_is.health {
+        Health::Off => return None,
+        Health::Starting => none(State::Unjudged, tr!("刚启动", "It just started")),
+        Health::Stopped(Why::Ended) => none(State::Unwell, text::stopped()),
+        Health::Stopped(Why::NoFolder) => none(State::Unwell, text::no_folder()),
+        Health::Stopped(Why::NotStarted | Why::Version) => none(State::Unwell, text::not_started()),
+        Health::Running(s) => {
+            let place = |claimed| files_limit(&now_is, s.names).map(|limit| Place { claimed, limit, from: text::of_files(s.names) });
+            match (s.state, r, place(r.map(|r| r.claimed))) {
+                (Index::NoFolder, ..) => none(State::Unwell, text::no_folder()),
+                (Index::Building, ..) => (State::Unjudged, vec![text::building().into()], place(None)),
+                (Index::CatchingUp, ..) => (State::Unjudged, vec![text::catching_up().into()], place(None)),
+                (Index::Current, Some(r), Some(place)) => {
+                    let state = health::of_memory(r.claimed, place.limit);
+                    (state, memory_why(state, r.claimed, place.limit).into_iter().collect(), Some(place))
+                }
+                (Index::Current, _, place) => (State::Unjudged, vec![tr!("读不到它的占用", "What it uses can’t be read").to_string()], place),
+            }
+        }
+    };
+    Some(PartNow { part: Part::Files, name: text::files().into(), state, why, used: r.map(|r| Used { memory: r.used, cpu: r.cpu }), claimed: r.map(|r| r.claimed), place, processes: rows(&all), ..PartNow::default() })
+}
+
+/// How a plug-in that runs is, and why, or why that is not said.
+fn plugin_state(seen: &Seen, limit: u64) -> (State, Vec<String>) {
+    let Some(j) = seen.judged.filter(|_| seen.rests) else {
+        let why = match seen.doing {
+            Some(Job::Starting) => text::starts().to_string(),
+            Some(job) => text::works(job),
+            None if seen.panel => text::panel().into(),
+            None if seen.window => text::window().into(),
+            None => text::soon().into(),
+        };
+        return (State::Unjudged, vec![why]);
+    };
+    let busy = (j.processor.0 > State::Well).then(|| text::busy(&health::percent(j.processor.1)));
+    (j.state(), memory_why(j.memory, j.claimed, limit).into_iter().chain(busy).collect())
+}
+
+fn plugin_part(of: &Of, icons: &HashMap<String, Picture>) -> PartNow {
+    PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id)).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
+}
+
+fn plugins_now() -> Vec<PartNow> {
+    let Some((stands, icons)) = with(|a| (a.plugins.standing(), a.plugins.icons())) else { return Vec::new() };
+    let at = now();
+    let mut all = Vec::new();
+    for s in stands {
+        let recent = on(|h| h.recent(&s.of.id)).flatten();
+        let limit = s.of.limit();
+        let from = if s.of.memory.is_some() { text::by_author() } else { text::common() };
+        let base = PartNow { ends: true, asks: s.asks, ..plugin_part(&s.of, &icons) };
+        all.push(match s.stage {
+            Standing::Runs { seen, pids, cpu } => {
+                let each = each_of(&pids);
+                let r = sum(&each.iter().map(|(_, r)| *r).collect::<Vec<_>>());
+                let (state, mut why) = plugin_state(&seen, limit);
+                why.extend(recent.map(|(t, when)| text::went(&t.short(), &health::ago(at, when))));
+                let claimed = r.map(|r| r.claimed);
+                PartNow { state, why, runs: true, used: r.map(|r| Used { memory: r.used, cpu: cpu.unwrap_or(r.cpu) }), claimed, place: Some(Place { claimed: claimed.filter(|_| seen.judged.is_some()), limit, from: from.into() }), processes: rows(&each), ..base }
+            }
+            Standing::Failed { trouble, at: when, waits } => {
+                let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });
+                PartNow { state: State::Unwell, why: vec![why], ends: waits, place: Some(Place { claimed: None, limit, from: from.into() }), ..base }
+            }
+        });
+    }
+    // One that is not kept running and went wrong is told of for a while (REQ-462 ⑥).
+    let gone = on(|h| {
+        h.recent("");
+        h.ended.clone()
+    });
+    for (id, trouble, when) in gone.unwrap_or_default() {
+        if all.iter().any(|p| p.part == Part::Plugin(id.clone())) {
+            continue;
+        }
+        let Some(of) = plugins::installed_as(&id) else { continue };
+        let from = if of.memory.is_some() { text::by_author() } else { text::common() };
+        all.push(PartNow { state: State::Unwell, why: vec![text::went(&trouble.short(), &health::ago(at, when))], place: Some(Place { claimed: None, limit: of.limit(), from: from.into() }), ..plugin_part(&of, &icons) });
+    }
+    all
+}
+
+/// Everything the page shows, read now.
+fn current() -> RunningNow {
+    with(|a| a.plugins.judge());
+    take_news();
+    files_read();
+    let plugins = plugins_now();
+    let idle = plugins::installed_ids().iter().filter(|id| !plugins.iter().any(|p| p.part == Part::Plugin((*id).clone()))).count();
+    let parts = main_now().into_iter().chain(files_now()).chain(plugins).collect();
+    let records = on(|h| {
+        if h.kept.tidy(now()) {
+            h.save();
+        }
+        h.kept.records.clone()
+    });
+    RunningNow { parts, idle, installed: usage::installed().unwrap_or(0), processors: usage::processors(), records: records.unwrap_or_default() }
+}
+
+/// The error text the plug-in wrote itself as it failed the way `record` tells, if it did (REQ-465 ④): one from another time
+/// is not this one's.
+fn said(record: &Record) -> Option<String> {
+    let Part::Plugin(id) = &record.part else { return None };
+    let file = std::fs::File::open(on(|h| plugins::folder_of(&h.data_dir, id))?.join(SAID)).ok()?;
+    let written = file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    if written.abs_diff(record.at) > SAID_WITHIN {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(SAID_MOST).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    let text: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+    Some(text.trim().to_string()).filter(|t| !t.is_empty())
+}
+
+fn act(act: RunningAct) -> Acted {
+    match act {
+        RunningAct::End(id) => {
+            unwell(&id);
+            gui::end_plugin(&id);
+            on(|h| h.ended.retain(|(of, ..)| *of != id));
+            take_news();
+            Acted::Done
+        }
+        RunningAct::Restart(id) => {
+            unwell(&id);
+            gui::end_plugin(&id);
+            let started = with(|a| a.plugins.keeps(&id).then(|| a.plugins.start_kept(&id))).flatten();
+            take_news();
+            match started {
+                Some(true) => Acted::Done,
+                Some(false) => Acted::Failed,
+                None => Acted::Opens,
+            }
+        }
+        RunningAct::Delete(record) => {
+            let gone = on(|h| {
+            let before = h.kept.records.clone();
+            h.kept.records.retain(|r| !r.same(&record));
+            let saved = h.save();
+            if !saved {
+                h.kept.records = before;
+            }
+            saved
+            });
+            if gone == Some(true) { Acted::Done } else { Acted::Failed }
+        }
+    }
+}
+
+/// What is wrong with plug-in `id` is written down as it is now, before it is ended.
+fn unwell(id: &str) {
+    with(|a| a.plugins.note_unwell(id));
+    take_news();
+}
+
+// ---- the 数据 page
+
+/// How many records there are, and the space they take.
+pub(super) fn count() -> (usize, u64) {
+    on(|h| (h.kept.records.len(), std::fs::metadata(&h.file).map_or(0, |m| m.len()))).unwrap_or_default()
+}
+
+/// 清空日志 takes them too (REQ-432), with what the plug-ins had at rest (REQ-466).
+pub(super) fn clear() -> bool {
+    on(|h| {
+        match std::fs::remove_file(&h.file) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return false,
+            _ => {}
+        }
+        (h.kept, h.unread, h.dirty) = (Kept::default(), false, false);
+        true
+    })
+    .unwrap_or(true)
+}
+
+/// Plug-in `id` was removed: what it had at rest is forgotten; its records stay (REQ-464 ④).
+pub(super) fn removed(id: &str) {
+    on(|h| {
+        h.ended.retain(|(of, ..)| of != id);
+        if h.kept.highs.remove(id).is_some() {
+            h.save();
+        }
+    });
+}

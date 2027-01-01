@@ -508,6 +508,7 @@ impl Plugins {
 
     pub(super) fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize, what: For) -> Option<(u64, Calls, Stop)> {
         let plugin = self.runtime.plugins().get(index)?.clone();
+        let watch = self.watch_for(&plugin);
         self.background.runs += 1;
         let run = self.background.runs;
         let alone = !plugin.opens_panel();
@@ -515,7 +516,7 @@ impl Plugins {
             // One that was there for its settings and is on its way out saves nothing over what this one reads.
             self.edited.entry(plugin.id.clone()).or_default().store(0, Ordering::Release);
         }
-        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(what == For::Own), asked: AtomicBool::new(what == For::Answers), windows: AtomicBool::new(alone && gen != 0), watch: watch::Watch::new(&plugin), ..Status::default() });
+        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(what == For::Own), asked: AtomicBool::new(what == For::Answers), windows: AtomicBool::new(alone && gen != 0), watch, ..Status::default() });
         status.preview.wanted.store(what == For::Preview, Ordering::Release);
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
         let why = match what {

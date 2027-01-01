@@ -1339,7 +1339,7 @@ fn ware(l: &Live, e: &Entry, standing: &Standing) -> Ware {
     } else {
         installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true, sign: None })
     };
-    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end }
+    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end, ..Ware::default() }
 }
 
 /// In place of the word on the button of one that is on its way.

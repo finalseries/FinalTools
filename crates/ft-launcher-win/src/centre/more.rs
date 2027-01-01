@@ -159,7 +159,7 @@ pub mod text {
     pub const IMPORT_NOTE: Text = Text::new("用备份替换现在的全部设置和自定义内容，不是合并。", "Replaces all current settings and customizations. It doesn’t merge them.");
     pub const RESTORE: Text = Text::new("恢复默认设置", "Restore default settings");
     pub const RESTORE_NOTE: Text = Text::new("设置回到默认，自定义内容保留。", "Settings go back to their defaults. Customizations are kept.");
-    pub const BACKUP_NOTE: Text = Text::new("自定义内容是自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎和不呼出名单。备份不包含剪贴板历史、使用历史、笔记、文件搜索的索引、截图与录屏的记录、图里认出的文字、日志、崩溃记录，以及外观主题的图片。", "Customizations are items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, and the Do-Not-Summon List. A backup doesn’t include clipboard history, usage history, notes, the file search index, what is noted of screenshots and recordings, the text recognized in images, logs, crash records, or the images of a theme.");
+    pub const BACKUP_NOTE: Text = Text::new("自定义内容是自添条目、别名、固定、停用清单、应用与动作的快捷键、搜索引擎和不呼出名单。备份不包含剪贴板历史、使用历史、笔记、文件搜索的索引、截图与录屏的记录、图里认出的文字、日志、崩溃记录、异常记录，以及外观主题的图片。", "Customizations are items you added, aliases, pins, turned-off items, app and action shortcuts, search engines, and the Do-Not-Summon List. A backup doesn’t include clipboard history, usage history, notes, the file search index, what is noted of screenshots and recordings, the text recognized in images, logs, crash records, problem reports, or the images of a theme.");
     pub const VERSION: Text = Text::new("版本", "Version");
     pub const LICENCE: Text = Text::new("许可证", "License");
     pub const CHECK_DO: Text = Text::new("检查", "Check");

@@ -232,7 +232,7 @@ fn hwnd() -> Option<HWND> {
     WINDOW.with(|w| w.borrow().as_ref().map(|h| HWND(h.hwnd() as *mut _)))
 }
 
-fn is_open() -> bool {
+pub(super) fn is_open() -> bool {
     OPEN.with(|o| o.get())
 }
 
@@ -1274,6 +1274,7 @@ pub(super) fn open(what: Show, launcher: Option<HWND>, opened: impl FnOnce()) ->
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         } else if !was_open {
+            health::windows(true);
             let _ = ShowWindow(hwnd, if maximised { SW_SHOWMAXIMIZED } else { SW_SHOW });
         }
         let _ = SetForegroundWindow(hwnd);
@@ -1317,6 +1318,7 @@ fn hide_now() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        health::windows(false);
     }
     EVENTS.with(|q| q.borrow_mut().clear());
     change(|n| {

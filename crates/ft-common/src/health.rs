@@ -304,6 +304,11 @@ impl Course {
         all.split_off(all.len().saturating_sub(STEPS))
     }
 
+    /// Whether that was the last thing that happened.
+    pub fn ends_with(&self, did: Did) -> bool {
+        self.0.last().is_some_and(|s| s.did == did)
+    }
+
     /// What was read last.
     pub fn claimed(&self) -> Option<u64> {
         self.0.iter().rev().find_map(|s| s.claimed)

@@ -136,11 +136,12 @@ mod preview;
 mod together;
 pub(super) mod watch;
 
-use ft_common::health::Did;
+use ft_common::health::{self, Did};
 use watch::News;
 
 pub(super) use background::Asked;
 pub(super) use preview::{Previewer, Shows};
+pub(super) use kept::folder_of;
 use kept::Keeper;
 use native::Native;
 pub use native::{Fault, Stop};
@@ -2859,6 +2860,8 @@ pub struct Plugins {
     opened: Vec<String>,
     /// What their processes did and came to since [`Plugins::take_news`].
     news: Vec<News>,
+    /// What the processes that are over did, by plug-in, with its version then.
+    courses: HashMap<String, (String, health::Course)>,
     /// The settings of a plug-in's own that 我的扩展 shows.
     own: Option<own::Own>,
     /// They are over, or started again: the pages do not know yet.
@@ -2948,6 +2951,7 @@ impl Plugins {
             pasting: None,
             opened: Vec::new(),
             news: Vec::new(),
+            courses: HashMap::new(),
             own: None,
             own_news: false,
             wide: ft_common::placement::LAUNCHER_SURFACE.width_dip as f32,
@@ -3330,8 +3334,13 @@ impl Plugins {
             // The generation is live before the loop can end it.
             self.live.store(gen, Ordering::Release);
         }
-        let status = Arc::new(Status { watch: watch::Watch::new(plugin), ..Status::default() });
-        let started = if goes_on { self.open_background(index, gen, &books, from.said) } else { self.start_loop(index, gen, &books, status).map(|(calls, stop)| (0, calls, stop)) };
+        let plugin = plugin.clone();
+        let started = if goes_on {
+            self.open_background(index, gen, &books, from.said)
+        } else {
+            let status = Arc::new(Status { watch: self.watch_for(&plugin), ..Status::default() });
+            self.start_loop(index, gen, &books, status).map(|(calls, stop)| (0, calls, stop))
+        };
         let Some((run, calls, stop)) = started else {
             log(&format!("plugin {id}: could not be opened"));
             self.live.store(0, Ordering::Release);
@@ -3697,6 +3706,7 @@ impl Plugins {
                 let _ = calls.send(Call::Leave);
                 return;
             }
+            self.let_go_of(&calls.status);
             self.background.forget(open.run);
             if open.run != 0 {
                 self.reset_preview(&id);
@@ -9972,6 +9982,21 @@ fn start_install(id: &str, version: Version) {
 /// The plug-in taken out: its folder renamed away first (the commit: a rename that fails changes nothing and says
 /// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
 /// ([`install::remove_recorded`]); and what was kept for it ([`kept`]).
+/// Whether plug-in `id` is from the store: only such a one is called by its name where another is told of (REQ-465 ③).
+pub(super) fn is_listed(id: &str) -> bool {
+    with_live(|l| l.record_known && l.found.iter().any(|f| f.id == id && f.from_store(&l.record))).unwrap_or(false)
+}
+
+/// Plug-in `id`, if it is installed and can run.
+pub(super) fn installed_as(id: &str) -> Option<watch::Of> {
+    with_live(|l| l.found.iter().find_map(|f| f.plugin.as_ref().ok().filter(|p| p.id == id).map(watch::Of::plugin))).flatten()
+}
+
+/// Every installed plug-in that can run.
+pub(super) fn installed_ids() -> Vec<String> {
+    with_live(|l| l.found.iter().filter_map(|f| f.plugin.as_ref().ok()).map(|p| p.id.clone()).collect()).unwrap_or_default()
+}
+
 fn remove(id: &str) {
     if with_live(|l| l.job.is_none() && !l.is_getting(id)).unwrap_or(false) && !withdraw(id) {
         log(&format!("plugins: {id} not removed: its process is still there"));
@@ -10013,6 +10038,7 @@ fn remove(id: &str) {
                 }
             ));
             settings::forbid_account(id);
+            super::health::removed(id);
             // One that will not move now has to before another installation of it runs ([`kept::settle`]).
             discard(kept::set_aside(&data_dir, id).ok().flatten().into_iter().collect());
             with_live(|l| {

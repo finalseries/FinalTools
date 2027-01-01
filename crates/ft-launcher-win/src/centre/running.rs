@@ -1,0 +1,970 @@
+//! 运行状态 (04-preferences' REQ-461 to REQ-466): whether the program and its plug-ins are well, what they use with the last
+//! minute of it, a page for each of them, and the 异常记录.
+//!
+//! What is read, and when something is unwell, is the app's ([`RunningHooks`]). Here is what of it shows, and the minute: it
+//! begins as the page opens and goes with it.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant, SystemTime};
+
+use ft_common::health::{ago, bytes, percent, Part, Record, State, Trouble};
+use ft_common::{tr, trf};
+use ft_plugin_core::protocol::Level;
+use ft_ui::centre::{Bar, Comes, Hero, Item, RowIcon, Share, Sheet, Usage, Verdict, Ware, Zones, COLOURS, SHEET};
+use ft_ui::picture::Picture;
+
+use super::kit::{self, Button, Event, Id, Says, Set};
+use super::plugins::{Drawn, Way};
+
+/// How often everything is read while the page is to be seen, and how much of it is kept.
+pub const EVERY_MS: u32 = 2_000;
+const SAMPLES: usize = 30;
+const MINUTE: Duration = Duration::from_secs(60);
+/// A longer pause between two readings (the window was minimised) begins the minute again.
+const PAUSE: Duration = Duration::from_secs(10);
+
+/// What something uses: the memory as the Task Manager counts it, and the processor time since it started.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Used {
+    pub memory: u64,
+    pub cpu: Duration,
+}
+
+/// What it has for itself against what it may have, in bytes, and where the limit comes from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// None while it is not judged.
+    pub claimed: Option<u64>,
+    pub limit: u64,
+    pub from: String,
+}
+
+/// One that is told of, as it is now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartNow {
+    pub part: Part,
+    pub name: String,
+    /// Of a plug-in.
+    pub version: String,
+    pub picture: Option<Picture>,
+    pub state: State,
+    pub why: Vec<String>,
+    /// None where it could not be read.
+    pub used: Option<Used>,
+    pub claimed: Option<u64>,
+    pub place: Option<Place>,
+    /// Each process, with what of it is in memory.
+    pub processes: Vec<(String, u64)>,
+    pub runs: bool,
+    /// It can be ended here, and the person is asked before.
+    pub ends: bool,
+    pub asks: bool,
+    /// What the version before had at rest, and this one.
+    pub compared: Option<String>,
+}
+
+impl Default for PartNow {
+    fn default() -> PartNow {
+        PartNow {
+            part: Part::Main,
+            name: String::new(),
+            version: String::new(),
+            picture: None,
+            state: State::Unjudged,
+            why: Vec::new(),
+            used: None,
+            claimed: None,
+            place: None,
+            processes: Vec::new(),
+            runs: false,
+            ends: false,
+            asks: false,
+            compared: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RunningNow {
+    pub parts: Vec<PartNow>,
+    /// How many installed plug-ins do not run.
+    pub idle: usize,
+    /// The memory of the computer in bytes, 0 where it could not be read, and its processors.
+    pub installed: u64,
+    pub processors: u32,
+    /// The latest first.
+    pub records: Vec<Record>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RunningAct {
+    End(String),
+    Restart(String),
+    Delete(Box<Record>),
+}
+
+/// What came of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acted {
+    Done,
+    Failed,
+    /// It runs only while the input window has it up: that is where it is started.
+    Opens,
+}
+
+#[derive(Clone, Copy)]
+pub struct RunningHooks {
+    pub current: fn() -> RunningNow,
+    pub act: fn(RunningAct) -> Acted,
+    /// The window comes up (`true`), or has gone.
+    pub windows: fn(bool),
+    /// What a plug-in wrote itself as it failed the way this record tells.
+    pub said: fn(&Record) -> Option<String>,
+    pub copy: fn(&str) -> bool,
+}
+
+mod ids {
+    use super::Id;
+
+    pub const BACK: Id = 1901;
+    pub const KIND: Id = 1902;
+    pub const MINUTE: Id = 1903;
+    pub const NOW: Id = 1904;
+    pub const LIST: Id = 1905;
+    pub const RECORDS: Id = 1906;
+    pub const RESTART: Id = 1907;
+    pub const END: Id = 1908;
+    pub const CANCEL: Id = 1909;
+    pub const DO: Id = 1910;
+    pub const COPY: Id = 1911;
+    pub const DELETE: Id = 1912;
+    pub const SAID: Id = 1913;
+    /// What a card says and nothing is done with.
+    pub const PLAIN: Id = 1914;
+    /// The unhealthy ones over the list, and the records.
+    pub const UNWELL: Id = 1920;
+    pub const RECORD: Id = 1960;
+}
+
+mod text {
+    use super::*;
+
+    pub fn title() -> &'static str {
+        tr!("运行状态", "Running Status")
+    }
+
+    pub fn memory() -> &'static str {
+        tr!("内存", "Memory")
+    }
+
+    pub fn processor() -> &'static str {
+        tr!("处理器", "Processor")
+    }
+
+    pub fn records() -> &'static str {
+        tr!("异常记录", "Problem reports")
+    }
+
+    pub fn well() -> &'static str {
+        tr!("一切正常", "Everything is fine")
+    }
+
+    pub fn unwell(n: usize) -> String {
+        trf!("有 {n} 项不健康", "{n} unhealthy")
+    }
+
+    pub fn high(n: usize) -> String {
+        trf!("有 {n} 项偏高", "{n} using more than usual")
+    }
+
+    pub fn high_too(n: usize) -> String {
+        trf!("另有 {n} 项偏高。", "{n} more using more than usual.")
+    }
+
+    pub fn unjudged(n: usize) -> String {
+        trf!("有 {n} 项现在不判断，原因写在各自的行里。", "{n} not judged right now. Each row says why.")
+    }
+
+    pub fn restart() -> &'static str {
+        tr!("重新启动", "Restart")
+    }
+
+    pub fn end() -> &'static str {
+        tr!("结束", "End")
+    }
+
+    pub fn cancel() -> &'static str {
+        tr!("取消", "Cancel")
+    }
+
+    pub fn copy() -> &'static str {
+        tr!("复制", "Copy")
+    }
+
+    pub fn copied() -> &'static str {
+        tr!("已复制", "Copied")
+    }
+
+    pub fn delete() -> &'static str {
+        tr!("删除", "Delete")
+    }
+
+    pub fn unread() -> &'static str {
+        tr!("读不到", "Not available")
+    }
+
+    pub fn reading() -> &'static str {
+        tr!("正在读取", "Reading")
+    }
+
+    pub fn of_memory(share: &str, installed: u64) -> String {
+        trf!("实际占用，是这台电脑 {} GB 内存的 {share}", "In use, {share} of this computer’s {} GB", installed.div_ceil(1 << 30))
+    }
+
+    pub fn used() -> &'static str {
+        tr!("实际占用", "In use")
+    }
+
+    pub fn of_computer() -> &'static str {
+        tr!("占整台电脑的处理器", "Of all the processors of this computer")
+    }
+
+    pub fn left_out(n: usize) -> String {
+        trf!("，有 {n} 项读不到，没有算进去", ", without {n} that could not be read")
+    }
+
+    pub fn others() -> &'static str {
+        tr!("其他", "Others")
+    }
+
+    pub fn peak(most: &str) -> String {
+        trf!("最近 1 分钟，最高 {most}", "The last minute, {most} at most")
+    }
+
+    pub fn now() -> &'static str {
+        tr!("现在。选一条柱子，可以看那一刻", "Now. Choose a bar to see that moment")
+    }
+
+    pub fn then(secs: u64) -> String {
+        trf!("{secs} 秒前", "{secs} s ago")
+    }
+
+    pub fn to_now() -> &'static str {
+        tr!("回到现在", "Back to Now")
+    }
+
+    pub fn idle(n: usize) -> String {
+        trf!("另外安装了 {n} 个扩展，没有在运行。", "{n} more extensions are installed and not running.")
+    }
+
+    pub fn none_runs() -> &'static str {
+        tr!("现在没有运行", "It is not running")
+    }
+
+    pub fn claimed() -> &'static str {
+        tr!("申请的内存", "Reserved memory")
+    }
+
+    pub fn claimed_note() -> &'static str {
+        tr!("健康按这个数字判断。它包括暂时没有放进内存的部分，所以比实际占用多", "Health goes by this. It includes what is not in memory just now, so it is more than what is in use")
+    }
+
+    pub fn limit() -> &'static str {
+        tr!("上限", "Limit")
+    }
+
+    pub fn now_has(claimed: Option<u64>) -> String {
+        claimed.map_or_else(|| tr!("现在不判断", "Not judged right now").into(), bytes)
+    }
+
+    pub fn processes(n: usize) -> String {
+        trf!("进程（{n} 个）", "Processes ({n})")
+    }
+
+    pub fn stays() -> &'static str {
+        tr!("这是 FinalTools 自己的一部分，不能在这里结束。", "This is a part of FinalTools and can’t be ended here.")
+    }
+
+    pub fn ends_note() -> &'static str {
+        tr!("结束后不会自己再启动，直到你再次打开它。", "Once ended, it does not start by itself until you open it again.")
+    }
+
+    pub fn ask(act: &Ask, name: &str) -> String {
+        if act.again {
+            trf!("重新启动「{name}」？", "Restart “{name}”?")
+        } else {
+            trf!("结束「{name}」？", "End “{name}”?")
+        }
+    }
+
+    pub fn ask_note() -> &'static str {
+        tr!("它有窗口开着、正在工作，或者要由你自己关闭。现在结束，还没有做完或保存的会丢掉。", "It has a window open, is at work, or is for you to close yourself. What is not finished or saved will be lost.")
+    }
+
+    pub fn no_records() -> &'static str {
+        tr!("没有异常记录。", "No problem reports.")
+    }
+
+    pub fn records_note() -> &'static str {
+        tr!("扩展或本程序不健康时写下，只留在这台电脑。最多保留 20 份，30 天后自动删除。", "Written when an extension or FinalTools is unhealthy, and kept on this computer only. At most 20 are kept, for 30 days.")
+    }
+
+    pub fn times(n: u32) -> String {
+        trf!("{n} 次", "{n} times")
+    }
+
+    pub fn attach() -> &'static str {
+        tr!("附上扩展自己写的错误文字", "Attach the extension’s own error text")
+    }
+
+    pub fn attach_note() -> &'static str {
+        tr!("它最能说明原因，但里面可能有文件名等内容。先看一遍，再交给别人", "It says most about the cause, but may hold file names and the like. Read it before you pass it on")
+    }
+
+    pub fn attached() -> &'static str {
+        tr!("扩展自己写的错误文字", "The extension’s own error text")
+    }
+
+    pub fn not_copied() -> &'static str {
+        tr!("没有复制成功，请再试一次。", "Could not copy. Try again.")
+    }
+
+    pub fn not_deleted() -> &'static str {
+        tr!("没有删除成功，请再试一次。", "Could not delete. Try again.")
+    }
+
+    pub fn not_started() -> &'static str {
+        tr!("没有启动成功。", "It could not be started.")
+    }
+}
+
+/// What is asked before it is done.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ask {
+    id: String,
+    name: String,
+    picture: Option<Picture>,
+    /// It is started again after.
+    again: bool,
+}
+
+/// What everything used at one moment.
+struct Sample {
+    at: Instant,
+    parts: Vec<PartNow>,
+    /// Of each, its share of all processors since the reading before; none where there is no such.
+    shares: Vec<Option<f64>>,
+}
+
+/// The record that is read, as it was when it was opened.
+#[derive(Clone)]
+struct Shown {
+    record: Record,
+    at: u64,
+    said: Option<String>,
+    attached: bool,
+    copied: Option<bool>,
+    stuck: bool,
+}
+
+impl Shown {
+    /// What is shown and copied, to the letter.
+    fn text(&self) -> String {
+        let text = self.record.text(self.at);
+        match self.said.as_ref().filter(|_| self.attached) {
+            Some(said) => trf!("{text}\n【{}】\n{said}\n", "{text}\n[{}]\n{said}\n", text::attached()),
+            None => text,
+        }
+    }
+}
+
+enum View {
+    Part(PartNow),
+    Records,
+    Record(Box<Shown>),
+}
+
+#[derive(Default)]
+struct Live {
+    samples: VecDeque<Sample>,
+    idle: usize,
+    installed: u64,
+    records: Vec<Record>,
+    /// 0 is the memory, 1 the processor.
+    kind: usize,
+    chosen: Option<Instant>,
+    /// What was gone to, one from the other.
+    views: Vec<View>,
+    comes: Comes,
+    ask: Option<Ask>,
+    said: String,
+    /// Each with a colour of its own, in the order they were first seen.
+    seen: Vec<Part>,
+    /// What the rows of the last picture stand for.
+    rows: Vec<Part>,
+    unwell: Vec<Part>,
+    listed: Vec<Record>,
+}
+
+thread_local! {
+    static HOOKS: Cell<Option<RunningHooks>> = const { Cell::new(None) };
+    static LIVE: RefCell<Option<Live>> = const { RefCell::new(None) };
+}
+
+/// Installs the page's hooks; from then on the window lists it. Called once, before the message loop.
+pub fn install(hooks: RunningHooks) {
+    HOOKS.with(|h| h.set(Some(hooks)));
+}
+
+pub(super) fn installed() -> bool {
+    HOOKS.with(|h| h.get().is_some())
+}
+
+/// The window comes up, or has gone.
+pub(super) fn windows(up: bool) {
+    if let Some(h) = HOOKS.with(|h| h.get()) {
+        (h.windows)(up);
+    }
+}
+
+fn with_live<R>(f: impl FnOnce(&mut Live) -> R) -> Option<R> {
+    LIVE.with(|l| l.borrow_mut().as_mut().map(f))
+}
+
+pub(super) fn enter() {
+    LIVE.with(|l| *l.borrow_mut() = Some(Live::default()));
+    look();
+}
+
+pub(super) fn leave() {
+    LIVE.with(|l| l.borrow_mut().take());
+}
+
+/// The names and reasons that were read are in the other language: they are read again.
+pub(super) fn language_changed() {
+    if with_live(|l| l.samples.clear()).is_some() {
+        look();
+    }
+}
+
+/// Reads everything. Nothing is held meanwhile: the app may tell this module of something.
+pub(super) fn look() {
+    let Some(hooks) = HOOKS.with(|h| h.get()).filter(|_| LIVE.with(|l| l.borrow().is_some())) else { return };
+    let now = (hooks.current)();
+    with_live(|l| l.take(now, Instant::now()));
+}
+
+impl Live {
+    fn take(&mut self, now: RunningNow, at: Instant) {
+        if self.samples.back().is_some_and(|s| at.saturating_duration_since(s.at) > PAUSE) {
+            self.samples.clear();
+        }
+        let before = self.samples.back();
+        let shares = now.parts.iter().map(|p| {
+            let before = before?;
+            let was = before.parts.iter().find(|b| b.part == p.part)?.used?;
+            let over = at.saturating_duration_since(before.at).as_secs_f64() * f64::from(now.processors.max(1));
+            // One that was started again has had less than before.
+            let spent = p.used?.cpu.checked_sub(was.cpu)?.as_secs_f64();
+            (over > 0.0).then(|| (spent / over).min(1.0))
+        });
+        let shares = shares.collect();
+        for p in &now.parts {
+            if !self.seen.contains(&p.part) {
+                self.seen.push(p.part.clone());
+            }
+        }
+        self.samples.push_back(Sample { at, parts: now.parts, shares });
+        while self.samples.len() > SAMPLES || self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) > MINUTE) {
+            self.samples.pop_front();
+        }
+        if !self.samples.iter().any(|s| Some(s.at) == self.chosen) {
+            self.chosen = None;
+        }
+        (self.idle, self.installed, self.records) = (now.idle, now.installed, now.records);
+    }
+
+    fn latest(&self) -> Option<&Sample> {
+        self.samples.back()
+    }
+
+    /// The moment that is shown.
+    fn moment(&self) -> Option<&Sample> {
+        self.samples.iter().find(|s| Some(s.at) == self.chosen).or_else(|| self.latest())
+    }
+
+    fn find(&self, part: &Part) -> Option<&PartNow> {
+        self.latest()?.parts.iter().find(|p| p.part == *part)
+    }
+
+    /// The colour of `part`: FinalTools' own three have theirs, the plug-ins the next, as they came.
+    fn colour(&self, part: &Part) -> Option<usize> {
+        let of = match part {
+            Part::Main => 0,
+            Part::Screenshot => 1,
+            Part::Files => 2,
+            Part::Plugin(_) => 3 + self.seen.iter().filter(|p| matches!(p, Part::Plugin(_))).position(|p| p == part)?,
+        };
+        (of < COLOURS).then_some(of)
+    }
+
+    fn go(&mut self, view: View) {
+        self.views.push(view);
+        (self.comes, self.chosen, self.said) = (Comes::Right, None, String::new());
+    }
+
+    fn back(&mut self) -> bool {
+        let went = self.views.pop().is_some();
+        if went {
+            (self.comes, self.chosen, self.said) = (Comes::Left, None, String::new());
+        }
+        went
+    }
+}
+
+impl Sample {
+    /// What part `i` uses of what is looked at: in bytes, or as a share of all processors.
+    fn use_of(&self, i: usize, kind: usize) -> Option<f64> {
+        if kind == 0 { self.parts[i].used.map(|u| u.memory as f64) } else { self.shares[i] }
+    }
+
+    /// All of those `of` holds for; none when none of them could be read.
+    fn all(&self, kind: usize, of: impl Fn(&PartNow) -> bool) -> Option<f64> {
+        (0..self.parts.len()).filter(|i| of(&self.parts[*i])).filter_map(|i| self.use_of(i, kind)).reduce(|a, b| a + b)
+    }
+
+    fn says(&self, i: usize, kind: usize) -> String {
+        match self.use_of(i, kind) {
+            Some(u) => amount(u, kind),
+            None if kind == 1 && self.parts[i].used.is_some() => text::reading().into(),
+            None => text::unread().into(),
+        }
+    }
+}
+
+fn amount(used: f64, kind: usize) -> String {
+    if kind == 0 { bytes(used as u64) } else { percent((used * 1000.0).round() as u32) }
+}
+
+fn level(state: State) -> Option<Level> {
+    match state {
+        State::Unjudged => None,
+        State::Well => Some(Level::Info),
+        State::High => Some(Level::Warning),
+        State::Unwell => Some(Level::Error),
+    }
+}
+
+fn icon(part: &Part) -> Option<RowIcon> {
+    match part {
+        // Devices, Crop, FolderHorizontal.
+        Part::Main => Some(RowIcon::Tile('\u{E772}')),
+        Part::Screenshot => Some(RowIcon::Tile('\u{E7A8}')),
+        Part::Files => Some(RowIcon::Tile('\u{F12B}')),
+        Part::Plugin(_) => None,
+    }
+}
+
+fn key(part: &Part) -> String {
+    match part {
+        Part::Main => "main".into(),
+        Part::Screenshot => "screenshot".into(),
+        Part::Files => "files".into(),
+        Part::Plugin(id) => format!("plugin {id}"),
+    }
+}
+
+/// How it stands, with why.
+fn stands(p: &PartNow) -> String {
+    let why = p.why.join(tr!("；", "; "));
+    if why.is_empty() { p.state.name().into() } else { trf!("{}：{why}", "{}: {why}", p.state.name()) }
+}
+
+fn secs() -> u64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+// ---- what shows
+
+/// Another number for each place of the page: each is scrolled by itself.
+pub(super) fn place() -> u32 {
+    with_live(|l| match l.views.last() {
+        None => 0,
+        Some(View::Records) => 1,
+        Some(View::Record(_)) => 2,
+        Some(View::Part(p)) => 3 + l.seen.iter().position(|s| *s == p.part).unwrap_or(0) as u32,
+    })
+    .unwrap_or(0)
+}
+
+pub(super) fn drawn() -> Drawn {
+    with_live(|l| {
+        let mut items = Vec::new();
+        let (back, title, picture) = match l.views.last() {
+            None => (None, String::new(), None),
+            Some(View::Part(p)) => (Some(text::title()), p.name.clone(), p.picture.clone()),
+            Some(View::Records) => (Some(text::title()), text::records().into(), None),
+            Some(View::Record(s)) => {
+                let from = match l.views.iter().rev().nth(1) {
+                    Some(View::Part(p)) => p.name.clone(),
+                    _ => text::records().into(),
+                };
+                let bar = Some(Bar { back: Some((ids::BACK, from)), title: s.record.name.here().into(), picture: None });
+                record_items(s, &mut items);
+                return Drawn { items, bar, comes: l.comes, sheet: l.ask.as_ref().map(asks), ..Drawn::default() };
+            }
+        };
+        match l.views.last() {
+            None => l.main_items(&mut items),
+            Some(View::Records) => l.records_items(&mut items),
+            _ => l.part_items(&mut items),
+        }
+        let bar = back.map(|name| Bar { back: Some((ids::BACK, name.into())), title, picture });
+        Drawn { items, bar, comes: l.comes, sheet: l.ask.as_ref().map(asks), ..Drawn::default() }
+    })
+    .unwrap_or_default()
+}
+
+fn asks(a: &Ask) -> Sheet {
+    Sheet::Ask {
+        picture: a.picture.clone(),
+        icon: None,
+        title: text::ask(a, &a.name),
+        note: String::new(),
+        texts: vec![kit::text(text::ask_note())],
+        buttons: vec![kit::button(ids::CANCEL, text::cancel()), kit::strong_if(ids::DO, if a.again { text::restart() } else { text::end() }, true)],
+    }
+}
+
+fn verdict(parts: &[PartNow]) -> Verdict {
+    let count = |state| parts.iter().filter(|p| p.state == state).count();
+    let (bad, high, none) = (count(State::Unwell), count(State::High), count(State::Unjudged));
+    let (level, title, mut note) = match (bad, high) {
+        (0, 0) => (Level::Info, text::well().to_string(), String::new()),
+        (0, _) => (Level::Warning, text::high(high), String::new()),
+        (_, 0) => (Level::Error, text::unwell(bad), String::new()),
+        _ => (Level::Error, text::unwell(bad), text::high_too(high)),
+    };
+    // The screenshot program is never judged by itself.
+    let none = none - parts.iter().filter(|p| p.part == Part::Screenshot && p.state == State::Unjudged).count();
+    if none > 0 {
+        if !note.is_empty() {
+            note.push_str(tr!("", " "));
+        }
+        note.push_str(&text::unjudged(none));
+    }
+    Verdict { level: Some(level), title, note }
+}
+
+impl Live {
+    fn main_items(&mut self, items: &mut Vec<Item>) {
+        let Some(latest) = self.latest() else { return };
+        items.push(Item::Verdict(verdict(&latest.parts)));
+        let unwell: Vec<&PartNow> = latest.parts.iter().filter(|p| p.state == State::Unwell).collect();
+        if !unwell.is_empty() {
+            let rows = unwell.iter().enumerate().map(|(i, p)| {
+                let set = if matches!(p.part, Part::Plugin(_)) { kit::act(text::restart()) } else { kit::info(State::Unwell.name()) };
+                kit::row(ids::UNWELL + i as Id, &p.name, set).detail(&p.why.join("\n"))
+            });
+            items.push(Item::Group(kit::noted(kit::group("", rows), &self.said)));
+        }
+        let unwell = unwell.into_iter().map(|p| p.part.clone()).collect();
+        items.push(Item::Usage(self.usage(None)));
+        let Some(moment) = self.moment() else { return };
+        let mut order: Vec<usize> = (0..moment.parts.len()).collect();
+        let bad = |i: usize| match moment.parts[i].state {
+            State::Unwell => 2,
+            State::High => 1,
+            _ => 0,
+        };
+        let used = |i: usize| moment.use_of(i, self.kind).unwrap_or(-1.0);
+        order.sort_by(|&a, &b| bad(b).cmp(&bad(a)).then(used(b).total_cmp(&used(a))));
+        let rows = order.iter().map(|&i| {
+            let p = &moment.parts[i];
+            Ware {
+                key: key(&p.part),
+                picture: p.picture.clone(),
+                icon: icon(&p.part),
+                name: p.name.clone(),
+                line: stands(p),
+                tone: if p.state == State::Unwell { kit::Tone::Warning } else { kit::Tone::Secondary },
+                level: Some(level(p.state)),
+                value: (moment.says(i, self.kind), moment.says(i, 1 - self.kind)),
+                end: None,
+            }
+        });
+        items.push(Item::Shelf { id: ids::LIST, rows: rows.collect(), empty: Vec::new() });
+        let order = order.iter().map(|&i| moment.parts[i].part.clone()).collect();
+        if self.idle > 0 {
+            items.push(kit::note(&text::idle(self.idle)));
+        }
+        let count = if self.records.is_empty() { tr!("没有", "None").to_string() } else { self.records.len().to_string() };
+        items.push(Item::Group(kit::group("", [kit::row(ids::RECORDS, text::records(), kit::link(&count))])));
+        (self.rows, self.unwell) = (order, unwell);
+    }
+
+    /// What is used at the moment shown and over the minute, by all of them or by one.
+    fn usage(&self, one: Option<&Part>) -> Usage {
+        let kind = self.kind;
+        let of = |p: &PartNow| one.is_none_or(|o| p.part == *o);
+        let Some(moment) = self.moment() else { return Usage::default() };
+        let total = moment.all(kind, of);
+        let waits = kind == 1 && moment.parts.iter().any(|p| of(p) && p.used.is_some());
+        let missing = moment.parts.iter().filter(|p| of(p) && p.used.is_none()).count();
+        let mut note = match (kind, total) {
+            (0, Some(t)) if self.installed > 0 => text::of_memory(&percent((t * 1000.0 / self.installed as f64).round() as u32), self.installed),
+            (0, _) => text::used().into(),
+            _ => text::of_computer().into(),
+        };
+        if one.is_none() && missing > 0 && total.is_some() {
+            note.push_str(&text::left_out(missing));
+        }
+        let mut shares: Vec<Share> = Vec::new();
+        if let Some(total) = total.filter(|t| one.is_none() && *t > 0.0) {
+            let part = |u: f64| (u * 1000.0 / total).round() as u32;
+            let mut rest = 0.0;
+            for (i, p) in moment.parts.iter().enumerate() {
+                let Some(u) = moment.use_of(i, kind) else { continue };
+                match self.colour(&p.part) {
+                    Some(c) => shares.push(Share { colour: Some(c), name: p.name.clone(), value: amount(u, kind), part: part(u) }),
+                    None => rest += u,
+                }
+            }
+            shares.sort_by_key(|s| s.colour);
+            if rest > 0.0 {
+                shares.push(Share { colour: None, name: text::others().into(), value: amount(rest, kind), part: part(rest) });
+            }
+        }
+        let all: Vec<Option<f64>> = self.samples.iter().map(|s| s.all(kind, of)).collect();
+        let most = all.iter().flatten().copied().fold(0.0, f64::max);
+        let chosen = self.chosen.and_then(|at| self.samples.iter().position(|s| s.at == at));
+        let since = self.latest().map_or(0, |l| l.at.saturating_duration_since(moment.at).as_secs_f64().round() as u64);
+        Usage {
+            id: ids::MINUTE,
+            kinds: Some((ids::KIND, vec![text::memory().into(), text::processor().into()], kind)),
+            total: total.map_or_else(|| if waits { text::reading() } else { text::unread() }.into(), |t| amount(t, kind)),
+            note,
+            shares,
+            room: SAMPLES,
+            bars: all.iter().map(|u| u.map(|u| if most > 0.0 { (u * 1000.0 / most).round() as u32 } else { 0 })).collect(),
+            chosen,
+            peak: text::peak(&amount(most, kind)),
+            when: if chosen.is_some() { text::then(since) } else { text::now().into() },
+            back: chosen.map(|_| kit::button(ids::NOW, text::to_now())),
+        }
+    }
+
+    fn part_items(&mut self, items: &mut Vec<Item>) {
+        let Some(View::Part(kept)) = self.views.last() else { return };
+        let here = self.find(&kept.part).cloned();
+        let is_plugin = matches!(kept.part, Part::Plugin(_));
+        let p = here.clone().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, processes: Vec::new(), runs: false, ends: false, asks: false, ..kept.clone() });
+        let mut buttons: Vec<Button> = Vec::new();
+        if is_plugin && here.is_some() {
+            buttons.push(kit::button(ids::RESTART, text::restart()));
+            if p.ends {
+                buttons.push(kit::button(ids::END, text::end()));
+            }
+        }
+        items.push(Item::Hero(Hero { picture: p.picture.clone(), icon: icon(&p.part), name: p.name.clone(), line: p.version.clone(), buttons, ..Hero::default() }));
+        items.push(Item::Verdict(Verdict { level: level(p.state), title: p.state.name().into(), note: p.why.join("\n") }));
+        items.push(kit::warn(&self.said));
+        if let Some(place) = &p.place {
+            items.push(Item::Zones(Zones {
+                // Three times the limit is the end of it.
+                at: place.claimed.filter(|_| place.limit > 0).map(|c| (c as f64 * 1000.0 / (place.limit as f64 * 3.0)).round().min(1000.0) as u32),
+                names: [State::Well, State::High, State::Unwell].map(|s| s.name().into()),
+                borders: [bytes(place.limit), bytes(place.limit * 2)],
+            }));
+        }
+        let mut rows = Vec::new();
+        if let Some(place) = &p.place {
+            rows.push(kit::row(ids::PLAIN, text::claimed(), kit::info(&text::now_has(place.claimed))).detail(text::claimed_note()));
+            rows.push(kit::row(ids::PLAIN, text::limit(), kit::info(&bytes(place.limit))).detail(&place.from));
+        }
+        if let Some(compared) = &p.compared {
+            rows.push(kit::row(ids::PLAIN, tr!("和上一版比较", "Compared with the version before"), kit::info("")).detail(compared));
+        }
+        if !rows.is_empty() {
+            items.push(Item::Group(kit::group("", rows)));
+        }
+        if here.is_some() {
+            items.push(Item::Usage(self.usage(Some(&p.part))));
+        }
+        if !p.processes.is_empty() {
+            let rows = p.processes.iter().map(|(name, used)| kit::row(ids::PLAIN, name, kit::info(&bytes(*used))));
+            items.push(Item::Group(kit::group(&text::processes(p.processes.len()), rows)));
+        }
+        let listed: Vec<Record> = self.records.iter().filter(|r| r.part == p.part).cloned().collect();
+        if !listed.is_empty() {
+            items.push(Item::Group(kit::group(text::records(), record_rows(&listed, false))));
+        }
+        self.listed = listed;
+        if !is_plugin {
+            items.push(kit::note(text::stays()));
+        } else if p.ends {
+            items.push(kit::note(text::ends_note()));
+        }
+    }
+
+    fn records_items(&mut self, items: &mut Vec<Item>) {
+        if self.records.is_empty() {
+            items.push(kit::text(text::no_records()));
+            items.push(kit::note(text::records_note()));
+        } else {
+            items.push(Item::Group(kit::noted(kit::group("", record_rows(&self.records, true)), text::records_note())));
+        }
+        self.listed = self.records.clone();
+    }
+}
+
+fn record_rows(all: &[Record], named: bool) -> Vec<kit::Setting> {
+    let now = secs();
+    all.iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let what = r.trouble.short();
+            let when = if r.times > 1 { format!("{} · {}", text::times(r.times), ago(now, r.at)) } else { ago(now, r.at) };
+            let (title, detail) = if named { (r.name.here().to_string(), what) } else { (what, String::new()) };
+            kit::row(ids::RECORD + i as Id, &title, kit::link(&when)).detail(&detail)
+        })
+        .collect()
+}
+
+fn record_items(s: &Shown, items: &mut Vec<Item>) {
+    items.push(kit::heading(&s.record.trouble.short()));
+    items.push(Item::Box { text: s.text(), rows: 18 });
+    if s.said.is_some() {
+        items.push(Item::Group(kit::group("", [kit::row(ids::SAID, text::attach(), Set::Switch(s.attached)).detail(text::attach_note())])));
+    }
+    items.push(kit::buttons([kit::strong_if(ids::COPY, if s.copied == Some(true) { text::copied() } else { text::copy() }, true), kit::button(ids::DELETE, text::delete())]));
+    items.push(kit::warn(if s.copied == Some(false) {
+        text::not_copied()
+    } else if s.stuck {
+        text::not_deleted()
+    } else {
+        ""
+    }));
+}
+
+// ---- what the person does
+
+/// One step back inside the page; false where there is none.
+pub(super) fn step_back() -> bool {
+    with_live(|l| l.back()).unwrap_or(false)
+}
+
+/// Whether the page had a use for it, and where it leads.
+pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
+    let Some(hooks) = HOOKS.with(|h| h.get()) else { return (false, None) };
+    if with_live(|l| l.ask.is_some()).unwrap_or(false) {
+        match event {
+            Event::Click(ids::DO) => {
+                let Some(ask) = with_live(|l| l.ask.take()).flatten() else { return (true, None) };
+                return (true, ends(hooks, ask.id, ask.again));
+            }
+            Event::Click(ids::CANCEL) | Event::Escape(SHEET) => {
+                with_live(|l| l.ask = None);
+            }
+            _ => {}
+        }
+        return (true, None);
+    }
+    match event {
+        Event::Click(ids::BACK) => {
+            step_back();
+        }
+        Event::Choose(ids::KIND, kind) if *kind < 2 => {
+            with_live(|l| l.kind = *kind);
+        }
+        Event::Choose(ids::MINUTE, at) => {
+            // The newest is now, which goes on.
+            with_live(|l| l.chosen = l.samples.get(*at).map(|s| s.at).filter(|_| at + 1 < l.samples.len()));
+        }
+        Event::Click(ids::NOW) => {
+            with_live(|l| l.chosen = None);
+        }
+        Event::Select(ids::LIST, row) => {
+            with_live(|l| {
+                let Some(part) = l.rows.get(*row) else { return };
+                let Some(p) = l.moment().and_then(|s| s.parts.iter().find(|p| p.part == *part)).cloned() else { return };
+                l.go(View::Part(p));
+            });
+        }
+        Event::Click(ids::RECORDS) => {
+            with_live(|l| l.go(View::Records));
+        }
+        Event::Click(ids::RESTART) | Event::Click(ids::END) => {
+            let part = with_live(|l| if let Some(View::Part(p)) = l.views.last() { Some(p.part.clone()) } else { None }).flatten();
+            return (true, part.and_then(|part| asked(hooks, &part, *event == Event::Click(ids::RESTART))));
+        }
+        Event::Click(ids::COPY) => {
+            let text = with_live(|l| if let Some(View::Record(s)) = l.views.last() { Some(s.text()) } else { None }).flatten();
+            if let Some(text) = text {
+                let copied = (hooks.copy)(&text);
+                shown(|s| (s.copied, s.stuck) = (Some(copied), false));
+            }
+        }
+        Event::Click(ids::SAID) => shown(|s| (s.attached, s.copied) = (!s.attached, None)),
+        Event::Click(ids::DELETE) => {
+            let record = with_live(|l| if let Some(View::Record(s)) = l.views.last() { Some(s.record.clone()) } else { None }).flatten();
+            let Some(record) = record else { return (true, None) };
+            if (hooks.act)(RunningAct::Delete(Box::new(record))) == Acted::Done {
+                step_back();
+                look();
+            } else {
+                shown(|s| (s.copied, s.stuck) = (None, true));
+            }
+        }
+        Event::Click(id) if (ids::UNWELL..ids::RECORD).contains(id) => {
+            let part = with_live(|l| l.unwell.get((id - ids::UNWELL) as usize).cloned()).flatten();
+            return (true, part.and_then(|part| asked(hooks, &part, true)));
+        }
+        Event::Click(id) if (ids::RECORD..ids::RECORD + 40).contains(id) => {
+            let Some(record) = with_live(|l| l.listed.get((id - ids::RECORD) as usize).cloned()).flatten() else { return (true, None) };
+            // Nothing is written by one that hung.
+            let said = if matches!(record.trouble, Trouble::Quit { .. } | Trouble::NotStarted { .. }) { (hooks.said)(&record) } else { None };
+            with_live(|l| l.go(View::Record(Box::new(Shown { record, at: secs(), said, attached: false, copied: None, stuck: false }))));
+        }
+        _ => return (false, None),
+    }
+    (true, None)
+}
+
+fn shown(f: impl FnOnce(&mut Shown)) {
+    with_live(|l| {
+        if let Some(View::Record(s)) = l.views.last_mut() {
+            f(s);
+        }
+    });
+}
+
+/// 重新启动 or 结束 was pressed: it is done, or asked first (REQ-463), by how the plug-in is at this moment.
+fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
+    look();
+    let Part::Plugin(id) = part else { return None };
+    let p = with_live(|l| l.find(part).cloned()).flatten()?;
+    if p.asks {
+        with_live(|l| l.ask = Some(Ask { id: id.clone(), name: p.name, picture: p.picture, again }));
+        super::focus_on(ids::CANCEL);
+        return None;
+    }
+    ends(hooks, id.clone(), again)
+}
+
+fn ends(hooks: RunningHooks, id: String, again: bool) -> Option<Way> {
+    let acted = (hooks.act)(if again { RunningAct::Restart(id.clone()) } else { RunningAct::End(id.clone()) });
+    with_live(|l| l.said = if acted == Acted::Failed { text::not_started().into() } else { String::new() });
+    look();
+    (acted == Acted::Opens).then_some(Way::Open(id))
+}
+
+/// What the search finds the page by.
+pub(super) fn words() -> Vec<&'static str> {
+    vec![tr!("内存占用", "Memory use"), tr!("处理器占用", "Processor use"), text::records(), tr!("健康状态", "Health")]
+}
+
+pub(super) fn title() -> &'static str {
+    text::title()
+}

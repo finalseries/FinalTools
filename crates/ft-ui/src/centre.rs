@@ -32,12 +32,14 @@ mod setting;
 mod shop;
 pub(crate) mod sign;
 mod sketch;
+mod usage;
 
 pub use offers::Offer;
 pub use roster::{Entering, Member, PickRow, Roster, RosterLine, Token};
 pub use setting::{Bar, Comes, Group, Set, Setting, Sketch, Sought, Stage, View};
 pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Strip, Ware, SHEET};
 pub use sign::Sign;
+pub use usage::{Share, Usage, Verdict, Zones, COLOURS};
 
 /// The column of pages: its width, a row's height (a row with a second line is higher) and a group's name's.
 pub const NAV: f32 = 196.0;
@@ -194,6 +196,10 @@ pub enum Item {
     /// What the rows under it are, and which of them.
     Strip(Strip),
     Hero(Hero),
+    /// Whether all is well, what is used, and where something stands between normal and unhealthy.
+    Verdict(Verdict),
+    Usage(Usage),
+    Zones(Zones),
     /// Screenshots side by side: a press on one is [`Event::Choose`].
     Shots { id: Id, shots: Vec<Shot> },
     /// What a thing does, with the facts about it beside that where there is room.
@@ -215,6 +221,7 @@ impl Item {
         match self {
             Item::Buttons(buttons) => buttons.iter().collect(),
             Item::Hero(hero) => hero.buttons.iter().collect(),
+            Item::Usage(usage) => usage.back.iter().collect(),
             Item::Tokens { button, .. } => button.iter().collect(),
             Item::Group(group) => group.all_buttons(),
             Item::Shelf { rows, empty, .. } if rows.is_empty() => empty.iter().flat_map(Item::all_buttons).collect(),
@@ -905,7 +912,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 let after = std::mem::take(&mut apart) || !out.is_empty();
                 out.push((after, Part::Own(at)));
             }
-            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } => {
+            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Strip(_) | Item::Hero(_) | Item::Verdict(_) | Item::Usage(_) | Item::Zones(_) | Item::Shots { .. } | Item::About { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -1951,6 +1958,9 @@ impl Centre {
                 Item::Strip(strip) => Some(self.strip(strip, look, window, cx)),
                 Item::Group(group) => Some(self.group(group, scene, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
+                Item::Verdict(v) => Some(self.verdict(v, look)),
+                Item::Usage(u) => Some(self.usage(u, look, window, cx)),
+                Item::Zones(z) => Some(self.zones(z, look)),
                 Item::Shots { id, shots } => Some(self.shots(*id, shots, look, window.scale_factor())),
                 Item::About { blocks, facts } => Some(self.about(blocks, facts, look, f32::from(window.viewport_size().width) - NAV)),
                 _ => self.own(*at, scene, look, cx),

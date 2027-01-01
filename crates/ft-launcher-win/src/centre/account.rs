@@ -542,7 +542,7 @@ pub fn items(out: &mut Vec<Item>) {
                 out.push(Item::Group(kit::noted(kit::group("", rows), text::SCOPE.s())));
                 if !kept.allowed.is_empty() {
                     let end = || Some(Act { label: text::TAKE_BACK.s().into(), enabled: true, ..Act::default() });
-                    let row = |(id, name): (&String, &String)| Ware { key: id.clone(), picture: None, name: name.clone(), line: text::MAY_SEND.s().into(), tone: Tone::Secondary, end: end() };
+                    let row = |(id, name): (&String, &String)| Ware { key: id.clone(), picture: None, name: name.clone(), line: text::MAY_SEND.s().into(), tone: Tone::Secondary, end: end(), ..Ware::default() };
                     out.push(kit::heading(text::ALLOWED.s()));
                     out.push(kit::note(text::ALLOWED_NOTE.s()));
                     out.push(Item::Shelf { id: ID_ALLOWED, rows: kept.allowed.iter().map(row).collect(), empty: Vec::new() });

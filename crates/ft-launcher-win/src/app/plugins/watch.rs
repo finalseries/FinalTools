@@ -145,8 +145,17 @@ fn job_of(call: &Call) -> Job {
 }
 
 impl Watch {
-    pub(super) fn new(plugin: &Plugin) -> Watch {
-        Watch { of: Arc::new(Of::plugin(plugin)), inner: Mutex::default() }
+    /// Of a process about to be started, after what the plug-in's earlier ones did (`before`, in which version).
+    pub(super) fn new(plugin: &Plugin, before: Option<(String, Course)>) -> Watch {
+        let of = Of::plugin(plugin);
+        let mut inner = Inner::default();
+        if let Some((version, course)) = before {
+            inner.course = course;
+            if version != of.version {
+                inner.course.push(Step { at: now(), who: None, did: Did::Updated, claimed: None });
+            }
+        }
+        Watch { of: Arc::new(of), inner: Mutex::new(inner) }
     }
 
     pub(super) fn of(&self) -> Arc<Of> {
@@ -459,6 +468,11 @@ impl Plugins {
 
     /// Plug-in `id` is started again after it was ended, or stopped by itself. Whether it was; one that is not kept running is to
     /// be opened otherwise.
+    /// Whether `id` is one that is kept running without a panel.
+    pub(in crate::app) fn keeps(&self, id: &str) -> bool {
+        self.runtime.plugins().iter().any(|p| p.id == id && p.background)
+    }
+
     pub(in crate::app) fn start_kept(&mut self, id: &str) -> bool {
         let Some(index) = self.runtime.plugins().iter().position(|p| p.id == id && p.background) else { return false };
         if self.is_withheld(id) || self.background.is_over() {
@@ -477,16 +491,32 @@ impl Plugins {
     pub(super) fn panel_ended(&mut self, fault: &Fault) {
         let Some(open) = self.open.as_ref().filter(|o| o.run == 0) else { return };
         let Some(watch) = open.calls.as_ref().map(|c| &c.status.watch) else { return };
-        if let Some(facts) = watch.ended(fault, 1) {
-            let quit = News::Did(watch.of(), Did::Quit);
-            self.news.extend([quit, News::Trouble(Box::new(facts))]);
+        let facts = watch.ended(fault, 1);
+        let status = open.calls.as_ref().map(|c| c.status.clone());
+        if let Some(facts) = facts {
+            self.news.extend([News::Did(facts.of.clone(), Did::Quit), News::Trouble(Box::new(facts))]);
+        }
+        if let Some(status) = status {
+            self.let_go_of(&status);
         }
     }
 
-    /// Process `status` is none the window knows from here on: what it had at rest is kept.
+    /// The watch of a process about to be started for `plugin`.
+    pub(super) fn watch_for(&mut self, plugin: &Plugin) -> Watch {
+        Watch::new(plugin, self.courses.remove(&plugin.id))
+    }
+
+    /// Process `status` is none the window knows from here on: what it had at rest is kept, and what it did, for a record about the
+    /// next one.
     pub(super) fn let_go_of(&mut self, status: &Status) {
-        status.watch.judge(Instant::now(), false);
-        self.news.extend(status.watch.take_highest().map(|most| News::Rested(status.watch.of.clone(), most)));
+        let (watch, of) = (&status.watch, &status.watch.of);
+        watch.judge(Instant::now(), false);
+        self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most)));
+        let mut course = watch.inner().course.clone();
+        if !course.ends_with(Did::Quit) {
+            course.push(Step { at: now(), who: None, did: Did::Ended, claimed: None });
+        }
+        self.courses.insert(of.id.clone(), (of.version.clone(), course));
     }
 }
 

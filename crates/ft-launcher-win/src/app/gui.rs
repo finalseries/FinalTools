@@ -396,6 +396,10 @@ pub(super) fn show() {
     if let Some(i) = input() {
         i.comes_up();
     }
+    health::windows(true);
+    if !is_quiet() {
+        health::called();
+    }
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
         let _ = ShowWindow(h.input, if is_quiet() { SW_SHOWNOACTIVATE } else { SW_SHOW });
@@ -664,6 +668,7 @@ fn plugin_results() {
     .flatten() {
         plugin_outcome(out);
     }
+    health::take_news();
     for key in with(|a| a.plugins.take_opened()).unwrap_or_default() {
         dispatch(Event::PluginOpened(key));
     }
