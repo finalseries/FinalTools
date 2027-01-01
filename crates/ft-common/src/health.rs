@@ -461,11 +461,13 @@ pub struct Most {
     /// The same of what was read since this [`Moment::border`].
     new: Option<(u64, Instant)>,
     border: Option<Instant>,
+    /// Nothing from before this border counts, whenever it is heard of ([`Most::since`]).
+    from: Option<Instant>,
 }
 
 impl Most {
     pub fn read(&mut self, claimed: u64, at: Moment) {
-        let Some(when) = at.0 else { return };
+        let Some(when) = at.0.filter(|_| at.1.border >= self.from) else { return };
         if self.border < at.1.border {
             (self.new, self.border) = (None, at.1.border);
         }
@@ -479,7 +481,7 @@ impl Most {
     /// Of what was read after `then`, the last border.
     pub fn since(&self, then: Instant) -> Most {
         let new = self.new.filter(|_| self.border >= Some(then));
-        Most { all: new, new, border: self.border }
+        Most { all: new, new, border: self.border.max(Some(then)), from: Some(then) }
     }
 
     pub fn get(&self) -> Option<(u64, Instant)> {
@@ -512,6 +514,8 @@ pub struct Growth {
     /// The same with what was done since this [`Moment::border`] alone.
     new: Vec<(Over, u64, u32, u64)>,
     border: Option<Instant>,
+    /// Nothing from before this border counts, whenever it is heard of ([`Growth::since`]).
+    from: Option<Instant>,
 }
 
 /// What was done over and over.
@@ -528,10 +532,15 @@ pub enum Over {
 impl Growth {
     /// It did `what`, and has `claimed` after it `at` that moment. Where that is not known, what was before says nothing of each time.
     pub fn did(&mut self, what: Over, claimed: Option<u64>, at: Moment) {
-        if self.border != at.1.border {
+        if at.1.border < self.from {
+            return;
+        }
+        if self.border < at.1.border {
             (self.new, self.border) = (self.uncounted(), at.1.border);
         }
-        for all in [&mut self.all, &mut self.new] {
+        // One of before the border may be heard of after it.
+        let new = (self.border == at.1.border).then_some(&mut self.new);
+        for all in [Some(&mut self.all), new].into_iter().flatten() {
             let Some(claimed) = claimed else {
                 all.retain(|(of, ..)| *of != what);
                 continue;
@@ -554,7 +563,7 @@ impl Growth {
     /// With what was done after `then`, the last border, alone.
     pub fn since(&self, then: Instant) -> Growth {
         let all = if self.border >= Some(then) { self.new.clone() } else { self.uncounted() };
-        Growth { new: all.clone(), all, border: self.border }
+        Growth { new: all.clone(), all, border: self.border.max(Some(then)), from: Some(then) }
     }
 
     /// The one that left most, if it did at least twice. A panel's or a window's goes before what was done in it.
@@ -1389,10 +1398,16 @@ mod tests {
         let most = most.since(start + Duration::from_secs(2));
         assert_eq!((most.get(), most.since(end).get()), (Some((400, end)), None));
         // Whichever is heard of first.
+        let (two, three) = (start + Duration::from_secs(2), start + Duration::from_secs(3));
         let mut most = Most::default();
         most.read(5, at(3, Some(2)));
         most.read(9, at(1, None));
-        assert_eq!((most.get(), most.since(start + Duration::from_secs(2)).get()), (Some((9, start + Duration::from_secs(3))), Some((5, start + Duration::from_secs(3)))));
+        assert_eq!((most.get(), most.since(two).get()), (Some((9, three)), Some((5, three))));
+        // Also after the rest was forgotten, with something read since or not.
+        for (mut most, left) in [(most.since(two), Some((5, three))), (Most::default().since(two), None)] {
+            most.read(9, at(1, None));
+            assert_eq!(most.get(), left);
+        }
     }
 
     #[test]
@@ -1429,6 +1444,19 @@ mod tests {
         assert_eq!(g.clue(), Some(Clue::Grows { what: Over::Panel, times: 2, each: 2 * MB }));
         g.did(Over::Panel, Some(26 * MB), after);
         assert!(matches!(g.clue(), Some(Clue::Grows { times: 3, .. })));
+        // One from before that border, which is heard of late, is none of those: also once the rest was forgotten.
+        for forgotten in [false, true] {
+            let mut g = Growth::default();
+            g.did(Over::Panel, Some(20 * MB), before);
+            if forgotten {
+                g = g.since(then);
+            }
+            for (mb, at) in [(22, after), (24, after), (20, before), (26, after)] {
+                g.did(Over::Panel, Some(mb * MB), at);
+            }
+            assert_eq!(g.since(then).clue(), Some(Clue::Grows { what: Over::Panel, times: 3, each: 2 * MB }), "{forgotten}");
+            assert!(!forgotten || g.clue() == g.since(then).clue());
+        }
     }
 
     /// Of two things in one second the one that came first stands first, whoever did them.
