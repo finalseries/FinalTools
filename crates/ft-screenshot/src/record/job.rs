@@ -459,7 +459,7 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
     let file = (whole && calm && !leaving())
         .then(|| in_order(plan, &name, &path, &times, leaving))
         .flatten()
-        .or_else(|| named(&path, &plan.folder, &name));
+        .or_else(|| files::give_name(&path, &plan.folder, name.finished()));
     // It keeps the name of an unfinished one if there is no other.
     let (file, number) = file.unwrap_or_else(|| {
         let number = files::Number::of(&path).ok();
@@ -470,15 +470,6 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         number,
         ended,
     }
-}
-
-/// The film under its own name, with its number. That is from before, for
-/// another program can know the name.
-type Named = (PathBuf, Option<files::Number>);
-
-fn named(file: &Path, folder: &Path, name: &FilmName) -> Option<Named> {
-    let number = files::Number::of(file).ok();
-    files::give_name(file, folder, name.finished()).map(|file| (file, number))
 }
 
 /// What to tell. What stopped it is told, and not what came of that.
@@ -513,7 +504,7 @@ fn in_order(
     path: &Path,
     times: &[u64],
     leaving: impl Fn() -> bool,
-) -> Option<Named> {
+) -> Option<files::Named> {
     let size = std::fs::metadata(path).ok()?.len();
     if files::free(&plan.folder)? < size + LEAST_FREE {
         return None;
@@ -524,7 +515,7 @@ fn in_order(
             Err(Error::Exists) => continue,
             Err(_) => return None,
             Ok(()) => {
-                let file = named(&copy, &plan.folder, name);
+                let file = files::give_name(&copy, &plan.folder, name.finished());
                 // One of the two goes, never both.
                 files::remove(if file.is_some() { path } else { &copy });
                 return file;

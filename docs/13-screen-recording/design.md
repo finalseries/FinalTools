@@ -120,7 +120,7 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **A GIF is made from the film**, also when it was chosen before. So a crash or a full disk leaves the film, and the film can be
   made into another GIF. It can be cancelled until the GIF gets its name, also between two names that are tried. A cancel during
   the very rename that succeeds is too late, and the notice says that the GIF is there. The film goes only after that, and only
-  that very file, not one that has its name by then. If it can not be deleted, the notice says so.
+  that very file as it was, not one that has its name by then. If it can not be deleted, the notice says so.
 - **Each picture of a GIF has colours of its own.** Only what changed since the last one is in it, and only those pixels get a
   share of the 255 colours. What did not change stays clear. A difference of up to 2 of 255 counts as none, for an encoder leaves
   such differences everywhere and they would make the file many times as large. What is compared is the picture that was last

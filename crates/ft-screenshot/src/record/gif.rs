@@ -3,7 +3,7 @@
 //! film stays until the GIF is there.
 use super::{
     encode::{self, Pictures},
-    files::{self, Number},
+    files::{self, Number, State},
     hear::Com,
     job::lock,
 };
@@ -42,7 +42,7 @@ const LEAVE: Duration = Duration::from_millis(850);
 #[derive(Clone, Debug)]
 pub struct Film {
     pub file: PathBuf,
-    /// From before it got its name. None if it could not be had, and then there
+    /// Since it got its name. None if it could not be had, and then there
     /// is no GIF of it, for it could be another film by now.
     pub number: Option<Number>,
     pub length: u64,
@@ -77,9 +77,30 @@ struct Shared {
     bytes: AtomicU64,
     done: Mutex<Option<Done>>,
     over: Condvar,
+    #[cfg(test)]
+    waits: bool,
+}
+
+/// A test that cancels can take longer than the GIF. With this, the ones that the
+/// thread starts get no name before they are cancelled.
+#[cfg(test)]
+pub fn wait_for_cancel(wait: bool) {
+    WAITS.set(wait);
+}
+
+#[cfg(test)]
+thread_local! {
+    static WAITS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Shared {
+    #[cfg(test)]
+    fn wait_for_cancel(&self) {
+        while self.waits && self.go_on().is_ok() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn go_on(&self) -> Result<(), Unmade> {
         match self.cancelled.load(Ordering::Acquire) {
             true => Err(Unmade::Cancelled),
@@ -114,7 +135,12 @@ impl Drop for Job {
 
 impl Job {
     pub fn start(plan: Plan) -> io::Result<Self> {
-        let (plan, shared) = (Arc::new(plan), Arc::new(Shared::default()));
+        let shared = Shared {
+            #[cfg(test)]
+            waits: WAITS.get(),
+            ..Shared::default()
+        };
+        let (plan, shared) = (Arc::new(plan), Arc::new(shared));
         let mine = shared.clone();
         Builder::new().name("shot-gif".into()).spawn(move || {
             let done = run(&plan, &mine);
@@ -168,9 +194,9 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
         file: film, number, ..
     } = &plan.film;
     let source = hold(film, shared)?;
-    let there = Number::of_open(&source).ok().zip(*number);
-    let (there, number) = there.ok_or(Unmade::Read)?;
-    if there != number {
+    let there = State::of_open(&source).ok().zip(*number);
+    let (own, number) = there.ok_or(Unmade::Read)?;
+    if own.number != number {
         // Another one has its name, or a link that leads to one.
         return Err(Unmade::Gone);
     }
@@ -182,22 +208,26 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
     let written = gif.try_clone().map_err(|e| failure(&e));
     let given = written.and_then(|file| {
         make(plan, folder, file, shared)?;
-        drop(source);
+        #[cfg(test)]
+        shared.wait_for_cancel();
         // Right before each name that is tried, for a disk can be slow. The one
         // that succeeds makes it whole: nothing that has its name is deleted, and
         // it is told that it is there.
         let names = gif_names(&files::leaf(film)).take_while(|_| shared.go_on().is_ok());
         let name = files::give_name_to(&gif, folder, names);
+        let name = name.map(|(name, _)| name);
         name.ok_or_else(|| shared.go_on().err().unwrap_or(Unmade::Write))
     });
     let file = given.inspect_err(|_| {
         // If it can not be, the next start removes it.
         files::delete(&gif);
     })?;
+    // Until here nobody could write to it. What was written since is kept.
+    drop(source);
     Ok(Made {
         file,
         bytes: shared.bytes.load(Ordering::Relaxed),
-        film_stays: plan.instead && !files::remove_own(film, number),
+        film_stays: plan.instead && !files::remove_own(film, own),
     })
 }
 

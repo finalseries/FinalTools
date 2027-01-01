@@ -482,6 +482,8 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 }
             }
         } else if let Some(shown) = &mut told {
+            // It takes over what is chosen by now, so any other choice after this
+            // was made on it.
             let next = shown.poll(tick, choices);
             if shown.choices() != choices {
                 choices = shown.choices();

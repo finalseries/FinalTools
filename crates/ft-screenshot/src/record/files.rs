@@ -117,17 +117,16 @@ fn most(kind: &str) -> Option<u64> {
 }
 
 /// The first of the names that is free. It never replaces a file.
-// https://learn.microsoft.com/windows/win32/api/winbase/nf-winbase-movefileexw
-pub fn give_name(
-    file: &Path,
-    folder: &Path,
-    names: impl Iterator<Item = String>,
-) -> Option<PathBuf> {
-    first_free(folder, names, |to| {
-        // SAFETY: two valid paths.
-        unsafe { MoveFileExW(&name(file), &name(to), MOVE_FILE_FLAGS(0)) }
-    })
+pub fn give_name(file: &Path, folder: &Path, names: impl Iterator<Item = String>) -> Option<Named> {
+    give_name_to(
+        &open_for(file, DELETE | FILE_READ_ATTRIBUTES, ANYONE).ok()?,
+        folder,
+        names,
+    )
 }
+
+/// A file under its new name, and its number.
+pub type Named = (PathBuf, Option<Number>);
 
 /// The same for this very file, whatever its name is by now. It is open with
 /// the right to delete it.
@@ -135,19 +134,12 @@ pub fn give_name_to(
     file: &File,
     folder: &Path,
     names: impl Iterator<Item = String>,
-) -> Option<PathBuf> {
-    first_free(folder, names, |to| rename(file, to))
-}
-
-fn first_free(
-    folder: &Path,
-    names: impl Iterator<Item = String>,
-    give: impl Fn(&Path) -> windows::core::Result<()>,
-) -> Option<PathBuf> {
+) -> Option<Named> {
     for leaf in names.take(NAMES) {
         let to = folder.join(leaf);
-        match give(&to) {
-            Ok(()) => return Some(to),
+        match rename(file, &to) {
+            // A disk can give it another number with the name.
+            Ok(()) => return Some((to, Number::of_open(file).ok())),
             Err(e)
                 if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
                     .iter()
@@ -189,39 +181,62 @@ pub fn remove(file: &Path) {
     }
 }
 
-/// What tells a file from every other one on this computer, whatever it is
-/// called.
-// https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information
+/// What tells a file from every other one on this computer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Number([u32; 5]);
 
 impl Number {
     pub fn of(file: &Path) -> std::io::Result<Self> {
-        open_for(file, FILE_READ_ATTRIBUTES).and_then(|file| Self::of_open(&file))
+        open_for(file, FILE_READ_ATTRIBUTES, ANYONE).and_then(|file| Self::of_open(&file))
     }
 
+    pub fn of_open(file: &File) -> std::io::Result<Self> {
+        State::of_open(file).map(|state| state.number)
+    }
+}
+
+/// A file, and that nobody has written to it since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct State {
+    pub number: Number,
+    /// Its size and when it was last written to.
+    content: [u32; 4],
+}
+
+impl State {
+    // https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information
     pub fn of_open(file: &File) -> std::io::Result<Self> {
         let mut of = BY_HANDLE_FILE_INFORMATION::default();
         // SAFETY: an open file and a place for the answer.
         unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut of) }?;
-        let made = of.ftCreationTime;
-        Ok(Self([
-            of.dwVolumeSerialNumber,
-            of.nFileIndexHigh,
-            of.nFileIndexLow,
-            made.dwHighDateTime,
-            made.dwLowDateTime,
-        ]))
+        let (made, written) = (of.ftCreationTime, of.ftLastWriteTime);
+        Ok(Self {
+            number: Number([
+                of.dwVolumeSerialNumber,
+                of.nFileIndexHigh,
+                of.nFileIndexLow,
+                made.dwHighDateTime,
+                made.dwLowDateTime,
+            ]),
+            content: [
+                of.nFileSizeHigh,
+                of.nFileSizeLow,
+                written.dwHighDateTime,
+                written.dwLowDateTime,
+            ],
+        })
     }
 }
 
-/// Removes this very file if it is still called so. False if it is there after
-/// this.
-pub fn remove_own(file: &Path, own: Number) -> bool {
+/// Removes this very file if it is still called so and is as it was. False if it
+/// is there after this.
+pub fn remove_own(file: &Path, own: State) -> bool {
     for _ in 0..20 {
-        match open_for(file, DELETE | FILE_READ_ATTRIBUTES) {
-            Ok(there) => match Number::of_open(&there) {
-                Ok(other) if other != own => return true,
+        // Nobody can write to it between the look and the end.
+        match open_for(file, DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ) {
+            Ok(there) => match State::of_open(&there) {
+                Ok(other) if other.number != own.number => return true,
+                Ok(other) if other != own => return false,
                 Ok(_) if delete(&there) => return true,
                 _ => (),
             },
@@ -234,10 +249,17 @@ pub fn remove_own(file: &Path, own: Number) -> bool {
     false
 }
 
-fn open_for(file: &Path, access: FILE_ACCESS_RIGHTS) -> std::io::Result<File> {
+const ANYONE: FILE_SHARE_MODE =
+    FILE_SHARE_MODE(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0);
+
+fn open_for(
+    file: &Path,
+    access: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+) -> std::io::Result<File> {
     OpenOptions::new()
         .access_mode(access.0)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .share_mode(share.0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
         .open(file)
 }
@@ -284,7 +306,8 @@ pub fn left(folder: &str) -> Vec<PathBuf> {
         match leaf.to_str().filter(|_| file).and_then(Left::of) {
             Some(_) if in_use(&entry.path()) => (),
             Some(Left::Film(name)) => {
-                films.extend(give_name(&entry.path(), folder, name.finished()));
+                let named = give_name(&entry.path(), folder, name.finished());
+                films.extend(named.map(|(film, _)| film));
             }
             Some(Left::Scratch) => {
                 let _ = fs::remove_file(entry.path());

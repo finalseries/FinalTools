@@ -168,37 +168,26 @@ fn a_gif_shows_what_the_film_does() {
 fn a_gif_that_is_given_up_leaves_nothing() {
     let Some(hardware) = ready(SMALL) else { return };
     let folder = Folder::new("cancel");
-    let mut film = film_of(&folder, 300, hardware);
+    let film = film_of(&folder, 300, hardware);
     let names = folder.names();
     for closes in [false, true] {
-        let mut cancelled = false;
-        for _ in 0..5 {
-            let job = gif::Job::start(plan(&film, Choices::default(), true)).unwrap();
-            let until = now() + 20 * SECOND;
-            while job.view().1 == 0 && now() < until {
-                sleep(Duration::from_millis(1));
-            }
-            let since = Instant::now();
-            if closes {
-                job.leave();
-            } else {
-                job.cancel();
-            }
-            let done = wait_for(&job);
-            let took = since.elapsed();
-            // Within one second, but a computer that tests can be busy.
-            assert!(took < Duration::from_secs(3), "{took:?}");
-            if let Ok(made) = done {
-                // This thread was away for so long that there was a GIF by then.
-                fs::remove_file(made.file).unwrap();
-                film = film_of(&folder, 300, hardware);
-                continue;
-            }
-            assert_eq!(done, Err(Unmade::Cancelled));
-            cancelled = true;
-            break;
+        gif::wait_for_cancel(true);
+        let job = gif::Job::start(plan(&film, Choices::default(), true)).unwrap();
+        gif::wait_for_cancel(false);
+        let until = now() + 20 * SECOND;
+        while job.view().1 == 0 && now() < until {
+            sleep(Duration::from_millis(1));
         }
-        assert!(cancelled);
+        let since = Instant::now();
+        if closes {
+            job.leave();
+        } else {
+            job.cancel();
+        }
+        assert_eq!(wait_for(&job), Err(Unmade::Cancelled));
+        let took = since.elapsed();
+        // Within one second, but a computer that tests can be busy.
+        assert!(took < Duration::from_secs(3), "{took:?}");
         assert_eq!(folder.names(), names);
     }
     // Nobody waited for the one that reads, and it lets go of the film on its own.
@@ -560,8 +549,13 @@ fn only_the_film_goes_for_its_gif() {
     let names = folder.names();
     let job = gif::Job::start(plan(&film, gif, true)).unwrap();
     assert_eq!(wait_for(&job), Err(Unmade::Gone));
-    let own = film.number.unwrap();
+    let state = |path| files::State::of_open(&File::open(path).unwrap()).unwrap();
+    let own = state(&away);
     assert!(files::remove_own(&film.file, own));
+    // Nor is it one that someone wrote to since.
+    let other = state(&film.file);
+    fs::write(&film.file, b"edited").unwrap();
+    assert!(!files::remove_own(&film.file, other));
     assert_eq!(folder.names(), names);
     assert!(files::remove_own(&away, own));
     assert!(!away.exists() && film.file.is_file());
@@ -584,7 +578,9 @@ fn a_file_gets_its_name_by_itself() {
     fs::write(at("a.gif"), b"there before").unwrap();
     let names = ["a.gif", "a (2).gif"].map(str::to_owned);
     let named = files::give_name_to(&file, &folder.0, names.into_iter());
-    assert_eq!(named, Some(at("a (2).gif")));
+    let (name, number) = named.unwrap();
+    assert_eq!(name, at("a (2).gif"));
+    assert_eq!(number, files::Number::of(&name).ok());
     assert_eq!(fs::read(at("a.gif")).unwrap(), b"there before");
     assert_eq!(fs::read(at("a.tmp")).unwrap(), b"another one");
     assert!(files::delete(&file));
@@ -618,7 +614,9 @@ fn a_gif_takes_the_place_of_its_film_or_the_film_stays() {
     for cancelled in [false, true] {
         let folder = Folder::new("instead");
         let film = film_of(&folder, if cancelled { 300 } else { 30 }, hardware);
+        gif::wait_for_cancel(cancelled);
         let mut told = end_of(film, gif, layout.clone()).tell(|_| ()).unwrap();
+        gif::wait_for_cancel(false);
         assert!(told.making() && gif_state(&told));
         assert!(told_slot(&told, Button::Play).is_none());
         if cancelled {
