@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use ft_plugin_core::protocol::{self, FileOutcome, WriteOutcome};
-use ft_plugin_core::process::{AskFrom, ToProcess};
+use ft_plugin_core::process::{last_word, AskFrom, ToProcess};
 use ft_plugin_core::settings::{Kind as Row, Page, Value};
 use ft_plugin_core::ui::{self, Event, Kind};
 use ft_plugin_core::wire;
@@ -376,18 +376,25 @@ fn a_plug_in_that_ends_on_its_own_or_panics_is_noticed() {
     run.host.quit();
     assert_eq!(run.host.next(), None);
 
+    // What it went on after is written too, and only what it ended with says so.
     let mut run = Run::open("panic", Limits::default());
+    run.host.input("!slip");
+    run.done();
+    let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
+    assert!(crash.contains("asked to slip") && !crash.contains("(process "), "{crash}");
+    let ends = last_word(run.host.pid());
     run.host.input("!trap");
     assert_eq!(run.ended(), End::Exited);
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
-    assert!(crash.contains("asked to trap"), "{crash}");
+    assert!(crash.contains("asked to trap") && !crash.contains("slip") && crash.ends_with(&ends), "{crash}");
 
     // What cannot be sent is never answered: the plug-in ends instead of waiting for it.
     let mut run = Run::open("huge", Limits::default());
+    let ends = last_word(run.host.pid());
     run.host.input("!huge");
     assert_eq!(run.ended(), End::Exited);
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
-    assert!(crash.contains("longer than FinalTools takes"), "{crash}");
+    assert!(crash.contains("longer than FinalTools takes") && crash.ends_with(&ends), "{crash}");
 }
 
 #[test]

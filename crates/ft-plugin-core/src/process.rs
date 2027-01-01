@@ -21,6 +21,19 @@ use crate::API;
 /// The longest frame either side takes.
 pub const MAX_FRAME: usize = HEADER + MAX_JSON + MAX_PAYLOAD;
 
+/// The last line of the error text a plug-in leaves in its folder, where process `pid` ended with it. By this the host knows which end the
+/// text is about; one about an error the plug-in went on after has no such line.
+pub fn last_word(pid: u32) -> String {
+    format!("(process {pid} ended with this)\n")
+}
+
+/// `text` as a person is to read it, without its [`last_word`].
+pub fn without_last_word(text: &str) -> &str {
+    let at = text.trim_end().rfind('\n').map_or(0, |i| i + 1);
+    let line = text[at..].trim_end();
+    if line.starts_with("(process ") && line.ends_with(" ended with this)") { &text[..at] } else { text }
+}
+
 /// Host to plug-in, about the process.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -232,6 +245,14 @@ mod tests {
         }
         // Announced and not sent: refused for being short, with nothing of that size made first.
         assert_eq!(read_frame(&mut Drip(&(MAX_FRAME as u32).to_le_bytes())).unwrap_err().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn the_last_word_of_an_error_text_is_for_the_host_alone() {
+        for text in ["", "once\n", "a\nb\n", "(process 7) failed\n"] {
+            assert_eq!(without_last_word(text), text);
+            assert_eq!(without_last_word(&format!("{text}{}", last_word(7))), text);
+        }
     }
 
     #[test]

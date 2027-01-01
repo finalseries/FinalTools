@@ -135,14 +135,6 @@ fn times(process: HANDLE) -> Option<[FILETIME; 4]> {
     Some([made, over, kernel, user])
 }
 
-/// When this process, which is over, ended: in nanoseconds since 1970.
-pub(crate) fn over_at(process: HANDLE) -> Option<u64> {
-    // Windows counts from the start of 1601.
-    const UNTIL_1970: u64 = 11_644_473_600 * 10_000_000;
-    let [_, over, ..] = times(process)?;
-    ticks(over).checked_sub(UNTIL_1970)?.checked_mul(100)
-}
-
 fn ticks(t: FILETIME) -> u64 {
     (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
 }

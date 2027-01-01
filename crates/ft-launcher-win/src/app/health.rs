@@ -17,6 +17,7 @@ use ft_common::health::{self, Course, Did, Event, Job, Kept, Moment, Name, Part,
 use ft_common::lang::{self, Lang};
 use ft_files_core::wire::State as Index;
 use ft_plugin_core::manifest::is_id;
+use ft_plugin_core::process::without_last_word;
 use ft_ui::picture::Picture;
 use ft_win_common::usage::{self, Member, Reading};
 
@@ -650,7 +651,8 @@ fn files_read() {
     let pid = FILES_PID.load(Ordering::Acquire);
     let Some(now_is) = files::current() else { return };
     let Health::Running(s) = &now_is.health else { return };
-    let (Index::Current, Some(limit), Some((each, all))) = (s.state, files_limit(&now_is, s.names), sample(&[Member::of(pid)])) else { return };
+    let Some(limit) = files_limit(&now_is, s.names).filter(|_| s.state == Index::Current) else { return };
+    let Some((each, all)) = sample(&[Member::of(pid)]) else { return };
     files_judge(each, all.claimed, limit);
 }
 
@@ -814,6 +816,7 @@ fn said(record: &Record) -> Option<String> {
     let wrote = record.wrote?;
     let (_, bytes) = words_in(&on(|h| h.said_in(id))?).ok().filter(|(now, _)| *now == wrote)?;
     let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
+    let text = without_last_word(&text);
     let text: String = text.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
@@ -894,6 +897,7 @@ pub(super) fn removed(id: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ft_plugin_core::process::last_word;
     use std::sync::Arc;
 
     struct Folder(PathBuf);
@@ -1112,22 +1116,21 @@ mod tests {
         HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
         let of = plugins::folder_of(&folder.0, "echo");
         std::fs::create_dir_all(&of).unwrap();
-        let nanos = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64;
-        // It runs, and wrote this much of a text as it failed.
+        // It runs, as process 9, and wrote this much of a text as it failed.
         let failed = |text: Option<&str>| {
             let words = super::super::plugins::watch::Words::before(&of);
             if let Some(text) = text {
                 std::thread::sleep(Duration::from_millis(20));
-                std::fs::write(of.join(SAID), text).unwrap();
+                std::fs::write(of.join(SAID), format!("{text}\n{}", last_word(9))).unwrap();
             }
             on(|h| {
-                h.take(Facts { wrote: words.wrote(nanos(), 1), ..facts("echo", QUIT) });
+                h.take(Facts { wrote: words.wrote(9), ..facts("echo", QUIT) });
                 h.kept.records[0].clone()
             })
             .unwrap()
         };
         assert_eq!(said(&failed(None)), None, "it wrote nothing");
-        let first = failed(Some("called `unwrap`\u{1b}[0m\r\nsecret-原文\n"));
+        let first = failed(Some("called `unwrap`\u{1b}[0m\r\nsecret-原文"));
         assert_eq!(said(&first).as_deref(), Some("called `unwrap`[0m\nsecret-原文"));
         let writes = std::fs::File::options().append(true).open(of.join(SAID)).unwrap();
         assert_eq!(said(&first), None, "somebody is writing to it");
@@ -1151,21 +1154,13 @@ mod tests {
         let writes = std::fs::File::options().append(true).open(of.join(SAID)).unwrap();
         let words = super::super::plugins::watch::Words::before(&of);
         drop(writes);
-        assert!(words.wrote(nanos(), 1).is_none());
-        // One that went on after it, or ended otherwise, did not end for that.
+        assert!(words.wrote(9).is_none());
+        // One that went on after it did not end for that, nor did another process.
         let words = super::super::plugins::watch::Words::before(&folder.0);
-        let ends = |text: &str| {
-            std::fs::write(folder.0.join(SAID), text).unwrap();
-            [101, 0xC000_0409, 1, 7].map(|code| words.wrote(nanos(), code).is_some())
-        };
-        assert_eq!(ends("panicked at src/main.rs:1:1:\nonce\n"), [true, true, false, false]);
-        assert_eq!(ends("too long\n"), [false, false, true, false]);
-        assert!(words.wrote(nanos() + 10_000_000_000, 1).is_none());
-        // Nor is it of one that had ended before it was written.
-        let over = nanos();
-        std::thread::sleep(Duration::from_millis(20));
-        std::fs::write(folder.0.join(SAID), "somebody else's").unwrap();
-        assert!(words.wrote(over, 1).is_none() && words.wrote(nanos(), 1).is_some());
+        for (text, its) in [("once\n".to_string(), false), (format!("once\n{}", last_word(9)), true), (format!("once\n{}", last_word(19)), false), (format!("{}once\n", last_word(9)), false)] {
+            std::fs::write(folder.0.join(SAID), &text).unwrap();
+            assert_eq!(words.wrote(9).is_some(), its, "{text}");
+        }
         HUB.with(|h| h.borrow_mut().take());
     }
 

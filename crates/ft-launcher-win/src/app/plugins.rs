@@ -1731,6 +1731,9 @@ enum Runner {
     Threads,
     #[cfg(test)]
     Steps(Rc<RefCell<Vec<Task>>>),
+    /// No thread can be started.
+    #[cfg(test)]
+    Fails,
 }
 
 /// One of the property test's loops, given turns by the test.
@@ -1766,6 +1769,8 @@ impl Runner {
                 tasks.borrow_mut().push(Box::new(move || turn(false)));
                 true
             }
+            #[cfg(test)]
+            Runner::Fails => false,
         }
     }
 }
@@ -3451,6 +3456,7 @@ impl Plugins {
         };
         let started = self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block));
         if started {
+            self.courses.remove(&id);
             self.news.push(News::Did(calls.status.watch.of(), Did::Started));
         }
         started.then_some((calls, stop))
@@ -3950,7 +3956,7 @@ impl Plugins {
                 Outcome::default()
             }
             Back::Troubles(troubles) => {
-                self.news.extend(troubles.into_iter().map(|f| News::Trouble(Box::new(f))));
+                self.tell(troubles);
                 Outcome::default()
             }
             Back::Due { run } => {

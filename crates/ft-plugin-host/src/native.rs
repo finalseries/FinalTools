@@ -155,9 +155,9 @@ impl Ender {
         self.process.exit_code()
     }
 
-    /// When it ended, in nanoseconds since 1970, once it has.
-    pub fn ended_at(&self) -> Option<u64> {
-        self.process.ended_at()
+    /// The number of its own process, also once that ended.
+    pub fn pid(&self) -> u32 {
+        self.process.id()
     }
 
     /// The processes it runs in now, its own and those it started; none once it ended.

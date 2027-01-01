@@ -65,14 +65,6 @@ impl Process {
         Some(code)
     }
 
-    /// When it ended, by the clock files go by, in nanoseconds since 1970; none while it runs, or when Windows does not say.
-    pub fn ended_at(&self) -> Option<u64> {
-        if !self.exited() {
-            return None;
-        }
-        crate::usage::over_at(HANDLE(self.handle.as_raw_handle()))
-    }
-
     /// The bytes of memory that are its alone; none once it ended.
     pub fn memory(&self) -> Option<u64> {
         use windows::Win32::System::ProcessStatus::{
@@ -464,7 +456,6 @@ mod tests {
         let job = Job::new().unwrap();
         assert!(job.members().is_empty());
         let child = start(&path, line, None, Some(&job), "test-writer").unwrap();
-        assert_eq!(child.process.ended_at(), None);
         let t = std::time::Instant::now();
         while job.members().len() < 2 {
             assert!(t.elapsed() < Duration::from_secs(10), "{:?}", job.members());
@@ -474,9 +465,6 @@ mod tests {
         job.end().unwrap();
         wait(&child.process);
         assert!(job.cpu().is_some(), "also once all are gone");
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap();
-        let ago = now.saturating_sub(Duration::from_nanos(child.process.ended_at().unwrap()));
-        assert!(ago < Duration::from_secs(30), "{ago:?}");
     }
 
     #[test]

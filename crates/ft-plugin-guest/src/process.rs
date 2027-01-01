@@ -10,11 +10,14 @@ use std::process::{exit, Command};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, PoisonError};
 
-use ft_plugin_core::process::{prefix_for_len, read_frame, FromProcess, ToProcess};
+use ft_plugin_core::process::{last_word, prefix_for_len, read_frame, FromProcess, ToProcess};
 use ft_plugin_core::protocol::ToPlugin;
 use ft_plugin_core::{wire, API};
 
 use crate::{core, hand, Host, Plugin, Remote, Shown, Way};
+
+/// The longest error text that is written, in bytes: the host reads 16 KB, and its last line is to be among them.
+const CRASH_TEXT: usize = 12 * 1024;
 
 /// [`Link::stays`] where the host never said.
 const NOT_ASKED: u8 = 2;
@@ -67,13 +70,20 @@ impl Link {
         let sent = send_frame(&self.out, message, payload);
         if let Err(e) = sent.or_else(|e| if self.quitting() { Ok(()) } else { Err(e) }) {
             self.crashed(&e);
+            self.ends_with_that();
             exit(1);
         }
     }
 
     /// Standard error goes nowhere.
     fn crashed(&self, why: &dyn std::fmt::Display) {
-        let _ = std::fs::write(self.data_dir.join("crash.txt"), format!("{why}\n"));
+        let why = why.to_string();
+        let _ = std::fs::write(self.data_dir.join("crash.txt"), format!("{}\n", &why[..why.floor_char_boundary(CRASH_TEXT)]));
+    }
+
+    /// What was written last is what this process ends with.
+    fn ends_with_that(&self) {
+        let _ = std::fs::OpenOptions::new().append(true).open(self.data_dir.join("crash.txt")).and_then(|mut file| file.write_all(last_word(std::process::id()).as_bytes()));
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -187,11 +197,23 @@ fn take(which: u32) -> Option<File> {
     }
 }
 
+/// Dropped as a panic leaves [`run`], which ends the process; [`exit`] drops nothing. One that the plug-in catches, or of another thread,
+/// never comes here.
+struct Leaving(Arc<Link>);
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.ends_with_that();
+        }
+    }
+}
+
 /// The whole of a plug-in's `main`. One `P` lives as long as the process. Ends with the host: on its `Quit`, or at once,
 /// busy or not, when the pipe from it closes without one.
 ///
-/// A panic is written to `crash.txt` in the plug-in's folder. On the thread this runs on it ends the process. So does, on
-/// any thread, a message longer than the host takes ([`wire::fits`]).
+/// A panic is written to `crash.txt` in the plug-in's folder. On the thread this runs on it ends the process, which the last line of
+/// that text then says ([`last_word`]). So does, on any thread, a message longer than the host takes ([`wire::fits`]).
 pub fn run<P: Plugin>() -> ! {
     // STD_INPUT_HANDLE and STD_OUTPUT_HANDLE.
     let (Some(mut input), Some(output)) = (take(-10i32 as u32), take(-11i32 as u32)) else {
@@ -203,7 +225,14 @@ pub fn run<P: Plugin>() -> ! {
     let quitting = Arc::new(AtomicBool::new(false));
     let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
     let of = link.clone();
-    std::panic::set_hook(Box::new(move |info| of.crashed(info)));
+    std::panic::set_hook(Box::new(move |info| {
+        of.crashed(info);
+        // Nothing is left to come after it then.
+        if cfg!(panic = "abort") {
+            of.ends_with_that();
+        }
+    }));
+    let _leaving = Leaving(link.clone());
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         while let Ok(Some(frame)) = read_frame(&mut input) {

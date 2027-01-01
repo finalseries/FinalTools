@@ -11,6 +11,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use ft_common::health::{self, Clue, Course, Did, Event, Growth, Job, Judged, Made, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
 use ft_plugin_core::manifest::Plugin;
+use ft_plugin_core::process::last_word;
 use ft_win_common::usage::{self, Anatomy, Member, Reading};
 use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
@@ -126,13 +127,6 @@ pub(in crate::app) struct Seen {
 /// The error text of a plug-in's own, written by its development kit in the folder it works in.
 pub(in crate::app) const SAID: &str = "crash.txt";
 
-/// It is written right before the program ends: what is older is about something else, after which the program went on.
-const SAID_WITHIN: Duration = Duration::from_secs(3);
-/// How the text of a panic begins, and what a program ends with after one.
-const PANIC: &[u8] = b"panicked at ";
-const PANIC_CODES: [u32; 2] = [101, 0xC000_0409];
-/// What it ends with after any other text: a message that could not be sent.
-const UNSENT_CODE: u32 = 1;
 /// The most of it that is read.
 const SAID_MOST: u64 = 16 * 1024;
 
@@ -146,11 +140,11 @@ pub(in crate::app) fn words_in(file: &Path) -> std::io::Result<(Wrote, Vec<u8>)>
     Ok((Wrote { at, sum: sum.finish()? }, bytes))
 }
 
-/// The text a plug-in may write as it fails. Which failure one is about is told by three things together ([`Words::wrote`]): by what
-/// the program ended with, by when it ended, and by what was there as it was started.
+/// The text a plug-in may write as it fails. A process that ends with what it wrote says so in the text, with its number
+/// ([`last_word`]).
 pub(in crate::app) struct Words {
     file: PathBuf,
-    /// Nothing is known of a file that could not be read then; no text later is taken for this one's.
+    /// What is there unchanged is an earlier process's, which may have had the same number. None where the file could not be read.
     at_start: Option<Option<Wrote>>,
 }
 
@@ -166,15 +160,12 @@ impl Words {
         Words { file, at_start }
     }
 
-    /// What was written of the failure that ended the program at `over`, with this code. A text about an error it went on after is
-    /// none: one that ends for another reason later ends with another code, and a panic that ends it has replaced that text.
-    pub fn wrote(&self, over: u64, code: u32) -> Option<Wrote> {
+    /// What was written of the failure process `pid` ended with. A text that does not say so is none of it: it may be about an error
+    /// the plug-in went on after, or come from a development kit that did not say it yet.
+    pub fn wrote(&self, pid: u32) -> Option<Wrote> {
         let at_start = self.at_start?;
         let (now, text) = words_in(&self.file).ok()?;
-        let is_its = if text.starts_with(PANIC) { PANIC_CODES.contains(&code) } else { code == UNSENT_CODE };
-        // Nothing it wrote is from after its end.
-        let is_last = over.checked_sub(now.at).is_some_and(|d| Duration::from_nanos(d) <= SAID_WITHIN);
-        (is_its && is_last && at_start != Some(now)).then_some(now)
+        (text.ends_with(last_word(pid).as_bytes()) && at_start != Some(now)).then_some(now)
     }
 }
 
@@ -422,10 +413,8 @@ impl Watch {
             i.course.push(Step::new(now(), None, Did::Quit, None));
         }
         // One that was ended by the host wrote nothing about that.
-        let wrote = match trouble {
-            Trouble::Quit { code: Some(code), sent: false, .. } | Trouble::NotStarted { code: Some(code), .. } => i.stop.ended_at().zip(i.words.as_ref()).and_then(|(over, words)| words.wrote(over, code)),
-            _ => None,
-        };
+        let itself = matches!(trouble, Trouble::Quit { sent: false, .. } | Trouble::NotStarted { code: Some(_), .. });
+        let wrote = i.stop.pid().filter(|_| itself).zip(i.words.as_ref()).and_then(|(pid, words)| words.wrote(pid));
         Some(Facts { wrote, ..self.facts(&i, trouble) })
     }
 
@@ -555,11 +544,16 @@ impl Plugins {
         // The rest stays as it came.
         for back in self.results.try_iter().collect::<Vec<_>>() {
             match back {
-                Back::Troubles(troubles) => self.news.extend(troubles.into_iter().map(|f| News::Trouble(Box::new(f)))),
+                Back::Troubles(troubles) => self.tell(troubles),
                 other => drop(self.results_to.send(other)),
             }
         }
         self.take_news()
+    }
+
+    /// Each of these is for a record.
+    pub(super) fn tell(&mut self, troubles: impl IntoIterator<Item = Facts>) {
+        self.news.extend(troubles.into_iter().map(|f| News::Trouble(Box::new(f))));
     }
 
     /// Judges those that rest. A record looks into the memory of one, which is done beside the window.
@@ -567,10 +561,7 @@ impl Plugins {
         let mut rested = Vec::new();
         let mut found = Vec::new();
         for (watch, _) in self.watches() {
-            let new = watch.judge();
-            if !new.is_empty() {
-                found.push(new);
-            }
+            found.extend(watch.judge());
             rested.extend(watch.take_highest().map(|most| News::Rested(watch.of.clone(), most, Instant::now())));
         }
         self.news.extend(rested);
@@ -581,8 +572,12 @@ impl Plugins {
         let (looks, looked) = mpsc::channel::<()>();
         self.looks.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
         self.looks.push(looked);
-        self.runner.run("plugin health".into(), move |_| {
-            let troubles: Vec<Facts> = std::mem::take(&mut found).into_iter().flat_map(looked_into).collect();
+        // They are told once: where nobody can look into them they are told as they are.
+        let found = Arc::new(Mutex::new(found));
+        let held = found.clone();
+        let take = |held: &Mutex<Vec<Facts>>| std::mem::take(&mut *held.lock().unwrap_or_else(PoisonError::into_inner));
+        let started = self.runner.run("plugin health".into(), move |_| {
+            let troubles = looked_into(take(&held));
             if !troubles.is_empty() && back.send(Back::Troubles(troubles)).is_ok() {
                 wake();
             }
@@ -590,6 +585,9 @@ impl Plugins {
             let _ = &looks;
             Turn::Ended
         });
+        if !started {
+            self.tell(take(&found));
+        }
     }
 
     /// Those that run, and those kept in the background that stopped over something and do not run again yet.
@@ -613,7 +611,7 @@ impl Plugins {
     /// Plug-in `id` is about to be ended by the person: what is wrong with it is written down as it is now.
     pub(in crate::app) fn note_unwell(&mut self, id: &str) {
         let found: Vec<Facts> = self.watches().filter(|(_, p)| p.id == id).flat_map(|(watch, _)| watch.unwell()).collect();
-        self.news.extend(found.into_iter().map(|f| News::Trouble(Box::new(f))));
+        self.tell(found);
     }
 
     /// Plug-in `id` is started again after it was ended, or stopped by itself. Whether it was; one that is not kept running is to
@@ -628,11 +626,16 @@ impl Plugins {
         if self.is_withheld(id) || self.background.is_over() {
             return false;
         }
-        self.background.list.retain(|r| r.plugin.id != id || matches!(r.state, Stage::Runs { .. }));
-        if self.background.list.iter().any(|r| r.plugin.id == id) {
+        let at = self.background.list.iter().position(|r| r.plugin.id == id);
+        if at.is_some_and(|at| matches!(self.background.list[at].state, Stage::Runs { .. })) {
             return true;
         }
+        let stopped = at.map(|at| (at, self.background.list.remove(at)));
         let started = self.start_background(index, 0, &Arc::default(), 0, background::For::Itself).is_some();
+        if let Some((at, was)) = stopped.filter(|_| !started) {
+            // It stands as it stood, and what it waits for still comes.
+            self.background.list.insert(at, was);
+        }
         self.own_again(id);
         started
     }
@@ -647,9 +650,9 @@ impl Plugins {
         self.let_go_of(&status);
     }
 
-    /// The watch of a process about to be started for `plugin`.
-    pub(super) fn watch_for(&mut self, plugin: &Plugin) -> Watch {
-        Watch::new(plugin, self.courses.remove(&plugin.id))
+    /// The watch of a process about to be started for `plugin`. What the one before did is taken over once it is ([`Plugins::start_loop`]).
+    pub(super) fn watch_for(&self, plugin: &Plugin) -> Watch {
+        Watch::new(plugin, self.courses.get(&plugin.id).cloned())
     }
 
     /// Process `status` is none the window knows from here on: what it had at rest is kept, and what it did, for a record about the
@@ -657,7 +660,7 @@ impl Plugins {
     pub(super) fn let_go_of(&mut self, status: &Status) {
         let (watch, of) = (&status.watch, &status.watch.of);
         let found = looked_into(watch.judge());
-        self.news.extend(found.into_iter().map(|f| News::Trouble(Box::new(f))));
+        self.tell(found);
         self.news.extend(watch.take_highest().map(|most| News::Rested(of.clone(), most, Instant::now())));
         let mut course = watch.inner().course.clone();
         if !course.ends_with(Did::Quit) {
@@ -801,9 +804,11 @@ mod tests {
         let (data, mut p) = begun("watch-ends", "");
         for row in 1..=2 {
             // It wrote a text of its own, the first time about something it went on after.
-            std::fs::write(crate::app::plugins::folder_of(&data, "echo").join(SAID), "once").unwrap();
-            let (does, ends) = if row == 1 { ("echo !exit 7", 7) } else { ("echo !trap", 101) };
-            assert!(p.open_row(0, does).is_some());
+            let (does, ends) = if row == 1 { ("!exit 7", 7) } else { ("!trap", 101) };
+            assert!(p.open_row(0, "echo !slip").is_some());
+            let said = crate::app::plugins::folder_of(&data, "echo").join(SAID);
+            until(&mut p, |_| std::fs::read_to_string(&said).is_ok_and(|t| t.contains("asked to slip")));
+            p.input(does);
             until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
             let told = troubles(&mut p);
             assert_eq!(told[0].wrote.is_some(), row == 2);
@@ -814,6 +819,12 @@ mod tests {
             let stands = p.standing();
             assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: true, .. }, asks: false, .. }]), "{stands:?}");
             p.close();
+            // Where it cannot be started it stands as before, and what it did is not forgotten.
+            let runner = std::mem::replace(&mut p.runner, Runner::Fails);
+            assert!(!p.start_kept("echo"));
+            let stands = p.standing();
+            assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: true, .. }, .. }]), "{stands:?}");
+            p.runner = runner;
             assert!(p.start_kept("echo"));
             rests(&mut p);
             assert!(matches!(&p.standing()[..], [Stand { stage: Standing::Runs { .. }, .. }]));
@@ -828,6 +839,19 @@ mod tests {
         let told = troubles(&mut p);
         assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Hung { job: Some(Job::Input | Job::Opening), ms } if ms >= 1_000)), "{told:?}");
         assert!(p.standing().is_empty(), "nobody starts it again");
+        drop(p);
+        gone(&data);
+    }
+
+    /// What is newly wrong is told once: also where nobody can look into it.
+    #[test]
+    fn a_trouble_nobody_can_look_into_is_told_as_it_is() {
+        let (data, mut p) = begun("watch-plain", "");
+        visit(&mut p, "!grow 25");
+        p.runner = Runner::Fails;
+        assert_eq!(later(&mut p), State::Unwell);
+        let told = troubles(&mut p);
+        assert!(matches!(&told[..], [f] if f.made.is_none() && matches!(f.trouble, Trouble::Memory { .. })), "{told:?}");
         drop(p);
         gone(&data);
     }

@@ -368,6 +368,10 @@ mod text {
     pub fn not_started() -> &'static str {
         tr!("没有启动成功。", "It could not be started.")
     }
+
+    pub fn not_ended() -> &'static str {
+        tr!("没有结束成功。", "It could not be ended.")
+    }
 }
 
 /// What is asked before it is done.
@@ -1075,7 +1079,7 @@ fn shown(f: impl FnOnce(&mut Shown)) {
 fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
     look();
     let Part::Plugin(id) = part else { return None };
-    let p = with_live(|l| l.find(part).cloned()).flatten()?;
+    let p = with_live(|l| l.find(part).cloned()).flatten().filter(|p| again || p.ends)?;
     if p.asks {
         with_live(|l| l.ask = Some(Ask::new(p, id, again)));
         super::focus_on(ids::CANCEL);
@@ -1088,9 +1092,10 @@ fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
 /// place meanwhile, and the person is asked about that one.
 fn agreed(hooks: RunningHooks, ask: Ask) -> Option<Way> {
     look();
-    let now = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).cloned()).flatten();
-    if let Some(other) = now.filter(|p| ask.is_of_another(p)) {
-        with_live(|l| l.ask = Some(Ask::new(other, &ask.id, ask.again)));
+    // It is over by itself, which the page says: there is nothing to end, and nobody wants it started for that.
+    let now = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).cloned()).flatten().filter(|p| ask.again || p.ends)?;
+    if ask.is_of_another(&now) {
+        with_live(|l| l.ask = Some(Ask::new(now, &ask.id, ask.again)));
         super::focus_on(ids::CANCEL);
         return None;
     }
@@ -1099,7 +1104,8 @@ fn agreed(hooks: RunningHooks, ask: Ask) -> Option<Way> {
 
 fn ends(hooks: RunningHooks, id: String, again: bool) -> Option<Way> {
     let acted = (hooks.act)(if again { RunningAct::Restart(id.clone()) } else { RunningAct::End(id.clone()) });
-    with_live(|l| l.said = if acted == Acted::Failed { text::not_started().into() } else { String::new() });
+    let failed = if again { text::not_started() } else { text::not_ended() };
+    with_live(|l| l.said = if acted == Acted::Failed { failed.into() } else { String::new() });
     look();
     (acted == Acted::Opens).then_some(Way::Open(id))
 }
@@ -1401,6 +1407,20 @@ mod tests {
         assert!(drawn().sheet.is_some() && acts().is_empty());
         event(&Event::Click(ids::DO));
         assert_eq!(acts(), [RunningAct::End("echo".into())]);
+        // It was over by itself before the answer came: nothing is ended, and nothing started.
+        for (button, gone) in [(ids::END, true), (ids::RESTART, true), (ids::END, false)] {
+            event(&Event::Click(button));
+            assert!(drawn().sheet.is_some());
+            NOW.with(|n| {
+                let mut n = n.borrow_mut();
+                n.parts.iter_mut().for_each(|p| p.ends = false);
+                n.parts.retain(|_| !gone);
+            });
+            assert_eq!(event(&Event::Click(ids::DO)), (true, None));
+            assert!(drawn().sheet.is_none() && acts().is_empty());
+            NOW.with(|n| *n.borrow_mut() = now(true));
+            look();
+        }
         NOW.with(|n| *n.borrow_mut() = now(false));
         event(&Event::Click(ids::RESTART));
         assert_eq!(acts(), [RunningAct::Restart("echo".into())]);
@@ -1415,6 +1435,8 @@ mod tests {
         NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| p.state = State::Well));
         ends(HOOKS.with(|h| h.get()).unwrap(), "echo".into(), true);
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::not_started())));
+        ends(HOOKS.with(|h| h.get()).unwrap(), "echo".into(), false);
+        assert!(drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text == text::not_ended())));
         acts();
         ANSWER.with(|a| a.set(Acted::Done));
         leave();
