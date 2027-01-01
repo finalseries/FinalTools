@@ -12,6 +12,7 @@
 //! after it, which a prefix ending after the (m + 1)-th unit keeps for every character the decision reads.
 //! The literal form is searched in the whole `flat`; a literal hit on a prefix is a literal hit on N.
 
+use std::borrow::Borrow;
 use std::collections::VecDeque;
 
 use ft_common::matcher::{Match, Matcher};
@@ -293,8 +294,15 @@ impl FastIndex {
     /// The index of `items`, given in zone order: `flat` texts and heads are kept for the first items until
     /// their caps are reached (plan 1.5: most recent first).
     pub fn build(items: &[Item], caps: Caps) -> FastIndex {
-        let mut ix = FastIndex { items: Vec::with_capacity(items.len()), caps, flat_bytes: 0, head_bytes: 0 };
+        Self::build_iter(items, items.len(), caps)
+    }
+
+    /// As [`Self::build`], consuming each item before requesting the next so the source can release
+    /// batches of names as it goes. `capacity` only reserves space, even if a batch is unavailable.
+    pub fn build_iter(items: impl IntoIterator<Item = impl Borrow<Item>>, capacity: usize, caps: Caps) -> FastIndex {
+        let mut ix = FastIndex { items: Vec::with_capacity(capacity), caps, flat_bytes: 0, head_bytes: 0 };
         for it in items {
+            let it = it.borrow();
             let names = it
                 .names
                 .iter()
