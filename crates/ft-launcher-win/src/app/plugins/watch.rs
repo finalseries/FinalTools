@@ -397,8 +397,13 @@ impl Watch {
     /// Judges it, if it rests long enough. What is newly wrong comes back for a record, as it is at this moment; its memory is still
     /// to be looked into ([`looked_into`]).
     pub(super) fn judge(&self) -> Vec<Facts> {
+        self.judged(false)
+    }
+
+    /// The same, where it may be for the `last` time.
+    fn judged(&self, last: bool) -> Vec<Facts> {
         let mut i = self.inner();
-        let new = self.judge_now(&mut i, true, false);
+        let new = self.judge_now(&mut i, true, last);
         self.found(&i, new)
     }
 
@@ -869,7 +874,7 @@ impl Plugins {
         // Nobody asks it for what it did not tell yet once it is none of these.
         let found = {
             let _looks = self.looks.lock().unwrap_or_else(PoisonError::into_inner);
-            [watch.untold(), watch.judge()]
+            [watch.untold(), watch.judged(true)]
         };
         self.tell(found.into_iter().flat_map(looked_into));
         self.news.extend(watch.take_highest().map(|(most, at)| News::Rested(of.clone(), most, at)));
@@ -1230,7 +1235,14 @@ mod tests {
             (i.unreadable, i.ahead, i.worked) = (true, i.ahead + LONG, LONG);
         }
         let found = watch(&p).unwell();
-        assert!(matches!(&found[..], [f] if matches!(f.trouble, Trouble::Processor { .. })), "{found:?}");
+        let is_it = |found: &[Facts]| matches!(found, [f] if matches!(f.trouble, Trouble::Processor { .. }));
+        assert!(is_it(&found), "{found:?}");
+        // Also where nobody asked before.
+        watch(&p).inner().told.1 = false;
+        troubles(&mut p);
+        let _ = p.end_plugin("echo");
+        let found = troubles(&mut p);
+        assert!(is_it(&found), "{found:?}");
         drop(p);
         gone(&data);
     }

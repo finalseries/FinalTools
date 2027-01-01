@@ -151,6 +151,8 @@ mod text {
 #[derive(Clone)]
 struct Ended {
     id: String,
+    /// What is there by now may be another version, which did not.
+    version: String,
     trouble: Trouble,
     at: Instant,
     when: u64,
@@ -427,7 +429,7 @@ impl Hub {
         // One that was looked into for longer may be older.
         if f.trouble.is_end() && !self.was_removed(&of.id, f.at) && !self.ended.iter().any(|e| e.id == of.id && e.at > f.at) {
             self.ended.retain(|e| e.id != of.id);
-            self.ended.push(Ended { id: of.id.clone(), trouble: f.trouble, at: f.at, when: f.when });
+            self.ended.push(Ended { id: of.id.clone(), version: of.version.clone(), trouble: f.trouble, at: f.at, when: f.when });
         }
         if self.is_over(f.at) {
             return;
@@ -807,7 +809,7 @@ fn plugins_now() -> Vec<PartNow> {
                 let each = each_of(&members);
                 let r = sum_of(&members, &each);
                 let (state, mut why) = plugin_state(&seen, s.of.limit());
-                why.extend(of_id.get(s.of.id.as_str()).map(|e| text::went(&e.trouble.short(), &health::ago(at, e.when))));
+                why.extend(of_id.get(s.of.id.as_str()).filter(|e| e.version == s.of.version).map(|e| text::went(&e.trouble.short(), &health::ago(at, e.when))));
                 let claimed = r.map(|r| r.claimed);
                 PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: place_of(&s.of, seen.judged.map(|j| j.claimed)), processes: rows(&each), ..base }
             }
@@ -818,8 +820,8 @@ fn plugins_now() -> Vec<PartNow> {
         });
     }
     // One that is not kept running and went wrong is told of for a while (REQ-462 ⑥).
-    for Ended { id, trouble, when, .. } in ended.iter().filter(|e| !stand.contains(&e.id)) {
-        let Some(of) = plugins::installed_as(id) else { continue };
+    for Ended { id, version, trouble, when, .. } in ended.iter().filter(|e| !stand.contains(&e.id)) {
+        let Some(of) = plugins::installed_as(id).filter(|of| of.version == *version) else { continue };
         all.push(PartNow { state: State::Unwell, why: vec![text::went(&trouble.short(), &health::ago(at, *when))], place: place_of(&of, None), ..plugin_part(&of, &icons) });
     }
     all
