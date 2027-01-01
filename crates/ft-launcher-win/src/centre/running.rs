@@ -61,6 +61,7 @@ pub struct PartNow {
     pub place: Option<Place>,
     /// Each process, with what of it is in memory.
     pub processes: Vec<(String, u64)>,
+    /// Whether it runs now: one that does and has no `used` could not be read.
     pub runs: bool,
     /// It can be ended here, and the person is asked before.
     pub ends: bool,
@@ -87,6 +88,12 @@ impl Default for PartNow {
             asks: false,
             compared: None,
         }
+    }
+}
+
+impl PartNow {
+    fn is_stopped(&self) -> bool {
+        !self.runs && self.used.is_none()
     }
 }
 
@@ -237,6 +244,14 @@ mod text {
 
     pub fn left_out(n: usize) -> String {
         trf!("，有 {n} 项读不到，没有算进去", ", without {n} that could not be read")
+    }
+
+    pub fn left_waiting(n: usize) -> String {
+        trf!("，有 {n} 项正在读取，还没有算进去", ", without {n} still being read")
+    }
+
+    pub fn stopped() -> &'static str {
+        tr!("没有运行", "Not running")
     }
 
     pub fn others() -> &'static str {
@@ -558,6 +573,7 @@ impl Sample {
         match self.use_of(i, kind) {
             Some(u) => amount(u, kind),
             None if kind == 1 && self.parts[i].used.is_some() => text::reading().into(),
+            None if self.parts[i].is_stopped() => text::stopped().into(),
             None => text::unread().into(),
         }
     }
@@ -731,14 +747,21 @@ impl Live {
         let Some(moment) = self.moment() else { return Usage::default() };
         let total = moment.all(kind, of);
         let waits = kind == 1 && moment.parts.iter().any(|p| of(p) && p.used.is_some());
-        let missing = moment.parts.iter().filter(|p| of(p) && p.used.is_none()).count();
+        let stopped = moment.parts.iter().filter(|p| of(p)).all(PartNow::is_stopped);
+        let missing = moment.parts.iter().filter(|p| of(p) && p.used.is_none() && !p.is_stopped()).count();
+        let waiting = (0..moment.parts.len()).filter(|i| of(&moment.parts[*i]) && moment.parts[*i].used.is_some() && moment.use_of(*i, kind).is_none()).count();
         let mut note = match (kind, total) {
             (0, Some(t)) if self.installed > 0 => text::of_memory(&percent((t * 1000.0 / self.installed as f64).round() as u32), self.installed),
             (0, _) => text::used().into(),
             _ => text::of_computer().into(),
         };
-        if one.is_none() && missing > 0 && total.is_some() {
-            note.push_str(&text::left_out(missing));
+        if one.is_none() && total.is_some() {
+            if missing > 0 {
+                note.push_str(&text::left_out(missing));
+            }
+            if waiting > 0 {
+                note.push_str(&text::left_waiting(waiting));
+            }
         }
         let mut shares: Vec<Share> = Vec::new();
         if let Some(total) = total.filter(|t| one.is_none() && *t > 0.0) {
@@ -764,7 +787,7 @@ impl Live {
         Usage {
             id: ids::MINUTE,
             kinds: Some((ids::KIND, vec![text::memory().into(), text::processor().into()], kind)),
-            total: total.map_or_else(|| if waits { text::reading() } else { text::unread() }.into(), |t| amount(t, kind)),
+            total: total.map_or_else(|| if waits { text::reading() } else if stopped { text::stopped() } else { text::unread() }.into(), |t| amount(t, kind)),
             note,
             shares,
             room: SAMPLES,
@@ -1136,6 +1159,7 @@ mod tests {
             let echo = part(plugin("echo"), 20, ms, State::Well);
             RunningNow { parts: vec![PartNow { used: echo.used.map(|u| Used { began, ..u }), ..echo }], processors: 1, idle, ..RunningNow::default() }
         };
+        let both = |n: RunningNow, ms| RunningNow { parts: [n.parts, vec![part(Part::Main, 5, ms, State::Well)]].concat(), ..n };
         begun(now(1, 50, 0));
         let start = with_live(|l| l.samples[0].at).unwrap();
         let take = |n: RunningNow, ms| with_live(|l| l.take(n, start + Duration::from_millis(ms)));
@@ -1150,6 +1174,11 @@ mod tests {
         take(now(2, 900, 3), 4000);
         take(now(2, 1100, 3), 6000);
         assert_eq!((usage().total.as_str(), usage().bars.len()), ("10.0%", 4));
+        // A sum without one that is still being read says so.
+        take(both(now(2, 1300, 3), 0), 8000);
+        take(both(now(3, 10, 3), 200), 10_000);
+        assert!(usage().total == "10.0%" && usage().note.contains("1 项正在读取"), "{:?}", usage());
+        take(now(3, 20, 3), 12_000);
         // How many did not run is of the moment too.
         let idle = || drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text.contains("3 个扩展")));
         assert!(idle());
@@ -1185,8 +1214,10 @@ mod tests {
     /// REQ-461 ⑥: what could not be read is never a 0.
     #[test]
     fn what_cannot_be_read_says_so() {
-        begun(RunningNow { parts: vec![PartNow { used: None, ..part(Part::Files, 0, 0, State::Unjudged) }, part(Part::Main, 10, 0, State::Well)], ..RunningNow::default() });
-        assert_eq!(rows()[1], ("files".to_string(), "读不到".to_string()));
+        begun(RunningNow { parts: vec![PartNow { used: None, runs: true, ..part(Part::Files, 0, 0, State::Unjudged) }, part(Part::Main, 10, 0, State::Well), PartNow { used: None, ..part(plugin("echo"), 0, 0, State::Unwell) }], ..RunningNow::default() });
+        assert_eq!(rows()[2], ("files".to_string(), "读不到".to_string()));
+        // One that stopped has nothing to be read.
+        assert_eq!(rows()[0], ("plugin echo".to_string(), "没有运行".to_string()));
         assert!(usage().note.contains("1 项读不到"));
         leave();
     }

@@ -976,6 +976,7 @@ pub fn run(opts: Options) -> i32 {
     });
     guarded("the file search at exit", files::finish);
     guarded("the shots at exit", shots::finish);
+    guarded("the problem reports at exit", health::end);
     // Dropping the app finishes every pending write and stops its threads: the history's workers first, then the
     // engine. Copy path is refused from here on; a copy already handed to the engine is waited for, at most
     // `EXIT_WAIT`, and one still in flight then keeps the engine until the process ends.
@@ -996,7 +997,6 @@ pub fn run(opts: Options) -> i32 {
     });
     drop(app);
     crashes::end();
-    health::end();
     flush_log(Duration::from_secs(2));
     0
 }

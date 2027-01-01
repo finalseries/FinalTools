@@ -418,9 +418,9 @@ impl Trouble {
         };
         match *self {
             Trouble::Memory { claimed, limit, since } => trf!("申请了 {}，上限 {}\n{}开始超过上限的两倍", "It reserved {}; the limit is {}\nMore than twice the limit since {}", bytes(claimed), bytes(limit), ago(now, since)),
-            Trouble::Processor { share, over, since } => trf!("休息时用了一个处理器核心的 {}，是 {} 的平均\n{}开始", "It used {} of one processor core at rest, averaged over {}\nSince {}", percent(share), span(over * 1000), ago(now, since)),
-            Trouble::Quit { ran, row: n, sent: true, .. } => trf!("发来的内容不合规定，被本程序结束\n这次运行了 {}{}", "FinalTools ended it for a message it could not take\nIt had run for {}{}", span(ran * 1000), row(n)),
-            Trouble::Quit { code: c, ran, row: n, .. } => trf!("意外退出，{}\n这次运行了 {}{}", "Quit unexpectedly, {}\nIt had run for {}{}", code(c), span(ran * 1000), row(n)),
+            Trouble::Processor { share, over, since } => trf!("休息时用了一个处理器核心的 {}，是 {} 的平均\n{}开始", "It used {} of one processor core at rest, averaged over {}\nSince {}", percent(share), span(over.saturating_mul(1000)), ago(now, since)),
+            Trouble::Quit { ran, row: n, sent: true, .. } => trf!("发来的内容不合规定，被本程序结束\n这次运行了 {}{}", "FinalTools ended it for a message it could not take\nIt had run for {}{}", span(ran.saturating_mul(1000)), row(n)),
+            Trouble::Quit { code: c, ran, row: n, .. } => trf!("意外退出，{}\n这次运行了 {}{}", "Quit unexpectedly, {}\nIt had run for {}{}", code(c), span(ran.saturating_mul(1000)), row(n)),
             Trouble::Hung { job: Some(job), ms } => trf!("没有反应，已经结束\n当时在处理{}，等了 {}", "Stopped responding and was ended\nIt was at {} for {}", job.name(), span(ms)),
             Trouble::Hung { job: None, ms } => trf!("没有反应，已经结束\n等了 {}", "Stopped responding and was ended\nAfter {}", span(ms)),
             Trouble::NotStarted { code: c, row: n } => trf!("没有启动成功，{}{}", "Could not start, {}{}", code(c), row(n)),
@@ -735,7 +735,7 @@ impl Kept {
             return true;
         }
         // What goes up and down a little is not written each time.
-        let Some(h) = all.last_mut().filter(|h| claimed >= h.claimed + MB / 4) else { return false };
+        let Some(h) = all.last_mut().filter(|h| claimed.saturating_sub(h.claimed) >= MB / 4) else { return false };
         h.claimed = claimed;
         true
     }
@@ -950,6 +950,11 @@ mod tests {
     fn numbers_read_as_people_say_them() {
         assert_eq!([0, MB / 19, 99 * MB, 100 * MB, 1234 * MB].map(bytes), ["0 MB", "0.1 MB", "99 MB", "100 MB", "1,234 MB"]);
         assert_eq!(bytes(u64::MAX), "17,592,186,044,416 MB", "a file may say so");
+        for t in [Trouble::Quit { code: None, ran: u64::MAX, row: 1, sent: false }, Trouble::Quit { code: None, ran: u64::MAX, row: 1, sent: true }, Trouble::Processor { share: 1, over: u64::MAX, since: 0 }] {
+            assert!(record(t, 0).text(0).contains("小时"), "{t:?}");
+        }
+        let mut kept = Kept { highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: u64::MAX }])]), ..Kept::default() };
+        assert!(!kept.rested("echo", "1.0.0", MB));
         assert_eq!([0, 7, 801].map(percent), ["0.0%", "0.7%", "80.1%"]);
         assert_eq!([0, 5, 60, 7200, 90_000].map(|s| ago(100_000, 100_000 - s)), ["刚刚", "5 秒前", "1 分钟前", "2 小时前", "1 天前"]);
         assert_eq!(ago(5, 9), "刚刚", "the clock was set back");

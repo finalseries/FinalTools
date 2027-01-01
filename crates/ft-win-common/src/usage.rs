@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ};
+use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject};
 
 /// What one process uses at a moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -21,6 +21,7 @@ pub struct Reading {
     pub cpu: Duration,
     /// When it started, as Windows counts: another process with its number has another.
     pub began: u64,
+    pub pid: u32,
 }
 
 /// What a process's own memory is made of, in bytes, and how much of other things it holds.
@@ -56,22 +57,28 @@ impl Open {
         }
         // SAFETY: a call by value; the one handle it gives is owned at once.
         // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess
-        unsafe { OpenProcess(rights, false, pid).ok().map(|h| Open(OwnedHandle::from_raw_handle(h.0))) }
+        unsafe { OpenProcess(rights | PROCESS_SYNCHRONIZE, false, pid).ok().map(|h| Open(OwnedHandle::from_raw_handle(h.0))) }
     }
 
     fn handle(&self) -> HANDLE {
         HANDLE(self.0.as_raw_handle())
     }
 
-    /// When it started, and the time it had; none once it is over.
+    /// Whether it ended, though somebody still holds it. What is read of one that ended says nothing.
+    fn is_over(&self) -> bool {
+        // SAFETY: the handle is owned throughout the call, which does not wait.
+        // https://learn.microsoft.com/en-us/windows/win32/api/synchapi/nf-synchapi-waitforsingleobject
+        unsafe { WaitForSingleObject(self.handle(), 0) == WAIT_OBJECT_0 }
+    }
+
+    /// When it started, and the time it had.
     fn times(&self) -> Option<(u64, Duration)> {
         use windows::Win32::System::Threading::GetProcessTimes;
         let [mut made, mut over, mut kernel, mut user] = [FILETIME::default(); 4];
         // SAFETY: the handle is owned throughout the call, which writes the four times.
         // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes
         unsafe { GetProcessTimes(self.handle(), &mut made, &mut over, &mut kernel, &mut user) }.ok()?;
-        // One that somebody still holds after its end has an end.
-        (over.dwLowDateTime == 0 && over.dwHighDateTime == 0).then(|| (ticks(made), span(kernel) + span(user)))
+        Some((ticks(made), span(kernel) + span(user)))
     }
 
     /// What is its alone, and how much of that is in memory where this Windows says it.
@@ -136,7 +143,7 @@ pub fn read(pid: u32) -> Option<Reading> {
         None => Open::new(pid, COUNTS)?.in_memory()?,
     };
     let (began, cpu) = process.times()?;
-    Some(Reading { claimed, used, cpu, began })
+    (!process.is_over()).then_some(Reading { claimed, used, cpu, began, pid })
 }
 
 /// Whether no process `pid` runs any more. One that only may not be asked is there.
@@ -145,8 +152,8 @@ pub fn is_gone(pid: u32) -> bool {
         return true;
     }
     // SAFETY: a call by value; the one handle it gives is owned at once.
-    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
-        Ok(h) => Open(unsafe { OwnedHandle::from_raw_handle(h.0) }).times().is_none(),
+    match unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid).map(|h| Open(OwnedHandle::from_raw_handle(h.0))) } {
+        Ok(process) => process.is_over(),
         Err(e) => e.code() == ERROR_INVALID_PARAMETER.to_hresult(),
     }
 }
@@ -168,8 +175,8 @@ pub fn total(pids: &[u32], read: impl Fn(u32) -> Option<u64>) -> Option<u64> {
 /// 申请的内存 of process `pid` alone, which takes less than [`read`].
 pub fn claimed(pid: u32) -> Option<u64> {
     let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
-    process.times()?;
-    Some(process.memory()?.0)
+    let claimed = process.memory()?.0;
+    (!process.is_over()).then_some(claimed)
 }
 
 /// The program process `pid` runs, with its folder.
@@ -185,7 +192,7 @@ pub fn program(pid: u32) -> Option<PathBuf> {
     Some(std::ffi::OsString::from_wide(text.get(..length as usize)?).into())
 }
 
-/// What the memory of process `pid` is made of, which takes up to some tens of milliseconds.
+/// What the memory of process `pid` is made of, which takes up to some tens of milliseconds; none where not all of it was seen.
 pub fn anatomy(pid: u32) -> Option<Anatomy> {
     use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
     use windows::Win32::System::Threading::{GetGuiResources, GetProcessHandleCount, GR_GDIOBJECTS, GR_USEROBJECTS};
@@ -193,10 +200,17 @@ pub fn anatomy(pid: u32) -> Option<Anatomy> {
     let claimed = process.memory()?.0;
     let (mut blocks, mut code) = (Vec::<(usize, u64)>::new(), 0u64);
     let (mut at, mut region) = (0usize, MEMORY_BASIC_INFORMATION::default());
-    // SAFETY: the handle is owned throughout the calls. Each asks about an address of the other process, which is read by
-    // nobody here, and writes one structure.
-    // https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex
-    while unsafe { VirtualQueryEx(process.handle(), Some(at as *const _), &mut region, size_of_val(&region)) } != 0 {
+    loop {
+        // SAFETY: the handle is owned throughout the calls. Each asks about an address of the other process, which is read by
+        // nobody here, and writes one structure.
+        // https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex
+        if unsafe { VirtualQueryEx(process.handle(), Some(at as *const _), &mut region, size_of_val(&region)) } == 0 {
+            // Past the last address it is this that is wrong with the question.
+            if io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER.0 as i32) {
+                return None;
+            }
+            break;
+        }
         let (base, size) = (region.AllocationBase as usize, region.RegionSize);
         if region.State == MEM_COMMIT {
             if region.Type == MEM_PRIVATE {
@@ -225,7 +239,7 @@ pub fn anatomy(pid: u32) -> Option<Anatomy> {
         let _ = GetProcessHandleCount(process.handle(), &mut handles);
         GetGuiResources(process.handle(), GR_GDIOBJECTS) + GetGuiResources(process.handle(), GR_USEROBJECTS)
     };
-    Some(Anatomy { large, small, code, other: claimed.saturating_sub(large + small + code), largest: sizes, threads: threads(pid), handles, objects })
+    (!process.is_over()).then(|| Anatomy { large, small, code, other: claimed.saturating_sub(large + small + code), largest: sizes, threads: threads(pid), handles, objects })
 }
 
 /// How many threads process `pid` has; 0 when that is not told.
@@ -318,12 +332,13 @@ mod tests {
         assert!(after.claimed >= before.claimed + (60 << 20) && after.used >= before.used + (60 << 20), "{before:?} {after:?}");
         assert!(claimed(pid).unwrap() >= before.claimed + (60 << 20));
         assert_eq!(block[1 << 20], 7);
+        // Work takes time of a processor, however long it has to wait for one.
         let (t, mut n) = (Instant::now(), 0u64);
-        while t.elapsed() < Duration::from_millis(200) {
-            n = std::hint::black_box(n + 1);
+        while read(pid).unwrap().cpu < before.cpu + Duration::from_millis(50) {
+            assert!(t.elapsed() < Duration::from_secs(60), "{n}");
+            (0..1_000_000).for_each(|_| n = std::hint::black_box(n + 1));
         }
-        assert!(read(pid).unwrap().cpu >= before.cpu + Duration::from_millis(50), "the work above took time of a processor");
-        assert!(before.began > 0 && read(pid).unwrap().began == before.began);
+        assert!(before.pid == pid && before.began > 0 && read(pid).unwrap().began == before.began);
         assert_eq!((read(0), claimed(0)), (None, None));
         assert!(program(pid).unwrap().is_absolute());
         assert!(installed().unwrap() > 1 << 29 && processors() >= 1);
@@ -348,6 +363,8 @@ mod tests {
         // It is held here, and over all the same.
         let over = other.id();
         assert!(!is_gone(own) && is_gone(over) && is_gone(0));
+        assert_eq!((read(over), claimed(over)), (None, None));
+        assert!(anatomy(over).is_none());
         let only = |pid| (pid == own).then_some(5);
         assert_eq!(total(&[own, over, 0], only), Some(5));
         assert_eq!(total(&[own], |_| None), None);

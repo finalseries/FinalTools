@@ -10,8 +10,8 @@ use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
-use std::time::{Instant, SystemTime};
+use std::sync::{mpsc, Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 use ft_common::health::{self, Course, Did, Job, Kept, Made, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
 use ft_common::lang::{self, Lang};
@@ -167,18 +167,17 @@ struct Hub {
     files_since: Option<u64>,
     /// How the file search stood last.
     stood: Option<Search>,
-    /// When the person cleared all this: what was found before is not written down after.
-    cleared: Option<Instant>,
+    /// When the person cleared all this, also in seconds since 1970: what was found or happened before is not written down after.
+    cleared: Option<(Instant, u64)>,
 }
 
 thread_local! {
     static HUB: RefCell<Option<Hub>> = const { RefCell::new(None) };
 }
 
-/// What was found in a program's memory, for the window's thread.
+/// What was found in a program's memory, for the window's thread, with the record as it was when that was looked for.
 struct Found {
-    part: Part,
-    trouble: Trouble,
+    record: Record,
     made: Option<Made>,
     processes: Vec<(Option<String>, Reading)>,
     /// When it was looked for.
@@ -186,6 +185,10 @@ struct Found {
 }
 
 static FOUND: Mutex<Vec<Found>> = Mutex::new(Vec::new());
+/// The looks under way: each ends with its own.
+static LOOKS: Mutex<Vec<mpsc::Receiver<()>>> = Mutex::new(Vec::new());
+/// How long the program's end waits for them, which take some tens of milliseconds.
+const LOOKS_WAIT: Duration = Duration::from_millis(500);
 /// The screenshot program is at something that takes memory for a while.
 static SHOT_WORKS: AtomicBool = AtomicBool::new(false);
 static FILES_PID: AtomicU32 = AtomicU32::new(0);
@@ -218,10 +221,16 @@ pub(super) fn start(data_dir: &Path, version: &str) {
     did(Did::Started);
 }
 
-/// The program ends: what is not in the file yet is written.
+/// The program ends, its plug-ins still known: what is being looked into is waited for, and what is not in the file yet is written.
 pub(super) fn end() {
-    take_news();
-    on(|h| h.keep());
+    let until = Instant::now() + LOOKS_WAIT;
+    take_all(with(|a| a.plugins.last_news(LOOKS_WAIT)).unwrap_or_default());
+    for look in std::mem::take(&mut *LOOKS.lock().unwrap_or_else(PoisonError::into_inner)) {
+        // Nothing is ever sent: it ends with the look.
+        let _ = look.recv_timeout(until.saturating_duration_since(Instant::now()));
+    }
+    arrived();
+    on(Hub::tidy);
 }
 
 impl Hub {
@@ -260,7 +269,7 @@ impl Hub {
 
     /// Whether what was found at `at` is of before the last clearing.
     fn is_over(&self, at: Instant) -> bool {
-        self.cleared.is_some_and(|cleared| at <= cleared)
+        self.cleared.is_some_and(|(cleared, _)| at <= cleared)
     }
 
     fn save(&mut self) -> bool {
@@ -289,7 +298,16 @@ impl Hub {
         }
     }
 
-    fn note(&mut self, record: Record, again: bool) {
+    /// What grew too old while the program ran leaves the file too.
+    fn tidy(&mut self) {
+        self.dirty |= self.kept.tidy(now());
+        self.keep();
+    }
+
+    fn note(&mut self, mut record: Record, again: bool) {
+        if let Some((_, cleared)) = self.cleared {
+            record.course.retain(|s| s.at > cleared);
+        }
         log(&format!("health: a record about {}", match &record.part {
             Part::Main => "the main program",
             Part::Screenshot => "the screenshot program",
@@ -418,7 +436,10 @@ pub(super) fn take_news() {
     if HUB.with(|h| h.borrow().is_none()) {
         return;
     }
-    let news = with(|a| a.plugins.take_news()).unwrap_or_default();
+    take_all(with(|a| a.plugins.take_news()).unwrap_or_default());
+}
+
+fn take_all(news: Vec<News>) {
     if news.is_empty() {
         return;
     }
@@ -484,13 +505,30 @@ fn newly(since: &mut Option<u64>, bad: bool) -> Option<u64> {
 /// Looks into the memory of these processes beside the window, for a record.
 fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
     let (hwnd, at) = (handles().hwnd.0 as isize, Instant::now());
-    let looks = std::thread::Builder::new().name("health-look".into()).spawn(move || {
-        let found = Found { part, trouble, made: made_of(&pids), processes: each_of(&pids), at };
+    // What happens from here on is no part of it.
+    let record = on(|h| {
+        let (name, course) = match part {
+            Part::Files => (both(text::files), &h.search),
+            _ => (both(text::main), &h.main),
+        };
+        let course = course.with(&Course::default());
+        Record { course, ..h.record(part, name, h.version.clone(), trouble) }
+    });
+    let Some(record) = record else { return };
+    let (looks, looked) = mpsc::channel::<()>();
+    let thread = std::thread::Builder::new().name("health-look".into()).spawn(move || {
+        let found = Found { record, made: made_of(&pids), processes: each_of(&pids), at };
         FOUND.lock().unwrap_or_else(PoisonError::into_inner).push(found);
         post_to(hwnd, WM_HEALTH);
+        drop(looks);
     });
-    if looks.is_err() {
-        log("health: a program could not be looked into");
+    match thread {
+        Ok(_) => {
+            let mut all = LOOKS.lock().unwrap_or_else(PoisonError::into_inner);
+            all.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
+            all.push(looked);
+        }
+        Err(_) => log("health: a program could not be looked into"),
     }
 }
 
@@ -498,15 +536,9 @@ fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
 pub(super) fn arrived() {
     for f in std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner)) {
         on(|h| {
-            if h.is_over(f.at) {
-                return;
+            if !h.is_over(f.at) {
+                h.note(Record { made: f.made, processes: processes(f.processes, None), ..f.record }, true);
             }
-            let (name, course) = match f.part {
-                Part::Files => (both(text::files), h.search.clone()),
-                _ => (both(text::main), h.main.clone()),
-            };
-            let record = h.record(f.part, name, h.version.clone(), f.trouble);
-            h.note(Record { made: f.made, processes: processes(f.processes, None), course: course.with(&Course::default()), ..record }, true);
         });
     }
 }
@@ -590,7 +622,7 @@ fn main_now() -> Vec<PartNow> {
     let one = |part, name: &str, pid: u32| {
         let all = each_of(&[pid]);
         let r = all.first().map(|(_, r)| *r);
-        PartNow { part, name: name.into(), used: r.map(used), claimed: r.map(|r| r.claimed), processes: rows(&all), ..PartNow::default() }
+        PartNow { part, name: name.into(), runs: pid != 0, used: r.map(used), claimed: r.map(|r| r.claimed), processes: rows(&all), ..PartNow::default() }
     };
     let main = one(Part::Main, text::main(), std::process::id());
     let (state, why, place) = match quiet {
@@ -634,7 +666,7 @@ fn files_now() -> Option<PartNow> {
             }
         }
     };
-    Some(PartNow { part: Part::Files, name: text::files().into(), state, why, used: r.map(used), claimed: r.map(|r| r.claimed), place, processes: rows(&all), ..PartNow::default() })
+    Some(PartNow { part: Part::Files, name: text::files().into(), state, why, runs: pid != 0, used: r.map(used), claimed: r.map(|r| r.claimed), place, processes: rows(&all), ..PartNow::default() })
 }
 
 /// How a plug-in that runs is, and why, or why that is not said.
@@ -706,9 +738,7 @@ fn current() -> RunningNow {
     let idle = plugins::installed_ids().iter().filter(|id| !plugins.iter().any(|p| p.part == Part::Plugin((*id).clone()))).count();
     let parts = main_now().into_iter().chain(files_now()).chain(plugins).collect();
     let records = on(|h| {
-        if h.kept.tidy(now()) {
-            h.save();
-        }
+        h.tidy();
         h.kept.records.clone()
     });
     RunningNow { parts, idle, installed: usage::installed().unwrap_or(0), processors: usage::processors(), records: records.unwrap_or_default() }
@@ -774,7 +804,11 @@ fn unwell(id: &str) {
 
 /// How many records there are, and the space they take.
 pub(super) fn count() -> (usize, u64) {
-    on(|h| (h.kept.records.len(), std::fs::metadata(&h.file).map_or(0, |m| m.len()))).unwrap_or_default()
+    on(|h| {
+        h.tidy();
+        (h.kept.records.len(), std::fs::metadata(&h.file).map_or(0, |m| m.len()))
+    })
+    .unwrap_or_default()
 }
 
 /// 清空日志 takes them too (REQ-432), with what the plug-ins had at rest (REQ-466).
@@ -786,7 +820,8 @@ pub(super) fn clear() -> bool {
             Err(e) if e.kind() != ErrorKind::NotFound => return false,
             _ => {}
         }
-        (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some(Instant::now()));
+        (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some((Instant::now(), now())));
+        (h.main, h.around, h.search) = Default::default();
         true
     })
     .unwrap_or(true)
@@ -907,6 +942,34 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         on(|h| h.take(facts("echo", QUIT)));
         assert_eq!(count().0, 1);
+        HUB.with(|h| h.borrow_mut().take());
+    }
+
+    /// A record is of the moment it was found at, and the program's end waits for it.
+    #[test]
+    fn what_is_being_looked_into_is_written_as_the_program_ends() {
+        let folder = Folder::new("ends");
+        HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
+        did(Did::Woke);
+        let trouble = Trouble::Memory { claimed: 110 * MB, limit: MAIN, since: now() };
+        look_into(Part::Main, trouble, vec![std::process::id()]);
+        did(Did::Summoned);
+        end();
+        let kept = folder.hub().kept;
+        let [r] = &kept.records[..] else { panic!("{kept:?}") };
+        assert!(r.part == Part::Main && r.trouble == trouble && r.made.is_some() && r.processes.len() == 1, "{r:?}");
+        assert_eq!(r.course.iter().map(|s| s.did).collect::<Vec<_>>(), [Did::Woke]);
+        // What happened before all was cleared is in no record after it.
+        assert!(clear());
+        on(|h| {
+            h.cleared = h.cleared.map(|(at, secs)| (at, secs - 5));
+            let step = |ago, did| Step { at: now() - ago, who: None, did, claimed: None };
+            let mut course = Course::default();
+            course.push(step(9, Did::PanelOpened));
+            course.push(step(1, Did::PanelClosed));
+            h.take(Facts { course, at: Instant::now() + Duration::from_secs(1), ..facts("echo", QUIT) });
+            assert_eq!(h.kept.records[0].course.iter().map(|s| s.did).collect::<Vec<_>>(), [Did::PanelClosed]);
+        });
         HUB.with(|h| h.borrow_mut().take());
     }
 

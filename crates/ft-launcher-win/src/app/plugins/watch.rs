@@ -123,9 +123,17 @@ fn together(all: impl Iterator<Item = Made>) -> Option<Made> {
     })
 }
 
-/// What the memory of these processes is made of.
+/// What the memory of these processes is made of; none when one that runs could not be looked into.
 pub(in crate::app) fn made_of(pids: &[u32]) -> Option<Made> {
-    together(pids.iter().filter_map(|pid| usage::anatomy(*pid)).map(made))
+    let mut all = Vec::new();
+    for pid in pids {
+        match usage::anatomy(*pid) {
+            Some(a) => all.push(made(a)),
+            None if usage::is_gone(*pid) => {}
+            None => return None,
+        }
+    }
+    together(all.into_iter())
 }
 
 /// Each of these processes with the file name of its program.
@@ -136,10 +144,10 @@ pub(in crate::app) fn each_of(pids: &[u32]) -> Vec<(Option<String>, Reading)> {
 
 /// All of these processes as one, of which `each` was read: none when one that runs is missing. The time it began is the first's.
 pub(in crate::app) fn sum_of(pids: &[u32], each: &[(Option<String>, Reading)]) -> Option<Reading> {
-    if each.len() < pids.iter().filter(|pid| !usage::is_gone(**pid)).count() {
+    if pids.iter().any(|pid| each.iter().all(|(_, r)| r.pid != *pid) && !usage::is_gone(*pid)) {
         return None;
     }
-    each.iter().map(|(_, r)| *r).reduce(|a, b| Reading { claimed: a.claimed + b.claimed, used: a.used + b.used, cpu: a.cpu + b.cpu, began: a.began })
+    each.iter().map(|(_, r)| *r).reduce(|a, b| Reading { claimed: a.claimed + b.claimed, used: a.used + b.used, cpu: a.cpu + b.cpu, ..a })
 }
 
 /// What `call` is to the plug-in.
@@ -426,6 +434,23 @@ impl Plugins {
         std::mem::take(&mut self.news)
     }
 
+    /// The same as the program ends: what is being looked into is waited for, up to `limit`.
+    pub(in crate::app) fn last_news(&mut self, limit: Duration) -> Vec<News> {
+        let until = Instant::now() + limit;
+        for look in std::mem::take(&mut self.looks) {
+            // Nothing is ever sent: it ends with the look.
+            let _ = look.recv_timeout(until.saturating_duration_since(Instant::now()));
+        }
+        // The rest stays as it came.
+        for back in self.results.try_iter().collect::<Vec<_>>() {
+            match back {
+                Back::Troubles(troubles) => self.news.extend(troubles.into_iter().map(|f| News::Trouble(Box::new(f)))),
+                other => drop(self.results_to.send(other)),
+            }
+        }
+        self.take_news()
+    }
+
     /// Judges those that rest. A record looks into the memory of one, which is done beside the window.
     pub(in crate::app) fn judge(&mut self) {
         let now = Instant::now();
@@ -443,11 +468,16 @@ impl Plugins {
             return;
         }
         let (back, wake) = (self.results_to.clone(), self.wake.clone());
+        let (looks, looked) = mpsc::channel::<()>();
+        self.looks.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
+        self.looks.push(looked);
         self.runner.run("plugin health".into(), move |_| {
             let troubles: Vec<Facts> = owing.iter().flat_map(|s| s.watch.judge(Instant::now(), true)).collect();
             if !troubles.is_empty() && back.send(Back::Troubles(troubles)).is_ok() {
                 wake();
             }
+            // Whoever waits for this waits no more.
+            let _ = &looks;
             Turn::Ended
         });
     }
@@ -500,15 +530,11 @@ impl Plugins {
     /// The process that was the open panel's alone is over for `fault`: no other word of it comes.
     pub(super) fn panel_ended(&mut self, fault: &Fault) {
         let Some(open) = self.open.as_ref().filter(|o| o.run == 0) else { return };
-        let Some(watch) = open.calls.as_ref().map(|c| &c.status.watch) else { return };
-        let facts = watch.ended(fault, 1);
-        let status = open.calls.as_ref().map(|c| c.status.clone());
-        if let Some(facts) = facts {
+        let Some(status) = open.calls.as_ref().map(|c| c.status.clone()) else { return };
+        if let Some(facts) = status.watch.ended(fault, 1) {
             self.news.extend([News::Did(facts.of.clone(), Did::Quit), News::Trouble(Box::new(facts))]);
         }
-        if let Some(status) = status {
-            self.let_go_of(&status);
-        }
+        self.let_go_of(&status);
     }
 
     /// The watch of a process about to be started for `plugin`.
@@ -625,8 +651,8 @@ mod tests {
             visit(&mut p, "!grow 5");
         }
         assert_eq!(later(&mut p), State::Unwell);
-        until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
-        let told = troubles(&mut p);
+        // As the program would end now: it is waited for.
+        let told: Vec<Facts> = p.last_news(Duration::from_secs(20)).into_iter().filter_map(|n| if let News::Trouble(f) = n { Some(*f) } else { None }).collect();
         let [f] = &told[..] else { panic!("{told:?}") };
         assert!(matches!(f.trouble, Trouble::Memory { claimed, limit, .. } if limit == 10 * MB && claimed > 25 * MB), "{f:?}");
         let Some(Clue::Grows { what: Over::Panel, times, each }) = f.clue else { panic!("{:?}", f.clue) };

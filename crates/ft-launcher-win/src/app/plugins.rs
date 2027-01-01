@@ -2860,6 +2860,8 @@ pub struct Plugins {
     opened: Vec<String>,
     /// What their processes did and came to since [`Plugins::take_news`].
     news: Vec<News>,
+    /// The looks into plug-ins' memory under way ([`Plugins::judge`]): each ends with its own.
+    looks: Vec<mpsc::Receiver<()>>,
     /// What the processes that are over did, by plug-in, with its version then.
     courses: HashMap<String, (String, health::Course)>,
     /// The settings of a plug-in's own that 我的扩展 shows.
@@ -2951,6 +2953,7 @@ impl Plugins {
             pasting: None,
             opened: Vec::new(),
             news: Vec::new(),
+            looks: Vec::new(),
             courses: HashMap::new(),
             own: None,
             own_news: false,
