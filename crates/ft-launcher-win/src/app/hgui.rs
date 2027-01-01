@@ -157,6 +157,7 @@ pub(super) fn show() {
     if let Some(w) = window() {
         w.comes_up();
     }
+    health::windows(true);
     // SAFETY: showing and activating our own window; no borrow is held.
     unsafe {
         let _ = ShowWindow(h.history, SW_SHOW);

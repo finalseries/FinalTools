@@ -232,7 +232,7 @@ fn hwnd() -> Option<HWND> {
     WINDOW.with(|w| w.borrow().as_ref().map(|h| HWND(h.hwnd() as *mut _)))
 }
 
-fn is_open() -> bool {
+pub(super) fn is_open() -> bool {
     OPEN.with(|o| o.get())
 }
 
@@ -1254,6 +1254,8 @@ pub(super) fn open(what: Show, launcher: Option<HWND>, opened: impl FnOnce()) ->
         }
     });
     if !was_open {
+        // Also where it was put away minimised, and is restored.
+        health::windows(true);
         put_back(hwnd);
     }
     OPEN.with(|o| o.set(true));
@@ -1317,6 +1319,7 @@ fn hide_now() {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
+        health::windows(false);
     }
     EVENTS.with(|q| q.borrow_mut().clear());
     change(|n| {

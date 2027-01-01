@@ -591,3 +591,78 @@ fn a_row_that_comes_later_is_brought_into_sight_too(cx: &mut TestAppContext) {
     let there = at(&mut cx, "ft-sought");
     assert!(there.top() >= px(0.0) && there.bottom() <= px(1200.0), "{there:?}");
 }
+
+// ---- 运行状态
+
+const MINUTE: Id = 50;
+const KIND: Id = 51;
+const NOW: Id = 52;
+
+fn usage(chosen: Option<usize>, is_past: bool) -> Item {
+    let share = |colour, name: &str, part| crate::centre::Share { colour, name: name.into(), value: "1.0 MB".into(), part };
+    Item::Usage(Box::new(crate::centre::Usage {
+        id: MINUTE,
+        kinds: Some((KIND, words(&["内存", "处理器"]), 0)),
+        total: "640 MB".into(),
+        note: "实际占用".into(),
+        shares: vec![share(Some(0), "主程序", 750), share(None, "其他", 250)],
+        room: 30,
+        bars: vec![Some(500), None, Some(1000)],
+        chosen,
+        is_past,
+        peak: "最高 640 MB".into(),
+        when: "现在".into(),
+        back: chosen.map(|_| crate::centre::Button::new(NOW, "回到现在")),
+    }))
+}
+
+/// K-489: a moment of the minute is chosen with the pointer and with the arrows, and left again. The bars stand at the end of
+/// the minute, one that could not be read among them.
+#[gpui::test]
+fn a_moment_of_the_minute_is_chosen(cx: &mut TestAppContext) {
+    let (host, view, mut cx) = shown(cx, vec![usage(None, false)]);
+    let bar = |cx: &mut VisualTestContext, i: usize| cx.debug_bounds(Box::leak(format!("ft-minute-{MINUTE}-{i}").into_boxed_str())).expect("the bar is drawn");
+    let (first, last) = (bar(&mut cx, 0), bar(&mut cx, 2));
+    let all = cx.debug_bounds("ft-usage").unwrap();
+    assert!(first.left() > all.center().x && last.right() < all.right(), "the newest is at the end");
+    assert_eq!(first.size.height, last.size.height, "the whole height is pressed");
+    let second = bar(&mut cx, 1);
+    cx.simulate_click(second.center(), Modifiers::default());
+    assert_eq!(host.told(), [Event::Choose(MINUTE, 1)]);
+    // What is now may have been read after the last bar: then it is behind that one.
+    for (chosen, is_past, keys) in [
+        (None, false, [("left", 1), ("right", 2), ("home", 0), ("end", 2)]),
+        (None, true, [("left", 2), ("right", 3), ("home", 0), ("end", 3)]),
+        (Some(2), true, [("left", 1), ("right", 3), ("home", 0), ("end", 3)]),
+        (Some(1), false, [("left", 0), ("right", 2), ("home", 0), ("end", 2)]),
+    ] {
+        *host.items.borrow_mut() = vec![usage(chosen, is_past)];
+        again(&view, &mut cx);
+        for (key, to) in keys {
+            cx.simulate_keystrokes(key);
+            assert_eq!(host.told(), [Event::Choose(MINUTE, to)], "{chosen:?} {is_past} {key}");
+        }
+    }
+    let back = cx.debug_bounds(Box::leak(format!("ft-item-{NOW}").into_boxed_str())).expect("the way back is drawn");
+    cx.simulate_click(back.center(), Modifiers::default());
+    assert_eq!(host.told(), [Event::Click(NOW)]);
+}
+
+/// The knob stands where the number is between nothing and three times the limit, and nowhere while that is not judged.
+#[gpui::test]
+fn the_zones_show_where_it_stands(cx: &mut TestAppContext) {
+    let zones = |at| Item::Zones(crate::centre::Zones { at, names: ["正常", "偏高", "不健康"].map(Into::into), borders: ["10 MB", "20 MB"].map(Into::into) });
+    let verdict = Item::Verdict(crate::centre::Verdict { level: None, title: "不判断".into(), note: "刚启动".into() });
+    let (host, view, mut cx) = shown(cx, vec![verdict, zones(Some((500, 1)))]);
+    assert!(cx.debug_bounds("ft-verdict").is_some());
+    let all = cx.debug_bounds("ft-zones").unwrap();
+    let at = |host: &Rc<Page>, cx: &mut VisualTestContext, to| {
+        *host.items.borrow_mut() = vec![zones(to)];
+        again(&view, cx);
+        cx.debug_bounds("ft-zones-at").map(|b| f32::from(b.center().x - all.center().x).round())
+    };
+    assert_eq!(at(&host, &mut cx, Some((500, 1))), Some(0.0));
+    assert!(at(&host, &mut cx, Some((1000, 2))) > Some(200.0));
+    assert!(at(&host, &mut cx, Some((5000, 2))) == at(&host, &mut cx, Some((1000, 2))), "never past the end");
+    assert_eq!(at(&host, &mut cx, None), None);
+}

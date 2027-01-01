@@ -520,7 +520,7 @@ fn composio_row(l: &Live) -> Ware {
     } else {
         Act { label: text::SIGN_IN.into(), strong: false, enabled: l.doing.is_none() && l.apps.there(), sign: None }
     };
-    Ware { key: COMPOSIO.into(), picture: composio_icon(), name: text::COMPOSIO.into(), line, tone, end: Some(end), shot: None }
+    Ware { key: COMPOSIO.into(), picture: composio_icon(), name: text::COMPOSIO.into(), line, tone, end: Some(end), ..Ware::default() }
 }
 
 fn row(l: &Live, now: &PluginsNow, t: &Thing) -> Ware {
@@ -538,7 +538,7 @@ fn row(l: &Live, now: &PluginsNow, t: &Thing) -> Ware {
     } else {
         Act { label: text::JOIN.into(), strong: true, enabled: hindered.is_none(), sign: None }
     };
-    Ware { key: t.id.clone(), picture: t.picture.clone(), name: t.name.clone(), line, tone, end: Some(end), shot: None }
+    Ware { key: t.id.clone(), picture: t.picture.clone(), name: t.name.clone(), line, tone, end: Some(end), ..Ware::default() }
 }
 
 /// What the person knows `services` as: the plug-in, the one that is here before one only listed, and the service, which is

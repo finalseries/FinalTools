@@ -88,6 +88,7 @@ use crate::sources::SourceDirs;
 /// The input window drawn by GPUI, and the two message loops of the thread.
 mod gui;
 mod crashes;
+pub(crate) mod health;
 mod hgui;
 mod files;
 mod notes;
@@ -907,6 +908,7 @@ pub fn run(opts: Options) -> i32 {
     settings::install_plugins(settings::plugins::PluginsHooks { current: plugins::current, act: plugins::act, leave: plugins::leave });
     plugins::start(opts.update.version, opts.update.dev_build, &opts.data_dir, opts.data_dir_given, h.hwnd);
     plugins::take_setup(&opts.data_dir, settings.preview_files);
+    health::start(&opts.data_dir, opts.update.version);
     shot::start(h.hwnd);
     shot::update_language(lang::current());
     shot_settings::install();
@@ -974,6 +976,7 @@ pub fn run(opts: Options) -> i32 {
     });
     guarded("the file search at exit", files::finish);
     guarded("the shots at exit", shots::finish);
+    guarded("the problem reports at exit", health::end);
     // Dropping the app finishes every pending write and stops its threads: the history's workers first, then the
     // engine. Copy path is refused from here on; a copy already handed to the engine is waited for, at most
     // `EXIT_WAIT`, and one still in flight then keeps the engine until the process ends.
@@ -1976,6 +1979,7 @@ fn hide_window(how: surface::Hide<HWND>, extension: bool) {
         let _ = ShowWindow(h.input, SW_HIDE);
         let _ = ShowWindow(h.history, SW_HIDE);
     }
+    health::windows(false);
 }
 
 /// The foreground window now, as the surface sees it.
@@ -3203,6 +3207,15 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             shots::on_news();
             Some(LRESULT(0))
         }
+        health::WM_HEALTH => {
+            health::arrived();
+            Some(LRESULT(0))
+        }
+        // The computer is awake again: an 异常记录 tells of it. Nothing is asked of anything else here.
+        WM_POWERBROADCAST if wp.0 as u32 == PBT_APMRESUMEAUTOMATIC => {
+            health::did(ft_common::health::Did::Woke);
+            None
+        }
         crashes::WM_CRASH_TOLD => {
             crashes::told();
             Some(LRESULT(0))
@@ -3227,6 +3240,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             if wp.0 != 0 {
                 shot::session(true);
                 crashes::end();
+                health::end();
                 files::end();
                 shots::end();
                 update::session_ending();

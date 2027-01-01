@@ -1591,7 +1591,7 @@ fn ware(l: &Live, e: &Entry) -> Ware {
     } else {
         installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true, sign: None })
     };
-    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end, shot: None }
+    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end, ..Ware::default() }
 }
 
 /// In the button's place while it comes: how much of it has, when that is known.

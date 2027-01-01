@@ -209,6 +209,7 @@ pub(super) fn on_news() {
                         s.health = health;
                     }
                 });
+                super::health::files_stand();
                 settings::files_changed();
             }
         }

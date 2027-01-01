@@ -313,6 +313,7 @@ fn as_manifest(e: &EntryFile) -> Manifest {
         app: e.app.clone(),
         account: None,
         close_first: false,
+        memory: None,
         // The index says nothing of a removal but here.
         removal: e.en.as_ref().and_then(|en| en.removal.clone()),
         en: e.en.clone(),

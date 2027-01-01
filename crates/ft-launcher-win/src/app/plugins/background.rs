@@ -3,8 +3,10 @@
 //! own, which run until they end themselves. Their process is a [`PluginLoop`]'s as any plug-in's; what is different is
 //! that a panel comes and goes ([`Call::Open`], [`Call::Leave`]) while it goes on.
 
+use ft_common::health::{self, Did};
 use ft_common::lang::Text;
 use ft_common::trf;
+use super::watch::News;
 use super::*;
 use crate::centre::plugins::OwnPage;
 
@@ -16,7 +18,7 @@ const RAN_WELL: Duration = Duration::from_secs(10 * 60);
 pub const LEFT_STOPPED: Text = Text::new("多次意外退出，已停止运行。再次打开它会重新启动", "It quit unexpectedly several times and was stopped. Open it to start it again");
 
 pub(super) struct Background {
-    list: Vec<Resident>,
+    pub(super) list: Vec<Resident>,
     /// Processes started, for their numbers.
     runs: u64,
     /// The plug-ins were read since the program's start was over: from then on they are kept running.
@@ -30,11 +32,13 @@ pub(super) struct Background {
     /// The notices of plug-ins with no panel to show them in, for the notice window.
     said: Vec<String>,
     waits: [Duration; 3],
+    /// [`RAN_WELL`]
+    pub(super) ran_well: Duration,
 }
 
 impl Default for Background {
     fn default() -> Background {
-        Background { list: Vec::new(), runs: 0, read: false, over: false, asks: Vec::new(), scan: 0, said: Vec::new(), waits: RESTART_AFTER }
+        Background { list: Vec::new(), runs: 0, read: false, over: false, asks: Vec::new(), scan: 0, said: Vec::new(), waits: RESTART_AFTER, ran_well: RAN_WELL }
     }
 }
 
@@ -52,13 +56,13 @@ pub(in crate::app) struct Asked {
     pub(super) on: bool,
 }
 
-struct Resident {
+pub(super) struct Resident {
     /// As it was when it was started.
-    plugin: Plugin,
+    pub(super) plugin: Plugin,
     /// Of its installation then.
     mark: Option<String>,
     /// Which of its processes this is.
-    run: u64,
+    pub(super) run: u64,
     /// It is kept in the background; otherwise it has windows of its own, or was kept until the person turned that off.
     kept: bool,
     /// What it was told last of that, for one the person may have kept.
@@ -69,7 +73,7 @@ struct Resident {
     /// The person chose it, and is waiting for its window.
     chosen: bool,
     /// In a row, the ones it was started again after.
-    crashes: usize,
+    pub(super) crashes: usize,
     /// What it shows in the input row while it runs.
     gauges: Vec<Gauge>,
     /// And over the input window.
@@ -78,7 +82,9 @@ struct Resident {
     previews: bool,
     /// It was stopped for doing nothing any more, which counts as a crash.
     hung: bool,
-    state: State,
+    /// What it stopped over, and when, until it runs again.
+    pub(super) trouble: Option<(health::Trouble, u64)>,
+    pub(super) state: State,
 }
 
 /// The process a plug-in has, for its settings ([`own`]).
@@ -104,7 +110,7 @@ pub(super) enum For {
     Preview,
 }
 
-enum State {
+pub(super) enum State {
     Runs { calls: Calls, stop: Stop, status: Arc<Status>, since: Instant },
     /// Crashed, and to be started again in a moment ([`Back::Due`]).
     Waits,
@@ -502,8 +508,9 @@ impl Plugins {
         }
     }
 
-    fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize, what: For) -> Option<(u64, Calls, Stop)> {
+    pub(super) fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize, what: For) -> Option<(u64, Calls, Stop)> {
         let plugin = self.runtime.plugins().get(index)?.clone();
+        let watch = self.watch_for(&plugin);
         self.background.runs += 1;
         let run = self.background.runs;
         let alone = !plugin.opens_panel();
@@ -511,9 +518,17 @@ impl Plugins {
             // One that was there for its settings and is on its way out saves nothing over what this one reads.
             self.edited.entry(plugin.id.clone()).or_default().store(0, Ordering::Release);
         }
-        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(what == For::Own), asked: AtomicBool::new(what == For::Answers), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
+        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(what == For::Own), asked: AtomicBool::new(what == For::Answers), windows: AtomicBool::new(alone && gen != 0), watch, ..Status::default() });
         status.preview.wanted.store(what == For::Preview, Ordering::Release);
-        let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
+        let Some((calls, stop)) = self.start_loop(index, gen, books, status.clone()) else {
+            let trouble = self.could_not_start(&status, crashes as u32 + 1);
+            if plugin.background {
+                // Nothing tries again by itself.
+                let mark = self.runtime.mark(&plugin.id);
+                self.background.list.push(Resident { mark, kept: true, told: plugin.may_stay.then_some(true), owed: None, plugin, run, chosen: false, crashes: crashes + 1, gauges: Vec::new(), strip: None, previews: false, hung: false, trouble, state: State::Down });
+            }
+            return None;
+        };
         let why = match what {
             For::Own => " for its settings",
             For::Answers => " to be asked",
@@ -524,7 +539,7 @@ impl Plugins {
         log(&format!("plugin {}: started{why}", plugin.id));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
         let mark = self.runtime.mark(&plugin.id);
-        self.background.list.push(Resident { mark, kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, previews: what == For::Preview, hung: false, state });
+        self.background.list.push(Resident { mark, kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, previews: what == For::Preview, hung: false, trouble: None, state });
         Some((run, calls, stop))
     }
 
@@ -585,6 +600,7 @@ impl Plugins {
     fn let_end(&mut self, id: &str, state: State) -> Option<Stop> {
         let State::Runs { calls, stop, status, .. } = state else { return None };
         status.stays.store(false, Ordering::Release);
+        self.let_go_of(&status, Did::Ended);
         let _ = calls.send(Call::Close);
         self.stop_after(id, stop.clone(), CLOSE_GRACE);
         Some(stop)
@@ -668,6 +684,12 @@ impl Plugins {
             Fault::Time => TIMED_OUT,
             _ => EXITED,
         });
+        // That counts as the first again.
+        if why.is_some() && status.watch.ran_since(since) >= self.background.ran_well {
+            r.crashes = 0;
+        }
+        let facts = why.as_ref().and_then(|f| status.watch.ended(f, r.crashes as u32 + 1));
+        r.went_wrong(facts.as_ref());
         let mut wait = None;
         // What it asked is not written down yet: once it is, it is as any that was kept and ended.
         r.kept |= r.owed.is_some();
@@ -677,9 +699,6 @@ impl Plugins {
             r.chosen = false;
             // One the person may have kept is not started again by itself: they do, or FinalTools' next start.
             if !r.plugin.may_stay {
-                if since.elapsed() >= RAN_WELL {
-                    r.crashes = 0;
-                }
                 wait = self.background.waits.get(r.crashes).copied();
                 match wait {
                     Some(_) => (r.state, r.crashes) = (State::Waits, r.crashes + 1),
@@ -687,6 +706,8 @@ impl Plugins {
                 }
             }
         }
+        self.let_go_of(&status, if facts.is_some() { Did::Quit } else { Did::Ended });
+        self.news.extend(facts.map(|f| News::Trouble(Box::new(f))));
         if let Some(said) = said.filter(|_| !quiet) {
             self.background.said.push(trf!("{name}：{said}", "{name}: {said}"));
         }
@@ -726,9 +747,10 @@ impl Plugins {
         }
         let r = self.background.list.remove(at);
         if let Some(index) = self.runtime.plugins().iter().position(|p| p.id == r.plugin.id) {
-            log(&format!("plugin {}: started again after {} crash(es) in a row", r.plugin.id, r.crashes));
+            let id = r.plugin.id.clone();
+            log(&format!("plugin {id}: started again after {} crash(es) in a row", r.crashes));
             self.start_background(index, 0, &Arc::default(), r.crashes, For::Itself);
-            self.own_again(&r.plugin.id);
+            self.own_again(&id);
         }
     }
 
@@ -758,7 +780,7 @@ impl Plugins {
                 if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
                     self.background.runs += 1;
                     self.background.list.retain(|r| r.plugin.id != id);
-                    self.background.list.push(Resident { mark: None, plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, previews: false, hung: false, state: State::Down });
+                    self.background.list.push(Resident { mark: None, plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, previews: false, hung: false, trouble: None, state: State::Down });
                 }
                 self.close();
             }
@@ -1011,11 +1033,19 @@ mod tests {
         // As if it had run for long before it crashed.
         p.close();
         p.background.list[0].crashes = 3;
-        if let State::Runs { since, .. } = &mut p.background.list[0].state {
-            *since = Instant::now().checked_sub(RAN_WELL).expect("the machine has run for ten minutes");
-        }
+        assert_eq!(std::mem::take(&mut p.background.ran_well), RAN_WELL);
+        p.take_news();
         until(&mut p, |p| p.background.runs == 6);
         assert_eq!(p.background.list[0].crashes, 1);
+        // Its record says the same.
+        let rows: Vec<u32> = p.take_news().into_iter().filter_map(|n| match n {
+            News::Trouble(f) => match f.trouble {
+                health::Trouble::Quit { row, .. } | health::Trouble::NotStarted { row, .. } => Some(row),
+                _ => None,
+            },
+            _ => None,
+        }).collect();
+        assert_eq!(rows.first(), Some(&1));
         drop(p);
         gone(&data);
     }
