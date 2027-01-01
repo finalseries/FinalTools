@@ -61,6 +61,7 @@ fn shell_manifest() -> Manifest {
         app: None,
         account: None,
         close_first: false,
+        memory: None,
         removal: None,
         en: None,
     }
