@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use ft_common::health::{self, ago, bytes, percent, Part, Record, State, Trouble};
+use ft_common::health::{self, ago, bytes, percent, Name, Part, Record, State, Trouble};
 use ft_common::{tr, trf};
 use ft_plugin_core::protocol::Level;
 use ft_ui::centre::{Bar, Comes, Hero, Item, RowIcon, Share, Sheet, Usage, Verdict, Ware, Zones, COLOURS, SHEET};
@@ -51,6 +51,8 @@ pub struct Place {
 pub struct PartNow {
     pub part: Part,
     pub name: String,
+    /// The same in both languages, for when it is over and not read again.
+    pub names: Option<Name>,
     /// Of a plug-in.
     pub version: String,
     pub picture: Option<Picture>,
@@ -78,6 +80,7 @@ impl Default for PartNow {
         PartNow {
             part: Part::Main,
             name: String::new(),
+            names: None,
             version: String::new(),
             picture: None,
             state: State::Unjudged,
@@ -395,6 +398,7 @@ mod text {
 pub struct Ask {
     id: String,
     name: String,
+    names: Option<Name>,
     picture: Option<Picture>,
     /// It is started again after.
     again: bool,
@@ -410,7 +414,7 @@ impl Ask {
     }
 
     fn new(p: PartNow, id: &str, again: bool) -> Ask {
-        Ask { id: id.into(), name: p.name, picture: p.picture, again, process: p.process, asks: p.asks }
+        Ask { id: id.into(), name: p.name, names: p.names, picture: p.picture, again, process: p.process, asks: p.asks }
     }
 }
 
@@ -517,18 +521,29 @@ pub(super) fn leave() {
     LIVE.with(|l| l.borrow_mut().take());
 }
 
+/// Puts `name` in the language of now.
+fn here(name: &mut String, names: Option<&Name>) {
+    if let Some(names) = names {
+        *name = names.here().to_string();
+    }
+}
+
 /// The names and reasons that were read are in the other language: they are read again.
 pub(super) fn language_changed() {
     let forget = |l: &mut Live| {
         l.samples.clear();
         l.between.clear();
         l.latest = None;
+        if let Some(ask) = &mut l.ask {
+            here(&mut ask.name, ask.names.as_ref());
+        }
         // What was copied of a record is not what it says now.
         for view in &mut l.views {
             match view {
                 View::Record(s) => s.copied = None,
                 // One that is over is not read again: what is only known in the other language is left out.
                 View::Part(p) => {
+                    here(&mut p.name, p.names.as_ref());
                     p.compared = None;
                     p.place.iter_mut().for_each(|place| place.from.clear());
                 }
@@ -1163,7 +1178,7 @@ pub(super) fn title() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_common::health::{Name, MB};
+    use ft_common::health::MB;
 
     thread_local! {
         static NOW: RefCell<RunningNow> = RefCell::new(RunningNow::default());
@@ -1577,8 +1592,15 @@ mod tests {
         // Nobody reads it again in another language: nothing of the one before is left.
         let from = || drawn().items.iter().any(|i| matches!(i, Item::Group(g) if g.rows.iter().any(|r| r.title == text::limit() && r.detail == "通用")));
         assert!(from());
-        language_changed();
-        assert!(!from());
+        with_live(|l| {
+            let Some(View::Part(p)) = l.views.last_mut() else { panic!("its page") };
+            p.names = Some(Name { zh: "回声".into(), en: "Echo".into() });
+        });
+        ft_common::lang::with(ft_common::lang::Lang::En, || {
+            language_changed();
+            assert!(!from());
+            assert_eq!(drawn().bar.map(|b| b.title), Some("Echo".into()));
+        });
         leave();
     }
 }

@@ -66,6 +66,8 @@ struct Inner {
     over: bool,
     /// When it failed, if it did, also by the clock, and what this program had then: the window may hear of it much later.
     failed: Option<(Instant, u64, Option<u64>)>,
+    /// When what it did was forgotten last ([`Watch::forget`]): a failure of before is none of its steps, however late it is heard of.
+    forgotten: Option<Instant>,
     /// It got as far as having nothing to do once.
     settled: bool,
     doing: Option<(Job, Instant)>,
@@ -285,7 +287,7 @@ impl Watch {
             return None;
         }
         let step = i.step_over(did);
-        if !i.course.ends_with(Did::Quit) {
+        if !i.course.ends_with(Did::Quit) && !i.failed_before() {
             i.course.push(Step { claimed: None, ..step.clone() });
         }
         Some(News::Did(self.of(), step))
@@ -397,6 +399,7 @@ impl Watch {
     fn forget(&self) {
         let mut i = self.inner();
         (i.course, i.growth, i.highest) = Default::default();
+        i.forgotten = Some(Instant::now());
     }
 
     /// What is wrong with it just now, whether or not that was told (REQ-464 ①, before it is restarted).
@@ -423,7 +426,7 @@ impl Watch {
             Fault::Exited => Trouble::Quit { code, ran, row, sent: false },
             Fault::Host(_) => Trouble::Quit { code: None, ran, row, sent: true },
         };
-        if i.ran {
+        if i.ran && !i.failed_before() {
             let step = i.step_over(Did::Quit);
             i.course.push(Step { claimed: None, ..step });
         }
@@ -507,6 +510,11 @@ impl Inner {
         }
         (self.panel, self.window) = (panel, window);
         true
+    }
+
+    /// It failed before what it did was forgotten.
+    fn failed_before(&self) -> bool {
+        self.failed.zip(self.forgotten).is_some_and(|((at, ..), forgotten)| at <= forgotten)
     }
 
     /// That it is over, which was as it failed if it did, with what this program had then.
@@ -625,7 +633,13 @@ impl Plugins {
         self.watches().for_each(|(watch, _)| watch.forget());
     }
 
+    /// The most each had at rest, where that was not told yet.
+    fn most(&self) -> Vec<News> {
+        self.watches().filter_map(|(watch, _)| watch.take_highest().map(|(most, at)| News::Rested(watch.of.clone(), most, at))).collect()
+    }
+
     /// The same as the program ends: what is being looked into is waited for, up to `limit`, and told as it is where that takes longer.
+    /// What failed by now and nobody saw yet is told of too.
     pub(in crate::app) fn last_news(&mut self, limit: Duration) -> Vec<News> {
         let until = Instant::now() + limit;
         let looks = std::mem::take(&mut *self.looks.lock().unwrap_or_else(PoisonError::into_inner));
@@ -639,9 +653,14 @@ impl Plugins {
         for back in self.results.try_iter().collect::<Vec<_>>() {
             match back {
                 Back::Troubles(troubles) => self.tell(troubles),
+                // The window goes: what this does to it is of no account any more.
+                Back::Over { run, fault } => drop(self.over(run, fault)),
+                back @ Back::Plugin { result: Err(_), .. } => drop(self.take(back)),
                 other => drop(self.results_to.send(other)),
             }
         }
+        let most = self.most();
+        self.news.extend(most);
         self.take_news()
     }
 
@@ -652,7 +671,6 @@ impl Plugins {
 
     /// Judges those that rest. A record looks into the memory of one, which is done beside the window.
     pub(in crate::app) fn judge(&mut self) {
-        let mut rested = Vec::new();
         let mut found = Vec::new();
         let shared = self.looks.clone();
         let mut looks = shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -661,9 +679,9 @@ impl Plugins {
             if !new.is_empty() {
                 found.push(new);
             }
-            rested.extend(watch.take_highest().map(|(most, at)| News::Rested(watch.of.clone(), most, at)));
         }
-        self.news.extend(rested);
+        let most = self.most();
+        self.news.extend(most);
         if found.is_empty() {
             return;
         }
@@ -1055,6 +1073,47 @@ mod tests {
         p.news.clear();
         p.over(run, Some(Fault::Time));
         assert_eq!(p.background.list[0].crashes, 2);
+        drop(p);
+        gone(&data);
+    }
+
+    /// One that failed before all was cleared and is heard of after it is not among what the next one's record tells.
+    #[test]
+    fn a_failure_of_before_is_forgotten_with_the_rest() {
+        let (data, mut p) = begun("watch-before", "");
+        watch(&p).fails();
+        p.forget_done();
+        let run = p.background.list[0].run;
+        p.over(run, Some(Fault::Time));
+        assert!(p.courses["echo"].1.with(&Course::default()).is_empty());
+        drop(p);
+        gone(&data);
+    }
+
+    /// As the program ends, what failed and was not looked at yet is told of, and the most one had, which was nothing bad.
+    #[test]
+    fn nothing_is_lost_as_the_program_ends() {
+        let (data, mut p) = begun("watch-last", "");
+        watch(&p).rested_for(LONG);
+        assert!(watch(&p).takes(&Call::Shown, false, false, &p.looks).is_none());
+        let told = p.last_news(Duration::ZERO);
+        assert!(matches!(&told[..], [News::Did(..), News::Rested(_, most, _)] if *most > 0), "{told:?}");
+        let failed = |told: Vec<News>| told.into_iter().filter(|n| matches!(n, News::Trouble(f) if f.trouble.is_end())).count();
+        let run = p.background.list[0].run;
+        p.results_to.send(Back::Over { run, fault: Some(Fault::Time) }).unwrap();
+        assert_eq!(failed(p.last_news(Duration::ZERO)), 1);
+        drop(p);
+        gone(&data);
+        // The same of a panel's own.
+        let data = temp_dir("watch-last-panel");
+        install_kind(&data, "echo", &std::fs::read(echo_program()).unwrap(), "");
+        let mut p = native(&data, Limits::default());
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        let gen = p.open.as_ref().unwrap().gen;
+        p.results_to.send(Back::Plugin { gen, calls: 0, result: Err(Fault::Time) }).unwrap();
+        assert_eq!(failed(p.last_news(Duration::ZERO)), 1);
+        assert_eq!(failed(p.last_news(Duration::ZERO)), 0);
         drop(p);
         gone(&data);
     }

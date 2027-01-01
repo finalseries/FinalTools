@@ -438,8 +438,8 @@ impl Hub {
         self.note(record);
     }
 
-    /// Deletes `record`, as the person saw it.
-    fn delete(&mut self, record: &Record) -> Acted {
+    /// Deletes `record`, as the person saw it `then`: what happens while the file is written is of after that.
+    fn delete(&mut self, record: &Record, then: Instant) -> Acted {
         let Some(at) = self.kept.records.iter().position(|r| r.same(record)) else { return Acted::Done };
         if self.kept.records[at] != *record {
             return Acted::Newer;
@@ -450,7 +450,7 @@ impl Hub {
             return Acted::Failed;
         }
         self.deleted.retain(|((part, version, trouble), _)| (part, version) != (&was.part, &was.version) || !trouble.same(&was.trouble));
-        self.deleted.push(((was.part, was.version, was.trouble), Instant::now()));
+        self.deleted.push(((was.part, was.version, was.trouble), then));
         Acted::Done
     }
 
@@ -510,7 +510,7 @@ pub(super) fn did(did: Did) {
     let claimed = main_claimed();
     on(|h| {
         let is_around = matches!(did, Did::Summoned | Did::CentreOpened | Did::CentreLeft | Did::Woke);
-        let step = Step { moment: if is_around { Moment::around() } else { Moment::now() }, ..Step::new(now(), None, did, claimed) };
+        let step = Step { at: now(), who: None, did, claimed, moment: if is_around { Moment::around() } else { Moment::now() } };
         if is_around {
             h.around.push(Step { claimed: None, ..step.clone() });
         }
@@ -710,12 +710,12 @@ fn memory_why(state: State, claimed: u64, limit: u64) -> Option<String> {
 fn main_now() -> Vec<PartNow> {
     let quiet = on(|h| h.quiet).flatten();
     let mut all = Vec::new();
-    let one = |part, name: &str, pid: u32| {
+    let one = |part, name: fn() -> &'static str, pid: u32| {
         let all = each_of(&[Member::of(pid)]);
         let r = all.first().map(|(_, r)| *r);
-        PartNow { part, name: name.into(), runs: pid != 0, used: r.map(used), claimed: r.map(|r| r.claimed), processes: rows(&all), ..PartNow::default() }
+        PartNow { part, name: name().into(), names: Some(both(name)), runs: pid != 0, used: r.map(used), claimed: r.map(|r| r.claimed), processes: rows(&all), ..PartNow::default() }
     };
-    let main = one(Part::Main, text::main(), std::process::id());
+    let main = one(Part::Main, text::main, std::process::id());
     let (state, why, place) = match quiet {
         None => (State::Unjudged, vec![text::main_waits().to_string()], None),
         Some((claimed, at)) => {
@@ -726,7 +726,7 @@ fn main_now() -> Vec<PartNow> {
     all.push(PartNow { state, why, place: Some(Place { claimed: place, limit: MAIN, from: text::of_main().into() }), ..main });
     let pid = shot::pid();
     if pid != 0 {
-        all.push(PartNow { why: vec![text::with_main().into()], ..one(Part::Screenshot, text::screenshot(), pid) });
+        all.push(PartNow { why: vec![text::with_main().into()], ..one(Part::Screenshot, text::screenshot, pid) });
     }
     all
 }
@@ -758,7 +758,7 @@ fn files_now() -> Option<PartNow> {
             }
         }
     };
-    Some(PartNow { part: Part::Files, name: text::files().into(), state, why, runs: pid != 0, used: r.map(used), claimed: r.map(|r| r.claimed), place, processes: rows(&all), ..PartNow::default() })
+    Some(PartNow { part: Part::Files, name: text::files().into(), names: Some(both(text::files)), state, why, runs: pid != 0, used: r.map(used), claimed: r.map(|r| r.claimed), place, processes: rows(&all), ..PartNow::default() })
 }
 
 /// How a plug-in that runs is, and why, or why that is not said.
@@ -779,7 +779,7 @@ fn plugin_state(seen: &Seen, limit: u64) -> (State, Vec<String>) {
 }
 
 fn plugin_part(of: &Of, icons: &HashMap<String, Picture>) -> PartNow {
-    PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id, &of.version, Moment::now())).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
+    PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), names: Some(of.name.clone()), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id, &of.version, Moment::now())).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
 }
 
 /// Where a plug-in stands that had `claimed` as it was judged.
@@ -868,7 +868,7 @@ fn act(act: RunningAct) -> Acted {
         }
         RunningAct::Delete(record) => {
             take_news();
-            on(|h| h.delete(&record)).unwrap_or(Acted::Failed)
+            on(|h| h.delete(&record, Instant::now())).unwrap_or(Acted::Failed)
         }
     }
 }
@@ -894,13 +894,15 @@ pub(super) fn count() -> (usize, u64) {
 pub(super) fn clear() -> bool {
     // What was found already goes with the rest, and what is being looked into is not written down when it comes.
     take_news();
+    // What happens while the file is deleted is of after that.
+    let then = Instant::now();
     with(|a| a.plugins.forget_done());
     on(|h| {
         match std::fs::remove_file(&h.file) {
             Err(e) if e.kind() != ErrorKind::NotFound => return false,
             _ => {}
         }
-        (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some(Instant::now()));
+        (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some(then));
         (h.main, h.around, h.search) = Default::default();
         h.deleted.clear();
         true
@@ -1189,14 +1191,20 @@ mod tests {
         // Nor does what is heard of after it bring back what was deleted, or what one that was removed had.
         let late = facts("echo", QUIT);
         let seen = hub.kept.records.iter().find(|r| matches!(r.trouble, Trouble::Quit { .. })).unwrap().clone();
-        assert!(hub.delete(&Record { times: 9, ..seen.clone() }) == Acted::Newer && hub.kept.records.len() == 3);
-        assert!(hub.delete(&seen) == Acted::Done && hub.delete(&seen) == Acted::Done);
+        assert!(hub.delete(&Record { times: 9, ..seen.clone() }, Instant::now()) == Acted::Newer && hub.kept.records.len() == 3);
+        assert!(hub.delete(&seen, Instant::now()) == Acted::Done && hub.delete(&seen, Instant::now()) == Acted::Done);
         // With the last of all that is kept the file goes.
         let other = Folder::new("bare");
         let mut bare = other.hub();
         bare.take(facts("echo", QUIT));
         let only = bare.kept.records[0].clone();
-        assert!(bare.file.exists() && bare.delete(&only) == Acted::Done && !bare.file.exists());
+        let pressed = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        let meanwhile = facts("echo", QUIT);
+        assert!(bare.file.exists() && bare.delete(&only, pressed) == Acted::Done && !bare.file.exists());
+        // What happened while the file was written is another, which nobody saw yet.
+        bare.take(meanwhile);
+        assert_eq!(bare.kept.records.len(), 1);
         hub.take(late);
         assert_eq!(hub.kept.records.len(), 2);
         let late = Facts { highest: 40 * MB, ..facts("echo", QUIT) };
