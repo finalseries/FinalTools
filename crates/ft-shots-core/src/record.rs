@@ -176,7 +176,7 @@ impl Records {
     pub fn put(&mut self, own: Own) {
         let Some(file) = &own.file else { return };
         let (size, digest) = (file.size, file.digest);
-        if digest.is_some() && file.gone.is_none() {
+        if digest.is_some() && file.gone.is_none() && self.has_lost_digest(size) {
             let same = |o: &Own| o.file.as_ref().is_some_and(|f| f.gone.is_some() && (f.size, f.digest) == (size, digest));
             let before = self.list.len();
             self.list.retain(|o| !((o.at, o.class) == (own.at, own.class) && same(o)));
@@ -445,6 +445,29 @@ mod tests {
         assert!(!r.has_lost_digest(101) && r.has_lost_digest(u64::MAX));
         assert!(!r.tidy(KEPT_MS + 3) && r.has_lost_digest(u64::MAX));
         assert!(r.tidy(KEPT_MS + 4) && !r.has_lost_digest(u64::MAX));
+    }
+
+    #[test]
+    fn a_size_miss_still_updates_the_file_and_leaves_other_sizes_recoverable() {
+        let mut r = Records::default();
+        let mut moved = own(3, "new");
+        moved.file.as_mut().unwrap().digest = Some([1; 32]);
+        let mut found = own(2, "found");
+        found.file.as_mut().unwrap().digest = Some([2; 32]);
+        let mut lost = found.clone();
+        let f = lost.file.as_mut().unwrap();
+        (f.id.file, f.gone) = (5, Some(1));
+        let mut later = lost.clone();
+        later.file.as_mut().unwrap().id.file = 1;
+        later.at += 1;
+
+        r.put(lost);
+        r.put(own(3, "old"));
+        r.put(later.clone());
+        r.put(moved.clone());
+        r.put(found.clone());
+        assert!(r.all().eq([&later, &found, &moved]));
+        assert!(r.has_lost_digest(102) && !r.has_lost_digest(103));
     }
 
     #[test]
