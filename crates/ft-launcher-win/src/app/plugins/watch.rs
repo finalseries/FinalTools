@@ -51,6 +51,8 @@ impl Of {
 #[derive(Debug, Default)]
 pub(super) struct Watch {
     of: Arc<Of>,
+    /// Another for each process, in this run of the program.
+    number: u64,
     inner: Mutex<Inner>,
 }
 
@@ -231,6 +233,7 @@ fn job_of(call: &Call) -> Job {
 impl Watch {
     /// Of a process about to be started, after what the plug-in's earlier ones did (`before`, in which version).
     pub(super) fn new(plugin: &Plugin, before: Option<(String, Course)>) -> Watch {
+        static LAST: AtomicU64 = AtomicU64::new(0);
         let of = Of::plugin(plugin);
         let mut inner = Inner::default();
         if let Some((version, course)) = before {
@@ -239,7 +242,7 @@ impl Watch {
                 inner.course.push(Step::new(now(), None, Did::Updated, None));
             }
         }
-        Watch { of: Arc::new(of), inner: Mutex::new(inner) }
+        Watch { of: Arc::new(of), number: LAST.fetch_add(1, Ordering::Relaxed) + 1, inner: Mutex::new(inner) }
     }
 
     pub(super) fn of(&self) -> Arc<Of> {
@@ -498,7 +501,8 @@ pub(in crate::app) struct Stand {
 
 #[derive(Clone, Debug)]
 pub(in crate::app) enum Standing {
-    Runs { seen: Seen, members: Vec<Member>, cpu: Option<(Duration, Instant)> },
+    /// `number` is another for each process.
+    Runs { number: u64, seen: Seen, members: Vec<Member>, cpu: Option<(Duration, Instant)> },
     /// It went wrong then, and is started again in a moment if it `waits`.
     Failed { trouble: Trouble, at: u64, waits: bool },
 }
@@ -561,7 +565,10 @@ impl Plugins {
         let mut rested = Vec::new();
         let mut found = Vec::new();
         for (watch, _) in self.watches() {
-            found.extend(watch.judge());
+            let new = watch.judge();
+            if !new.is_empty() {
+                found.push(new);
+            }
             rested.extend(watch.take_highest().map(|most| News::Rested(watch.of.clone(), most, Instant::now())));
         }
         self.news.extend(rested);
@@ -575,9 +582,10 @@ impl Plugins {
         // They are told once: where nobody can look into them they are told as they are.
         let found = Arc::new(Mutex::new(found));
         let held = found.clone();
-        let take = |held: &Mutex<Vec<Facts>>| std::mem::take(&mut *held.lock().unwrap_or_else(PoisonError::into_inner));
+        let take = |held: &Mutex<Vec<Vec<Facts>>>| std::mem::take(&mut *held.lock().unwrap_or_else(PoisonError::into_inner));
         let started = self.runner.run("plugin health".into(), move |_| {
-            let troubles = looked_into(take(&held));
+            // Each plug-in's are of its own processes.
+            let troubles: Vec<Facts> = take(&held).into_iter().flat_map(looked_into).collect();
             if !troubles.is_empty() && back.send(Back::Troubles(troubles)).is_ok() {
                 wake();
             }
@@ -586,7 +594,7 @@ impl Plugins {
             Turn::Ended
         });
         if !started {
-            self.tell(take(&found));
+            self.tell(take(&found).into_iter().flatten());
         }
     }
 
@@ -595,7 +603,7 @@ impl Plugins {
         let open = self.open_plugin().map(|p| &p.id);
         let runs = |watch: &Watch, stop: &Stop, plugin: &Plugin, rests: bool| {
             let asks = plugin.close_first || open == Some(&plugin.id) || !rests;
-            Stand { of: watch.of.clone(), stage: Standing::Runs { seen: watch.seen(), members: stop.members(), cpu: stop.cpu().map(|cpu| (cpu, Instant::now())) }, asks }
+            Stand { of: watch.of.clone(), stage: Standing::Runs { number: watch.number, seen: watch.seen(), members: stop.members(), cpu: stop.cpu().map(|cpu| (cpu, Instant::now())) }, asks }
         };
         let kept = self.background.list.iter().filter_map(|r| match &r.state {
             Stage::Runs { status, stop, .. } => Some(runs(&status.watch, stop, &r.plugin, status.is_idle() && !status.windows.load(Ordering::Acquire))),
@@ -839,6 +847,32 @@ mod tests {
         let told = troubles(&mut p);
         assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Hung { job: Some(Job::Input | Job::Opening), ms } if ms >= 1_000)), "{told:?}");
         assert!(p.standing().is_empty(), "nobody starts it again");
+        drop(p);
+        gone(&data);
+    }
+
+    /// Two that are wrong at once: what each one's memory is made of is its own.
+    #[test]
+    fn two_that_are_wrong_at_once_are_each_looked_into() {
+        let (data, mut p) = begun("watch-two", "");
+        install_kind(&data, "other", &std::fs::read(echo_program()).unwrap(), KEPT);
+        p.replace(Box::new(Installed::scan(&data, Limits::default())), HashMap::new());
+        visit(&mut p, "!grow 25");
+        assert!(p.open_row(0, "other !grow 60").is_some());
+        p.settle();
+        p.close();
+        let t = Instant::now();
+        while !p.watches().all(|(w, _)| w.seen().rests) {
+            assert!(t.elapsed() < Duration::from_secs(20));
+            p.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        p.watches().for_each(|(w, _)| w.rested_for(LONG));
+        p.judge();
+        let mut told: Vec<Facts> = p.last_news(Duration::from_secs(20)).into_iter().filter_map(|n| if let News::Trouble(f) = n { Some(*f) } else { None }).collect();
+        told.sort_by(|a, b| a.of.id.cmp(&b.of.id));
+        let large: Vec<(&str, u64)> = told.iter().map(|f| (f.of.id.as_str(), f.made.as_ref().expect("looked into").large)).collect();
+        assert!(matches!(large[..], [("echo", a), ("other", b)] if a > 25 * MB && a < 55 * MB && b > 60 * MB), "{large:?}");
         drop(p);
         gone(&data);
     }

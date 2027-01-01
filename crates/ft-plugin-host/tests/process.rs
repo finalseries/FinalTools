@@ -388,6 +388,14 @@ fn a_plug_in_that_ends_on_its_own_or_panics_is_noticed() {
     let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
     assert!(crash.contains("asked to trap") && !crash.contains("slip") && crash.ends_with(&ends), "{crash}");
 
+    // Another thread's that comes while the process is on its way out is not taken for what it ends with.
+    let mut run = Run::open("late", Limits::default());
+    let ends = last_word(run.host.pid());
+    run.host.input("!trap late");
+    assert_eq!(run.ended(), End::Exited);
+    let crash = std::fs::read_to_string(run.folder.0.join("crash.txt")).unwrap();
+    assert!(crash.contains("asked to trap") && !crash.contains("slip") && crash.ends_with(&ends), "{crash}");
+
     // What cannot be sent is never answered: the plug-in ends instead of waiting for it.
     let mut run = Run::open("huge", Limits::default());
     let ends = last_word(run.host.pid());

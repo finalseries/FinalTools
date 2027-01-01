@@ -5,7 +5,7 @@
 //!
 //! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests:
 //! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!busy <n>` works through `n` million rounds of
-//! a hash and says so (long, but it ends), `!trap` panics, `!slip` has a thread panic and goes on, `!huge` has a thread send more than a frame holds, `!flood` sends a hundred trees, `!bad` sends a tree the
+//! a hash and says so (long, but it ends), `!trap` panics (`!trap late`: and on its way out has a thread panic too), `!slip` has a thread panic and goes on, `!huge` has a thread send more than a frame holds, `!flood` sends a hundred trees, `!bad` sends a tree the
 //! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
 //! (five bytes), `!picture` and `!reveal <file> [n]` (`n` times) make those requests, `!arm <file> [n]` makes each
 //! click on `reveal` send `n` reveals, `!pictures <n> <KiB>` sends `n` pictures of that size in one call, and
@@ -135,6 +135,15 @@ struct Entry {
     request: Option<RequestId>,
     /// How many bytes the host handed over and their FNV-1a hash, or what went wrong.
     read: Option<Result<(usize, u64), String>>,
+}
+
+/// A thread of it panics as this goes.
+struct Slips;
+
+impl Drop for Slips {
+    fn drop(&mut self) {
+        let _ = std::thread::spawn(|| panic!("asked to slip")).join();
+    }
 }
 
 impl Plugin for Echo {
@@ -437,8 +446,11 @@ impl Echo {
             "spin" => loop {
                 std::hint::black_box(());
             },
-            "trap" => panic!("asked to trap"),
-            "slip" => drop(std::thread::spawn(|| panic!("asked to slip")).join()),
+            "trap" => {
+                let _slips = (arg == "late").then_some(Slips);
+                panic!("asked to trap")
+            }
+            "slip" => drop(Slips),
             "huge" => {
                 let remote = host.remote();
                 std::thread::spawn(move || remote.save(RequestId(1), &vec![0; ft_plugin_guest::core::wire::MAX_PAYLOAD + 1]));

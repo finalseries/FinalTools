@@ -177,8 +177,8 @@ struct Hub {
     /// Since when it and the file search have more than twice what they should.
     main_since: Option<u64>,
     files_since: Option<u64>,
-    /// How the file search stood last.
-    stood: Option<Search>,
+    /// How the file search stood last, and what was wrong with that.
+    stood: (Option<Search>, Option<Trouble>),
     /// When the person cleared all this: what was found before is not written down after.
     cleared: Option<Instant>,
     /// The same of single records, and of what a plug-in that was removed had at rest.
@@ -282,7 +282,7 @@ impl Hub {
             quiet: None,
             main_since: None,
             files_since: None,
-            stood: None,
+            stood: (None, None),
             cleared: None,
             deleted: Vec::new(),
             removed: HashMap::new(),
@@ -314,6 +314,20 @@ impl Hub {
         }
         self.dirty = done.is_err();
         done.is_ok()
+    }
+
+    /// The file search stands so, with this wrong; whether either is new. It may fail for one reason after another.
+    fn search_stands(&mut self, stood: Option<Search>, bad: Option<Trouble>, claimed: Option<u64>) -> bool {
+        let before = std::mem::replace(&mut self.stood, (stood, bad));
+        if let Some(s) = stood.filter(|_| before.0 != stood) {
+            let step = Step::new(now(), None, Did::Files(s), claimed);
+            self.main.push(Step { claimed: None, ..step.clone() });
+            self.search.push(step);
+        }
+        if stood != Some(Search::Current) {
+            self.files_since = None;
+        }
+        before != self.stood
     }
 
     fn keep(&mut self) {
@@ -619,21 +633,7 @@ pub(super) fn files_stand() {
         Health::Stopped(_) => (Some(Search::Stopped), Some(Trouble::NotStarted { code: None, row: 1 })),
     };
     let claimed = Member::of(FILES_PID.load(Ordering::Acquire)).claimed();
-    let new = on(|h| {
-        if h.stood == stood {
-            return false;
-        }
-        h.stood = stood;
-        if let Some(s) = stood {
-            let step = Step::new(now(), None, Did::Files(s), claimed);
-            h.main.push(Step { claimed: None, ..step.clone() });
-            h.search.push(step);
-        }
-        if stood != Some(Search::Current) {
-            h.files_since = None;
-        }
-        true
-    });
+    let new = on(|h| h.search_stands(stood, bad, claimed));
     if let Some(trouble) = bad.filter(|_| new == Some(true)) {
         // It may run all the same.
         look_into(Part::Files, trouble, each_of(&[Member::of(FILES_PID.load(Ordering::Acquire))]));
@@ -766,13 +766,13 @@ fn plugins_now() -> Vec<PartNow> {
         let from = if s.of.memory.is_some() { text::by_author() } else { text::common() };
         let base = PartNow { ends: true, asks: s.asks, ..plugin_part(&s.of, &icons) };
         all.push(match s.stage {
-            Standing::Runs { seen, members, cpu } => {
+            Standing::Runs { number, seen, members, cpu } => {
                 let each = each_of(&members);
                 let r = sum_of(&members, &each);
                 let (state, mut why) = plugin_state(&seen, limit);
                 why.extend(recent.map(|(t, when)| text::went(&t.short(), &health::ago(at, when))));
                 let claimed = r.map(|r| r.claimed);
-                PartNow { state, why, runs: true, used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
+                PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: Some(Place { claimed: seen.judged.map(|j| j.claimed), limit, from: from.into() }), processes: rows(&each), ..base }
             }
             Standing::Failed { trouble, at: when, waits } => {
                 let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });
@@ -801,7 +801,8 @@ fn current() -> RunningNow {
     with(|a| a.plugins.judge());
     take_news();
     let plugins = plugins_now();
-    let idle = plugins::installed_ids().iter().filter(|id| !plugins.iter().any(|p| p.part == Part::Plugin((*id).clone()))).count();
+    let there: HashSet<&str> = plugins.iter().filter_map(|p| if let Part::Plugin(id) = &p.part { Some(id.as_str()) } else { None }).collect();
+    let idle = plugins::installed_ids().iter().filter(|id| !there.contains(id.as_str())).count();
     let parts = main_now().into_iter().chain(files_now()).chain(plugins).collect();
     let records = on(|h| {
         h.tidy();
@@ -956,6 +957,20 @@ mod tests {
         std::fs::remove_dir_all(&of).unwrap();
         let text = folder.hub().kept.records[0].text(now());
         assert!(text.contains("它自己的程序：") && !text.contains("echo.exe"), "it was removed: {text}");
+    }
+
+    /// REQ-464 ①: the file search may fail for one reason after another, and each is a trouble of its own.
+    #[test]
+    fn each_way_the_file_search_fails_is_new() {
+        let folder = Folder::new("search");
+        let mut hub = folder.hub();
+        let failed = Trouble::NotStarted { code: None, row: 1 };
+        let stopped = Some(Search::Stopped);
+        for (stood, bad, new) in [(Some(Search::Current), None, true), (stopped, None, true), (stopped, Some(failed), true), (stopped, Some(failed), false), (stopped, Some(Trouble::NoFolder), true), (None, None, true), (None, None, false)] {
+            assert_eq!(hub.search_stands(stood, bad, None), new, "{stood:?} {bad:?}");
+        }
+        let steps: Vec<Did> = hub.search.with(&Course::default()).iter().map(|s| s.did).collect();
+        assert_eq!(steps.len(), 2, "that it stopped is done once: {steps:?}");
     }
 
     /// A record names no folder but a plug-in's own, whatever was written into the file.

@@ -104,8 +104,9 @@ impl Open {
     fn in_memory(&self) -> Option<u64> {
         use windows::Win32::System::ProcessStatus::QueryWorkingSet;
         // The first number is how many follow, each about one page.
-        let mut pages = vec![0usize; 1 << 14];
+        let mut room = 1 << 14;
         for _ in 0..8 {
+            let mut pages = vec![0usize; room];
             // SAFETY: the handle is owned throughout the call, which writes no more than the bytes it is given.
             // https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingset
             let all = unsafe { QueryWorkingSet(self.handle(), pages.as_mut_ptr().cast(), size_of_val(&pages[..]) as u32) }.is_ok();
@@ -119,7 +120,7 @@ impl Open {
                 return None;
             }
             // More may come between the two calls.
-            pages = vec![0usize; there + there / 8 + 1];
+            room = there + there / 8 + 1;
         }
         None
     }

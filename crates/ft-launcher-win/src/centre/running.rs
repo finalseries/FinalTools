@@ -64,6 +64,8 @@ pub struct PartNow {
     pub processes: Vec<(String, u64)>,
     /// Whether it runs now: one that does and has no `used` could not be read.
     pub runs: bool,
+    /// Which process of a plug-in's that is: another for each, whether or not anything of it can be read.
+    pub process: Option<u64>,
     /// It can be ended here, and the person is asked before.
     pub ends: bool,
     pub asks: bool,
@@ -85,6 +87,7 @@ impl Default for PartNow {
             place: None,
             processes: Vec::new(),
             runs: false,
+            process: None,
             ends: false,
             asks: false,
             compared: None,
@@ -382,18 +385,18 @@ pub struct Ask {
     picture: Option<Picture>,
     /// It is started again after.
     again: bool,
-    /// When the process it is asked about began, where that could be read: by that it is known again.
-    began: Option<u64>,
+    /// The process it is asked about ([`PartNow::process`]).
+    process: Option<u64>,
 }
 
 impl Ask {
     /// `p` is not what was asked about: it was started again meanwhile.
     fn is_of_another(&self, p: &PartNow) -> bool {
-        p.used.map(|u| u.began) != self.began
+        p.process != self.process
     }
 
     fn new(p: PartNow, id: &str, again: bool) -> Ask {
-        Ask { id: id.into(), name: p.name, picture: p.picture, again, began: p.used.map(|u| u.began) }
+        Ask { id: id.into(), name: p.name, picture: p.picture, again, process: p.process }
     }
 }
 
@@ -1093,7 +1096,7 @@ fn asked(hooks: RunningHooks, part: &Part, again: bool) -> Option<Way> {
 fn agreed(hooks: RunningHooks, ask: Ask) -> Option<Way> {
     look();
     // It is over by itself, which the page says: there is nothing to end, and nobody wants it started for that.
-    let now = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).cloned()).flatten().filter(|p| ask.again || p.ends)?;
+    let now = with_live(|l| l.find(&Part::Plugin(ask.id.clone())).cloned()).flatten().filter(|p| p.runs && (ask.again || p.ends))?;
     if ask.is_of_another(&now) {
         with_live(|l| l.ask = Some(Ask::new(now, &ask.id, ask.again)));
         super::focus_on(ids::CANCEL);
@@ -1388,7 +1391,7 @@ mod tests {
     /// K-498: one with a window open or at work is asked about first, with 取消 under the keyboard; any other is ended at once.
     #[test]
     fn ending_asks_only_where_something_could_be_lost() {
-        let now = |asks| RunningNow { parts: vec![PartNow { asks, runs: true, ..part(plugin("echo"), 20, 0, State::Unwell) }], ..RunningNow::default() };
+        let now = |asks| RunningNow { parts: vec![PartNow { asks, runs: true, process: Some(1), ..part(plugin("echo"), 20, 0, State::Unwell) }], ..RunningNow::default() };
         begun(now(true));
         acts();
         drawn();
@@ -1401,19 +1404,23 @@ mod tests {
             event(&Event::Click(ids::END));
         }
         // It was started again meanwhile: that one was not asked about.
-        let other = |began| NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| p.used = p.used.map(|u| Used { began, ..u })));
-        other(2);
-        event(&Event::Click(ids::DO));
-        assert!(drawn().sheet.is_some() && acts().is_empty());
+        for (process, used) in [(2, true), (3, false), (4, false)] {
+            NOW.with(|n| n.borrow_mut().parts.iter_mut().for_each(|p| (p.process, p.used) = (Some(process), p.used.filter(|_| used))));
+            event(&Event::Click(ids::DO));
+            assert!(drawn().sheet.is_some() && acts().is_empty(), "{process}, also where nothing of it can be read");
+        }
         event(&Event::Click(ids::DO));
         assert_eq!(acts(), [RunningAct::End("echo".into())]);
         // It was over by itself before the answer came: nothing is ended, and nothing started.
-        for (button, gone) in [(ids::END, true), (ids::RESTART, true), (ids::END, false)] {
+        NOW.with(|n| *n.borrow_mut() = now(true));
+        look();
+        for (button, gone) in [(ids::END, true), (ids::RESTART, true), (ids::END, false), (ids::RESTART, false)] {
             event(&Event::Click(button));
             assert!(drawn().sheet.is_some());
             NOW.with(|n| {
                 let mut n = n.borrow_mut();
-                n.parts.iter_mut().for_each(|p| p.ends = false);
+                // One that is kept running still stands there.
+                n.parts.iter_mut().for_each(|p| (p.runs, p.process, p.used) = (false, None, None));
                 n.parts.retain(|_| !gone);
             });
             assert_eq!(event(&Event::Click(ids::DO)), (true, None));

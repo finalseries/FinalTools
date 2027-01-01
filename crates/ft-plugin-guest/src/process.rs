@@ -1,6 +1,7 @@
 //! The process ([`run`]): the thread that reads what the host says, the loop that hands it to the
 //! [`Plugin`], and the way back that any thread may use.
 
+use std::cell::RefCell;
 use std::fs::File;
 use std::io::{self, Write};
 use std::os::windows::io::FromRawHandle;
@@ -46,6 +47,13 @@ pub(crate) struct Link {
     /// The host's process.
     host: u32,
     quitting: Arc<AtomicBool>,
+    /// Held while an error text is written: one thread's is never mixed with another's.
+    crash: Mutex<()>,
+}
+
+thread_local! {
+    /// What this thread panicked with last.
+    static PANIC: RefCell<String> = const { RefCell::new(String::new()) };
 }
 
 /// The message is encoded with an empty payload. Borrow the rest of the frame from the caller.
@@ -69,21 +77,17 @@ impl Link {
     pub(crate) fn send(&self, message: &[u8], payload: &[u8]) {
         let sent = send_frame(&self.out, message, payload);
         if let Err(e) = sent.or_else(|e| if self.quitting() { Ok(()) } else { Err(e) }) {
-            self.crashed(&e);
-            self.ends_with_that();
+            self.crashed(&e.to_string(), true);
             exit(1);
         }
     }
 
-    /// Standard error goes nowhere.
-    fn crashed(&self, why: &dyn std::fmt::Display) {
-        let why = why.to_string();
-        let _ = std::fs::write(self.data_dir.join("crash.txt"), format!("{}\n", &why[..why.floor_char_boundary(CRASH_TEXT)]));
-    }
-
-    /// What was written last is what this process ends with.
-    fn ends_with_that(&self) {
-        let _ = std::fs::OpenOptions::new().append(true).open(self.data_dir.join("crash.txt")).and_then(|mut file| file.write_all(last_word(std::process::id()).as_bytes()));
+    /// Standard error goes nowhere. Where the process `ends` with this, the text says so, and is written whole with that: what another
+    /// thread wrote meanwhile is never taken for it.
+    fn crashed(&self, why: &str, ends: bool) {
+        let end = if ends { last_word(std::process::id()) } else { String::new() };
+        let _one = self.crash.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = std::fs::write(self.data_dir.join("crash.txt"), format!("{}\n{end}", &why[..why.floor_char_boundary(CRASH_TEXT)]));
     }
 
     pub(crate) fn data_dir(&self) -> &Path {
@@ -204,7 +208,7 @@ struct Leaving(Arc<Link>);
 impl Drop for Leaving {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.0.ends_with_that();
+            PANIC.with(|p| self.0.crashed(&p.borrow(), true));
         }
     }
 }
@@ -223,14 +227,14 @@ pub fn run<P: Plugin>() -> ! {
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
     let Some(ToProcess::Hello { data_dir, dark, language, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone() });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir: data_dir.into(), dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone(), crash: Mutex::default() });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| {
-        of.crashed(info);
-        // Nothing is left to come after it then.
-        if cfg!(panic = "abort") {
-            of.ends_with_that();
-        }
+        let why = info.to_string();
+        // Nothing is left to come after it where a panic aborts.
+        of.crashed(&why, cfg!(panic = "abort"));
+        // A thread that is on its way out has no place for it any more, and does not end the process.
+        let _ = PANIC.try_with(|p| *p.borrow_mut() = why);
     }));
     let _leaving = Leaving(link.clone());
     let (tx, rx) = mpsc::channel();
