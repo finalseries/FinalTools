@@ -117,8 +117,8 @@ pub struct Section {
 pub struct English {
     pub title: String,
     pub lead: String,
-    #[serde(default, deserialize_with = "not_here", skip_serializing)]
-    cover: (),
+    #[serde(default, skip_serializing)]
+    cover: NotHere,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub points: Vec<String>,
     #[serde(default, deserialize_with = "parts", skip_serializing_if = "Vec::is_empty")]
@@ -137,14 +137,19 @@ pub struct English {
 pub struct SectionText {
     pub title: String,
     pub text: String,
-    #[serde(default, deserialize_with = "not_here", skip_serializing)]
-    image: (),
+    #[serde(default, skip_serializing)]
+    image: NotHere,
 }
 
 /// What only the card itself says: its English has no pictures.
-fn not_here<'de, D: Deserializer<'de>>(from: D) -> Result<(), D::Error> {
-    IgnoredAny::deserialize(from)?;
-    Err(D::Error::custom("the English has a picture"))
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct NotHere;
+
+impl<'de> Deserialize<'de> for NotHere {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        IgnoredAny::deserialize(from)?;
+        Err(D::Error::custom("the English has a picture"))
+    }
 }
 
 /// Plug-ins that go together, under one heading.
