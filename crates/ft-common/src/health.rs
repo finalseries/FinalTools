@@ -125,7 +125,7 @@ impl Rest {
             return None;
         }
         let over = now.saturating_duration_since(self.from.0);
-        if over >= RESTS || self.share.is_none() {
+        if over >= RESTS {
             let (state, share) = of_processor(cpu.saturating_sub(self.from.1), over);
             self.share = Some((state, share, over));
             self.from = (now, cpu);

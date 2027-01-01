@@ -211,6 +211,11 @@ mod text {
         trf!("有 {n} 项现在不判断，原因写在各自的行里。", "{n} not judged right now. Each row says why.")
     }
 
+    /// The same while the rows are those of a moment before.
+    pub fn unjudged_now(n: usize) -> String {
+        trf!("有 {n} 项现在不判断，回到现在可以看原因。", "{n} not judged right now. Go back to now to see why.")
+    }
+
     pub fn restart() -> &'static str {
         tr!("重新启动", "Restart")
     }
@@ -795,7 +800,8 @@ fn asks(a: &Ask) -> Sheet {
     }
 }
 
-fn verdict(parts: &[PartNow]) -> Verdict {
+/// What is to be said of `parts`, over their rows or those of a moment before (`past`).
+fn verdict(parts: &[PartNow], past: bool) -> Verdict {
     let count = |state| parts.iter().filter(|p| p.state == state).count();
     let (bad, high, none) = (count(State::Unwell), count(State::High), count(State::Unjudged));
     let (level, title, mut note) = match (bad, high) {
@@ -812,7 +818,7 @@ fn verdict(parts: &[PartNow]) -> Verdict {
         if !note.is_empty() {
             note.push_str(tr!("", " "));
         }
-        note.push_str(&text::unjudged(none));
+        note.push_str(&if past { text::unjudged_now(none) } else { text::unjudged(none) });
     }
     Verdict { level, title, note }
 }
@@ -820,7 +826,8 @@ fn verdict(parts: &[PartNow]) -> Verdict {
 impl Live {
     fn main_items(&mut self, items: &mut Vec<Item>) {
         let Some(latest) = self.latest() else { return };
-        items.push(Item::Verdict(verdict(&latest.parts)));
+        let past = self.moment().is_some_and(|m| m.at != latest.at);
+        items.push(Item::Verdict(verdict(&latest.parts, past)));
         let unwell: Vec<&PartNow> = latest.parts.iter().filter(|p| p.state == State::Unwell).collect();
         if !unwell.is_empty() {
             let rows = unwell.iter().enumerate().map(|(i, p)| {
@@ -1269,7 +1276,7 @@ mod tests {
     #[test]
     fn the_sentence_counts_what_is_wrong() {
         let of = |states: &[State]| {
-            let v = verdict(&states.iter().map(|s| part(plugin("x"), 1, 0, *s)).collect::<Vec<_>>());
+            let v = verdict(&states.iter().map(|s| part(plugin("x"), 1, 0, *s)).collect::<Vec<_>>(), false);
             (v.level, v.title, v.note)
         };
         assert_eq!(of(&[State::Unjudged, State::Unjudged]), (None, "还没有发现问题".into(), "有 2 项现在不判断，原因写在各自的行里。".into()));
@@ -1297,12 +1304,15 @@ mod tests {
         let u = usage();
         assert_eq!((u.total.as_str(), u.when.as_str(), u.chosen, u.back.is_some()), ("120 MB", "4 秒前", Some(0), true));
         assert_eq!(rows()[1].1, "100 MB");
+        // The reasons are in rows that are not shown then.
+        let note = || drawn().items.iter().find_map(|i| if let Item::Verdict(v) = i { Some(v.note.clone()) } else { None }).unwrap();
+        assert_eq!(note(), text::unjudged_now(1));
         assert!(u.note.contains("12.0%"), "{}", u.note);
         // How much the computer has could not be read then.
         event(&Event::Choose(ids::MINUTE, 1));
         assert_eq!((usage().total.as_str(), usage().note.as_str()), ("250 MB", text::used()));
         event(&Event::Click(ids::NOW));
-        assert_eq!(usage().chosen, None);
+        assert_eq!((usage().chosen, note()), (None, text::unjudged(1)));
         // 800 ms of 2 s of 4 processors is a tenth; the first reading has none before it.
         event(&Event::Choose(ids::KIND, 1));
         let u = usage();

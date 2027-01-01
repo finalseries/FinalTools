@@ -85,23 +85,30 @@ static PANICS: Mutex<Panics> = Mutex::new(Panics(Vec::new()));
 struct Panics(Vec<(String, Vec<String>)>);
 
 impl Panics {
-    /// The process may catch each and go on for long: all of them together are no longer than this, and no more are remembered.
+    /// The process may catch each and go on for long: all of them together are no longer than this, and those of long ago are forgotten.
     const MOST: usize = 4 * CRASH_TEXT;
     /// About what one takes besides its words.
     const EACH: usize = 128;
-    /// So many places are told.
+    /// So many places are told, the last ones.
     const PLACES: usize = 4;
 
     fn add(&mut self, payload: &(dyn Any + Send), place: Option<&Location>) {
         let Some(said) = said_by(payload) else { return };
         let Some(place) = place.map(Location::to_string) else { return };
-        if let Some((_, places)) = self.0.iter_mut().find(|(words, _)| words == said) {
-            if places.len() < Self::PLACES && !places.contains(&place) {
-                places.push(place);
-            }
-        } else if said.len() + self.0.iter().map(|(words, _)| words.len() + Self::EACH).sum::<usize>() <= Self::MOST {
-            self.0.push((said.to_string(), vec![place]));
+        // More of it is not written, and is not worth the room.
+        if said.len() > CRASH_TEXT {
+            return;
         }
+        let known = self.0.iter().position(|(words, _)| words == said).map(|i| self.0.remove(i));
+        let (words, mut places) = known.unwrap_or_else(|| (said.to_string(), Vec::new()));
+        places.retain(|p| *p != place);
+        places.push(place);
+        places.drain(..places.len().saturating_sub(Self::PLACES));
+        self.0.push((words, places));
+        // The newest stays, which the process may end with.
+        let mut room = Self::MOST;
+        let keep = self.0.iter().rev().take_while(|(words, _)| room.checked_sub(words.len() + Self::EACH).is_some_and(|left| (room = left, true).1)).count();
+        self.0.drain(..self.0.len() - keep);
     }
 
     /// The error text of the panic with `payload`, which the process ends with. Nothing tells which of those that said the same it is, or
@@ -456,6 +463,11 @@ mod tests {
         }
         panics.add(&"x".repeat(CRASH_TEXT), Some(here));
         assert!(panics.0.len() < 1_000 && panics.0.iter().map(|(words, _)| words.len()).sum::<usize>() < Panics::MOST);
-        assert!(panics.text_of(&"9999").starts_with("panicked:"));
+        assert!(panics.text_of(&"9999").contains(&format!("at {here}):")) && panics.text_of(&"0").starts_with("panicked:"));
+        // Nor more places, of which the last stay.
+        let places = [Location::caller(), Location::caller(), Location::caller(), Location::caller(), Location::caller()];
+        places.iter().for_each(|place| panics.add(&"often", Some(place)));
+        let told = panics.text_of(&"often");
+        assert!(!told.contains(&places[0].to_string()) && places[1..].iter().all(|place| told.contains(&place.to_string())), "{told}");
     }
 }

@@ -3394,11 +3394,10 @@ impl Plugins {
             // The generation is live before the loop can end it.
             self.live.store(gen, Ordering::Release);
         }
-        let plugin = plugin.clone();
         let started = if goes_on {
             self.open_background(index, gen, &books, from.said)
         } else {
-            let status = Arc::new(Status { watch: self.watch_for(&plugin), ..Status::default() });
+            let status = Arc::new(Status { watch: self.watch_for(plugin), ..Status::default() });
             self.start_loop(index, gen, &books, status).map(|(calls, stop)| (0, calls, stop))
         };
         let Some((run, calls, stop)) = started else {

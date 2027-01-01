@@ -84,6 +84,8 @@ struct Inner {
     window: bool,
     /// Nobody looks at anything of it, and it has nothing to do: since when, once its time of the processor could be read.
     rests: bool,
+    /// It opened a window by itself since: its rest is over but for its judgement.
+    opened: bool,
     rest: Option<Rest>,
     judged: Option<Judged>,
     /// The processes it was judged by.
@@ -327,15 +329,20 @@ impl Watch {
     /// goes. Nobody judges it by that rest any more. Where it opened a `window` by itself, what it has by now is not what it had at rest,
     /// and only its time of the processor is judged.
     pub(super) fn rested(&self, window: bool, looks: &Looks) -> Option<(Vec<Facts>, mpsc::Sender<()>)> {
-        // Only this thread ends its rest.
-        if !self.inner().rests {
-            return None;
+        {
+            let mut i = self.inner();
+            // Only this thread ends its rest.
+            if !i.rests {
+                return None;
+            }
+            // Whoever judges it before this does knows that too.
+            i.opened |= window;
         }
         let (found, look) = {
             // What is found is told once: nobody is to believe that nothing was before the look into it is among these.
             let mut looks = looks.lock().unwrap_or_else(PoisonError::into_inner);
             let mut i = self.inner();
-            let new = self.judge_now(&mut i, !window);
+            let new = self.judge_now(&mut i);
             let found = self.found(&i, new);
             i.stirs();
             drop(i);
@@ -386,12 +393,12 @@ impl Watch {
     /// to be looked into ([`looked_into`]).
     pub(super) fn judge(&self) -> Vec<Facts> {
         let mut i = self.inner();
-        let new = self.judge_now(&mut i, true);
+        let new = self.judge_now(&mut i);
         self.found(&i, new)
     }
 
-    /// The judgement itself: whether its memory, if that is judged too, and its time of the processor are newly wrong.
-    fn judge_now(&self, i: &mut Inner, memory: bool) -> (bool, bool) {
+    /// The judgement itself: whether its memory, if what it has is what it has at rest, and its time of the processor are newly wrong.
+    fn judge_now(&self, i: &mut Inner) -> (bool, bool) {
         if i.rests && i.rest.is_none() {
             i.lies_down();
         }
@@ -409,12 +416,12 @@ impl Watch {
         (i.judged, i.each, i.unread) = (judged, each.unwrap_or_default(), judged.is_none());
         let Some(judged) = judged else { return (false, false) };
         let then = now();
-        if memory {
+        if !i.opened {
             i.highest.read(judged.claimed, at);
             i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
         }
         i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(judged.over.as_secs())));
-        let bad = (if memory { i.memory.is_some() } else { i.told.0 }, i.processor.is_some());
+        let bad = (if i.opened { i.told.0 } else { i.memory.is_some() }, i.processor.is_some());
         let new = (bad.0 && !i.told.0, bad.1 && !i.told.1);
         i.told = bad;
         if new.0 {
@@ -443,7 +450,7 @@ impl Watch {
     fn unwell(&self) -> Vec<Facts> {
         let found = {
             let mut i = self.inner();
-            self.judge_now(&mut i, true);
+            self.judge_now(&mut i);
             self.found(&i, (true, true))
         };
         looked_into(found)
@@ -584,7 +591,7 @@ impl Inner {
     }
 
     fn stirs(&mut self) {
-        (self.rests, self.rest, self.judged, self.unread) = (false, None, None, false);
+        (self.rests, self.opened, self.rest, self.judged, self.unread) = (false, false, None, None, false);
         self.each.clear();
     }
 
@@ -1130,6 +1137,30 @@ mod tests {
             drop(p);
             gone(&data);
         }
+    }
+
+    /// Who judges it while it waits for its turn to be judged for that does not take the window for its rest.
+    #[test]
+    fn nobody_judges_the_window_it_opened() {
+        let (data, mut p) = begun("watch-opens-and-waits", "");
+        visit(&mut p, "!grow 25");
+        let w = watch(&p);
+        w.rested_for(LONG);
+        let held = p.looks.lock().unwrap();
+        std::thread::scope(|s| {
+            let opens = s.spawn(|| w.rested(true, &p.looks).is_none());
+            let t = Instant::now();
+            while !w.inner().opened {
+                assert!(t.elapsed() < Duration::from_secs(20));
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(w.judge().is_empty() && w.inner().highest.get().is_none());
+            drop(held);
+            assert!(opens.join().unwrap());
+        });
+        assert!(!w.inner().opened && !w.seen().rests);
+        drop(p);
+        gone(&data);
     }
 
     /// Time others were waited for is none a thing it did took.
