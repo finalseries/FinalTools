@@ -10,7 +10,7 @@ use super::{
 use crate::capture;
 use ::gif::{ColorOutput, DecodeOptions, Repeat};
 use ft_shot_core::{
-    record::{GifRate, GifSize, Part, Unmade},
+    record::{FilmName, GifRate, GifSize, Part, Unmade},
     wire::State,
 };
 use std::{
@@ -27,7 +27,8 @@ const SIZE: (u32, u32) = (SMALL.width, SMALL.height);
 
 /// A square that goes to the right, two pixels with each picture.
 fn film_of(folder: &Folder, pictures: u32, hardware: bool) -> gif::Film {
-    let file = folder.0.join("錄屏 20270101-101112.mp4");
+    let name = FilmName::new(files::local_time()).finished().next();
+    let file = folder.0.join(name.unwrap());
     let writer = Writer::create(&file, SMALL, hardware).unwrap();
     let each = SECOND / 30;
     let (width, height) = (SIZE.0 as usize, SIZE.1 as usize);
@@ -132,7 +133,8 @@ fn a_gif_shows_what_the_film_does() {
         };
         let job = gif::Job::start(plan(&film, choices, n == 2)).unwrap();
         let gif::Made { file, bytes, .. } = wait_for(&job).unwrap();
-        let names = ["", " (2)", " (3)"].map(|n| format!("錄屏 20270101-101112{n}.gif"));
+        let stem = film.file.file_stem().unwrap().to_str().unwrap();
+        let names = ["", " (2)", " (3)"].map(|n| format!("{stem}{n}.gif"));
         assert_eq!(leaf(&file), names[n]);
         assert_eq!(fs::metadata(&file).unwrap().len(), bytes);
         assert_eq!(film.file.is_file(), n < 2);
