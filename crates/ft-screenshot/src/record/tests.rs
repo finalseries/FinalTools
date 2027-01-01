@@ -1,21 +1,23 @@
+mod again;
+
 use super::{
     bar::Hint,
-    controls::{Button, Face, LISTED},
+    controls::{After, Button, Face, LISTED},
     encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
     hear::{unknown, Ear, Found, Microphones, Peaks, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
     mouse::{note, Heard, On},
-    one_of, Ears, Open, Recording, Strip, NOTE,
+    one_of, Ears, Open, Recording, Start, Strip, NOTE,
 };
 use crate::{overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
 use ft_shot_core::{
     annotate::{AnnotateSession, Color, Mark as Shape, Tool},
     notice::Notice,
     record::{
-        nv12, sample, Ended, Microphone, Rate, Shown, Sounds, Source, Switches, Volume, HEARD,
-        SECOND,
+        nv12, sample, Choices, Ended, Format, Microphone, Rate, Shown, Sounds, Source, Switches,
+        Volume, HEARD, SECOND,
     },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
@@ -768,7 +770,7 @@ fn ears(sounds: Sounds, found: Found) -> Ears {
         keys: false,
         pointer: false,
     };
-    let mut ears = Ears::new(off, sounds).unwrap();
+    let mut ears = Ears::new(off, sounds, Format::Mp4).unwrap();
     ears.microphones = Microphones::of_test(found);
     ears
 }
@@ -916,7 +918,14 @@ fn recording_of(region: DesktopRect, shown: Shown) -> Option<Recording> {
     };
     let layout = Layout::new(vec![AWAY]).unwrap();
     let (marks, sounds) = (AnnotateSession::default(), Sounds::default());
-    Some(Recording::on(layout, region, marks, &settings, sounds, Vec::new()).unwrap())
+    let start = Start {
+        region,
+        marks,
+        settings,
+        ends: Vec::new(),
+        program: None,
+    };
+    Some(Recording::on(layout, start, sounds, Choices::default()).unwrap())
 }
 
 fn poll(this: &mut Recording) {
@@ -1210,7 +1219,7 @@ fn a_panel_never_brings_a_note_into_the_film() {
 fn a_bar_that_can_not_be_drawn_stays_as_it_was() {
     let _guard = gdi();
     let mut strip = Strip::new(AWAY, REGION).unwrap();
-    let (first, next) = (Face::saving(), Face::told("x".to_owned()));
+    let (first, next) = (Face::saving(), Face::told("x".to_owned(), After::default()));
     strip.show(first.clone(), [0; 2]).unwrap();
     let plan = strip.plan.clone();
     assert!(strip.shows(&first));

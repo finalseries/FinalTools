@@ -100,6 +100,30 @@ fn every_helper_learns_the_language_of_the_interface_before_anything_else() {
     assert_eq!(host.handle(6, Event::Interface(Lang::Zh)), [told(Lang::Zh)]);
 }
 
+/// SC-REQ-1145, 1146: as with the sound panel below.
+#[test]
+fn every_helper_learns_what_was_chosen_beside_a_recording() {
+    use ft_shot_core::record::{Choices, Format, GifRate, GifSize};
+    let gif = Choices { format: Format::Gif, size: GifSize::Half, rate: GifRate::Ten };
+    let to = ToHelper::Choices(gif);
+    assert_eq!(ToHelper::decode(&to.encode().unwrap()), Ok(to));
+    let from = FromHelper::Choices(gif);
+    assert_eq!(FromHelper::decode(&from.encode().unwrap()), Ok(from));
+
+    let told = |choices| [Effect::Send(ToHelper::Choices(choices)), Effect::Choices(choices), Effect::Ready];
+    let mut host = Monitor::new(true);
+    assert!(host.handle(0, Event::Choices(gif)).is_empty());
+    host.handle(1, Event::Started);
+    assert_eq!(ready(&mut host, 2), told(gif));
+    let other = Choices { rate: GifRate::Twenty, ..gif };
+    let said = Event::Message(Ok(FromHelper::Choices(other)));
+    assert_eq!(host.handle(3, said), [Effect::Choices(other)]);
+    host.handle(4, Event::Message(Ok(FromHelper::Crashing {})));
+    host.handle(5, Event::Exited);
+    host.handle(6, Event::Started);
+    assert_eq!(ready(&mut host, 7), told(other));
+}
+
 /// SC-REQ-1138, 1139: what the sound panel of a recording keeps is stored by
 /// the host, and every helper starts with it. The host hears that it does.
 #[test]

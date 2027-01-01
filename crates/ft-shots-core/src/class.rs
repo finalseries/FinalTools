@@ -61,7 +61,13 @@ pub(crate) const SAME_MS: Time = 10_000;
 /// What it is; `None` for a film that is no recording, which is not shown (REQ-1510). REQ-1508 ⑤ needs the other pictures
 /// too, so the index sees to it.
 pub fn classify(facts: &Facts) -> Option<Class> {
-    if let Some(own) = facts.own.as_ref().filter(|o| o.class != Class::Picture && (o.class == Class::Film) == facts.film) {
+    // A recording can also be a GIF, which is a picture to everyone else.
+    let fits = |class| match class {
+        Class::Film => facts.film || is_gif(&facts.name),
+        Class::Picture => false,
+        _ => !facts.film,
+    };
+    if let Some(own) = facts.own.as_ref().filter(|o| fits(o.class)) {
         return Some(own.class);
     }
     if facts.film {
@@ -74,6 +80,10 @@ pub fn classify(facts: &Facts) -> Option<Class> {
     }
     let shot = is_kept_shot(facts) || facts.folder == Folder::Clipboard && !facts.web && by_shot_program(facts);
     Some(if shot { Class::Shot } else { Class::Picture })
+}
+
+fn is_gif(name: &str) -> bool {
+    name.rsplit_once('.').is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("gif"))
 }
 
 /// REQ-1508 ② and ③, but for what was downloaded (REQ-1510).
@@ -282,5 +292,9 @@ mod tests {
         // A record that cannot be of this file decides nothing.
         assert_eq!(class(|f| f.own = Some(own(Class::Shot, 0)), film(Folder::Added, "a.mp4")), None);
         assert_eq!(class(|f| f.own = Some(own(Class::Film, 0)), file(Folder::Added, r"C:\a.png", 0)), Some(Class::Picture));
+        // A recording that became a GIF (11's SC-REQ-1150), and one that is nobody's.
+        let gif = || file(Folder::Elsewhere, r"C:\錄屏 20261219-153045.GIF", 0);
+        assert_eq!(class(|f| f.own = Some(own(Class::Film, 0)), gif()), yes);
+        assert_eq!(classify(&gif()), Some(Class::Picture));
     }
 }

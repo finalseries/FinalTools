@@ -420,6 +420,10 @@ impl<F: Background> Overlay<F> {
                     self.scroll.set(true);
                     self.close.set(true);
                 }
+                // The capture goes on, with all that is on it (SC-EDGE-1120).
+                Button::Record if self.making.get() => {
+                    crate::report(crate::FromHelper::Notice(Notice::MakingGif));
+                }
                 Button::Record if self.enabled(button) => {
                     self.record.set(true);
                     self.close.set(true);

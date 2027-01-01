@@ -1,0 +1,487 @@
+//! A GIF from a film, and the same region once more (SC-REQ-1143 to 1151).
+use super::{
+    super::{
+        gif::{self, Gif},
+        told::{Next, Saved, Told},
+        Phase,
+    },
+    *,
+};
+use crate::capture;
+use ::gif::{ColorOutput, DecodeOptions, Repeat};
+use ft_shot_core::{
+    record::{GifRate, GifSize, Part, Unmade},
+    wire::State,
+};
+use std::{fs::File, time::Instant};
+
+const SIZE: (u32, u32) = (SMALL.width, SMALL.height);
+
+/// A square that goes to the right, two pixels with each picture.
+fn film_of(folder: &Folder, pictures: u32, hardware: bool) -> gif::Film {
+    let file = folder.0.join("錄屏 20270101-101112.mp4");
+    let writer = Writer::create(&file, SMALL, hardware).unwrap();
+    let each = SECOND / 30;
+    let (width, height) = (SIZE.0 as usize, SIZE.1 as usize);
+    let mut coded = Vec::new();
+    for n in 0..pictures {
+        let left = n as usize * 2 % (width - 40);
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|i| {
+                let (x, y) = (i % width, i / width);
+                let inside = (left..left + 40).contains(&x) && (100..140).contains(&y);
+                if inside {
+                    [30, 40, 220, 255]
+                } else {
+                    [200, 200, 200, 255]
+                }
+            })
+            .collect();
+        nv12(&pixels, width, height, &mut coded);
+        writer.write(&coded, u64::from(n) * each, each).unwrap();
+    }
+    writer.finish().unwrap();
+    gif::Film {
+        file,
+        length: u64::from(pictures) * each,
+        size: SIZE,
+        taken: Taken {
+            kind: Kind::Film,
+            program: None,
+        },
+    }
+}
+
+fn plan(film: &gif::Film, choices: Choices, instead: bool) -> gif::Plan {
+    gif::Plan {
+        film: film.clone(),
+        choices,
+        instead,
+        tell: Box::new(|_| ()),
+    }
+}
+
+fn wait_for(job: &gif::Job) -> gif::Done {
+    let until = now() + 30 * SECOND;
+    loop {
+        if let Some(done) = job.done() {
+            return done;
+        }
+        assert!(now() < until, "{:?}", job.view());
+        sleep(Duration::from_millis(5));
+    }
+}
+
+/// Each picture as it is to be seen, with how long it is there.
+struct Shown {
+    size: (u32, u32),
+    endless: bool,
+    pictures: Vec<(Vec<[u8; 3]>, u64)>,
+}
+
+fn shown(file: &Path) -> Shown {
+    let mut options = DecodeOptions::new();
+    options.set_color_output(ColorOutput::RGBA);
+    let mut gif = options.read_info(File::open(file).unwrap()).unwrap();
+    let size = (u32::from(gif.width()), u32::from(gif.height()));
+    let mut canvas = vec![[0; 3]; (size.0 * size.1) as usize];
+    let mut pictures = Vec::new();
+    while let Some(frame) = gif.read_next_frame().unwrap() {
+        let colors = frame.buffer.as_chunks::<4>().0;
+        for (n, [r, g, b, alpha]) in colors.iter().enumerate() {
+            let (x, y) = (
+                n % usize::from(frame.width) + usize::from(frame.left),
+                n / usize::from(frame.width) + usize::from(frame.top),
+            );
+            if *alpha > 0 {
+                canvas[y * size.0 as usize + x] = [*r, *g, *b];
+            }
+        }
+        pictures.push((canvas.clone(), frame.delay.into()));
+    }
+    Shown {
+        size,
+        endless: gif.repeat() == Repeat::Infinite,
+        pictures,
+    }
+}
+
+/// SC-REQ-1147, 1149, 1150: the same pictures for the same time, in every size
+/// and at every rate, and the film is there for as long as it is wanted.
+#[test]
+fn a_gif_shows_what_the_film_does() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("gif");
+    let film = film_of(&folder, 45, hardware);
+    let leaf = |file: &Path| files::leaf(file);
+    let all = GifSize::ALL.into_iter().zip(GifRate::ALL);
+    for (n, (size, rate)) in all.enumerate() {
+        let choices = Choices {
+            format: Format::Gif,
+            size,
+            rate,
+        };
+        let job = gif::Job::start(plan(&film, choices, n == 2)).unwrap();
+        let (file, bytes) = wait_for(&job).unwrap();
+        let names = ["", " (2)", " (3)"].map(|n| format!("錄屏 20270101-101112{n}.gif"));
+        assert_eq!(leaf(&file), names[n]);
+        assert_eq!(fs::metadata(&file).unwrap().len(), bytes);
+        assert_eq!(film.file.is_file(), n < 2);
+
+        let gif = shown(&file);
+        assert!(gif.endless);
+        assert_eq!(gif.size, size.of(SIZE));
+        let length: u64 = gif.pictures.iter().map(|(_, lasts)| lasts).sum();
+        assert!(length.abs_diff(150) <= 10, "{length}");
+        let most = rate.per_second() as usize * 3 / 2 + 1;
+        assert!((most - 3..=most).contains(&gif.pictures.len()), "{rate:?}");
+        // Where the square is then, and that nothing of it stays behind.
+        let (width, height) = (gif.size.0 as usize, gif.size.1 as usize);
+        let mut begins = 0;
+        for (picture, lasts) in &gif.pictures {
+            let row = &picture[height / 2 * width..][..width];
+            let red = |pixel: &[u8; 3]| pixel[0] > 150 && pixel[1] < 120;
+            let first = row.iter().position(red).unwrap();
+            let count = row.iter().filter(|pixel| red(pixel)).count();
+            let small = width as f64 / f64::from(SIZE.0);
+            let want = begins as f64 * 0.3 * 2. * small;
+            assert!((first as f64 - want).abs() < 6., "{begins}: {first} {want}");
+            assert!((count as f64 - 40. * small).abs() < 5., "{begins}: {count}");
+            begins += lasts;
+        }
+    }
+    let left = folder.names();
+    assert!(left.len() == 3 && left.iter().all(|name| name.ends_with(".gif")));
+}
+
+/// SC-REQ-1151, SC-EDGE-1121: within a second, and only the film is left.
+#[test]
+fn a_gif_that_is_given_up_leaves_nothing() {
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("cancel");
+    let film = film_of(&folder, 300, hardware);
+    let names = folder.names();
+    for closes in [false, true] {
+        let job = gif::Job::start(plan(&film, Choices::default(), true)).unwrap();
+        let until = now() + 20 * SECOND;
+        while job.view().1 == 0 && now() < until {
+            sleep(Duration::from_millis(1));
+        }
+        let since = Instant::now();
+        if closes {
+            job.leave();
+        } else {
+            job.cancel();
+        }
+        assert_eq!(wait_for(&job), Err(Unmade::Cancelled));
+        let took = since.elapsed();
+        // Within one second, but a computer that tests can be busy.
+        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert_eq!(folder.names(), names);
+    }
+    // What is no film, and what is not there.
+    for (gone, why) in [(false, Unmade::Read), (true, Unmade::Gone)] {
+        fs::write(&film.file, b"this is no film").unwrap();
+        if gone {
+            fs::remove_file(&film.file).unwrap();
+        }
+        let job = gif::Job::start(plan(&film, Choices::default(), true)).unwrap();
+        assert_eq!(wait_for(&job), Err(why));
+        assert_eq!(folder.names().len(), usize::from(!gone));
+    }
+}
+
+/// A picture can be there for eleven minutes at most, and a screen for longer.
+#[test]
+fn a_still_picture_lasts_as_long_as_it_did() {
+    let part = |color: u8, clear: Option<u8>| Part {
+        left: 0,
+        top: 0,
+        width: 2,
+        height: 1,
+        colors: [[color; 3], [0; 3]].concat(),
+        clear,
+        indices: vec![0, clear.unwrap_or(0)],
+    };
+    let folder = Folder::new("still");
+    let path = folder.0.join("still.gif");
+    let mut gif = Gif::new(File::create(&path).unwrap(), (2, 1)).unwrap();
+    gif.add(part(90, None), 0).unwrap();
+    gif.add(part(200, Some(1)), 200_000).unwrap();
+    gif.finish(2_500 * SECOND).unwrap();
+    let gif = shown(&path);
+    let grey = |n: u8| [n; 3];
+    let of = |color: [u8; 3]| -> u64 {
+        let pictures = gif.pictures.iter();
+        let there = pictures.filter(|(picture, _)| *picture == [color, grey(90)]);
+        there.map(|(_, lasts)| lasts).sum()
+    };
+    assert_eq!((of(grey(90)), of(grey(200))), (200_000, 50_000));
+    let empty = Gif::new(Vec::new(), (2, 1)).unwrap();
+    assert_eq!(empty.finish(SECOND), Err(Unmade::Read));
+}
+
+fn has(this: &Recording, button: Button) -> bool {
+    let slots = this.strip.plan.as_ref().unwrap().slots();
+    slots.iter().any(|slot| slot.button == button)
+}
+
+/// SC-REQ-1145, 1146.
+#[test]
+fn a_gif_hears_nothing_and_changes_no_setting() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    let stored = Switches {
+        system: true,
+        ..this.ears.stored
+    };
+    this.ears.stored = stored;
+    this.ears.system.want(true);
+    poll(&mut this);
+    let wanted = |this: &Recording| this.ears.both().map(Ear::wanted);
+    assert_eq!(wanted(&this), [true, false]);
+    click(&mut this, Button::Sounds);
+    click(&mut this, Button::Gif);
+    assert!(this.panel == Some(Open::Gif) && has(&this, Button::GifSize(GifSize::Half)));
+    // There is nothing to make one from yet.
+    assert!(!has(&this, Button::Make));
+    assert_eq!(wanted(&this), [false; 2]);
+    let notes = |this: &Recording| this.strip.face.as_ref().unwrap().notes.clone();
+    assert!(notes(&this).contains(&super::super::bar::soundless()));
+    for off in [
+        Button::Sound(Source::System),
+        Button::Sound(Source::Microphone),
+        Button::Sounds,
+    ] {
+        click(&mut this, off);
+        assert!(wanted(&this) == [false; 2] && this.panel == Some(Open::Gif));
+    }
+    click(&mut this, Button::GifSize(GifSize::Half));
+    click(&mut this, Button::GifRate(GifRate::Ten));
+    click(&mut this, Button::Gif);
+    assert!(this.panel.is_none());
+    let chosen = Choices {
+        format: Format::Gif,
+        size: GifSize::Half,
+        rate: GifRate::Ten,
+    };
+    assert_eq!(this.choices(), chosen);
+    click(&mut this, Button::Gif);
+    click(&mut this, Button::Mp4);
+    assert!(this.panel.is_none() && this.choices().format == Format::Mp4);
+    assert_eq!(wanted(&this), [true, false]);
+    assert!(!notes(&this).contains(&super::super::bar::soundless()));
+    assert_eq!(this.ears.stored, stored);
+}
+
+/// It records a grey screen instead of the one there is.
+fn run_in(this: &mut Recording, folder: &Folder, hardware: bool) {
+    this.settings.record_folder = folder.0.to_str().unwrap().to_owned();
+    let screen = Grey::new((this.film.width, this.film.height));
+    this.phase = Phase::Running {
+        job: start(folder, this.film, hardware, &screen),
+        asking: None,
+        ending: false,
+        heard: Vec::new(),
+        input: None,
+    };
+    poll(this);
+}
+
+fn answer(this: &mut Recording, id: usize) {
+    let dialog = this.confirm_hwnd().expect("a question");
+    unsafe { SendMessageW(dialog, WM_COMMAND, Some(WPARAM(id)), None) };
+    poll(this);
+}
+
+fn stage(this: &Recording) -> Stage {
+    match &this.phase {
+        Phase::Running { job, .. } => job.view().stage,
+        _ => panic!("it does not record"),
+    }
+}
+
+/// SC-REQ-1143, SC-EDGE-1115.
+#[test]
+fn a_recording_begins_anew_with_what_there_is() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    let film = Film {
+        sound: false,
+        ..this.film
+    };
+    let Some(hardware) = ready(film) else { return };
+    this.film = film;
+    let folder = Folder::new("anew");
+    click(&mut this, Button::Annotate);
+    draw(&mut this, (20, 20), (200, 120));
+    let marks = this.over.marks();
+    run_in(&mut this, &folder, hardware);
+    let job = |this: &Recording, tenths| match &this.phase {
+        Phase::Running { job, .. } => super::film(job, tenths),
+        _ => panic!("it does not record"),
+    };
+    job(&this, 5);
+    // For this film only.
+    click(&mut this, Button::Keys);
+    let (drawn, stored) = (this.drawn, this.ears.stored);
+    assert_ne!(drawn.keys, stored.keys);
+    // Taken back: it goes on, with all there was.
+    click(&mut this, Button::Again);
+    answer(&mut this, IDCANCEL.0 as usize);
+    assert!(this.confirm_hwnd().is_none());
+    job(&this, 8);
+    assert_eq!(stage(&this), Stage::Running);
+    click(&mut this, Button::Again);
+    answer(&mut this, 101);
+    let until = now() + 20 * SECOND;
+    while matches!(this.phase, Phase::Running { .. }) {
+        // It never looks as if it was saved.
+        assert!(has(&this, Button::Finish) && now() < until);
+        sleep(Duration::from_millis(5));
+        poll(&mut this);
+    }
+    if !capture::input_desktop() {
+        eprintln!("NOT RUN: Windows is locked");
+        return;
+    }
+    assert!(matches!(this.phase, Phase::Counting { .. }));
+    assert!(folder.names().is_empty(), "{:?}", folder.names());
+    assert!(this.over.marks() == marks && this.drawn.keys == drawn.keys);
+    assert!(has(&this, Button::Mark(Mark::Undo)));
+    // Back to what the settings have.
+    click(&mut this, Button::Cancel);
+    assert!(matches!(this.phase, Phase::Ready) && !this.retaken);
+    assert!(this.over.marks() == marks && this.drawn.keys == stored.keys);
+}
+
+fn told_slot(told: &Told, button: Button) -> Option<DesktopRect> {
+    let slots = told.strip().plan.as_ref().unwrap().slots();
+    let found = slots.iter().find(|slot| slot.button == button);
+    found.map(|slot| slot.r)
+}
+
+fn press(told: &mut Told, button: Button) -> Next {
+    let at = middle(told_slot(told, button).unwrap_or_else(|| panic!("{button:?}")));
+    let area = told.strip().plan.as_ref().unwrap().area();
+    let Point { x, y } = area.local(at);
+    let at = LPARAM(((y as isize) << 16) | (x as isize & 0xFFFF));
+    let window = told.strip().window.hwnd();
+    for m in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+        unsafe { SendMessageW(window, m, Some(WPARAM(1)), Some(at)) };
+    }
+    told.poll(false)
+}
+
+fn end_of(film: gif::Film, choices: Choices, layout: Layout) -> Saved {
+    let settings = Settings::defaults(&ft_shot_core::settings::Context {
+        pictures: "",
+        videos: "",
+        installed: &|_| false,
+    });
+    Saved {
+        monitor: AWAY,
+        region: REGION,
+        film,
+        ended: Ended::Finished,
+        choices,
+        again: (
+            layout,
+            Start {
+                region: REGION,
+                marks: AnnotateSession::default(),
+                settings,
+                ends: Vec::new(),
+                program: None,
+            },
+        ),
+    }
+}
+
+fn until_made(told: &mut Told) {
+    let until = now() + 30 * SECOND;
+    while told.making() {
+        assert!(now() < until);
+        sleep(Duration::from_millis(5));
+        assert_eq!(told.poll(false), Next::Stay);
+    }
+}
+
+fn gif_state(told: &Told) -> bool {
+    told.merge_state(State::default()).gif
+}
+
+/// SC-REQ-1144, 1146 to 1148, 1151, SC-EDGE-1120.
+#[test]
+fn the_notice_makes_one_gif_after_the_other() {
+    let _guard = gdi();
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("notice");
+    let film = film_of(&folder, 30, hardware);
+    let here = crate::overlay::snapshot().unwrap();
+    let mp4 = Choices::default();
+    let mut told = end_of(film.clone(), mp4, here.clone())
+        .tell(|_| ())
+        .unwrap();
+    assert!(!told.making() && !gif_state(&told));
+    assert!(told_slot(&told, Button::Make).is_none());
+    assert_eq!(press(&mut told, Button::Gif), Next::Stay);
+    assert!(gif_state(&told));
+    press(&mut told, Button::GifSize(GifSize::Half));
+    press(&mut told, Button::GifRate(GifRate::Twenty));
+    assert_eq!(told.choices().size, GifSize::Half);
+    for n in 1..=2 {
+        press(&mut told, Button::Make);
+        // Hidden while something else has the screen, and back with the result.
+        if n == 2 && told.making() {
+            assert!(told.hide() && gif_state(&told));
+        }
+        until_made(&mut told);
+        assert!(told_slot(&told, Button::Play).is_some() && !gif_state(&told));
+        assert_eq!(folder.names().len(), 1 + n);
+        press(&mut told, Button::Gif);
+    }
+    fs::remove_file(&film.file).unwrap();
+    assert_eq!(press(&mut told, Button::Make), Next::Over);
+    assert_eq!(folder.names().len(), 2);
+    // With nothing under way it gives way for good.
+    press(&mut told, Button::Gif);
+    assert!(!told.hide());
+    if capture::input_desktop() {
+        let mut told = end_of(film.clone(), mp4, here).tell(|_| ()).unwrap();
+        assert_eq!(press(&mut told, Button::Again), Next::Again);
+        assert!(told.again().is_some_and(|start| start.region == REGION));
+        // Other screens than when it ended.
+        let other = Layout::new(vec![AWAY]).unwrap();
+        let told = end_of(film, mp4, other).tell(|_| ()).unwrap();
+        assert!(told_slot(&told, Button::Again).is_none());
+    }
+}
+
+/// SC-REQ-1147.
+#[test]
+fn a_gif_takes_the_place_of_its_film_or_the_film_stays() {
+    let _guard = gdi();
+    let Some(hardware) = ready(SMALL) else { return };
+    let layout = Layout::new(vec![AWAY]).unwrap();
+    let gif = Choices {
+        format: Format::Gif,
+        ..Choices::default()
+    };
+    for cancelled in [false, true] {
+        let folder = Folder::new("instead");
+        let film = film_of(&folder, if cancelled { 300 } else { 30 }, hardware);
+        let mut told = end_of(film, gif, layout.clone()).tell(|_| ()).unwrap();
+        assert!(told.making() && gif_state(&told));
+        assert!(told_slot(&told, Button::Play).is_none());
+        if cancelled {
+            press(&mut told, Button::Cancel);
+        }
+        until_made(&mut told);
+        let end = if cancelled { ".mp4" } else { ".gif" };
+        let names = folder.names();
+        assert!(names.len() == 1 && names[0].ends_with(end), "{names:?}");
+        // Another one only from a film.
+        assert_eq!(told_slot(&told, Button::Gif).is_some(), cancelled);
+    }
+}

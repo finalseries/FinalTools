@@ -110,6 +110,7 @@ fn heartbeat(mut input: File, control: usize, tx: mpsc::Sender<ToHelper>) {
             | ToHelper::AnnotatePrefs(_)
             | ToHelper::Recognition(_)
             | ToHelper::Sounds(_)
+            | ToHelper::Choices(_)
             | ToHelper::Interface { .. } => {
                 if tx.send(message).is_err()
                     || unsafe {
@@ -162,6 +163,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut chosen = None;
     let mut annotate_prefs = AnnotatePrefs::default();
     let mut sounds = ft_shot_core::record::Sounds::default();
+    let mut choices = ft_shot_core::record::Choices::default();
     let mut custom_colors = [0u32; 16];
     let mut hidden = None;
     let mut output = overlay::Output::default();
@@ -224,6 +226,10 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         sounds = kept;
                         continue;
                     }
+                    ToHelper::Choices(kept) => {
+                        choices = kept;
+                        continue;
+                    }
                     ToHelper::Interface { language } => {
                         ft_common::lang::set(language);
                         labels::renew();
@@ -282,6 +288,11 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 if capture.is_some() || scrolling.is_some() || testing {
                     continue;
                 }
+                if action == Action::Record && told.as_ref().is_some_and(record::Told::making) {
+                    unanswered = true;
+                    report(FromHelper::Notice(Notice::MakingGif));
+                    continue;
+                }
                 let purpose = match action {
                     Action::Capture => Some(Purpose::Capture(settings.selection)),
                     Action::Ocr => Some(Purpose::Ocr),
@@ -316,7 +327,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         }
                         continue;
                     }
-                    told = None;
+                    told.take_if(|shown| !shown.hide());
                     output.reset();
                     board.put_out_glows();
                     if settings.hide_pins {
@@ -376,6 +387,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let mut notify = |notice| report(FromHelper::Notice(notice));
         let mut ended = false;
         if let Some(active) = &capture {
+            active
+                .making
+                .set(told.as_ref().is_some_and(record::Told::making));
             let mut result = active.finished(tick, &mut output, &mut board, &mut custom_colors);
             if result == Ok(false) && !active.paused() {
                 result = recognition.capture(active, time, &mut notify);
@@ -406,14 +420,14 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                     if let Some(ids) = hidden.take() {
                         board.restore_after_capture(&ids);
                     }
-                    match record::Recording::open(
+                    let start = record::Start {
                         region,
                         marks,
-                        &settings,
-                        sounds.clone(),
+                        settings: *settings,
                         ends,
                         program,
-                    ) {
+                    };
+                    match record::Recording::open(start, sounds.clone(), choices) {
                         Ok(opened) => recording = Some(opened),
                         Err(notice) => result = Err(notice),
                     }
@@ -443,13 +457,17 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 sounds.clone_from(active.sounds());
                 report(FromHelper::Sounds(sounds.clone()));
             }
+            if active.choices() != choices {
+                choices = active.choices();
+                report(FromHelper::Choices(choices));
+            }
             match result {
                 Ok(None) => (),
                 Ok(Some(outcome)) => {
                     // First, for there is one bar at a time.
                     recording = None;
                     if let record::Outcome::Saved(film) = outcome {
-                        match film.tell() {
+                        match film.tell(report) {
                             Ok(shown) => told = Some(shown),
                             Err(notice) => report(FromHelper::Notice(notice)),
                         }
@@ -461,8 +479,19 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 }
             }
         } else if let Some(shown) = &mut told {
-            if shown.poll() {
-                told = None;
+            let next = shown.poll(tick);
+            if shown.choices() != choices {
+                choices = shown.choices();
+                report(FromHelper::Choices(choices));
+            }
+            // First, for there is one bar at a time.
+            let over = told.take_if(|_| next != record::Next::Stay);
+            let again = over.filter(|_| next == record::Next::Again);
+            if let Some(start) = again.and_then(record::Told::again) {
+                match record::Recording::open(start, sounds.clone(), choices) {
+                    Ok(opened) => recording = Some(opened),
+                    Err(notice) => report(FromHelper::Notice(notice)),
+                }
             }
         } else {
             told = leftovers.poll();
@@ -519,6 +548,9 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
         let state = recording
             .as_ref()
             .map_or(state, |active| active.merge_state(state));
+        let state = told
+            .as_ref()
+            .map_or(state, |shown| shown.merge_state(state));
         let state = output.merge_state(board.merge_state(state));
         // Until the host hears of a state, it takes every further press of the
         // key for a repeat. Nothing changed if no capture opened, for example.

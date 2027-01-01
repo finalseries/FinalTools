@@ -58,11 +58,16 @@ pub fn instead() -> &'static str {
     )
 }
 
+/// SC-REQ-1145.
+pub fn soundless() -> &'static str {
+    tr!("GIF 没有声音", "GIFs have no sound")
+}
+
 /// SC-REQ-1111.
 pub fn cramped() -> &'static str {
     tr!(
-        "范围外放不下声音面板，请选小一点的范围",
-        "There’s no room for the sound options outside the area. Select a smaller area"
+        "范围外放不下这个面板，请选小一点的范围",
+        "There’s no room for these options outside the area. Select a smaller area"
     )
 }
 

@@ -1,12 +1,12 @@
 use super::{
     super::{
-        bar::{instead, passwords, paused, rough, unheard, unseen},
+        bar::{instead, passwords, paused, rough, soundless, unheard, unseen},
         tests::{gdi, screen},
     },
     toolbar::Button as Mark,
     *,
 };
-use ft_shot_core::record::{silent, Deaf, Ended, Refusal, SECOND};
+use ft_shot_core::record::{made_text, silent, Deaf, Ended, Refusal, SECOND};
 
 fn common(on: bool, tools: Tools) -> Common {
     let switch = Switch { on, enabled: true };
@@ -19,6 +19,7 @@ fn common(on: bool, tools: Tools) -> Common {
             pointer: on,
         },
         tools,
+        format: Format::Mp4,
     }
 }
 
@@ -67,6 +68,33 @@ fn style_panel() -> Panel {
     })
 }
 
+fn gif(tools: Tools) -> Common {
+    let off = Switch {
+        on: false,
+        enabled: false,
+    };
+    Common {
+        system: off,
+        microphone: off,
+        format: Format::Gif,
+        ..common(true, tools)
+    }
+}
+
+fn gif_panel(make: bool) -> Panel {
+    Panel::Gif(GifPanel {
+        choices: Choices::default(),
+        film: (1920, 1080),
+        make,
+    })
+}
+
+const ALL_AFTER: After = After {
+    gif: false,
+    film: true,
+    again: true,
+};
+
 fn faces() -> Vec<Face> {
     let with = |mut face: Face, notes: &[&'static str], panel| {
         (face.notes, face.panel) = (notes.to_vec(), panel);
@@ -111,8 +139,29 @@ fn faces() -> Vec<Face> {
         ),
         with(running(0, &open, false), &[], Some(sound_panel(2))),
         Face::saving(),
-        Face::told(Ended::Finished.text("錄屏 20261228-101112.mp4")),
-        Face::told(Ended::DiskLow.text("錄屏 20261228-101112（未完成）.mp4")),
+        Face::told(Ended::Finished.text("錄屏 20261228-101112.mp4"), ALL_AFTER),
+        with(
+            Face::told(
+                made_text(Ended::Finished, "錄屏 20261228-101112.gif", 88 << 20),
+                After {
+                    gif: true,
+                    ..ALL_AFTER
+                },
+            ),
+            &[],
+            Some(gif_panel(true)),
+        ),
+        Face::told(
+            Ended::DiskLow.text("錄屏 20261228-101112（未完成）.mp4"),
+            After::default(),
+        ),
+        Face::making(42, 13 << 20),
+        with(
+            Face::ready(SIZE, &gif(Tools::Open(MARKS)), true, true),
+            &[soundless()],
+            Some(gif_panel(false)),
+        ),
+        Face::running(0, &gif(Tools::Closed), false),
     ]
 }
 
@@ -153,12 +202,18 @@ fn everything_is_on_one_bar() {
     let closed = common(true, Tools::Closed);
     let ready = buttons(&Face::ready(SIZE, &closed, true, true));
     assert_eq!(ready[..6], switches);
-    assert_eq!(ready[6..], [Button::Cancel, Button::Start]);
+    let last = [Button::Mp4, Button::Gif, Button::Cancel, Button::Start];
+    assert_eq!(ready[6..], last);
     let counting = buttons(&Face::counting(3, &closed, true));
     assert_eq!(counting, ready);
     let running = buttons(&Face::running(0, &closed, false));
     assert_eq!(running[..6], switches);
-    let last = [Button::Pause, Button::Abandon, Button::Finish];
+    let last = [
+        Button::Pause,
+        Button::Again,
+        Button::Abandon,
+        Button::Finish,
+    ];
     assert_eq!(running[6..], last);
     let paused = buttons(&Face::running(0, &closed, true));
     assert_eq!(paused[6], Button::Resume);
@@ -405,7 +460,11 @@ fn nothing_is_over_the_region_without_need() {
     let layout = Layout::new(vec![on]).unwrap();
     for face in faces() {
         let free = Plan::of(&face, on, PART, None, true, None);
-        assert!(!free.inside && free.bar.intersection(PART).is_none());
+        assert!(
+            !free.inside && free.bar.intersection(PART).is_none(),
+            "{:?} {face:?}",
+            free.bar
+        );
         let whole = Plan::of(&face, on, on.rect, None, true, None);
         assert!(whole.inside && !whole.cramped);
         for bottom in (300..1080).step_by(40) {

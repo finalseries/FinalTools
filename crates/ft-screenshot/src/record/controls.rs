@@ -1,4 +1,4 @@
-//! The one bar of a recording (SC-REQ-1102 to 1104, 1120, 1137 to 1142): what
+//! The one bar of a recording (SC-REQ-1102 to 1104, 1120, 1137 to 1146): what
 //! is on it, where that is, and how it looks. The tools for marks are on its
 //! left and unfold to that side, so that what is on the right stays where it
 //! is. The panel, the notes and the name of a button are plates of their own
@@ -13,7 +13,9 @@ use ft_screenshot::glass::{icon, Canvas, Hsv, Icon, Rect, Rgb, ACCENT, WHITE};
 use ft_shot_core::{
     annotate::{Color, Thickness, Tool},
     notice::Notice,
-    record::{clock_text, Shown, Source, Volume, LEVELS},
+    record::{
+        clock_text, making_text, Choices, Format, GifRate, GifSize, Shown, Source, Volume, LEVELS,
+    },
     region::{DesktopRect, Layout, Monitor, Point},
 };
 
@@ -28,6 +30,8 @@ pub enum Button {
     Resume,
     Finish,
     Abandon,
+    /// 重新錄製, while it records and after it.
+    Again,
     Play,
     Folder,
     Close,
@@ -43,6 +47,14 @@ pub enum Button {
     Microphone(Option<usize>),
     /// The rest of the list.
     Next,
+    Mp4,
+    /// A GIF and no film. Pressed again it opens and closes the GIF panel, as it
+    /// does on the notice at the end.
+    Gif,
+    GifSize(GifSize),
+    GifRate(GifRate),
+    /// 開始製作.
+    Make,
     /// 標注: unfolds the tools and folds them again.
     Annotate,
     /// Opens and closes the style panel.
@@ -73,6 +85,8 @@ const KEY: i32 = 38;
 /// An icon with its level beside it.
 const SOURCE: i32 = 48;
 const CHEVRON: i32 = 24;
+/// One of the two formats.
+const TAB: i32 = 42;
 const DOT: i32 = 10;
 const FONT: i32 = 14;
 /// Between the plates.
@@ -81,6 +95,9 @@ const LINE: i32 = 22;
 const TIP: i32 = 28;
 const PANEL: i32 = 360;
 const ROW: i32 = 30;
+/// The GIF panel, and one of the things to choose from in it.
+const GIF: i32 = 322;
+const OPTION: i32 = 68;
 /// How many microphones the panel shows at once.
 pub const LISTED: usize = 6;
 
@@ -128,6 +145,7 @@ pub struct Common {
     pub microphone: Switch,
     pub drawn: Drawn,
     pub tools: Tools,
+    pub format: Format,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,14 +176,24 @@ enum Piece {
     Rule,
     Grip,
     Key(Key),
-    /// `keys` is for how many of them there is room besides.
+    /// `formats`: they are beside it. If not, it takes what they need more than
+    /// the keys in their place.
     Text {
         dot: Option<Rgb>,
         text: String,
-        keys: i32,
+        formats: bool,
     },
-    /// As wide as its text.
-    Told(String),
+    /// One of the formats.
+    Tab {
+        button: Button,
+        text: &'static str,
+        /// What a click does.
+        name: &'static str,
+        chosen: bool,
+        enabled: bool,
+    },
+    /// As wide as the longer one, which is only for that.
+    Told(String, String),
     /// A button with its name on it, as wide as each of the two needs.
     Pill {
         button: Button,
@@ -244,7 +272,10 @@ fn switches(common: &Common) -> Vec<Piece> {
         ..key(Button::Annotate, name, Icon::Annotate)
     };
     let source = |of: Source, switch: Switch, name, icon| {
-        let late = tr!("开始时没有打开，这次录不到", "Off when recording started");
+        let late = match common.format {
+            Format::Mp4 => tr!("开始时没有打开，这次录不到", "Off when recording started"),
+            Format::Gif => super::bar::soundless(),
+        };
         Piece::Key(Key {
             shape: Shape::Source(icon, of),
             enabled: switch.enabled,
@@ -273,6 +304,7 @@ fn switches(common: &Common) -> Vec<Piece> {
         ),
         Piece::Key(Key {
             shape: Shape::Chevron,
+            enabled: common.format == Format::Mp4,
             ..key(
                 Button::Sounds,
                 tr!("选麦克风、调音量", "Sound Options"),
@@ -293,6 +325,30 @@ fn switches(common: &Common) -> Vec<Piece> {
 
 fn computer() -> &'static str {
     tr!("电脑声音", "Computer Audio")
+}
+
+/// Before it records: what comes of it (SC-REQ-1145).
+fn formats(chosen: Format, enabled: bool) -> [Piece; 2] {
+    let options = match chosen {
+        Format::Mp4 => tr!("录成 GIF", "Record as GIF"),
+        Format::Gif => tr!("选 GIF 的大小与帧数", "GIF Options"),
+    };
+    let tab = |button, text, name, of| Piece::Tab {
+        button,
+        text,
+        name,
+        chosen: chosen == of,
+        enabled,
+    };
+    [
+        tab(
+            Button::Mp4,
+            "MP4",
+            tr!("录成视频", "Record as Video"),
+            Format::Mp4,
+        ),
+        tab(Button::Gif, "GIF", options, Format::Gif),
+    ]
 }
 
 fn cancel(escape: bool) -> Piece {
@@ -364,10 +420,21 @@ pub struct StylePanel {
     pub layer: Option<Layer>,
 }
 
+/// GIF 面板 (SC-REQ-1146).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GifPanel {
+    pub choices: Choices,
+    /// The sides of the film.
+    pub film: (u32, u32),
+    /// There is a film to make one from.
+    pub make: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Panel {
     Sounds(SoundPanel),
     Style(StylePanel),
+    Gif(GifPanel),
 }
 
 impl Panel {
@@ -375,8 +442,19 @@ impl Panel {
         match self {
             Self::Sounds(_) => Button::Sounds,
             Self::Style(_) => Button::Style,
+            Self::Gif(_) => Button::Gif,
         }
     }
+}
+
+/// What can be done once a recording is over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct After {
+    /// The file is a GIF.
+    pub gif: bool,
+    /// The film is there to make one from.
+    pub film: bool,
+    pub again: bool,
 }
 
 /// All that is there to be seen, but for the levels.
@@ -412,21 +490,22 @@ impl Face {
 
     /// `start` is whether it can.
     pub fn ready((width, height): (i32, i32), common: &Common, start: bool, escape: bool) -> Self {
-        Self::before(format!("{width} × {height}"), common, start, escape)
+        Self::before(format!("{width} × {height}"), common, start, escape, false)
     }
 
     pub fn counting(seconds: u64, common: &Common, escape: bool) -> Self {
-        Self::before(count(seconds), common, false, escape)
+        Self::before(count(seconds), common, false, escape, true)
     }
 
-    fn before(text: String, common: &Common, start: bool, escape: bool) -> Self {
+    fn before(text: String, common: &Common, start: bool, escape: bool, counting: bool) -> Self {
         let text = Piece::Text {
             dot: None,
             text,
-            keys: 1,
+            formats: true,
         };
-        let last = [text, cancel(escape), Piece::Space(6)];
-        Self::of(common, last.into_iter().chain([go(Button::Start, start)]))
+        let last = [cancel(escape), Piece::Space(6), go(Button::Start, start)];
+        let formats = formats(common.format, !counting);
+        Self::of(common, [text].into_iter().chain(formats).chain(last))
     }
 
     pub fn running(film: u64, common: &Common, paused: bool) -> Self {
@@ -435,6 +514,7 @@ impl Face {
         } else {
             key(Button::Pause, tr!("暂停", "Pause"), Icon::Pause)
         };
+        let again = key(Button::Again, again(), Icon::Again);
         let abandon = Key {
             danger: true,
             ..key(Button::Abandon, tr!("放弃", "Discard"), Icon::Cross)
@@ -443,9 +523,10 @@ impl Face {
             Piece::Text {
                 dot: Some(if paused { AMBER } else { RED }),
                 text: clock_text(film),
-                keys: 0,
+                formats: false,
             },
             Piece::Key(change),
+            Piece::Key(again),
             Piece::Key(abandon),
             Piece::Space(6),
             go(Button::Finish, true),
@@ -465,10 +546,29 @@ impl Face {
     }
 
     pub fn saving() -> Self {
-        Self::plain(vec![Piece::Told(tr!("正在保存…", "Saving…").to_owned())])
+        Self::plain(vec![told(tr!("正在保存…", "Saving…").to_owned())])
     }
 
-    pub fn told(text: String) -> Self {
+    /// 製作 GIF 中 (SC-REQ-1151).
+    pub fn making(percent: u32, bytes: u64) -> Self {
+        // It does not change its width with each step.
+        let widest = making_text(100, 888 << 20);
+        let name = tr!("取消", "Cancel");
+        Self::plain(vec![
+            Piece::Told(making_text(percent, bytes), widest),
+            Piece::Pill {
+                button: Button::Cancel,
+                name,
+                or: name,
+                strong: false,
+                enabled: true,
+            },
+            Piece::Space(8),
+        ])
+    }
+
+    /// 完成提示.
+    pub fn told(text: String, after: After) -> Self {
         let pill = |button, name, strong| Piece::Pill {
             button,
             name,
@@ -476,24 +576,40 @@ impl Face {
             strong,
             enabled: true,
         };
-        Self::plain(vec![
-            Piece::Told(text),
-            pill(Button::Play, tr!("打开视频", "Open Video"), true),
+        let open = match after.gif {
+            false => tr!("打开视频", "Open Video"),
+            true => tr!("打开 GIF", "Open GIF"),
+        };
+        let folder = tr!("在文件夹中显示", "Show in Folder");
+        let mut all = vec![
+            told(text),
+            pill(Button::Play, open, true),
             Piece::Space(8),
-            pill(
-                Button::Folder,
-                tr!("在文件夹中显示", "Show in Folder"),
-                false,
-            ),
-            Piece::Space(8),
-            pill(Button::Close, tr!("关闭", "Close"), false),
-            Piece::Space(8),
-        ])
+            pill(Button::Folder, folder, false),
+        ];
+        let make = after
+            .film
+            .then_some((Button::Gif, tr!("制作 GIF", "Make GIF")));
+        let again = after.again.then_some((Button::Again, again()));
+        for (button, name) in make.into_iter().chain(again) {
+            all.extend([Piece::Space(8), pill(button, name, false)]);
+        }
+        let close = key(Button::Close, tr!("关闭", "Close"), Icon::Cross);
+        all.extend([Piece::Space(4), Piece::Key(close), Piece::Space(8)]);
+        Self::plain(all)
     }
 
     fn all(&self) -> impl Iterator<Item = &Piece> {
         self.head.iter().chain(&self.tools).chain(&self.rest)
     }
+}
+
+fn told(text: String) -> Piece {
+    Piece::Told(text, String::new())
+}
+
+fn again() -> &'static str {
+    tr!("重新录制", "Record Again")
 }
 
 fn count(seconds: u64) -> String {
@@ -513,7 +629,7 @@ fn wide(text: &str, size: i32, dpi: u32) -> i32 {
 fn slot(dpi: u32) -> i32 {
     let wide = |text: &str| wide(text, FONT, dpi);
     let time = at(dpi, DOT + GAP) + wide("00:00:00");
-    let size = wide("8888 × 8888").max(wide(&count(3))) - at(dpi, KEY);
+    let size = wide("8888 × 8888").max(wide(&count(3)));
     time.max(size) + at(dpi, 16)
 }
 
@@ -529,8 +645,12 @@ impl Piece {
                 Shape::Chevron => CHEVRON,
                 Shape::Icon(_) | Shape::Color(_) => KEY,
             }),
-            Self::Text { keys, .. } => slot(dpi) + keys * at(KEY),
-            Self::Told(text) => at(16) + wide(text, FONT, dpi) + at(16),
+            Self::Text { formats: true, .. } => slot(dpi),
+            Self::Text { .. } => slot(dpi) + 2 * (at(TAB) - at(KEY)),
+            Self::Tab { .. } => at(TAB),
+            Self::Told(text, or) => {
+                at(16) + wide(text, FONT, dpi).max(wide(or, FONT, dpi)) + at(16)
+            }
             Self::Pill { name, or, .. } => {
                 // The strong one is wider than it was measured.
                 let name = wide(name, FONT, dpi).max(wide(or, FONT, dpi));
@@ -592,6 +712,9 @@ enum Part {
     Size(StylePanel),
     Colors(Color, Hsv),
     Mark(toolbar::Button),
+    /// One of several, and whether it is chosen.
+    Option(Button, String, bool),
+    Make(&'static str),
 }
 
 /// Where the parts of a panel are if it begins at 0, and how large it is.
@@ -611,6 +734,7 @@ impl Laid {
         let (w, h) = match panel {
             Panel::Sounds(panel) => this.sounds(panel, dpi),
             Panel::Style(panel) => this.style(panel, dpi),
+            Panel::Gif(panel) => this.gif(panel, dpi),
         };
         this.size = (at(dpi, w), at(dpi, h));
         this
@@ -679,6 +803,43 @@ impl Laid {
         (PANEL, y + 10)
     }
 
+    fn gif(&mut self, panel: &GifPanel, dpi: u32) -> (i32, i32) {
+        let part = |x, y, w, h| sized(at(dpi, x), at(dpi, y), (at(dpi, w), at(dpi, h)));
+        let Choices { size, rate, .. } = panel.choices;
+        let sizes = GifSize::ALL.map(|of| (Button::GifSize(of), of.label().to_owned(), of == size));
+        let rates = GifRate::ALL.map(|of| {
+            let text = of.per_second().to_string();
+            (Button::GifRate(of), text, of == rate)
+        });
+        let mut y = 12;
+        for (name, options) in [
+            (tr!("大小", "Size"), sizes),
+            (tr!("每秒帧数", "Frame Rate"), rates),
+        ] {
+            let text = Part::Text(name.to_owned(), 0.85);
+            self.parts.push((text, part(16, y, 84, 32)));
+            for (n, (button, text, chosen)) in (0..).zip(options) {
+                let r = part(GIF - 12 - OPTION * (3 - n), y, OPTION - 4, 32);
+                self.slot(button, true, r);
+                self.parts.push((Part::Option(button, text, chosen), r));
+            }
+            y += 38;
+        }
+        self.parts.push((Part::Rule, part(16, y + 4, GIF - 32, 1)));
+        y += 12;
+        let (width, height) = size.of(panel.film);
+        let text = trf!("GIF：{width} × {height}", "GIF: {width} × {height}");
+        self.parts
+            .push((Part::Text(text, 0.85), part(16, y, 180, 36)));
+        if panel.make {
+            let r = part(GIF - 16 - 108, y, 108, 36);
+            self.slot(Button::Make, true, r);
+            let name = tr!("开始制作", "Make GIF");
+            self.parts.push((Part::Make(name), r));
+        }
+        (GIF, y + 46)
+    }
+
     fn style(&mut self, panel: &StylePanel, dpi: u32) -> (i32, i32) {
         use toolbar::Button as Of;
         let part = |x, y, w, h| sized(at(dpi, x), at(dpi, y), (at(dpi, w), at(dpi, h)));
@@ -740,6 +901,7 @@ impl Laid {
 }
 
 /// A place beside the bar.
+#[derive(Clone, Copy)]
 struct Room {
     screen: DesktopRect,
     /// Nothing may be over this.
@@ -853,6 +1015,17 @@ impl Plan {
                     enabled: *enabled,
                     name: "",
                 }),
+                Piece::Tab {
+                    button,
+                    name,
+                    enabled,
+                    ..
+                } => slots.push(Slot {
+                    button: *button,
+                    r,
+                    enabled: *enabled,
+                    name,
+                }),
                 _ => (),
             }
             let mut piece = piece.clone();
@@ -920,7 +1093,13 @@ impl Plan {
             );
             let left = bar.right - size.0;
             // Why it can not start has to be said in any case.
-            let r = room.find(&taken, left, size).or_else(|| {
+            // The panel can have taken the place beside the region.
+            let outside = Room {
+                apart: Some(region),
+                ..room
+            };
+            let r = outside.find(&taken, left, size);
+            let r = r.or_else(|| room.find(&taken, left, size)).or_else(|| {
                 // Without the panel it can have room beside the region.
                 this.cramped |= !free && this.panel.is_some();
                 this.inside = true;
@@ -1218,6 +1397,10 @@ impl Plan {
                 };
                 paint_key(b, key, place, hot)?;
             }
+            Part::Option(button, text, chosen) => {
+                paint_option(b, r, text, 13., *chosen, hot.over(*button), 1.)?;
+            }
+            Part::Make(name) => paint_pill(b, r, name, (true, true), (Button::Make, hot))?,
         }
         Ok(())
     }
@@ -1243,6 +1426,7 @@ pub fn fits_beside(layout: &Layout, region: DesktopRect, shown: Shown) -> bool {
             pointer: true,
         },
         tools: Tools::Never,
+        format: Format::Mp4,
     };
     let longest = [
         rough(),
@@ -1423,7 +1607,22 @@ fn paint_piece(b: &mut Brush, piece: &Piece, place: DesktopRect, hot: &Hot) -> R
             let at = Rect::new(left, r.y, 0., r.h);
             b.text_from(at, text, FONT as f32, false, (WHITE, 1.))?;
         }
-        Piece::Told(text) => b.text(r, text, FONT as f32, false, 1.)?,
+        Piece::Told(text, _) => {
+            let at = Rect::new(r.x + 16. * s, r.y, 0., r.h);
+            b.text_from(at, text, FONT as f32, false, (WHITE, 1.))?;
+        }
+        Piece::Tab {
+            button,
+            text,
+            chosen,
+            enabled,
+            ..
+        } => {
+            let at = Rect::new(r.x + s, r.center().1 - 15. * s, r.w - 2. * s, 30. * s);
+            let alpha = if *enabled { 1. } else { 0.4 };
+            let over = *enabled && hot.over(*button);
+            paint_option(b, at, text, 13., *chosen, over, alpha)?;
+        }
         Piece::Pill {
             button,
             name,
@@ -1432,21 +1631,59 @@ fn paint_piece(b: &mut Brush, piece: &Piece, place: DesktopRect, hot: &Hot) -> R
             ..
         } => {
             let pill = Rect::new(r.x, r.center().1 - 18. * s, r.w, 36. * s);
-            let radius = pill.h / 2.;
-            match (strong, enabled) {
-                (true, true) => b.canvas.button(pill, radius, ACCENT, s),
-                (_, true) => b.canvas.fill(pill, radius, WHITE, 0.14),
-                (_, false) => b.canvas.fill(pill, radius, WHITE, 0.06),
-            }
-            if *enabled && hot.over(*button) {
-                match hot.pressed {
-                    Some(_) => b.canvas.fill(pill, radius, [0; 3], 0.2),
-                    None => b.canvas.outline(pill, radius, 1.6 * s, WHITE, 0.75),
-                }
-            }
-            let alpha = if *enabled { 1. } else { 0.4 };
-            b.text(pill, name, FONT as f32, *strong, alpha)?;
+            paint_pill(b, pill, name, (*strong, *enabled), (*button, hot))?;
         }
     }
     Ok(())
+}
+
+/// One of several: the one that is chosen lies on a plate and is bold.
+fn paint_option(
+    b: &mut Brush,
+    r: Rect,
+    text: &str,
+    size: f32,
+    chosen: bool,
+    over: bool,
+    alpha: f32,
+) -> Result<(), Notice> {
+    let s = b.scale;
+    let radius = 9. * s;
+    let back = match (chosen, over) {
+        (true, _) => 0.26,
+        (_, true) => 0.14,
+        _ => 0.,
+    };
+    if back > 0. {
+        b.canvas.fill(r, radius, WHITE, back * alpha);
+    }
+    if chosen {
+        b.canvas.outline(r, radius, 1.2 * s, WHITE, 0.5 * alpha);
+    }
+    let strength = if chosen { 1. } else { 0.75 };
+    b.text(r, text, size, chosen, strength * alpha)
+}
+
+fn paint_pill(
+    b: &mut Brush,
+    pill: Rect,
+    name: &str,
+    (strong, enabled): (bool, bool),
+    (button, hot): (Button, &Hot),
+) -> Result<(), Notice> {
+    let s = b.scale;
+    let radius = pill.h / 2.;
+    match (strong, enabled) {
+        (true, true) => b.canvas.button(pill, radius, ACCENT, s),
+        (_, true) => b.canvas.fill(pill, radius, WHITE, 0.14),
+        (_, false) => b.canvas.fill(pill, radius, WHITE, 0.06),
+    }
+    if enabled && hot.over(button) {
+        match hot.pressed {
+            Some(_) => b.canvas.fill(pill, radius, [0; 3], 0.2),
+            None => b.canvas.outline(pill, radius, 1.6 * s, WHITE, 0.75),
+        }
+    }
+    let alpha = if enabled { 1. } else { 0.4 };
+    b.text(pill, name, FONT as f32, strong, alpha)
 }

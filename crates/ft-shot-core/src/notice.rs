@@ -89,6 +89,10 @@ pub enum Notice {
     /// Before it began (SC-EDGE-1108).
     RecordDisplayChanged,
     RecordFailed,
+    /// No recording meanwhile (SC-EDGE-1120).
+    MakingGif,
+    /// The film was moved or deleted (SC-REQ-1148).
+    GifNoFilm,
 }
 
 impl Notice {
@@ -148,6 +152,8 @@ impl Notice {
             },
             Self::RecordDisplayChanged => tr!("屏幕设置已改变，录屏已取消", "The display settings changed, so the recording was canceled"),
             Self::RecordFailed => tr!("无法录屏，请重试", "Couldn’t record the screen. Try again"),
+            Self::MakingGif => tr!("正在制作 GIF，完成或取消后才能录屏", "A GIF is being made. Record once it’s done or canceled"),
+            Self::GifNoFilm => tr!("找不到这部视频，没有制作 GIF", "The video couldn’t be found, so no GIF was made"),
         }
         .to_owned()
     }

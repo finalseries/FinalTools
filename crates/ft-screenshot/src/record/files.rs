@@ -1,11 +1,6 @@
 //! The folder for recordings, and the names in it.
 use ft_screenshot::output::{failure, Error};
-use ft_shot_core::{
-    notice::SaveError,
-    output::LocalTime,
-    record::{Ended, Left},
-    settings::valid_folder,
-};
+use ft_shot_core::{notice::SaveError, output::LocalTime, record::Left, settings::valid_folder};
 use std::{
     borrow::Cow,
     fs::{self, OpenOptions},
@@ -239,11 +234,6 @@ pub fn show_in_folder(file: &Path) {
             ILFree(Some(item));
         }
     });
-}
-
-/// How the end is told.
-pub fn said(file: &Path, ended: Ended) -> String {
-    ended.text(&leaf(file))
 }
 
 #[cfg(test)]

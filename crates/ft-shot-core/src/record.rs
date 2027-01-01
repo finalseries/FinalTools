@@ -1,13 +1,17 @@
 //! 錄屏 (specs/screenshot/11): all that can be decided without a screen, an
 //! encoder or a disk. Times are in units of 100 nanoseconds.
 mod color;
+mod gif;
 mod keys;
 mod marks;
+mod palette;
 mod pointer;
 mod sound;
 pub use color::nv12;
+pub use gif::*;
 pub use keys::*;
 pub use marks::*;
+pub use palette::*;
 pub use pointer::{Kind, Shape};
 pub use sound::*;
 
@@ -248,7 +252,8 @@ const PREFIX: &str = "錄屏 ";
 const WORKING: &str = "（未完成，錄製中）";
 /// The same file once the user has been told of it.
 const LEFT: &str = "（未完成）";
-/// A second copy that is being put in order. The first is there until it is done.
+/// A second copy that is being put in order, or a GIF. The film is there until it
+/// is done.
 const SCRATCH: &str = "（整理中）";
 
 /// The names a film can have, by the time it began (SC-REQ-1113).
@@ -275,6 +280,28 @@ impl FilmName {
     pub fn scratch(&self) -> impl Iterator<Item = String> {
         numbered(format!("{}{SCRATCH}.tmp", self.0))
     }
+
+    /// The same of a file that has one of these names, or of its GIF.
+    pub fn of(leaf: &str) -> Option<Self> {
+        began(leaf).map(|(time, _)| Self(format!("{PREFIX}{time}")))
+    }
+}
+
+/// The names to try for a GIF, by that of its film (SC-REQ-1150).
+pub fn gif_names(film: &str) -> impl Iterator<Item = String> {
+    let stem = film.rsplit_once('.').map_or(film, |(stem, _)| stem);
+    numbered(format!("{stem}.gif"))
+}
+
+/// The time in a name that this program gives, and what comes after it.
+fn began(leaf: &str) -> Option<(&str, &str)> {
+    let (time, rest) = leaf.strip_prefix(PREFIX)?.split_at_checked(15)?;
+    let (day, clock) = time.split_once('-')?;
+    (day.len() == 8 && digits(day) && digits(clock)).then_some((time, rest))
+}
+
+fn digits(s: &str) -> bool {
+    s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// What is left in the folder after a recording that did not end.
@@ -289,13 +316,7 @@ pub enum Left {
 impl Left {
     /// Only for names that this program gives.
     pub fn of(leaf: &str) -> Option<Self> {
-        let rest = leaf.strip_prefix(PREFIX)?;
-        let (time, rest) = rest.split_at_checked(15)?;
-        let digits = |s: &str| s.bytes().all(|b| b.is_ascii_digit());
-        let whole = time.split_once('-').is_some_and(|(day, clock)| day.len() == 8 && digits(day) && digits(clock));
-        if !whole {
-            return None;
-        }
+        let (time, rest) = began(leaf)?;
         let ends = |mark: &str, end: &str| {
             let number = rest.strip_prefix(mark)?.strip_suffix(end)?;
             let counted = || number.strip_prefix(" (")?.strip_suffix(')').filter(|n| !n.is_empty() && digits(n));

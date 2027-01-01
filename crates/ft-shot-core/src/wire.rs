@@ -10,14 +10,14 @@ use crate::{
     annotate::AnnotatePrefs,
     notice::{FileName, Notice},
     ocr::{Languages, Recognition},
-    record::{Sounds, Switches},
+    record::{Choices, Sounds, Switches},
     settings::{valid_folder, Format, SaveMode, Settings},
 };
 use ft_common::{lang::Lang, summon::Hotkey};
 use ft_shots_core::wire::Source;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const VERSION: u32 = 20;
+pub const VERSION: u32 = 21;
 pub const MAX_JSON: usize = 1 << 20;
 
 /// One successful parent directory, only for the lifetime of the host.
@@ -238,6 +238,8 @@ pub enum ToHelper {
     /// What the sound panel of a recording keeps. Sent after Ready
     /// (SC-REQ-1138, 1139).
     Sounds(Sounds),
+    /// What is chosen beside a recording. Sent after Ready (SC-REQ-1145, 1146).
+    Choices(Choices),
     /// The language of the interface. Sent after Ready, before anything that
     /// shows a text, and at every change.
     Interface {
@@ -276,6 +278,9 @@ pub struct State {
     /// From the countdown until the film is saved. What there is of it is kept
     /// when the helper ends, but the user decides (SC-REQ-120).
     pub recording: bool,
+    /// A GIF is being made, or its options are open. Nobody is asked before that
+    /// ends: the film is there (SC-EDGE-1121).
+    pub gif: bool,
 }
 
 impl State {
@@ -290,6 +295,7 @@ impl State {
             && !self.recognizing
             && !self.loading
             && !self.manager
+            && !self.gif
     }
 }
 
@@ -309,6 +315,9 @@ pub enum FromHelper {
     /// The sound panel of a recording changed them. The host stores them
     /// (SC-REQ-1138, 1139).
     Sounds(Sounds),
+    /// They were changed beside a recording. The host stores them (SC-REQ-1145,
+    /// 1146).
+    Choices(Choices),
     RequestSaveContext {
         id: u64,
     },

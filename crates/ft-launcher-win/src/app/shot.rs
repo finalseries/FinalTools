@@ -27,8 +27,8 @@ use windows::Win32::{
 };
 
 pub use ft_shot_core::wire::TEST_ACTIONS;
+pub(super) mod beside;
 pub(super) mod launcher;
-pub(super) mod sound;
 
 #[derive(Default)]
 struct Options {
@@ -83,6 +83,8 @@ enum Reply {
     RecordSwitches(ft_shot_core::record::Switches),
     /// What the recordings have now: a new helper got it, or it was changed on the sound panel.
     Sounds(ft_shot_core::record::Sounds),
+    /// The same for what is chosen beside a recording.
+    Choices(ft_shot_core::record::Choices),
     Confirm(EventSource, bool),
     Close,
     #[cfg(feature = "shot-test-actions")]
@@ -233,7 +235,9 @@ impl<C: Child> Supervisor<C> {
         // Before a Ready in the pipe, which passes these settings on and then
         // the pending Run.
         let command = match command {
-            Some(Command::Control(event @ (Event::Recognition(_) | Event::Interface(_) | Event::Sounds(_)))) => {
+            Some(Command::Control(
+                event @ (Event::Recognition(_) | Event::Interface(_) | Event::Sounds(_) | Event::Choices(_)),
+            )) => {
                 self.handle(now, event, None);
                 None
             }
@@ -419,6 +423,7 @@ impl<C: Child> Supervisor<C> {
                 Effect::Recognition(prefs) => (self.reply)(Reply::Recognition(prefs)),
                 Effect::RecordSwitches(switches) => (self.reply)(Reply::RecordSwitches(switches)),
                 Effect::Sounds(sounds) => (self.reply)(Reply::Sounds(sounds)),
+                Effect::Choices(choices) => (self.reply)(Reply::Choices(choices)),
                 Effect::Notify(notice) => (self.reply)(Reply::Notice(notice)),
                 Effect::Made(made) => (self.reply)(Reply::Made(made)),
                 Effect::Confirm {
@@ -826,7 +831,8 @@ pub(super) fn on_reply() {
             Reply::Languages(list) => crate::centre::screenshot::answer_languages(list),
             Reply::Recognition(prefs) => super::shot_settings::from_result(prefs),
             Reply::RecordSwitches(switches) => super::shot_settings::from_bar(switches),
-            Reply::Sounds(sounds) => sound::changed(&sounds),
+            Reply::Sounds(sounds) => beside::changed(&sounds),
+            Reply::Choices(choices) => beside::changed(&choices),
             Reply::Dispatched(ticket, accepted) => {
                 use ft_launcher_core::session::ActionOutcome;
                 super::action_finished(
@@ -1227,6 +1233,25 @@ mod tests {
         s.peer().say(FromHelper::Sounds(chosen.clone()));
         s.step(3, None);
         assert!(replies.try_iter().any(|reply| reply == Reply::Sounds(chosen.clone())));
+    }
+
+    #[test]
+    fn what_was_chosen_beside_a_recording_is_stored_and_is_there_for_the_next_helper() {
+        use ft_shot_core::record::{Choices, Format, GifSize};
+        let (mut s, replies) = host();
+        let stored = Choices { format: Format::Gif, ..Choices::default() };
+        s.step(0, Some(Command::Control(Event::Choices(stored))));
+        s.step(1, Some(Command::Run(run(1))));
+        assert_eq!(s.peer().recv(), ToHelper::Hello { version: VERSION });
+        s.peer().say(FromHelper::Ready {});
+        s.step(2, None);
+        assert_eq!(s.peer().recv(), ToHelper::Choices(stored));
+        assert!(replies.try_iter().any(|reply| reply == Reply::Choices(stored)));
+        assert_eq!(s.peer().recv(), run(1));
+        let chosen = Choices { size: GifSize::Half, ..stored };
+        s.peer().say(FromHelper::Choices(chosen));
+        s.step(3, None);
+        assert!(replies.try_iter().any(|reply| reply == Reply::Choices(chosen)));
     }
 
     #[test]

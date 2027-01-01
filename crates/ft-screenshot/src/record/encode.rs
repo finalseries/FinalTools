@@ -11,7 +11,7 @@
 use super::files;
 use ft_shot_core::{
     notice::SaveError,
-    record::{bitrate, Rate, Refusal, HEARD, SECOND},
+    record::{bitrate, Nv12, Pixel, Rate, Refusal, HEARD, SECOND},
 };
 use std::{
     cell::Cell,
@@ -580,6 +580,87 @@ fn copy_with(from: &Path, to: &Path, times: &[u64], cancelled: impl Fn() -> bool
     done
 }
 
+/// The pictures of a film as they are to be seen, each one after the other. Use it
+/// on one thread, with COM.
+// https://learn.microsoft.com/windows/win32/medfound/using-the-source-reader-to-process-media-data
+pub struct Pictures {
+    reader: Reader,
+    size: (u32, u32),
+}
+
+pub struct Picture {
+    pub at: u64,
+    pub lasts: u64,
+    sample: IMFSample,
+}
+
+fn sides(media: &IMFMediaType) -> Result<(u32, u32)> {
+    // SAFETY: a query on an object of our own.
+    let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }?;
+    Ok(((size >> 32) as u32, size as u32))
+}
+
+impl Pictures {
+    pub fn open(path: &Path) -> Result<Self> {
+        let reader = Reader::open(path)?;
+        let all = MF_SOURCE_READER_ALL_STREAMS.0 as u32;
+        // SAFETY: calls on objects of our own.
+        unsafe {
+            // What is not read would wait in memory otherwise.
+            reader.reader.SetStreamSelection(all, false)?;
+            reader.reader.SetStreamSelection(VIDEO, true)?;
+            let size = sides(&reader.reader.GetNativeMediaType(VIDEO, 0)?)?;
+            let calls = library()?;
+            let plain: IMFMediaType = made(|out| (calls.media_type)(out))?;
+            plain.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+            plain.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
+            reader.reader.SetCurrentMediaType(VIDEO, None, &plain)?;
+            Ok(Self { reader, size })
+        }
+    }
+
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
+    pub fn next(&self) -> Result<Option<Picture>> {
+        let Some((at, sample)) = self.reader.stamped(VIDEO)? else {
+            return Ok(None);
+        };
+        // SAFETY: a query on a sample of our own.
+        let lasts = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
+        Ok(Some(Picture {
+            at: at.max(0) as u64,
+            lasts: lasts.max(0) as u64,
+            sample,
+        }))
+    }
+
+    /// Of the picture that was read last.
+    pub fn pixels(&self, picture: &Picture, out: &mut Vec<Pixel>) -> Result<()> {
+        // SAFETY: calls on objects of our own. Lock gives as many bytes as it
+        // says, until Unlock.
+        unsafe {
+            // The decoder can have more around it than is to be seen, which it
+            // only says with the first one.
+            let media = self.reader.reader.GetCurrentMediaType(VIDEO)?;
+            let (width, rows) = sides(&media)?;
+            let pitch = media.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(width) as i32;
+            let buffer = picture.sample.ConvertToContiguousBuffer()?;
+            let (mut bytes, mut len) = (std::ptr::null_mut(), 0);
+            buffer.Lock(&mut bytes, None, Some(&mut len))?;
+            let whole = Nv12 {
+                data: std::slice::from_raw_parts(bytes, len as usize),
+                pitch: usize::try_from(pitch).unwrap_or(0),
+                rows: rows as usize,
+            };
+            let there = whole.pixels((self.size.0 as usize, self.size.1 as usize), out);
+            buffer.Unlock()?;
+            there.ok_or(Error::Other)
+        }
+    }
+}
+
 /// When each picture of a film begins and how long it lasts.
 #[cfg(test)]
 pub fn pictures(path: &Path) -> Result<Vec<(u64, u64)>> {
@@ -594,13 +675,13 @@ pub fn pictures(path: &Path) -> Result<Vec<(u64, u64)>> {
     Ok(all)
 }
 
-/// One picture.
+/// One picture as NV12.
 #[cfg(test)]
-type Nv12 = Vec<u8>;
+type Coded = Vec<u8>;
 
-/// The pictures as NV12, with the size they are to be shown in.
+/// All pictures, with the size they are to be shown in.
 #[cfg(test)]
-pub fn decoded(path: &Path) -> Result<((u32, u32), Vec<Nv12>)> {
+pub fn decoded(path: &Path) -> Result<((u32, u32), Vec<Coded>)> {
     let reader = Reader::open(path)?;
     let mut all = Vec::new();
     // SAFETY: calls on objects of our own. Lock gives as many bytes as it says.

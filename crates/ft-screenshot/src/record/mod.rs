@@ -6,6 +6,7 @@ mod bar;
 mod controls;
 pub(crate) mod encode;
 mod files;
+mod gif;
 mod grab;
 mod hear;
 mod input;
@@ -14,8 +15,9 @@ mod mouse;
 mod over;
 #[cfg(test)]
 mod tests;
+mod told;
 
-pub use job::leave;
+pub use told::{Leftovers, Next, Saved, Told};
 
 use crate::{
     annotate_win::discard_confirm::{DiscardConfirm, Words},
@@ -25,7 +27,7 @@ use crate::{
         snapshot,
         toolbar::{self, Texts},
     },
-    pin_window::{monitor_work_at_cursor, Class, Window},
+    pin_window::{Class, Window},
     scroll::{
         bar::{border, monitor, sized},
         can_leave_out, show,
@@ -33,8 +35,8 @@ use crate::{
 };
 use annotate::Annotate;
 use controls::{
-    fits_beside, Button, Choice as Listed, Common, Drawn, Face, Loud, Panel, Plan, SoundPanel,
-    Switch, Tools, LISTED,
+    fits_beside, Button, Choice as Listed, Common, Drawn, Face, GifPanel, Loud, Panel, Plan,
+    SoundPanel, Switch, Tools, LISTED,
 };
 use encode::Film;
 use ft_common::{summon::Hotkey, tr};
@@ -42,8 +44,8 @@ use ft_shot_core::{
     annotate::{AnnotatePrefs, AnnotateSession},
     notice::Notice,
     record::{
-        filmed, left_text, level, refusal, silent, Deaf, Ended, Quiet, Refusal, Shown, Sounds,
-        Source, Switches, Volume, COUNTDOWN, LEAST_FREE, SECOND,
+        filmed, level, refusal, silent, Choices, Deaf, Ended, Format, Quiet, Refusal, Shown,
+        Sounds, Source, Switches, Volume, COUNTDOWN, LEAST_FREE, SECOND,
     },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
@@ -88,8 +90,6 @@ const EVERY: u32 = 50;
 const FALL: f32 = 0.7;
 /// How long each note is there, where there is room for only one.
 const NOTE: u64 = 4 * SECOND;
-/// How long the end is told.
-const TOLD: u64 = 10 * SECOND;
 
 /// What the window procedure of the bar leaves for it, besides the mouse.
 #[derive(Default)]
@@ -346,8 +346,7 @@ enum Phase {
     },
     Running {
         job: Job,
-        /// The question after 放弃, and whether to go on when it is taken back.
-        asking: Option<(DiscardConfirm, bool)>,
+        asking: Option<Asking>,
         /// It was told to end.
         ending: bool,
         /// The sources in its sound track. The others can not be added.
@@ -355,6 +354,15 @@ enum Phase {
         /// None if there is no memory for it. The film is there all the same.
         input: Option<Input>,
     },
+}
+
+/// The question before what was recorded is deleted.
+struct Asking {
+    dialog: DiscardConfirm,
+    /// It goes on when the question is taken back.
+    resume: bool,
+    /// It is recorded once more then (SC-REQ-1143).
+    again: bool,
 }
 
 /// The sources of the sound, and what the user wants of them. It keeps what is
@@ -383,15 +391,16 @@ struct Ears {
 }
 
 impl Ears {
-    fn new(stored: Switches, sounds: Sounds) -> Result<Self, Notice> {
+    fn new(stored: Switches, sounds: Sounds, format: Format) -> Result<Self, Notice> {
+        let heard = format == Format::Mp4;
         let chosen = sounds.microphone.as_ref().map(|one| one.id.clone());
         let ear = |source, on, device| {
             let volume = sounds.volume(source);
             Ear::new(source, on, device, volume).map_err(|_| Notice::OutOfMemory)
         };
         Ok(Self {
-            system: ear(Source::System, stored.system, None)?,
-            microphone: ear(Source::Microphone, stored.microphone, chosen)?,
+            system: ear(Source::System, heard && stored.system, None)?,
+            microphone: ear(Source::Microphone, heard && stored.microphone, chosen)?,
             stored,
             sounds,
             microphones: Microphones::new().map_err(|_| Notice::OutOfMemory)?,
@@ -446,6 +455,15 @@ impl Ears {
             self.listen_anew();
         }
         on
+    }
+
+    /// As the settings have them, but a GIF hears nothing (SC-REQ-1145).
+    fn follow(&mut self, format: Format) {
+        let heard = format == Format::Mp4;
+        self.system.want(heard && self.stored.system);
+        self.microphone.want(heard && self.stored.microphone);
+        (self.asked, self.deaf) = (false, None);
+        self.listen_anew();
     }
 
     fn listen_anew(&mut self) {
@@ -594,27 +612,32 @@ impl Ears {
 enum Open {
     Sounds,
     Style,
+    Gif,
 }
 
 /// What comes of a recording.
 pub enum Outcome {
     /// Nothing to tell.
     Over,
-    Saved(Saved),
+    Saved(Box<Saved>),
 }
 
-/// A film that is there, and what to say of it once the bar is gone.
-pub struct Saved {
-    monitor: Monitor,
-    region: DesktopRect,
-    file: PathBuf,
-    text: String,
+/// What it takes to record a region.
+pub struct Start {
+    pub region: DesktopRect,
+    /// Those that are on it already.
+    pub marks: AnnotateSession,
+    pub settings: Settings,
+    /// The shortcuts that end it.
+    pub ends: Vec<Hotkey>,
+    /// Was in use when its part of the screen was chosen.
+    pub program: Option<ProgramName>,
 }
 
-impl Saved {
-    pub fn tell(self) -> Result<Told, Notice> {
-        Told::new(self.monitor, self.region, self.file, self.text)
-    }
+/// Before the process ends. There is a recording or a GIF, never both.
+pub fn leave() {
+    job::leave();
+    gif::leave();
 }
 
 pub struct Recording {
@@ -626,7 +649,7 @@ pub struct Recording {
     film: Film,
     region: DesktopRect,
     layout: Layout,
-    folder: String,
+    settings: Settings,
     /// What can not change any more.
     refusal: Option<Refusal>,
     /// The disk was nearly full at the last look.
@@ -638,9 +661,12 @@ pub struct Recording {
     ears: Ears,
     /// What is shown, for this film.
     drawn: Drawn,
-    /// The shortcuts that end it.
+    /// The format, and what a GIF is like.
+    choices: Choices,
+    /// What was recorded is given up for another try, which has the switches of
+    /// the last one. Until that begins.
+    retaken: bool,
     ends: Vec<Hotkey>,
-    /// Was in use when its part of the screen was chosen.
     program: Option<ProgramName>,
     /// What the film gets over the screen.
     over: Arc<Over>,
@@ -666,29 +692,20 @@ pub struct Recording {
 }
 
 impl Recording {
-    /// Call when the capture screen is gone and the pins are back. `marks` are
-    /// those that were on it, and `sounds` what the sound panel has kept.
-    pub fn open(
-        selected: DesktopRect,
-        marks: AnnotateSession,
-        settings: &Settings,
-        sounds: Sounds,
-        ends: Vec<Hotkey>,
-        program: Option<ProgramName>,
-    ) -> Result<Self, Notice> {
-        let mut this = Self::on(snapshot()?, selected, marks, settings, sounds, ends)?;
-        this.program = program;
-        Ok(this)
+    /// Call when the capture screen is gone and the pins are back. `sounds` is
+    /// what the sound panel has kept, and `choices` what else was chosen.
+    pub fn open(start: Start, sounds: Sounds, choices: Choices) -> Result<Self, Notice> {
+        Self::on(snapshot()?, start, sounds, choices)
     }
 
-    fn on(
-        layout: Layout,
-        selected: DesktopRect,
-        marks: AnnotateSession,
-        settings: &Settings,
-        sounds: Sounds,
-        ends: Vec<Hotkey>,
-    ) -> Result<Self, Notice> {
+    fn on(layout: Layout, start: Start, sounds: Sounds, choices: Choices) -> Result<Self, Notice> {
+        let Start {
+            region: selected,
+            marks,
+            settings,
+            ends,
+            program,
+        } = start;
         let region = filmed(selected);
         let on = monitor(&layout, selected).ok_or(Notice::RecordFailed)?;
         let mut refusal = refusal(&layout, selected);
@@ -733,20 +750,22 @@ impl Recording {
             film,
             region,
             layout,
-            folder: settings.record_folder.clone(),
             refusal,
             full: false,
             looked: 0,
             probe,
             hardware: None,
-            ears: Ears::new(settings.switches(), sounds.clone())?,
+            ears: Ears::new(settings.switches(), sounds.clone(), choices.format)?,
             drawn: Drawn {
                 keys: settings.record_keys,
                 shown: settings.record_shown,
                 pointer: settings.record_pointer,
             },
+            settings,
+            choices,
+            retaken: false,
             ends,
-            program: None,
+            program,
             over,
             annotate,
             prefs,
@@ -783,7 +802,7 @@ impl Recording {
     fn look_at_disk(&mut self) {
         self.looked = now();
         // A folder that is not there is told when it is needed.
-        let free = files::free(Path::new(&self.folder));
+        let free = files::free(Path::new(&self.settings.record_folder));
         self.full = free.is_some_and(|free| free < LEAST_FREE);
     }
 
@@ -808,9 +827,9 @@ impl Recording {
     pub fn confirm_hwnd(&self) -> Option<HWND> {
         match &self.phase {
             Phase::Running {
-                asking: Some((dialog, _)),
+                asking: Some(asking),
                 ..
-            } => Some(dialog.hwnd()),
+            } => Some(asking.dialog.hwnd()),
             _ => self.leaving.as_ref().map(DiscardConfirm::hwnd),
         }
     }
@@ -825,12 +844,33 @@ impl Recording {
         &self.settled
     }
 
+    pub fn choices(&self) -> Choices {
+        self.choices
+    }
+
     /// 錄屏 was run again (SC-REQ-1106).
     pub fn again(&mut self) {
         match &mut self.phase {
             Phase::Ready => (),
-            Phase::Counting { .. } => self.phase = Phase::Ready,
+            Phase::Counting { .. } => self.back(),
             Phase::Running { .. } => self.end(Ended::Finished),
+        }
+    }
+
+    /// From the countdown to 準備中. The switches of a film that was given up went
+    /// with it.
+    fn back(&mut self) {
+        self.phase = Phase::Ready;
+        if std::mem::take(&mut self.retaken) {
+            let stored = self.ears.stored;
+            (self.drawn.keys, self.drawn.pointer) = (stored.keys, stored.pointer);
+            self.ears.follow(self.choices.format);
+        }
+    }
+
+    fn choose(&mut self, format: Format) {
+        if std::mem::replace(&mut self.choices.format, format) != format {
+            self.ears.follow(format);
         }
     }
 
@@ -882,7 +922,7 @@ impl Recording {
     fn can_hear(&self, source: Source) -> bool {
         match &self.phase {
             Phase::Running { heard, .. } => heard.contains(&source),
-            _ => true,
+            _ => self.choices.format == Format::Mp4,
         }
     }
 
@@ -982,6 +1022,18 @@ impl Recording {
                 Button::Style => self.turn_panel(Open::Style),
                 Button::Sounds => self.turn_panel(Open::Sounds),
                 Button::Next => self.page += 1,
+                Button::Mp4 | Button::Gif | Button::GifSize(_) | Button::GifRate(_)
+                    if !matches!(self.phase, Phase::Ready) => {}
+                Button::Mp4 => {
+                    self.choose(Format::Mp4);
+                    self.panel = self.panel.filter(|open| *open != Open::Gif);
+                }
+                Button::Gif => {
+                    self.choose(Format::Gif);
+                    self.turn_panel(Open::Gif);
+                }
+                Button::GifSize(size) => self.choices.size = size,
+                Button::GifRate(rate) => self.choices.rate = rate,
                 Button::Microphone(which) => {
                     let aimed = self.aimed.take();
                     let now = self.listed.at(which).ok();
@@ -1072,7 +1124,7 @@ impl Recording {
             },
             Phase::Counting { .. } => {
                 if choice == Some(Button::Cancel) || locked || self.refusal.is_some() || !hears {
-                    self.phase = Phase::Ready;
+                    self.back();
                 } else {
                     self.count_down()?;
                 }
@@ -1113,10 +1165,11 @@ impl Recording {
     }
 
     fn count(&mut self) -> Result<(), Notice> {
-        let folder =
-            files::prepare(&self.folder).map_err(|reason| Notice::RecordFolder { reason })?;
+        let folder = files::prepare(&self.settings.record_folder)
+            .map_err(|reason| Notice::RecordFolder { reason })?;
         let number = Window::new(CLASS, WS_EX_TOPMOST | WS_EX_TRANSPARENT)?;
         left_out(&number);
+        self.panel = self.panel.filter(|open| *open != Open::Gif);
         self.phase = Phase::Counting {
             until: now() + COUNTDOWN,
             folder,
@@ -1151,7 +1204,7 @@ impl Recording {
         }
         // It can have failed since the last look, or be there only now.
         if !self.ears.look() {
-            self.phase = Phase::Ready;
+            self.back();
             return Ok(());
         }
         let ears = self.ears.both().into_iter().filter(|ear| ear.wanted());
@@ -1173,6 +1226,7 @@ impl Recording {
         };
         // The number goes with this, and one frame later it is off the screen.
         self.phase = Phase::Ready;
+        self.retaken = false;
         self.color_border(true)?;
         unsafe { DwmFlush() }.map_err(|_| Notice::RecordFailed)?;
         let region = self.region;
@@ -1203,16 +1257,15 @@ impl Recording {
         };
         let view = job.view();
         match view.stage {
+            Stage::Nothing if self.retaken => {
+                self.once_more()?;
+                return Ok(None);
+            }
             Stage::Nothing => return Ok(Some(Outcome::Over)),
             Stage::Failed(n) => return Err(n),
             Stage::Saved { file, ended } => {
-                let text = files::said(&file, ended);
-                return Ok(Some(Outcome::Saved(Saved {
-                    monitor: self.strip.monitor,
-                    region: self.strip.region,
-                    file,
-                    text,
-                })));
+                let saved = self.saved(file, view.film, ended);
+                return Ok(Some(Outcome::Saved(Box::new(saved))));
             }
             Stage::Saving => {
                 asking.take();
@@ -1230,9 +1283,9 @@ impl Recording {
         if locked && running {
             job.order(Order::Pause);
         }
-        if let Some((dialog, resume)) = asking {
-            *resume &= !locked;
-            let (choice, resume) = (dialog.choice(), *resume);
+        if let Some(asked) = asking {
+            asked.resume &= !locked;
+            let (choice, resume, again) = (asked.dialog.choice(), asked.resume, asked.again);
             if choice.is_none() {
                 return Ok(None);
             }
@@ -1240,6 +1293,7 @@ impl Recording {
             asking.take();
             if choice == Some(Choice::Confirm) {
                 *ending = true;
+                self.retaken = again;
                 job.order(Order::Discard);
             } else if resume {
                 let _ = unsafe { DwmFlush() };
@@ -1260,12 +1314,18 @@ impl Recording {
             Some(Button::Pointer) => self.drawn.pointer = !self.drawn.pointer,
             Some(Button::Annotate) => self.turn_tools(),
             Some(Button::Finish) => self.end(Ended::Finished),
-            Some(Button::Abandon) => {
+            Some(button @ (Button::Abandon | Button::Again)) => {
+                let again = button == Button::Again;
+                let words = if again { RETAKE } else { DISCARD };
                 job.order(Order::Pause);
                 let (bar, back) = (self.strip.window.hwnd(), unsafe { GetForegroundWindow() });
-                match DiscardConfirm::ask(bar, back, self.strip.monitor.rect, DISCARD) {
+                match DiscardConfirm::ask(bar, back, self.strip.monitor.rect, words) {
                     Ok(dialog) => {
-                        *asking = Some((dialog, running));
+                        *asking = Some(Asking {
+                            dialog,
+                            resume: running,
+                            again,
+                        });
                     }
                     Err(n) => {
                         if running {
@@ -1278,6 +1338,55 @@ impl Recording {
             _ => (),
         }
         Ok(None)
+    }
+
+    /// The countdown begins anew, with all there is (SC-REQ-1143).
+    fn once_more(&mut self) -> Result<(), Notice> {
+        self.phase = Phase::Ready;
+        self.color_border(false)?;
+        self.look_at_disk();
+        // Windows can have been locked meanwhile, and why it can not begin is
+        // said on the bar.
+        if self.why_not().is_some() || !capture::input_desktop() {
+            self.back();
+        } else if let Err(n) = self.count() {
+            self.back();
+            crate::report(crate::FromHelper::Notice(n));
+        }
+        Ok(())
+    }
+
+    /// A film that is there, with what it takes to record the same again.
+    fn saved(&mut self, file: PathBuf, length: u64, ended: Ended) -> Saved {
+        self.prefs = self.prefs();
+        let marks = self.annotate.take().map(Annotate::into_marks);
+        let mut settings = self.settings.clone();
+        settings.set_switches(self.ears.stored);
+        Saved {
+            monitor: self.strip.monitor,
+            region: self.strip.region,
+            film: gif::Film {
+                file,
+                length,
+                size: (self.film.width, self.film.height),
+                taken: Taken {
+                    kind: Kind::Film,
+                    program: self.program.clone(),
+                },
+            },
+            ended,
+            choices: self.choices,
+            again: (
+                self.layout.clone(),
+                Start {
+                    region: self.strip.region,
+                    marks: marks.unwrap_or_else(|| AnnotateSession::new(self.prefs)),
+                    settings,
+                    ends: self.ends.clone(),
+                    program: self.program.clone(),
+                },
+            ),
+        }
     }
 
     /// Only while it records is anything read or shown (SC-REQ-1134, 1136).
@@ -1336,6 +1445,11 @@ impl Recording {
                 let style = self.annotate.as_ref().and_then(Annotate::style);
                 style.map(Panel::Style)
             }
+            Open::Gif => Some(Panel::Gif(GifPanel {
+                choices: self.choices,
+                film: (self.film.width, self.film.height),
+                make: false,
+            })),
             Open::Sounds => {
                 let loud = |source| Loud {
                     switch: self.ears.switch(source, self.can_hear(source)),
@@ -1362,6 +1476,7 @@ impl Recording {
             microphone: switch(Source::Microphone),
             drawn: self.drawn,
             tools,
+            format: self.choices.format,
         };
         let escape = self.escape.held();
         let mut notes = Vec::new();
@@ -1370,6 +1485,7 @@ impl Recording {
                 let size = (self.region.width(), self.region.height());
                 let why = self.why_not();
                 notes.extend(why.map(Refusal::text));
+                notes.extend((common.format == Format::Gif).then(bar::soundless));
                 notes.extend(self.ears.wrong());
                 Face::ready(size, &common, why.is_none(), escape)
             }
@@ -1385,10 +1501,11 @@ impl Recording {
                 ..
             } => {
                 let view = job.view();
-                if *ending || view.stage == Stage::Saving || view.stage.over() {
+                let over = *ending || view.stage == Stage::Saving || view.stage.over();
+                if over && !self.retaken {
                     return Face::saving();
                 }
-                let paused = view.stage == Stage::Paused;
+                let paused = over || view.stage == Stage::Paused;
                 let ears = self.ears.both().into_iter();
                 let deaf = ears
                     .filter(|ear| heard.contains(&ear.source()))
@@ -1441,6 +1558,18 @@ const GIVE_UP: Words = Words {
     discard: || tr!("放弃", "Discard").to_owned(),
 };
 
+const RETAKE: Words = Words {
+    title: || tr!("重新录制", "Record Again").to_owned(),
+    body: || {
+        tr!(
+            "确定要重新录制吗？这次已录的部分会被删除，不能恢复。",
+            "Record again from the start? What was recorded will be deleted. You can’t undo this."
+        )
+        .to_owned()
+    },
+    discard: || tr!("重新录制", "Record Again").to_owned(),
+};
+
 const DISCARD: Words = Words {
     title: || tr!("放弃录屏", "Discard Recording").to_owned(),
     body: || {
@@ -1452,98 +1581,6 @@ const DISCARD: Words = Words {
     },
     discard: || tr!("放弃", "Discard").to_owned(),
 };
-
-/// Says where a film is, for a while. It takes no focus.
-pub struct Told {
-    strip: Strip,
-    file: PathBuf,
-    until: u64,
-}
-
-impl Told {
-    fn new(
-        monitor: Monitor,
-        region: DesktopRect,
-        file: PathBuf,
-        text: String,
-    ) -> Result<Self, Notice> {
-        let mut strip = Strip::new(monitor, region)?;
-        strip.show(Face::told(text), [0; 2])?;
-        Ok(Self {
-            strip,
-            file,
-            until: now() + TOLD,
-        })
-    }
-
-    /// About what is left of recordings that did not end.
-    fn left(films: &[PathBuf]) -> Option<Self> {
-        let last = films.last()?.clone();
-        let work = monitor_work_at_cursor().ok()?;
-        let on = monitor(&snapshot().ok()?, work)?;
-        let text = left_text(&files::leaf(&last), films.len());
-        // In the middle at the bottom, above the taskbar.
-        let monitor = Monitor { rect: work, ..on };
-        Self::new(monitor, work, last, text).ok()
-    }
-
-    /// True once it can go.
-    pub fn poll(&mut self) -> bool {
-        for (on, heard) in mouse::take() {
-            if on != On::Bar {
-                continue;
-            }
-            for act in self.strip.hear(heard) {
-                match act {
-                    Act::Click(Button::Play) => files::play(&self.file),
-                    Act::Click(Button::Folder) => files::show_in_folder(&self.file),
-                    Act::Click(_) => (),
-                    _ => continue,
-                }
-                return true;
-            }
-        }
-        if let Some(face) = self.strip.face.clone() {
-            // It stays as it was if it can not be drawn.
-            let _ = self.strip.show(face, [0; 2]);
-        }
-        // Not while it is being used.
-        let used = self.strip.pressed.is_some() || self.strip.held.is_some();
-        !used && now() > self.until
-    }
-}
-
-/// Looks for what a crash or a shutdown has left, once for each helper
-/// (SC-EDGE-1109). The disk can be slow, so not on the thread of the windows.
-#[derive(Default)]
-pub struct Leftovers {
-    asked: bool,
-    found: Option<Receiver<Vec<PathBuf>>>,
-}
-
-impl Leftovers {
-    /// With the settings of the first action, for only they name the folder.
-    pub fn look(&mut self, folder: &str) {
-        if std::mem::replace(&mut self.asked, true) {
-            return;
-        }
-        let (to, found) = channel();
-        let folder = folder.to_owned();
-        std::thread::spawn(move || {
-            let mut films = files::left(&folder);
-            films.sort();
-            let _ = to.send(films);
-        });
-        self.found = Some(found);
-    }
-
-    /// Only while nothing else is on the screen.
-    pub fn poll(&mut self) -> Option<Told> {
-        let films = self.found.as_ref()?.try_recv().ok()?;
-        self.found = None;
-        Told::left(&films)
-    }
-}
 
 unsafe extern "system" fn proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match m {
