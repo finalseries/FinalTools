@@ -3,7 +3,8 @@
 //! else of the desktop.
 //!
 //! `cargo run -p ft-launcher-win --example glass_gallery -- <input|pins|gauges|panel|form|menu|page|rings|history|centre|manage|store|shown>
-//! <light|dark> [solid|contrast] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first).
+//! <light|dark> [solid|contrast] [en] [<seconds>]`. It takes no focus and ends by itself after the seconds given (20 at first);
+//! `en` is the program in English.
 //! `pins` is what the empty input box shows, pinned icons over the entries used last; `plain` or `focus` in another look of
 //! theirs than the tray. `gauges` is the empty input row with what plug-ins show at its end; `pictures=<folder>` gives their icons (`<n>.png`, from 0),
 //! `halo` puts light around some, `glow` lets three say, each louder than the one before, that something is over soon; `glow=<look>` in another look
@@ -1604,6 +1605,9 @@ fn main() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let args: Vec<String> = std::env::args().skip(1).collect();
     let has = |name: &str| args.iter().any(|a| a == name);
+    if has("en") {
+        ft_common::lang::set(ft_common::lang::Lang::En);
+    }
     let surface = args.first().cloned().unwrap_or_else(|| "input".into());
     let seconds = args
         .iter()
