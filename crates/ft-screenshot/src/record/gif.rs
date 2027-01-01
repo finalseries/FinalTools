@@ -181,23 +181,25 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
     // Another file can have its name once the GIF is there.
     let own = plan.instead.then(|| Own::of(film));
     let (path, file) = create(film, folder)?;
-    let given = Own::of(&path).map_err(|e| failure(&e)).and_then(|gif| {
-        make(plan, folder, file, shared)?;
-        // Each name can take its time on a slow disk.
-        let names = gif_names(&files::leaf(film)).take_while(|_| shared.go_on().is_ok());
-        let Some(name) = files::give_name(&path, folder, names) else {
-            return Err(shared.go_on().err().unwrap_or(Unmade::Write));
-        };
-        match shared.decide(KEPT) {
-            Ok(()) => Ok(name),
-            Err(why) => {
-                gif.remove(&name);
-                Err(why)
-            }
-        }
+    let gif = Own::of(&path).map_err(|e| {
+        files::remove(&path);
+        failure(&e)
+    })?;
+    let given = make(plan, folder, file, shared).and_then(|()| {
+        // From here on it is there, so nothing with its name is ever deleted.
+        shared.decide(KEPT)?;
+        files::give_name(&path, folder, gif_names(&files::leaf(film))).ok_or(Unmade::Write)
     });
+    let file = match given {
+        Ok(name) => name,
+        Err(why) => {
+            // If it can not be, the next start removes it.
+            gif.remove(&path);
+            return Err(why);
+        }
+    };
     Ok(Made {
-        file: given.inspect_err(|_| files::remove(&path))?,
+        file,
         bytes: shared.bytes.load(Ordering::Relaxed),
         film_stays: own.is_some_and(|own| !own.is_ok_and(|own| own.remove(film))),
     })
