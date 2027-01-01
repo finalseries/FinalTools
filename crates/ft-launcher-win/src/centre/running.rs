@@ -1121,7 +1121,9 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
             let acted = (hooks.act)(RunningAct::Delete(Box::new(record.clone())));
             look();
             match acted {
-                Acted::Done => drop(step_back()),
+                Acted::Done => {
+                    step_back();
+                }
                 Acted::Newer => {
                     let newer = with_live(|l| l.records.iter().find(|r| r.same(&record)).cloned()).flatten();
                     let newer = newer.map(|r| opened(hooks, r));

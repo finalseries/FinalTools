@@ -338,7 +338,8 @@ impl Hub {
         done.is_ok()
     }
 
-    /// The file search stands so, with this wrong; whether either is new. It may fail for one reason after another.
+    /// The file search stands so, with this wrong; whether that is newly so. It may fail for one reason after another, and is no more
+    /// wrong as it stops for the same one.
     fn search_stands(&mut self, stood: Option<Search>, bad: Option<Trouble>, claimed: Option<u64>) -> bool {
         let before = std::mem::replace(&mut self.stood, (stood, bad));
         if let Some(s) = stood.filter(|_| before.0 != stood) {
@@ -349,7 +350,7 @@ impl Hub {
         if stood != Some(Search::Current) {
             self.files_since = None;
         }
-        before != self.stood
+        bad.is_some() && before.1 != bad
     }
 
     fn keep(&mut self) {
@@ -448,7 +449,14 @@ impl Hub {
 
     /// Deletes `record`, as the person saw it `then`: what happens while the file is written is of after that.
     fn delete(&mut self, record: &Record, then: Instant) -> Acted {
-        let Some(at) = self.kept.records.iter().position(|r| r.same(record)) else { return Acted::Done };
+        let Some(at) = self.kept.records.iter().position(|r| r.same(record)) else {
+            // Newer ones took its place while it was looked at, or it is deleted already.
+            if let Some(at) = self.kept.over.iter().position(|r| r.same(record)) {
+                let was = self.kept.over.remove(at);
+                self.was_deleted(was, then);
+            }
+            return Acted::Done;
+        };
         if self.kept.records[at] != *record {
             return Acted::Newer;
         }
@@ -457,9 +465,14 @@ impl Hub {
             self.kept.records.insert(at, was);
             return Acted::Failed;
         }
+        self.was_deleted(was, then);
+        Acted::Done
+    }
+
+    /// Nothing of `was` until `then` comes back.
+    fn was_deleted(&mut self, was: Record, then: Instant) {
         self.deleted.retain(|((part, version, trouble), _)| (part, version) != (&was.part, &was.version) || !trouble.same(&was.trouble));
         self.deleted.push(((was.part, was.version, was.trouble), then));
-        Acted::Done
     }
 
     /// Where plug-in `id` writes its own text as it fails.
@@ -1023,11 +1036,12 @@ mod tests {
         let mut hub = folder.hub();
         let failed = Trouble::NotStarted { code: None, row: 1 };
         let stopped = Some(Search::Stopped);
-        for (stood, bad, new) in [(Some(Search::Current), None, true), (stopped, None, true), (stopped, Some(failed), true), (stopped, Some(failed), false), (stopped, Some(Trouble::NoFolder), true), (None, None, true), (None, None, false)] {
+        let gone = Some(Trouble::NoFolder);
+        for (stood, bad, new) in [(Some(Search::Current), None, false), (stopped, None, false), (stopped, Some(failed), true), (stopped, Some(failed), false), (stopped, gone, true), (None, None, false), (Some(Search::NoFolder), gone, true), (stopped, gone, false)] {
             assert_eq!(hub.search_stands(stood, bad, None), new, "{stood:?} {bad:?}");
         }
         let steps: Vec<Did> = hub.search.with(&Course::default()).iter().map(|s| s.did).collect();
-        assert_eq!(steps.len(), 2, "that it stopped is done once: {steps:?}");
+        assert_eq!(steps.len(), 4, "that it stopped is done once each time: {steps:?}");
     }
 
     /// A record names no folder but a plug-in's own, whatever was written into the file.
@@ -1259,6 +1273,9 @@ mod tests {
         let seen = hub.kept.records.iter().find(|r| matches!(r.trouble, Trouble::Quit { .. })).unwrap().clone();
         assert!(hub.delete(&Record { times: 9, ..seen.clone() }, Instant::now()) == Acted::Newer && hub.kept.records.len() == 3);
         assert!(hub.delete(&seen, Instant::now()) == Acted::Done && hub.delete(&seen, Instant::now()) == Acted::Done);
+        // Nor is one that had to go for newer ones while it was looked at counted on.
+        hub.kept.over.push(Record { version: "0.1.0".into(), ..seen.clone() });
+        assert!(hub.delete(&Record { version: "0.1.0".into(), ..seen }, Instant::now()) == Acted::Done && hub.kept.over.is_empty());
         // With the last of all that is kept the file goes.
         let other = Folder::new("bare");
         let mut bare = other.hub();

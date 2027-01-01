@@ -1030,6 +1030,10 @@ pub struct Kept {
     /// more will not be.
     #[serde(skip)]
     pub counted: BTreeSet<Event>,
+    /// Those that had to go for newer ones in this run of the program: one of them is counted on, as one may be heard of late. There
+    /// is at most one of each kind, and none is shown or written.
+    #[serde(skip)]
+    pub over: Vec<Record>,
 }
 
 /// The two that were seen last, in that order.
@@ -1037,6 +1041,16 @@ fn last_two(all: &[High]) -> Vec<&High> {
     let mut all: Vec<&High> = all.iter().collect();
     all.sort_by_key(|h| h.moment.0);
     all.split_off(all.len().saturating_sub(2))
+}
+
+/// [`Kept::both`]
+fn both(all: &[High], version: &str, then: Moment) -> Vec<High> {
+    let (mut now, before): (Vec<High>, Vec<High>) = all.iter().filter_map(|h| h.until(then)).partition(|h| h.version == version);
+    // Of those of the file the last: none was seen since.
+    match (now.pop(), before.into_iter().max_by_key(|h| h.moment.0)) {
+        (Some(now), Some(before)) => vec![before, now],
+        _ => Vec::new(),
+    }
 }
 
 impl Kept {
@@ -1058,7 +1072,8 @@ impl Kept {
             };
             r.processes = r.processes.iter().map(|p| p.checked(&r.part, program.as_deref())).collect();
         }
-        self.highs.retain(|id, all| all.len() <= 2 && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(breaks)));
+        // Each version is there once, or nobody could tell which of them counts.
+        self.highs.retain(|id, all| all.len() <= 2 && !matches!(&all[..], [a, b] if a.version == b.version) && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(breaks)));
         while self.highs.len() > PLUGINS {
             self.highs.pop_last();
         }
@@ -1081,8 +1096,8 @@ impl Kept {
         }
         self.counted.retain(Event::is_held);
         let one = u32::from(self.counted.insert(new.event.clone()));
-        if let Some(at) = self.records.iter().position(|r| r.same(&new)) {
-            let mut old = self.records.remove(at);
+        let kept = [&mut self.records, &mut self.over].into_iter().find_map(|all| Some(all.remove(all.iter().position(|r| r.same(&new))?)));
+        if let Some(mut old) = kept {
             let mut ways = std::mem::take(&mut old.ways);
             if ways.0.is_empty() {
                 ways.add(old.moment, old.trouble, old.alike);
@@ -1105,10 +1120,12 @@ impl Kept {
     /// Drops what is too old or too many (REQ-464 ④); whether there was any.
     pub fn tidy(&mut self, now: u64) -> bool {
         let before = self.records.len();
-        self.records.retain(|r| now.saturating_sub(r.at) <= KEPT_SECS);
+        for all in [&mut self.records, &mut self.over] {
+            all.retain(|r| now.saturating_sub(r.at) <= KEPT_SECS);
+        }
         // Those from the file stay as they stood there, after all that were seen since.
         self.records.sort_by_key(|r| std::cmp::Reverse(r.moment.0));
-        self.records.truncate(KEPT);
+        self.over.extend(self.records.drain(KEPT.min(self.records.len())..));
         self.records.len() != before
     }
 
@@ -1133,14 +1150,13 @@ impl Kept {
         let newest = all.iter().map(|h| h.moment).max_by_key(|m| m.0).unwrap_or(at);
         all.iter_mut().for_each(|h| h.settle(newest));
         let mut changes = last_two(all) != last_two(&before);
-        for i in 0..self.records.len() {
-            let r = &self.records[i];
+        for r in self.records.iter_mut().chain(&mut self.over) {
             if at.0 > r.moment.0 || !matches!(&r.part, Part::Plugin(of) if of == id) {
                 continue;
             }
-            let highs = self.both(id, &r.version, r.moment);
+            let highs = both(all, &r.version, r.moment);
             if !highs.is_empty() && highs != r.highs {
-                (self.records[i].highs, changes) = (highs, true);
+                (r.highs, changes) = (highs, true);
             }
         }
         changes
@@ -1149,13 +1165,7 @@ impl Kept {
     /// Of plug-in `id` the version before and this `version`, in that order, with what each had at most until `then`, whatever is known
     /// of them since; nothing where one of them was not known then.
     pub fn both(&self, id: &str, version: &str, then: Moment) -> Vec<High> {
-        let known = self.highs.get(id).into_iter().flatten().filter_map(|h| h.until(then));
-        let (mut now, before): (Vec<High>, Vec<High>) = known.partition(|h| h.version == version);
-        // Of those of the file the last: none was seen since.
-        match (now.pop(), before.into_iter().max_by_key(|h| h.moment.0)) {
-            (Some(now), Some(before)) => vec![before, now],
-            _ => Vec::new(),
-        }
+        self.highs.get(id).map(|all| both(all, version, then)).unwrap_or_default()
     }
 }
 
@@ -1497,6 +1507,19 @@ mod tests {
         assert!(kept.counted.len() <= 4, "those nobody can tell of again are forgotten: {}", kept.counted.len());
         kept.take(first, 400);
         assert_eq!(kept.records.iter().map(|r| r.times).collect::<Vec<_>>(), [300, 2], "the first once more, after all those");
+        // One that had to go for others counts on, whatever is heard of first.
+        for late in [false, true] {
+            let mut kept = Kept::default();
+            let of = |n: u64, at| Record { version: format!("1.{n}.0"), ..record(quit(101), at) };
+            let mut all: Vec<Record> = (1..=20).map(|n| of(n, n)).chain([of(1, 21), of(21, 22)]).collect();
+            if late {
+                all.swap(20, 21);
+            }
+            all.into_iter().for_each(|r| kept.take(r, 22));
+            assert_eq!(kept.records.iter().map(|r| r.at).collect::<Vec<_>>(), (3..=22).rev().collect::<Vec<_>>(), "{late}");
+            assert_eq!((kept.records[1].times, kept.records[1].alike, kept.over.len()), (2, 2, 1), "{late}");
+            assert!(kept.tidy(23 + KEPT_SECS) && kept.over.is_empty(), "nor is that kept for longer");
+        }
         // One that is too old to be there is not counted on.
         let mut kept = Kept::default();
         kept.take(record(quit(101), 10), 10);
@@ -1674,6 +1697,8 @@ mod tests {
         let text = |r: Record| Kept { records: vec![r], ..Kept::default() }.checked(5, |_| None).records.len();
         let highs = |n| vec![High { version: "1.0.0".into(), claimed: 1, moment: Moment::default(), seen: Seen::default() }; n];
         assert_eq!([2, 3].map(|n| text(Record { highs: highs(n), ..record(quit(1), 5) })), [1, 0]);
+        let twice = Kept { highs: BTreeMap::from([("echo".to_string(), highs(2)), ("other".to_string(), highs(1))]), ..Kept::default() };
+        assert!(twice.checked(5, |_| None).highs.keys().eq(["other"]), "nobody knows which of them it is");
         let many = Kept { highs: (0..2 * PLUGINS).map(|n| (format!("p{n}"), highs(1))).collect(), ..Kept::default() };
         let mut many = many.checked(5, |_| None);
         assert_eq!(many.highs.len(), PLUGINS);
