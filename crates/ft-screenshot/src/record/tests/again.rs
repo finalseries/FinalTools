@@ -50,7 +50,7 @@ fn film_of(folder: &Folder, pictures: u32, hardware: bool) -> gif::Film {
     }
     writer.finish().unwrap();
     gif::Film {
-        number: files::Number::of(&file).ok(),
+        state: files::State::of(&file).ok(),
         file,
         length: u64::from(pictures) * each,
         size: SIZE,
@@ -196,15 +196,23 @@ fn a_gif_that_is_given_up_leaves_nothing() {
         assert!(now() < until, "the film is still held");
         sleep(Duration::from_millis(10));
     }
-    // Without its number it could be another film.
+    // Without its state it could be another film.
     let mut unknown = film.clone();
-    unknown.number = None;
+    unknown.state = None;
     let job = gif::Job::start(plan(&unknown, Choices::default(), true)).unwrap();
     assert_eq!(wait_for(&job), Err(Unmade::Read));
     assert_eq!(folder.names(), names);
-    // What is no film, and what is not there.
-    for (gone, why) in [(false, Unmade::Read), (true, Unmade::Gone)] {
+    // Someone wrote to it, it is no film, and it is not there.
+    let mut film = film;
+    for (known, gone, why) in [
+        (false, false, Unmade::Read),
+        (true, false, Unmade::Read),
+        (true, true, Unmade::Gone),
+    ] {
         fs::write(&film.file, b"this is no film").unwrap();
+        if known {
+            film.state = files::State::of(&film.file).ok();
+        }
         if gone {
             fs::remove_file(&film.file).unwrap();
         }
@@ -402,7 +410,7 @@ fn press(told: &mut Told, button: Button) -> Next {
     for m in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
         unsafe { SendMessageW(window, m, Some(WPARAM(1)), Some(at)) };
     }
-    told.poll(false, told.choices())
+    told.poll(false, &mut told.choices())
 }
 
 fn end_of(film: gif::Film, choices: Choices, layout: Layout) -> Saved {
@@ -435,7 +443,7 @@ fn until_made(told: &mut Told) {
     while told.making() {
         assert!(now() < until);
         sleep(Duration::from_millis(5));
-        assert_eq!(told.poll(false, told.choices()), Next::Stay);
+        assert_eq!(told.poll(false, &mut told.choices()), Next::Stay);
     }
 }
 
@@ -485,7 +493,7 @@ fn the_notice_makes_one_gif_after_the_other() {
     let until = now() + 20 * SECOND;
     while next == Next::Stay && now() < until {
         sleep(Duration::from_millis(5));
-        next = told.poll(false, told.choices());
+        next = told.poll(false, &mut told.choices());
     }
     assert_eq!(next, Next::Over);
     assert_eq!(folder.names().len(), 2);
@@ -537,8 +545,9 @@ fn only_the_film_goes_for_its_gif() {
     until_made(&mut told);
     assert_eq!(folder.names().len(), 2);
     // Chosen in between, while this was hidden.
-    told.poll(false, Choices::default());
-    assert_eq!(told.choices(), Choices::default());
+    let mut chosen = Choices::default();
+    told.poll(false, &mut chosen);
+    assert_eq!((told.choices(), chosen), Default::default());
     assert!(told_slot(&told, Button::Gif).is_some());
     drop(held);
 
@@ -578,9 +587,9 @@ fn a_file_gets_its_name_by_itself() {
     fs::write(at("a.gif"), b"there before").unwrap();
     let names = ["a.gif", "a (2).gif"].map(str::to_owned);
     let named = files::give_name_to(&file, &folder.0, names.into_iter());
-    let (name, number) = named.unwrap();
+    let (name, state) = named.unwrap();
     assert_eq!(name, at("a (2).gif"));
-    assert_eq!(number, files::Number::of(&name).ok());
+    assert_eq!(state, files::State::of(&name).ok());
     assert_eq!(fs::read(at("a.gif")).unwrap(), b"there before");
     assert_eq!(fs::read(at("a.tmp")).unwrap(), b"another one");
     assert!(files::delete(&file));

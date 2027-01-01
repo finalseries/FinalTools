@@ -1263,12 +1263,8 @@ impl Recording {
             }
             Stage::Nothing => return Ok(Some(Outcome::Over)),
             Stage::Failed(n) => return Err(n),
-            Stage::Saved {
-                file,
-                number,
-                ended,
-            } => {
-                let saved = self.saved(file, number, view.film, ended);
+            Stage::Saved { file, state, ended } => {
+                let saved = self.saved(file, state, view.film, ended);
                 return Ok(Some(Outcome::Saved(Box::new(saved))));
             }
             Stage::Saving => {
@@ -1364,7 +1360,7 @@ impl Recording {
     fn saved(
         &mut self,
         file: PathBuf,
-        number: Option<files::Number>,
+        state: Option<files::State>,
         length: u64,
         ended: Ended,
     ) -> Saved {
@@ -1377,7 +1373,7 @@ impl Recording {
             region: self.strip.region,
             film: gif::Film {
                 file,
-                number,
+                state,
                 length,
                 size: (self.film.width, self.film.height),
                 taken: Taken {

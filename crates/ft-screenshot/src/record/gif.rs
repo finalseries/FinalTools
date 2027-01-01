@@ -3,7 +3,7 @@
 //! film stays until the GIF is there.
 use super::{
     encode::{self, Pictures},
-    files::{self, Number, State},
+    files::{self, State},
     hear::Com,
     job::lock,
 };
@@ -42,9 +42,9 @@ const LEAVE: Duration = Duration::from_millis(850);
 #[derive(Clone, Debug)]
 pub struct Film {
     pub file: PathBuf,
-    /// Since it got its name. None if it could not be had, and then there
+    /// As it was when it got its name. None if that is not known, and then there
     /// is no GIF of it, for it could be another film by now.
-    pub number: Option<Number>,
+    pub state: Option<State>,
     pub length: u64,
     pub size: (u32, u32),
     pub taken: Taken,
@@ -191,14 +191,18 @@ pub fn leave() {
 
 fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
     let Film {
-        file: film, number, ..
+        file: film, state, ..
     } = &plan.film;
     let source = hold(film, shared)?;
-    let there = State::of_open(&source).ok().zip(*number);
-    let (own, number) = there.ok_or(Unmade::Read)?;
-    if own.number != number {
+    let there = State::of_open(&source).ok().zip(*state);
+    let (there, own) = there.ok_or(Unmade::Read)?;
+    if there.number != own.number {
         // Another one has its name, or a link that leads to one.
         return Err(Unmade::Gone);
+    }
+    if there != own {
+        // Someone wrote to it. It stays.
+        return Err(Unmade::Read);
     }
     let folder = film.parent().ok_or(Unmade::Write)?;
     enough(folder)?;

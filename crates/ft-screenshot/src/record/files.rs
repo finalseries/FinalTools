@@ -125,8 +125,8 @@ pub fn give_name(file: &Path, folder: &Path, names: impl Iterator<Item = String>
     )
 }
 
-/// A file under its new name, and its number.
-pub type Named = (PathBuf, Option<Number>);
+/// A file under its new name, and as it is then.
+pub type Named = (PathBuf, Option<State>);
 
 /// The same for this very file, whatever its name is by now. It is open with
 /// the right to delete it.
@@ -139,7 +139,7 @@ pub fn give_name_to(
         let to = folder.join(leaf);
         match rename(file, &to) {
             // A disk can give it another number with the name.
-            Ok(()) => return Some((to, Number::of_open(file).ok())),
+            Ok(()) => return Some((to, State::of_open(file).ok())),
             Err(e)
                 if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
                     .iter()
@@ -185,16 +185,6 @@ pub fn remove(file: &Path) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Number([u32; 5]);
 
-impl Number {
-    pub fn of(file: &Path) -> std::io::Result<Self> {
-        open_for(file, FILE_READ_ATTRIBUTES, ANYONE).and_then(|file| Self::of_open(&file))
-    }
-
-    pub fn of_open(file: &File) -> std::io::Result<Self> {
-        State::of_open(file).map(|state| state.number)
-    }
-}
-
 /// A file, and that nobody has written to it since.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct State {
@@ -204,6 +194,10 @@ pub struct State {
 }
 
 impl State {
+    pub fn of(file: &Path) -> std::io::Result<Self> {
+        open_for(file, FILE_READ_ATTRIBUTES, ANYONE).and_then(|file| Self::of_open(&file))
+    }
+
     // https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information
     pub fn of_open(file: &File) -> std::io::Result<Self> {
         let mut of = BY_HANDLE_FILE_INFORMATION::default();

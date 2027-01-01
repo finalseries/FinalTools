@@ -64,7 +64,7 @@ pub enum Stage {
     Saving,
     Saved {
         file: PathBuf,
-        number: Option<files::Number>,
+        state: Option<files::State>,
         ended: Ended,
     },
     /// There is no film, as the user wants it or because nothing was recorded.
@@ -461,15 +461,11 @@ fn run(plan: &Plan, mut screen: impl Screen, orders: &Receiver<Order>, shared: &
         .flatten()
         .or_else(|| files::give_name(&path, &plan.folder, name.finished()));
     // It keeps the name of an unfinished one if there is no other.
-    let (file, number) = file.unwrap_or_else(|| {
-        let number = files::Number::of(&path).ok();
-        (path, number)
+    let (file, state) = file.unwrap_or_else(|| {
+        let state = files::State::of(&path).ok();
+        (path, state)
     });
-    Stage::Saved {
-        file,
-        number,
-        ended,
-    }
+    Stage::Saved { file, state, ended }
 }
 
 /// What to tell. What stopped it is told, and not what came of that.

@@ -162,7 +162,8 @@ impl Told {
         state
     }
 
-    pub fn choices(&self) -> Choices {
+    #[cfg(test)]
+    pub(super) fn choices(&self) -> Choices {
         self.choices
     }
 
@@ -341,9 +342,16 @@ impl Told {
         Next::Stay
     }
 
-    /// What is chosen can have changed while this was hidden.
-    pub fn poll(&mut self, tick: bool, choices: Choices) -> Next {
-        self.choices = choices;
+    /// `choices` is what is chosen by now, also while this was hidden. It changes
+    /// only with a press in the panel.
+    pub fn poll(&mut self, tick: bool, choices: &mut Choices) -> Next {
+        self.choices = *choices;
+        let next = self.go_on(tick);
+        *choices = self.choices;
+        next
+    }
+
+    fn go_on(&mut self, tick: bool) -> Next {
         for (on, heard) in mouse::take() {
             let Some(strip) = self.strip.as_mut().filter(|_| on == On::Bar) else {
                 continue;
