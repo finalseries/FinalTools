@@ -838,7 +838,14 @@ pub struct Kept {
 impl Kept {
     /// What a file held, with what this program never wrote left out. `program` says what the program of a plug-in is called.
     pub fn checked(mut self, now: u64, program: impl Fn(&str) -> Option<String>) -> Kept {
-        self.records.retain(Record::is_sound);
+        // Of those that are one and the same the first, which is the newest as they are written.
+        let mut kept: Vec<Record> = Vec::new();
+        for r in self.records {
+            if kept.len() < KEPT && r.is_sound() && now.saturating_sub(r.at) <= KEPT_SECS && !kept.iter().any(|k| k.same(&r)) {
+                kept.push(r);
+            }
+        }
+        self.records = kept;
         for r in &mut self.records {
             let asks = r.processes.iter().any(|p| p.name.as_ref().is_some_and(|n| known(n).is_none()));
             let program = match &r.part {
@@ -874,8 +881,8 @@ impl Kept {
             new.times = old.times.saturating_add(one);
             let is_alike = new.is_alike(&old);
             new.alike = if is_alike { old.alike.saturating_add(one) } else { 1 };
-            // The same told of again, and without what was found in its memory.
-            let says_less = new.event == old.event && new.made.is_none() && old.made.is_some();
+            // The same told of again, and without what was found in its memory then.
+            let says_less = new.event == old.event && new.moment.0 == old.moment.0 && new.made.is_none() && old.made.is_some();
             if says_less || new.moment.0 < old.moment.0 && one == 0 {
                 new = old;
             } else if new.moment.0 < old.moment.0 {
@@ -1279,6 +1286,9 @@ mod tests {
             assert_eq!(text(Record { version: format!("1{end}"), ..record(quit(1), 5) }), 0);
         }
         assert_eq!(text(Record { version: "1".repeat(65), ..record(quit(1), 5) }), 0);
+        // Of several that are one and the same only the first is taken, so that it can be deleted.
+        let twice = Kept { records: vec![Record { times: 3, ..record(quit(1), 5) }, record(quit(2), 4), record(Trouble::NoFolder, 3)], ..Kept::default() }.checked(5, |_| None);
+        assert_eq!(twice.records.iter().map(|r| (r.times, r.at)).collect::<Vec<_>>(), [(3, 5), (1, 3)]);
         assert_eq!(text(Record { course: vec![step(1, Did::Woke, 1); STEPS + 1], ..record(quit(1), 5) }), 0);
     }
 

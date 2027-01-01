@@ -867,8 +867,9 @@ fn act(act: RunningAct) -> Acted {
             }
         }
         RunningAct::Delete(record) => {
+            let pressed = Instant::now();
             take_news();
-            on(|h| h.delete(&record, Instant::now())).unwrap_or(Acted::Failed)
+            on(|h| h.delete(&record, pressed)).unwrap_or(Acted::Failed)
         }
     }
 }
@@ -1126,6 +1127,9 @@ mod tests {
         // Nor does it take that away again, where it was heard of before the look was known to be over.
         Found { record: Record { made: None, ..plain.clone() }, at: Instant::now() }.note();
         assert_eq!(times(), [(2, true)]);
+        // The same seen again later says how it is by then.
+        Found { record: Record { made: None, moment: Moment::now(), ..plain.clone() }, at: Instant::now() }.note();
+        assert_eq!(times(), [(2, false)]);
         // A plug-in's is of its moment too, though it is heard of later.
         std::thread::sleep(Duration::from_millis(2));
         let found = Facts { when: now() - 9, ..facts("echo", QUIT) };

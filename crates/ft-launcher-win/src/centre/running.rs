@@ -479,8 +479,8 @@ struct Live {
     failed: Option<bool>,
     /// Each with a colour of its own, in the order they were first seen.
     seen: Vec<Part>,
-    /// What the rows of the last picture stand for.
-    rows: Vec<Part>,
+    /// What the rows of the last picture show.
+    rows: Vec<PartNow>,
     /// And its bars: another reading may come before one of them is pressed.
     bars: Vec<Instant>,
     unwell: Vec<Part>,
@@ -851,7 +851,7 @@ impl Live {
             }
         });
         items.push(Item::Shelf { id: ids::LIST, rows: rows.collect(), empty: Vec::new() });
-        let order = order.iter().map(|&i| moment.parts[i].part.clone()).collect();
+        let order = order.iter().map(|&i| moment.parts[i].clone()).collect();
         if moment.idle > 0 {
             items.push(kit::note(&text::idle(moment.idle)));
         }
@@ -1067,9 +1067,9 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
         }
         Event::Select(ids::LIST, row) => {
             with_live(|l| {
-                let Some(part) = l.rows.get(*row) else { return };
-                // As it is now, or as it was then where it is over.
-                let Some(p) = l.find(part).or_else(|| l.moment()?.parts.iter().find(|p| p.part == *part)).cloned() else { return };
+                let Some(shown) = l.rows.get(*row) else { return };
+                // As it is now, or as its row has it where it is over.
+                let p = l.find(&shown.part).unwrap_or(shown).clone();
                 l.go(View::Part(Box::new(p)));
             });
         }
@@ -1581,11 +1581,22 @@ mod tests {
         event(&Event::Select(ids::LIST, 0));
         assert!(drawn().items.iter().any(|i| matches!(i, Item::Zones(z) if z.at == Some((1000, 2)))), "past the end is at the end");
         assert_eq!(with_live(|l| l.listed.len()), Some(1));
-        now.parts.clear();
+        let before = now.parts.remove(0);
         NOW.with(|n| *n.borrow_mut() = now);
         look();
         let Item::Hero(hero) = drawn().items.remove(0) else { panic!("the head") };
         assert!(hero.buttons.is_empty());
+        // So it does where it ended between the picture and the press of its row.
+        step_back();
+        NOW.with(|n| n.borrow_mut().parts.push(part(plugin("echo"), 20, 0, State::Well)));
+        look();
+        drawn();
+        NOW.with(|n| n.borrow_mut().parts.clear());
+        look();
+        event(&Event::Select(ids::LIST, 0));
+        assert!(matches!(drawn().items.first(), Some(Item::Hero(h)) if h.name == "plugin echo"));
+        step_back();
+        with_live(|l| l.go(View::Part(Box::new(before.clone()))));
         assert_eq!(of(|i| if let Item::Verdict(v) = i { Some(v.note) } else { None }), "现在没有运行");
         assert_eq!(of(|i| if let Item::Zones(z) = i { Some(z.at) } else { None }), None, "what it had is over");
         assert!(!drawn().items.iter().any(|i| matches!(i, Item::Group(g) if g.rows.iter().any(|r| r.title == text::claimed()))));
