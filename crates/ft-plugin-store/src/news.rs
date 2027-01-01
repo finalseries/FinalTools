@@ -7,7 +7,8 @@
 
 use std::borrow::Cow;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 use crate::page::{Image, MAX_SHOT, Refusal, is_day, object, part, parts, word};
 
@@ -88,7 +89,7 @@ pub struct News {
     /// What has to be there first.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub requires: String,
-    #[serde(default, deserialize_with = "crate::page::lenient_part", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "english", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
 }
 
@@ -134,6 +135,13 @@ pub struct English {
 pub struct SectionText {
     pub title: String,
     pub text: String,
+}
+
+/// The English, or none when it cannot be read or has a picture: those are not its to say.
+fn english<'de, D: Deserializer<'de>>(from: D) -> Result<Option<English>, D::Error> {
+    let en = Value::deserialize(from)?;
+    let pictured = en.get("cover").is_some() || en["sections"].as_array().is_some_and(|s| s.iter().any(|s| s.get("image").is_some()));
+    if pictured { Ok(None) } else { Ok(crate::page::lenient_part(en).unwrap_or_default()) }
 }
 
 /// Plug-ins that go together, under one heading.
@@ -309,7 +317,7 @@ fn contrast(a: [u8; 3], b: [u8; 3]) -> f64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
     fn image() -> Value {
         json!({ "url": "https://a.example/cover.png", "size": 1000, "sha256": "0a".repeat(32) })
@@ -428,6 +436,10 @@ pub(crate) mod tests {
         assert!(!of("/requires", json!("")), "the Chinese does not say it");
         assert!(!of("/en", json!(["a", "b"])), "a list is not an object");
         assert!(!of("/en", json!({ "title": "a" })));
+        assert!(!of("/en/sections/0", json!({ "title": "a", "text": "b", "image": image() })), "the pictures are not its own");
+        let mut covered = feature();
+        covered["en"]["cover"] = cover();
+        assert_eq!(read(covered).held(&asset, None).expect("the card stays").en, None);
     }
 
     #[test]

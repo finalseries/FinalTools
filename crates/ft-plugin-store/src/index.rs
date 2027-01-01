@@ -18,8 +18,8 @@ use ft_plugin_core::manifest::{self, App, English, Manifest, Plugin};
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
 use ft_update_core::{base64, hex};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
 use crate::news::{Collection, Kind, MAX_COLLECTIONS, MAX_OWN, News};
@@ -86,11 +86,79 @@ pub struct File {
     pub generated: u64,
     pub plugins: Vec<EntryFile>,
     /// What is new in FinalTools itself ([`News`]), a list as written: one that is off its shape is left out by itself.
-    #[serde(default, skip_serializing_if = "Value::is_null")]
+    #[serde(default, deserialize_with = "shallow", skip_serializing_if = "Value::is_null")]
     pub news: Value,
     /// Plug-ins that go together ([`Collection`]), in the same way.
-    #[serde(default, skip_serializing_if = "Value::is_null")]
+    #[serde(default, deserialize_with = "shallow", skip_serializing_if = "Value::is_null")]
     pub collections: Value,
+}
+
+/// How deep the parts that are left out by themselves are read. None of them is more than 7 deep.
+const MAX_DEPTH: usize = 12;
+
+/// Such a part, with null for what is deeper in it than [`MAX_DEPTH`]. Read whole, one that is nested past what the
+/// parser takes would cost the index; what is only passed over has no such limit.
+fn shallow<'de, D: Deserializer<'de>>(from: D) -> Result<Value, D::Error> {
+    Shallow(MAX_DEPTH).deserialize(from)
+}
+
+#[derive(Clone, Copy)]
+struct Shallow(usize);
+
+impl<'de> DeserializeSeed<'de> for Shallow {
+    type Value = Value;
+
+    fn deserialize<D: Deserializer<'de>>(self, from: D) -> Result<Value, D::Error> {
+        if self.0 == 0 { IgnoredAny::deserialize(from).map(|_| Value::Null) } else { from.deserialize_any(self) }
+    }
+}
+
+impl<'de> Visitor<'de> for Shallow {
+    type Value = Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "any JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, v: bool) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_i64<E>(self, v: i64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_u64<E>(self, v: u64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_str<E>(self, v: &str) -> Result<Value, E> {
+        Ok(v.into())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut from: A) -> Result<Value, A::Error> {
+        let mut list = Vec::new();
+        while let Some(v) = from.next_element_seed(Shallow(self.0 - 1))? {
+            list.push(v);
+        }
+        Ok(Value::Array(list))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut from: A) -> Result<Value, A::Error> {
+        let mut map = serde_json::Map::new();
+        while let Some(key) = from.next_key::<String>()? {
+            map.insert(key, from.next_value_seed(Shallow(self.0 - 1))?);
+        }
+        Ok(Value::Object(map))
+    }
 }
 
 fn yes() -> bool {
@@ -131,7 +199,7 @@ pub struct EntryFile {
     #[serde(default, deserialize_with = "manifest::object", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
     /// What the store's page of it shows ([`Page`]), as written: one that is off its shape leaves the entry without a page.
-    #[serde(default, skip_serializing_if = "Value::is_null")]
+    #[serde(default, deserialize_with = "shallow", skip_serializing_if = "Value::is_null")]
     pub page: Value,
     pub package: PackageFile,
 }
@@ -641,6 +709,20 @@ pub(crate) mod tests {
         assert_eq!((many.news.len(), many.collections.len()), (MAX_OWN, MAX_COLLECTIONS));
         let none = of(feature, Value::from("x"));
         assert_eq!((none.plugins.len(), none.news, none.collections), (2, vec![], vec![]), "what is no list is none");
+    }
+
+    #[test]
+    fn what_is_nested_past_the_parser_costs_nothing_but_itself() {
+        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
+        let feature = crate::news::tests::feature().to_string().replace("https://a.example", &format!("{R}/download/store-index"));
+        let both = r##"{"title":"一起用","lead":"两个扩展","background":"#000000","ink":"light","plugins":["a","b"]}"##;
+        let text = encode(&file(vec![EntryFile { page: serde_json::json!({ "summary": "一句话", "x": 0 }), ..entry("a", "0.1.0") }, EntryFile { page: serde_json::json!("x"), ..entry("b", "0.1.0") }]));
+        let text = text.replace("\"x\": 0", &format!("\"later\": {0}, \"news\": {{\"kind\": {0}}}", deep(5000))).replace("\"page\": \"x\"", &format!("\"page\": {}", deep(5000)));
+        let text = text.replacen('{', &format!("{{\"news\": [{0}, {{\"title\": {0}}}, {feature}], \"collections\": [{both}, {0}],", deep(5000)), 1);
+        let index = decode(&text, R).unwrap();
+        assert_eq!((index.news.len(), index.collections.len()), (1, 1), "the good ones are kept");
+        assert_eq!(index.plugins[0].page.as_ref().map(|p| (p.summary.as_str(), &p.news)), Some(("一句话", &None)));
+        assert_eq!(index.plugins[1].page, None);
     }
 
     #[test]
