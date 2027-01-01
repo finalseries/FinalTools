@@ -666,7 +666,7 @@ impl Piece {
                 at(16) + wide(text, FONT, dpi).max(wide(or, FONT, dpi)) + at(16)
             }
             Self::Pill { name, or, .. } => {
-                // The strong one is wider than it was measured.
+                // The longer the name, the more room it has around it.
                 let name = wide(name, FONT, dpi).max(wide(or, FONT, dpi));
                 (name * 11 / 10 + at(36)).max(at(72))
             }
@@ -1701,5 +1701,6 @@ fn paint_pill(
         }
     }
     let alpha = if enabled { 1. } else { 0.4 };
-    b.text(pill, name, FONT as f32, strong, alpha)
+    // The bold letters of Windows run together at this size.
+    b.text(pill, name, FONT as f32, false, alpha)
 }
