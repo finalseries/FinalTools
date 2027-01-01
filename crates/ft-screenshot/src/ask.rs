@@ -110,9 +110,20 @@ pub struct Ask<'a, S> {
     pub visible: bool,
 }
 
+struct Window(HWND);
+
+impl Drop for Window {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+
 /// An open question.
 pub struct Question {
-    window: HWND,
+    // Before the state it points to.
+    window: Window,
     state: Rc<State>,
 }
 
@@ -126,7 +137,8 @@ struct State {
     choice: Cell<Option<Choice>>,
     /// The button under the pointer.
     hot: Cell<HWND>,
-    dpi: i32,
+    /// That of the window, or less where it would not fit on the screen.
+    dpi: Cell<i32>,
     shown: Shown,
     says: Rc<dyn Fn(Part) -> String>,
     texts: RefCell<HashMap<(String, i32, bool), GlyphMask>>,
@@ -184,6 +196,21 @@ fn width(says: &dyn Fn(Part) -> String, dpi: i32) -> Result<i32, Notice> {
     Ok((inside + 2 * SIDE).max(SIZE.0))
 }
 
+/// The scale at which all of the window is on the screen: the buttons too, in
+/// the largest sizes of a small one.
+fn fit(says: &dyn Fn(Part) -> String, dpi: i32, work: DesktopRect) -> Result<i32, Notice> {
+    let mut dpi = dpi.min(work.height() * 96 / SIZE.1);
+    while dpi > 0 {
+        let wide = width(says, dpi)?;
+        if px(wide, dpi) <= work.width() {
+            return Ok(dpi);
+        }
+        // Smaller texts can be a little wider for their size.
+        dpi = (work.width() * 96 / wide).min(dpi - 1);
+    }
+    Err(Notice::OutOfMemory)
+}
+
 impl<S: Fn(Part) -> String + 'static> Ask<'_, S> {
     /// It has the keyboard, and Enter takes nothing away.
     pub fn open(self) -> Result<Question, Notice> {
@@ -214,39 +241,29 @@ impl<S: Fn(Part) -> String + 'static> Ask<'_, S> {
                 None,
             )
             .map_err(oom)?;
-            let dpi = GetDpiForWindow(h) as i32;
+            // From here on the window goes when something below fails.
+            let window = Window(h);
+            let dpi = fit(&*says, GetDpiForWindow(h) as i32, self.work)?;
             let shown = match self.top {
-                Top::Icon(icon) => Ok(Shown::Icon(icon)),
+                Top::Icon(icon) => Shown::Icon(icon),
                 Top::Pictures(count, make) => {
                     let most = if count > TILES { TILES - 1 } else { TILES };
-                    make(most, (px(TILE.0 - 8, dpi), px(TILE.1 - 8, dpi))).map(|pictures| {
-                        let more = count.saturating_sub(pictures.len());
-                        Shown::Pictures(pictures, more)
-                    })
+                    let pictures = make(most, (px(TILE.0 - 8, dpi), px(TILE.1 - 8, dpi)))?;
+                    let more = count.saturating_sub(pictures.len());
+                    Shown::Pictures(pictures, more)
                 }
             };
-            let (shown, failed) = match shown {
-                Ok(shown) => (shown, None),
-                Err(n) => (Shown::Pictures(Vec::new(), 0), Some(n)),
-            };
-            // From here on the window goes when something below fails.
             let question = Question {
-                window: h,
+                window,
                 state: Rc::new(State {
                     choice: Cell::new(None),
                     hot: Cell::default(),
-                    dpi,
+                    dpi: Cell::new(dpi),
                     shown,
                     says: says.clone(),
                     texts: RefCell::default(),
                 }),
             };
-            if let Some(n) = failed {
-                return Err(n);
-            }
-            if dpi == 0 {
-                return Err(Notice::OutOfMemory);
-            }
             let named = says.clone();
             keep(h, move || named(Part::Name));
             // Not before Windows 11, where it is a plain rectangle.
@@ -320,12 +337,12 @@ impl<S: Fn(Part) -> String + 'static> Ask<'_, S> {
 
 impl Question {
     pub fn hwnd(&self) -> HWND {
-        self.window
+        self.window.0
     }
 
     pub fn raise(&self) {
         unsafe {
-            let _ = SetForegroundWindow(self.window);
+            let _ = SetForegroundWindow(self.window.0);
         }
     }
 
@@ -334,23 +351,16 @@ impl Question {
     }
 }
 
-impl Drop for Question {
-    /// Before the state the window points to.
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyWindow(self.window);
-        }
-    }
-}
-
 impl State {
     fn px(&self, n: i32) -> i32 {
-        px(n, self.dpi)
+        px(n, self.dpi.get())
     }
 
     /// Gives the window the room its texts need, and everything its place.
     fn arrange(&self, h: HWND, over: RECT, work: DesktopRect) -> Result<(), Notice> {
-        let wide = width(&*self.says, self.dpi)?;
+        let own = unsafe { GetDpiForWindow(h) } as i32;
+        self.dpi.set(fit(&*self.says, own, work)?);
+        let wide = width(&*self.says, self.dpi.get())?;
         let whole = wide - 2 * SIDE;
         let half = (whole - BUTTON_GAP) / 2;
         let places = [
@@ -524,7 +534,7 @@ impl State {
         yes: bool,
         (hot, down, focus): (bool, bool, bool),
     ) -> Rgb {
-        let scale = self.dpi as f32 / 96.;
+        let scale = self.dpi.get() as f32 / 96.;
         let (round, thick) = (10. * scale, 2. * scale);
         // The system's colours only, without shades between them.
         if theme.plain {
@@ -665,12 +675,33 @@ mod tests {
     }
 
     #[test]
+    fn all_of_a_question_is_on_a_small_screen() {
+        let says = |_| String::from("Is there room for a text that is as long as this?");
+        let of = |dpi, width, height| {
+            let work = DesktopRect {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
+            };
+            fit(&says, dpi, work).unwrap()
+        };
+        assert_eq!(of(144, 2560, 1400), 144);
+        for (wide, high) in [(1920, 840), (1000, 2000)] {
+            let dpi = of(480, wide, high);
+            assert!((96..480).contains(&dpi), "{dpi}");
+            assert!(px(SIZE.1, dpi) <= high);
+            assert!(px(width(&says, dpi).unwrap(), dpi) <= wide);
+        }
+    }
+
+    #[test]
     fn a_high_contrast_theme_has_no_colours_of_our_own() {
         let theme = Theme::system();
         let state = State {
             choice: Cell::new(None),
             hot: Cell::default(),
-            dpi: 96,
+            dpi: Cell::new(96),
             shown: Shown::Icon(Icon::Again),
             says: Rc::new(|_| String::new()),
             texts: RefCell::default(),

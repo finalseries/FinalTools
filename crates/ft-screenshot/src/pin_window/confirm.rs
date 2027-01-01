@@ -48,9 +48,9 @@ fn says(count: usize, part: Part) -> String {
 impl Confirm {
     /// `images` are those of the pins, the first shown first. In the middle of
     /// the window `over`, or of the screen the pointer is on.
-    pub fn open(
+    pub fn open<'a>(
         count: u32,
-        images: &[&PinImage],
+        images: impl Iterator<Item = &'a PinImage> + Clone,
         over: Option<HWND>,
         trigger: u64,
     ) -> Result<Self, Notice> {
@@ -83,7 +83,7 @@ impl Confirm {
             over: at,
             work,
             top: Top::Pictures(count, &|most, (width, height)| {
-                let shown = images.iter().take(most);
+                let shown = images.clone().take(most);
                 shown.map(|i| shrink(i, width, height)).collect()
             }),
             says: move |part| says(count, part),

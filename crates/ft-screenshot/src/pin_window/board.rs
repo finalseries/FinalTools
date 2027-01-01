@@ -515,12 +515,10 @@ impl PinBoard {
         let mut ids: Vec<_> = self.entries.keys().copied().collect();
         // The newest first, as they are listed.
         ids.sort_unstable_by_key(|&id| std::cmp::Reverse(id));
-        let images: Vec<_> = (ids.iter())
-            .map(|id| self.entries[id].window.image())
-            .collect();
+        let images = ids.iter().map(|id| self.entries[id].window.image());
         let manager = self.manager.as_ref().map(Manager::hwnd);
         let over = manager.filter(|h| h.0 as u64 == trigger);
-        Confirm::open(count, &images, over, trigger)
+        Confirm::open(count, images, over, trigger)
     }
 
     pub fn handle_run(&mut self, action: Action, trigger_window: u64, overlay_active: bool) {
