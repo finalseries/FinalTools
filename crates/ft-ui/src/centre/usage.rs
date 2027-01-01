@@ -68,8 +68,9 @@ pub struct Usage {
 /// Where something stands between normal, high and unhealthy.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Zones {
-    /// From nothing to three times the limit, in thousandths; none where it is not known or not judged now.
-    pub at: Option<u32>,
+    /// From nothing to three times the limit, in thousandths, and which of the three that is: a border is not told from just past it
+    /// in thousandths. None where it is not known or not judged now.
+    pub at: Option<(u32, usize)>,
     pub names: [String; 3],
     /// Under the two borders: the limit, and twice that.
     pub borders: [String; 2],
@@ -259,7 +260,7 @@ impl Centre {
         let bar = colours.iter().enumerate().map(|(i, c)| ends(third(div()), i == 0, i == 2, ZONES).h_full().bg(c.opacity(if z.at.is_some() { 0.85 } else { 0.3 })));
         let names = z.names.iter().map(|n| third(div()).text_center().child(cut(n)));
         let knob = z.at.map(|at| {
-            let (at, zone) = (at.min(1000) as f32 / 1000.0, (at * 3 / 1000).min(2) as usize);
+            let (at, zone) = (at.0.min(1000) as f32 / 1000.0, at.1.min(2));
             div()
                 .debug_selector(|| "ft-zones-at".into())
                 .absolute()

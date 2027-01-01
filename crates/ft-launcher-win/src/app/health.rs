@@ -11,7 +11,7 @@ use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use ft_common::health::{self, Course, Did, Job, Kept, Made, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
 use ft_common::lang::{self, Lang};
@@ -19,7 +19,7 @@ use ft_files_core::wire::State as Index;
 use ft_ui::picture::Picture;
 use ft_win_common::usage::{self, Reading};
 
-use super::plugins::watch::{each_of, made_of, now, Facts, News, Of, Seen, Standing};
+use super::plugins::watch::{each_of, made_of, now, sum_of, Facts, News, Of, Seen, Standing};
 use super::*;
 use crate::centre::running::{Acted, PartNow, Place, RunningAct, RunningHooks, RunningNow, Used};
 use crate::files::{Health, Why};
@@ -36,8 +36,6 @@ pub(super) const WM_HEALTH: u32 = WM_APP + 0x44;
 /// The error text of a plug-in's own, written by its development kit, and the most of it that is shown.
 const SAID: &str = "crash.txt";
 const SAID_MOST: u64 = 16 * 1024;
-/// It is written right before the process ends, and that is noticed within this, in seconds.
-const SAID_WITHIN: u64 = 10;
 
 mod text {
     use ft_common::health::{bytes, Job};
@@ -169,6 +167,8 @@ struct Hub {
     files_since: Option<u64>,
     /// How the file search stood last.
     stood: Option<Search>,
+    /// When the person cleared all this: what was found before is not written down after.
+    cleared: Option<Instant>,
 }
 
 thread_local! {
@@ -181,6 +181,8 @@ struct Found {
     trouble: Trouble,
     made: Option<Made>,
     processes: Vec<(Option<String>, Reading)>,
+    /// When it was looked for.
+    at: Instant,
 }
 
 static FOUND: Mutex<Vec<Found>> = Mutex::new(Vec::new());
@@ -208,7 +210,8 @@ fn on<R>(f: impl FnOnce(&mut Hub) -> R) -> Option<R> {
 }
 
 pub(super) fn start(data_dir: &Path, version: &str) {
-    let hub = Hub::open(data_dir, version, now());
+    let mut hub = Hub::open(data_dir, version, now());
+    hub.keep();
     log(&format!("health: {} record(s) kept", hub.kept.records.len()));
     HUB.with(|h| *h.borrow_mut() = Some(hub));
     crate::centre::running::install(RunningHooks { current, act, windows: centre, said, copy: pr9::copy });
@@ -224,11 +227,15 @@ pub(super) fn end() {
 impl Hub {
     fn open(data_dir: &Path, version: &str, at: u64) -> Hub {
         let file = data_dir.join(FOLDER).join(FILE);
-        let (kept, unread) = match read(&file) {
-            Ok(kept) => (kept.checked(at), false),
+        let (kept, unread, dirty) = match read(&file) {
+            Ok(held) => {
+                let kept = held.clone().checked(at);
+                let dirty = kept != held;
+                (kept, false, dirty)
+            }
             Err(e) => {
                 log(&format!("health: the records could not be read ({:?})", e.kind()));
-                (Kept::default(), true)
+                (Kept::default(), true, false)
             }
         };
         Hub {
@@ -237,7 +244,7 @@ impl Hub {
             version: version.to_string(),
             kept,
             unread,
-            dirty: false,
+            dirty,
             main: Course::default(),
             around: Course::default(),
             search: Course::default(),
@@ -247,7 +254,13 @@ impl Hub {
             main_since: None,
             files_since: None,
             stood: None,
+            cleared: None,
         }
+    }
+
+    /// Whether what was found at `at` is of before the last clearing.
+    fn is_over(&self, at: Instant) -> bool {
+        self.cleared.is_some_and(|cleared| at <= cleared)
     }
 
     fn save(&mut self) -> bool {
@@ -289,7 +302,7 @@ impl Hub {
 
     /// A record about `part` with what is the same in all of them.
     fn record(&self, part: Part, name: Name, version: String, trouble: Trouble) -> Record {
-        let highs = if let Part::Plugin(id) = &part { self.kept.both(id) } else { Vec::new() };
+        let highs = if let Part::Plugin(id) = &part { self.kept.both(id, &version) } else { Vec::new() };
         Record {
             part,
             name,
@@ -307,6 +320,7 @@ impl Hub {
             first: None,
             processes: Vec::new(),
             course: Vec::new(),
+            wrote: None,
         }
     }
 
@@ -316,9 +330,19 @@ impl Hub {
             self.ended.retain(|(id, ..)| *id != of.id);
             self.ended.push((of.id.clone(), f.trouble, now()));
         }
+        if self.is_over(f.at) {
+            return;
+        }
+        // What it wrote while it ran, if nobody wrote since: a later text is a later failure's.
+        let wrote = f.ran.and_then(|(began, over)| written(&self.said_in(&of.id)).filter(|w| (nanos(began)..=nanos(over)).contains(w)));
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
-        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&self.around), ..record };
+        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&self.around), wrote, ..record };
         self.note(record, f.again);
+    }
+
+    /// Where plug-in `id` writes its own text as it fails.
+    fn said_in(&self, id: &str) -> PathBuf {
+        plugins::folder_of(&self.data_dir, id).join(SAID)
     }
 
     /// What went wrong with plug-in `id` not long ago.
@@ -329,8 +353,17 @@ impl Hub {
     }
 }
 
-/// What the file holds; none there is nothing kept. One that is no record of this program's is an error of its own kind when a
-/// later version wrote it, and nothing otherwise.
+fn nanos(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64)
+}
+
+/// When `file` was written last.
+fn written(file: &Path) -> Option<u64> {
+    Some(nanos(std::fs::metadata(file).ok()?.modified().ok()?))
+}
+
+/// What the file holds; none there is nothing kept. One that a later version wrote, or that is larger than any of this one's, is
+/// an error; one that is damaged is as none.
 fn read(file: &Path) -> std::io::Result<Kept> {
     let mut bytes = Vec::new();
     match std::fs::File::open(file) {
@@ -339,7 +372,7 @@ fn read(file: &Path) -> std::io::Result<Kept> {
         Ok(f) => f.take(READS + 1).read_to_end(&mut bytes)?,
     };
     if bytes.len() as u64 > READS {
-        return Ok(Kept::default());
+        return Err(ErrorKind::InvalidData.into());
     }
     let Ok(all) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return Ok(Kept::default()) };
     if all["v"].as_u64().is_none_or(|v| v > FORMAT.into()) {
@@ -358,8 +391,7 @@ fn processes(all: Vec<(Option<String>, Reading)>, own: Option<&str>) -> Vec<Proc
 
 /// What this program and the screenshot program have for themselves.
 fn main_claimed() -> Option<u64> {
-    let own = usage::claimed(std::process::id())?;
-    Some(own + usage::claimed(shot::pid()).unwrap_or(0))
+    usage::total(&[std::process::id(), shot::pid()], usage::claimed)
 }
 
 /// This program did this.
@@ -451,9 +483,9 @@ fn newly(since: &mut Option<u64>, bad: bool) -> Option<u64> {
 
 /// Looks into the memory of these processes beside the window, for a record.
 fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
-    let hwnd = handles().hwnd.0 as isize;
+    let (hwnd, at) = (handles().hwnd.0 as isize, Instant::now());
     let looks = std::thread::Builder::new().name("health-look".into()).spawn(move || {
-        let found = Found { part, trouble, made: made_of(&pids), processes: each_of(&pids) };
+        let found = Found { part, trouble, made: made_of(&pids), processes: each_of(&pids), at };
         FOUND.lock().unwrap_or_else(PoisonError::into_inner).push(found);
         post_to(hwnd, WM_HEALTH);
     });
@@ -466,6 +498,9 @@ fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
 pub(super) fn arrived() {
     for f in std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner)) {
         on(|h| {
+            if h.is_over(f.at) {
+                return;
+            }
             let (name, course) = match f.part {
                 Part::Files => (both(text::files), h.search.clone()),
                 _ => (both(text::main), h.main.clone()),
@@ -536,8 +571,8 @@ fn files_read() {
 
 // ---- the page
 
-fn sum(all: &[Reading]) -> Option<Reading> {
-    all.iter().copied().reduce(|a, b| Reading { claimed: a.claimed + b.claimed, used: a.used + b.used, cpu: a.cpu + b.cpu })
+fn used(r: Reading) -> Used {
+    Used { memory: r.used, cpu: r.cpu, began: r.began }
 }
 
 /// A process's row: its name as it may be shown here, and what it has in memory.
@@ -555,7 +590,7 @@ fn main_now() -> Vec<PartNow> {
     let one = |part, name: &str, pid: u32| {
         let all = each_of(&[pid]);
         let r = all.first().map(|(_, r)| *r);
-        PartNow { part, name: name.into(), used: r.map(|r| Used { memory: r.used, cpu: r.cpu }), claimed: r.map(|r| r.claimed), processes: rows(&all), ..PartNow::default() }
+        PartNow { part, name: name.into(), used: r.map(used), claimed: r.map(|r| r.claimed), processes: rows(&all), ..PartNow::default() }
     };
     let main = one(Part::Main, text::main(), std::process::id());
     let (state, why, place) = match quiet {
@@ -599,7 +634,7 @@ fn files_now() -> Option<PartNow> {
             }
         }
     };
-    Some(PartNow { part: Part::Files, name: text::files().into(), state, why, used: r.map(|r| Used { memory: r.used, cpu: r.cpu }), claimed: r.map(|r| r.claimed), place, processes: rows(&all), ..PartNow::default() })
+    Some(PartNow { part: Part::Files, name: text::files().into(), state, why, used: r.map(used), claimed: r.map(|r| r.claimed), place, processes: rows(&all), ..PartNow::default() })
 }
 
 /// How a plug-in that runs is, and why, or why that is not said.
@@ -619,7 +654,7 @@ fn plugin_state(seen: &Seen, limit: u64) -> (State, Vec<String>) {
 }
 
 fn plugin_part(of: &Of, icons: &HashMap<String, Picture>) -> PartNow {
-    PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id)).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
+    PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id, &of.version)).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
 }
 
 fn plugins_now() -> Vec<PartNow> {
@@ -634,11 +669,11 @@ fn plugins_now() -> Vec<PartNow> {
         all.push(match s.stage {
             Standing::Runs { seen, pids, cpu } => {
                 let each = each_of(&pids);
-                let r = sum(&each.iter().map(|(_, r)| *r).collect::<Vec<_>>());
+                let r = sum_of(&pids, &each);
                 let (state, mut why) = plugin_state(&seen, limit);
                 why.extend(recent.map(|(t, when)| text::went(&t.short(), &health::ago(at, when))));
                 let claimed = r.map(|r| r.claimed);
-                PartNow { state, why, runs: true, used: r.map(|r| Used { memory: r.used, cpu: cpu.unwrap_or(r.cpu) }), claimed, place: Some(Place { claimed: claimed.filter(|_| seen.judged.is_some()), limit, from: from.into() }), processes: rows(&each), ..base }
+                PartNow { state, why, runs: true, used: r.map(|r| Used { cpu: cpu.unwrap_or(r.cpu), ..used(r) }), claimed, place: Some(Place { claimed: claimed.filter(|_| seen.judged.is_some()), limit, from: from.into() }), processes: rows(&each), ..base }
             }
             Standing::Failed { trouble, at: when, waits } => {
                 let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });
@@ -679,13 +714,12 @@ fn current() -> RunningNow {
     RunningNow { parts, idle, installed: usage::installed().unwrap_or(0), processors: usage::processors(), records: records.unwrap_or_default() }
 }
 
-/// The error text the plug-in wrote itself as it failed the way `record` tells, if it did (REQ-465 ④): one from another time
-/// is not this one's.
+/// The error text the plug-in wrote itself as it failed the way `record` tells, if it did and that is still there (REQ-465 ④).
 fn said(record: &Record) -> Option<String> {
     let Part::Plugin(id) = &record.part else { return None };
-    let file = std::fs::File::open(on(|h| plugins::folder_of(&h.data_dir, id))?.join(SAID)).ok()?;
-    let written = file.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
-    if written.abs_diff(record.at) > SAID_WITHIN {
+    let wrote = record.wrote?;
+    let file = std::fs::File::open(on(|h| h.said_in(id))?).ok()?;
+    if nanos(file.metadata().ok()?.modified().ok()?) != wrote {
         return None;
     }
     let mut bytes = Vec::new();
@@ -745,12 +779,14 @@ pub(super) fn count() -> (usize, u64) {
 
 /// 清空日志 takes them too (REQ-432), with what the plug-ins had at rest (REQ-466).
 pub(super) fn clear() -> bool {
+    // What was found already goes with the rest, and what is being looked into is not written down when it comes.
+    take_news();
     on(|h| {
         match std::fs::remove_file(&h.file) {
             Err(e) if e.kind() != ErrorKind::NotFound => return false,
             _ => {}
         }
-        (h.kept, h.unread, h.dirty) = (Kept::default(), false, false);
+        (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some(Instant::now()));
         true
     })
     .unwrap_or(true)
@@ -795,7 +831,7 @@ mod tests {
     fn facts(id: &str, trouble: Trouble) -> Facts {
         let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
-        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default() }
+        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), ran: None }
     }
 
     const QUIT: Trouble = Trouble::Quit { code: Some(7), ran: 60, row: 1, sent: false };
@@ -831,6 +867,22 @@ mod tests {
         std::fs::write(&file, &later).unwrap();
         folder.hub().take(facts("echo", QUIT));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), later);
+        // Nor is one that is too large to be read.
+        std::fs::File::create(&file).unwrap().set_len(READS + 1).unwrap();
+        folder.hub().take(facts("echo", QUIT));
+        assert_eq!(std::fs::metadata(&file).unwrap().len(), READS + 1);
+    }
+
+    /// REQ-464 ④: one that grew too old while the program did not run leaves the file as it starts.
+    #[test]
+    fn what_is_too_old_leaves_the_file() {
+        let folder = Folder::new("old");
+        folder.hub().take(facts("echo", QUIT));
+        let mut later = Hub::open(&folder.0, "0.22.0", now() + 31 * 86_400);
+        assert!(later.kept.records.is_empty() && later.file.is_file());
+        later.keep();
+        assert!(!later.file.exists());
+        assert!(!folder.hub().dirty);
     }
 
     /// K-497: a plug-in that is removed leaves its records, and only what it had at rest goes; clearing takes all of it.
@@ -846,8 +898,15 @@ mod tests {
         let now_kept = folder.hub().kept;
         assert!(now_kept.highs.is_empty() && now_kept.records.len() == 1);
         assert!(count().0 == 1 && count().1 > 0);
+        let before = facts("echo", QUIT);
         assert!(clear() && clear(), "twice is fine");
         assert_eq!((count(), folder.hub().kept), ((0, 0), Kept::default()));
+        // What was being looked into then does not come back; what happens after is written again.
+        on(|h| h.take(before));
+        assert_eq!(count().0, 0);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        on(|h| h.take(facts("echo", QUIT)));
+        assert_eq!(count().0, 1);
         HUB.with(|h| h.borrow_mut().take());
     }
 
@@ -855,16 +914,29 @@ mod tests {
     #[test]
     fn its_own_words_belong_to_the_failure_they_were_written_at() {
         let folder = Folder::new("said");
-        let mut hub = folder.hub();
-        hub.take(facts("echo", QUIT));
-        let record = hub.kept.records[0].clone();
-        HUB.with(|h| *h.borrow_mut() = Some(hub));
-        assert_eq!(said(&record), None);
+        HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
         let of = plugins::folder_of(&folder.0, "echo");
         std::fs::create_dir_all(&of).unwrap();
+        let second = std::time::Duration::from_secs(1);
+        // It ran from so many seconds ago until so many ago.
+        let failed = |from: u32, to: u32| {
+            let at = |ago: u32| SystemTime::now() - second * ago;
+            on(|h| {
+                h.take(Facts { ran: Some((at(from), at(to))), ..facts("echo", QUIT) });
+                h.kept.records[0].clone()
+            })
+            .unwrap()
+        };
+        assert_eq!(said(&failed(9, 0)), None, "it wrote nothing");
         std::fs::write(of.join(SAID), "called `unwrap`\u{1b}[0m\r\nsecret-原文\n").unwrap();
-        assert_eq!(said(&record).as_deref(), Some("called `unwrap`[0m\nsecret-原文"));
-        assert_eq!(said(&Record { at: record.at + 60, ..record }), None);
+        let first = failed(9, 0);
+        assert_eq!(said(&first).as_deref(), Some("called `unwrap`[0m\nsecret-原文"));
+        std::fs::File::options().write(true).open(of.join(SAID)).unwrap().set_modified(SystemTime::now() - second * 5).unwrap();
+        assert_eq!(said(&first), None, "another text");
+        // One right after it that wrote nothing has not the text of the one before, nor the other way round.
+        assert_eq!(said(&failed(4, 3)), None);
+        assert_eq!(said(&failed(9, 7)), None);
+        assert!(said(&failed(9, 4)).is_some());
         HUB.with(|h| h.borrow_mut().take());
     }
 

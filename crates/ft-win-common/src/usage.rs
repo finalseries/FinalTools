@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{FILETIME, HANDLE};
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::Foundation::{ERROR_INVALID_PARAMETER, FILETIME, HANDLE};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ};
 
 /// What one process uses at a moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub struct Reading {
     pub used: u64,
     /// The time it had of all processors together since it started.
     pub cpu: Duration,
+    /// When it started, as Windows counts: another process with its number has another.
+    pub began: u64,
 }
 
 /// What a process's own memory is made of, in bytes, and how much of other things it holds.
@@ -61,26 +63,27 @@ impl Open {
         HANDLE(self.0.as_raw_handle())
     }
 
-    fn times(&self) -> Option<Duration> {
+    /// When it started, and the time it had; none once it is over.
+    fn times(&self) -> Option<(u64, Duration)> {
         use windows::Win32::System::Threading::GetProcessTimes;
         let [mut made, mut over, mut kernel, mut user] = [FILETIME::default(); 4];
         // SAFETY: the handle is owned throughout the call, which writes the four times.
         // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes
         unsafe { GetProcessTimes(self.handle(), &mut made, &mut over, &mut kernel, &mut user) }.ok()?;
         // One that somebody still holds after its end has an end.
-        (over.dwLowDateTime == 0 && over.dwHighDateTime == 0).then(|| span(kernel) + span(user))
+        (over.dwLowDateTime == 0 && over.dwHighDateTime == 0).then(|| (ticks(made), span(kernel) + span(user)))
     }
 
     /// What is its alone, and how much of that is in memory where this Windows says it.
     fn memory(&self) -> Option<(u64, Option<u64>)> {
         use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2};
-        let mut more = PROCESS_MEMORY_COUNTERS_EX2::default();
-        // SAFETY: the handle is owned throughout both calls. Each fills the structure it is given, told by its size; one that
-        // does not know the larger fails.
+        // An older Windows takes the larger structure and fills less of it: what no process has is then still there.
+        let mut more = PROCESS_MEMORY_COUNTERS_EX2 { PrivateWorkingSetSize: usize::MAX, ..Default::default() };
+        // SAFETY: the handle is owned throughout both calls. Each fills the structure it is given, told by its size, or fails.
         // https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo
         unsafe {
             if GetProcessMemoryInfo(self.handle(), std::ptr::from_mut(&mut more).cast(), size_of_val(&more) as u32).is_ok() {
-                return Some((more.PrivateUsage as u64, Some(more.PrivateWorkingSetSize as u64)));
+                return Some((more.PrivateUsage as u64, Some(more.PrivateWorkingSetSize).filter(|used| *used != usize::MAX).map(|used| used as u64)));
             }
             let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
             GetProcessMemoryInfo(self.handle(), std::ptr::from_mut(&mut counters).cast(), size_of_val(&counters) as u32).ok()?;
@@ -113,9 +116,16 @@ impl Open {
     }
 }
 
-fn span(t: FILETIME) -> Duration {
-    Duration::from_nanos(((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)).saturating_mul(100))
+fn ticks(t: FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
 }
+
+fn span(t: FILETIME) -> Duration {
+    Duration::from_nanos(ticks(t).saturating_mul(100))
+}
+
+/// What [`Open::in_memory`] asks of a process.
+const COUNTS: PROCESS_ACCESS_RIGHTS = PROCESS_ACCESS_RIGHTS(PROCESS_QUERY_INFORMATION.0 | PROCESS_VM_READ.0);
 
 /// What process `pid` uses; none when it is gone or may not be asked.
 pub fn read(pid: u32) -> Option<Reading> {
@@ -123,9 +133,36 @@ pub fn read(pid: u32) -> Option<Reading> {
     let (claimed, used) = process.memory()?;
     let used = match used {
         Some(used) => used,
-        None => Open::new(pid, PROCESS_QUERY_INFORMATION)?.in_memory()?,
+        None => Open::new(pid, COUNTS)?.in_memory()?,
     };
-    Some(Reading { claimed, used, cpu: process.times()? })
+    let (began, cpu) = process.times()?;
+    Some(Reading { claimed, used, cpu, began })
+}
+
+/// Whether no process `pid` runs any more. One that only may not be asked is there.
+pub fn is_gone(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    // SAFETY: a call by value; the one handle it gives is owned at once.
+    match unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) } {
+        Ok(h) => Open(unsafe { OwnedHandle::from_raw_handle(h.0) }).times().is_none(),
+        Err(e) => e.code() == ERROR_INVALID_PARAMETER.to_hresult(),
+    }
+}
+
+/// What `read` says of all these processes together. One that ended meanwhile counts for nothing; one that runs and cannot be read
+/// leaves the sum unknown, and so does there being none.
+pub fn total(pids: &[u32], read: impl Fn(u32) -> Option<u64>) -> Option<u64> {
+    let mut sum = None;
+    for pid in pids {
+        match read(*pid) {
+            Some(bytes) => sum = Some(sum.unwrap_or(0) + bytes),
+            None if is_gone(*pid) => {}
+            None => return None,
+        }
+    }
+    sum
 }
 
 /// 申请的内存 of process `pid` alone, which takes less than [`read`].
@@ -240,8 +277,9 @@ pub(crate) fn members(job: HANDLE) -> io::Result<Vec<u32>> {
         let asked = unsafe { QueryInformationJobObject(Some(job), JobObjectBasicProcessIdList, list.as_mut_ptr().cast(), size_of_val(&list[..]) as u32, None) };
         match asked {
             Ok(()) => {
-                let there = list[0] >> 32;
-                return Ok(list[1..].iter().take(there).map(|pid| *pid as u32).collect());
+                // SAFETY: the two numbers are within the list, which is aligned for more than them.
+                let [_, there] = unsafe { list.as_ptr().cast::<[u32; 2]>().read() };
+                return Ok(list[8 / size_of::<usize>()..].iter().take(there as usize).map(|pid| *pid as u32).collect());
             }
             Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && list.len() < 1 << 16 => list = vec![0; list.len() * 4],
             Err(e) => return Err(e.into()),
@@ -285,6 +323,7 @@ mod tests {
             n = std::hint::black_box(n + 1);
         }
         assert!(read(pid).unwrap().cpu >= before.cpu + Duration::from_millis(50), "the work above took time of a processor");
+        assert!(before.began > 0 && read(pid).unwrap().began == before.began);
         assert_eq!((read(0), claimed(0)), (None, None));
         assert!(program(pid).unwrap().is_absolute());
         assert!(installed().unwrap() > 1 << 29 && processors() >= 1);
@@ -294,10 +333,25 @@ mod tests {
     #[test]
     fn the_pages_counted_are_what_windows_says() {
         let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
-        let process = Open::new(std::process::id(), PROCESS_QUERY_INFORMATION).unwrap();
+        let process = Open::new(std::process::id(), COUNTS).unwrap();
         let (_, Some(says)) = process.memory().unwrap() else { return };
         let counted = process.in_memory().unwrap();
         assert!(says.abs_diff(counted) < 24 << 20, "{says} and {counted}");
+    }
+
+    /// One that cannot be read is not left out of a sum, unless it is over.
+    #[test]
+    fn a_sum_is_of_all_that_run() {
+        let own = std::process::id();
+        let mut other = std::process::Command::new("cmd").args(["/c", "exit"]).spawn().unwrap();
+        other.wait().unwrap();
+        // It is held here, and over all the same.
+        let over = other.id();
+        assert!(!is_gone(own) && is_gone(over) && is_gone(0));
+        let only = |pid| (pid == own).then_some(5);
+        assert_eq!(total(&[own, over, 0], only), Some(5));
+        assert_eq!(total(&[own], |_| None), None);
+        assert_eq!((total(&[over], only), total(&[], only)), (None, None));
     }
 
     #[test]

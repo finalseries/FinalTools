@@ -495,6 +495,10 @@ pub struct Record {
     pub first: Option<Made>,
     pub processes: Vec<Process>,
     pub course: Vec<Step>,
+    /// When the plug-in wrote a text of its own about this failure, in nanoseconds since 1970, by which that text is known again.
+    /// It is not told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrote: Option<u64>,
 }
 
 impl Record {
@@ -576,7 +580,7 @@ impl Record {
         block(title, &text);
         let all: Vec<String> = self.processes.iter().map(|p| trf!("{}：申请 {}，实际占用 {}", "{}: {} reserved, {} in use", p.told(), bytes(p.claimed), bytes(p.used))).collect();
         block(tr!("进程", "Processes"), &all.join("\n"));
-        if self.trouble.is_end() {
+        if self.trouble.is_end() && matches!(self.part, Part::Plugin(_)) {
             block(tr!("出错处与调用经过", "Where it failed"), tr!("没有，这个扩展没有给出", "None, the extension gave none"));
         }
         let all: Vec<String> = self.course.iter().rev().map(|s| told(s, now)).collect();
@@ -617,12 +621,14 @@ fn told(s: &Step, now: u64) -> String {
 
 /// Bytes as MB, with one digit after the point while there are few.
 pub fn bytes(b: u64) -> String {
-    let tenths = (b * 10 + MB / 2) / MB;
+    // A file may hold any number.
+    let of = |n: u128| ((n + u128::from(MB) / 2) / u128::from(MB)) as u64;
+    let tenths = of(u128::from(b) * 10);
     // A limit is whole, and is said so.
     if tenths < 1000 && !b.is_multiple_of(MB) {
         format!("{}.{} MB", tenths / 10, tenths % 10)
     } else {
-        format!("{} MB", grouped((b + MB / 2) / MB))
+        format!("{} MB", grouped(of(b.into())))
     }
 }
 
@@ -689,6 +695,8 @@ impl Kept {
         new.processes.truncate(PROCESSES);
         let cut = new.course.len().saturating_sub(STEPS);
         new.course.drain(..cut);
+        // One that is too old to be kept counts for nothing.
+        self.tidy(now);
         if let Some(at) = self.records.iter().position(|r| r.same(&new)) {
             let old = self.records.remove(at);
             let one = u32::from(again);
@@ -732,9 +740,9 @@ impl Kept {
         true
     }
 
-    /// Both versions of plug-in `id`, the one before first; nothing while there is but one.
-    pub fn both(&self, id: &str) -> Vec<High> {
-        self.highs.get(id).filter(|all| all.len() == 2).cloned().unwrap_or_default()
+    /// Of plug-in `id` the version before and this `version`, in that order; nothing while one of them is not known.
+    pub fn both(&self, id: &str, version: &str) -> Vec<High> {
+        self.highs.get(id).filter(|all| matches!(&all[..], [_, now] if now.version == version)).cloned().unwrap_or_default()
     }
 }
 
@@ -767,6 +775,7 @@ mod tests {
             first: None,
             processes: Vec::new(),
             course: Vec::new(),
+            wrote: None,
         }
     }
 
@@ -861,6 +870,11 @@ mod tests {
         assert_eq!((kept.records.len(), kept.records[KEPT - 1].at), (KEPT, 110));
         assert!(!kept.tidy(110 + KEPT_SECS) && kept.tidy(111 + KEPT_SECS));
         assert_eq!(kept.records.len(), KEPT - 1);
+        // One that is too old to be there is not counted on.
+        let mut kept = Kept::default();
+        kept.take(record(quit(101), 10), true, 10);
+        kept.take(record(quit(101), 11 + KEPT_SECS), true, 11 + KEPT_SECS);
+        assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].alike), (1, 1, 1));
     }
 
     /// K-496.
@@ -868,15 +882,16 @@ mod tests {
     fn the_most_at_rest_is_kept_of_this_version_and_the_one_before() {
         let mut kept = Kept::default();
         assert!(kept.rested("echo", "1.0.0", 5 * MB) && !kept.rested("echo", "1.0.0", 3 * MB) && !kept.rested("echo", "1.0.0", 5 * MB + 1));
-        assert_eq!(kept.both("echo"), []);
+        assert_eq!(kept.both("echo", "1.0.0"), []);
         assert!(kept.rested("echo", "2.0.0", 30 * MB));
         let high = |v: &str, mb: u64| High { version: v.into(), claimed: mb * MB };
-        assert_eq!(kept.both("echo"), [high("1.0.0", 5), high("2.0.0", 30)]);
+        assert_eq!(kept.both("echo", "2.0.0"), [high("1.0.0", 5), high("2.0.0", 30)]);
+        assert_eq!(kept.both("echo", "3.0.0"), [], "nothing is known of this one yet");
         assert!(kept.rested("echo", "1.0.0", 2 * MB), "gone back");
-        assert_eq!(kept.both("echo"), [high("2.0.0", 30), high("1.0.0", 5)]);
+        assert_eq!(kept.both("echo", "1.0.0"), [high("2.0.0", 30), high("1.0.0", 5)]);
         assert!(kept.rested("echo", "3.0.0", 7 * MB));
-        assert_eq!(kept.both("echo"), [high("1.0.0", 5), high("3.0.0", 7)]);
-        assert_eq!(kept.both("other"), []);
+        assert_eq!(kept.both("echo", "3.0.0"), [high("1.0.0", 5), high("3.0.0", 7)]);
+        assert_eq!(kept.both("other", "1.0.0"), []);
         assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12 MB，0.7.0 最高 86 MB");
     }
 
@@ -916,6 +931,9 @@ mod tests {
         });
         let bare = record(Trouble::Quit { code: Some(0xC000_0005), ran: 7_300, row: 1, sent: false }, 1000).text(1000);
         assert!(bare.contains("意外退出，退出代码 0xC0000005\n这次运行了 2 小时 1 分钟\n") && bare.contains("【进程】\n没有\n") && bare.contains("【内存由什么组成】\n没有\n"), "{bare}");
+        assert!(bare.contains("【出错处与调用经过】\n没有，这个扩展没有给出\n"), "{bare}");
+        let files = Record { part: Part::Files, ..record(Trouble::NotStarted { code: None, row: 1 }, 1000) }.text(1000);
+        assert!(!files.contains("扩展") && !files.contains("出错处"), "{files}");
     }
 
     #[test]
@@ -931,6 +949,7 @@ mod tests {
     #[test]
     fn numbers_read_as_people_say_them() {
         assert_eq!([0, MB / 19, 99 * MB, 100 * MB, 1234 * MB].map(bytes), ["0 MB", "0.1 MB", "99 MB", "100 MB", "1,234 MB"]);
+        assert_eq!(bytes(u64::MAX), "17,592,186,044,416 MB", "a file may say so");
         assert_eq!([0, 7, 801].map(percent), ["0.0%", "0.7%", "80.1%"]);
         assert_eq!([0, 5, 60, 7200, 90_000].map(|s| ago(100_000, 100_000 - s)), ["刚刚", "5 秒前", "1 分钟前", "2 小时前", "1 天前"]);
         assert_eq!(ago(5, 9), "刚刚", "the clock was set back");

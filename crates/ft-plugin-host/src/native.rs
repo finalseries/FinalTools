@@ -166,14 +166,14 @@ impl Ender {
         all
     }
 
-    /// The bytes of memory all of them have for themselves, in memory or not, while it runs.
+    /// The bytes of memory all of them have for themselves, in memory or not, while it runs; none when one of them cannot be read.
     pub fn claimed(&self) -> Option<u64> {
-        self.members().into_iter().filter_map(usage::claimed).reduce(|a, b| a + b)
+        usage::total(&self.members(), usage::claimed)
     }
 
     /// Those of them that are in memory, as the Task Manager shows it.
     pub fn memory(&self) -> Option<u64> {
-        self.members().into_iter().filter_map(|pid| Some(usage::read(pid)?.used)).reduce(|a, b| a + b)
+        usage::total(&self.members(), |pid| Some(usage::read(pid)?.used))
     }
 
     /// The processor time of every process it has or had.

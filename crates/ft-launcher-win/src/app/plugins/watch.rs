@@ -53,6 +53,8 @@ pub(super) struct Watch {
 struct Inner {
     stop: Stop,
     started: Option<Instant>,
+    /// The same by the clock files go by.
+    began: Option<SystemTime>,
     /// It got as far as having nothing to do once.
     settled: bool,
     doing: Option<(Job, Instant)>,
@@ -91,6 +93,10 @@ pub(in crate::app) struct Facts {
     pub first: Option<Made>,
     pub processes: Vec<(Option<String>, Reading)>,
     pub course: Course,
+    /// When this was found.
+    pub at: Instant,
+    /// From when to when it ran, once it is over.
+    pub ran: Option<(SystemTime, SystemTime)>,
 }
 
 /// What the page shows of a process that runs.
@@ -126,6 +132,14 @@ pub(in crate::app) fn made_of(pids: &[u32]) -> Option<Made> {
 pub(in crate::app) fn each_of(pids: &[u32]) -> Vec<(Option<String>, Reading)> {
     let name = |pid| Some(usage::program(pid)?.file_name()?.to_string_lossy().into_owned());
     pids.iter().filter_map(|pid| Some((name(*pid), usage::read(*pid)?))).collect()
+}
+
+/// All of these processes as one, of which `each` was read: none when one that runs is missing. The time it began is the first's.
+pub(in crate::app) fn sum_of(pids: &[u32], each: &[(Option<String>, Reading)]) -> Option<Reading> {
+    if each.len() < pids.iter().filter(|pid| !usage::is_gone(**pid)).count() {
+        return None;
+    }
+    each.iter().map(|(_, r)| *r).reduce(|a, b| Reading { claimed: a.claimed + b.claimed, used: a.used + b.used, cpu: a.cpu + b.cpu, began: a.began })
 }
 
 /// What `call` is to the plug-in.
@@ -170,7 +184,7 @@ impl Watch {
     pub(super) fn starts(&self, stop: &Stop) {
         let now = Instant::now();
         let mut i = self.inner();
-        (i.stop, i.started, i.doing) = (stop.clone(), Some(now), Some((Job::Starting, now)));
+        (i.stop, i.started, i.began, i.doing) = (stop.clone(), Some(now), Some(SystemTime::now()), Some((Job::Starting, now)));
     }
 
     /// It is about to be handed `call`: what it rested until now is over, and what came of that, if it is worth a record.
@@ -313,13 +327,14 @@ impl Watch {
         if let Some(did) = did {
             i.course.push(Step { at: now(), who: None, did, claimed: None });
         }
-        Some(self.facts(&i, trouble))
+        let ran = i.began.map(|began| (began, SystemTime::now()));
+        Some(Facts { ran, ..self.facts(&i, trouble) })
     }
 
     fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
         // What grows says nothing of why it ended.
         let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
-        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone() }
+        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone(), at: Instant::now(), ran: None }
     }
 
     /// The most it had at rest since this was asked last.

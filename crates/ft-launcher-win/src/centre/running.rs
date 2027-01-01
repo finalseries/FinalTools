@@ -6,9 +6,10 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
-use ft_common::health::{ago, bytes, percent, Part, Record, State, Trouble};
+use ft_common::health::{self, ago, bytes, percent, Part, Record, State, Trouble};
 use ft_common::{tr, trf};
 use ft_plugin_core::protocol::Level;
 use ft_ui::centre::{Bar, Comes, Hero, Item, RowIcon, Share, Sheet, Usage, Verdict, Ware, Zones, COLOURS, SHEET};
@@ -20,6 +21,8 @@ use super::plugins::{Drawn, Way};
 /// How often everything is read while the page is to be seen, and how much of it is kept.
 pub const EVERY_MS: u32 = 2_000;
 const SAMPLES: usize = 30;
+/// The clock is not exact to the millisecond.
+const STEP: Duration = Duration::from_millis(EVERY_MS as u64 - 100);
 const MINUTE: Duration = Duration::from_secs(60);
 /// A longer pause between two readings (the window was minimised) begins the minute again.
 const PAUSE: Duration = Duration::from_secs(10);
@@ -29,6 +32,8 @@ const PAUSE: Duration = Duration::from_secs(10);
 pub struct Used {
     pub memory: u64,
     pub cpu: Duration,
+    /// When that was: one that was started again has another.
+    pub began: u64,
 }
 
 /// What it has for itself against what it may have, in bytes, and where the limit comes from.
@@ -142,9 +147,9 @@ mod ids {
     pub const SAID: Id = 1913;
     /// What a card says and nothing is done with.
     pub const PLAIN: Id = 1914;
-    /// The unhealthy ones over the list, and the records.
-    pub const UNWELL: Id = 1920;
-    pub const RECORD: Id = 1960;
+    /// The records, of which there are no more than are kept, and the unhealthy ones over the list, of which there is any number.
+    pub const RECORD: Id = 1920;
+    pub const UNWELL: Id = 1 << 24;
 }
 
 mod text {
@@ -240,6 +245,10 @@ mod text {
 
     pub fn peak(most: &str) -> String {
         trf!("最近 1 分钟，最高 {most}", "The last minute, {most} at most")
+    }
+
+    pub fn minute() -> &'static str {
+        tr!("最近 1 分钟", "The last minute")
     }
 
     pub fn now() -> &'static str {
@@ -355,6 +364,8 @@ struct Sample {
     parts: Vec<PartNow>,
     /// Of each, its share of all processors since the reading before; none where there is no such.
     shares: Vec<Option<f64>>,
+    /// How many installed plug-ins did not run.
+    idle: usize,
 }
 
 /// The record that is read, as it was when it was opened.
@@ -387,8 +398,10 @@ enum View {
 
 #[derive(Default)]
 struct Live {
-    samples: VecDeque<Sample>,
-    idle: usize,
+    /// One for each bar of the minute, as the page's clock took them.
+    samples: VecDeque<Rc<Sample>>,
+    /// What was read last, which may be between two of those.
+    latest: Option<Rc<Sample>>,
     installed: u64,
     records: Vec<Record>,
     /// 0 is the memory, 1 the processor.
@@ -443,7 +456,7 @@ pub(super) fn leave() {
 
 /// The names and reasons that were read are in the other language: they are read again.
 pub(super) fn language_changed() {
-    if with_live(|l| l.samples.clear()).is_some() {
+    if with_live(|l| (l.samples.clear(), l.latest = None)).is_some() {
         look();
     }
 }
@@ -460,13 +473,15 @@ impl Live {
         if self.samples.back().is_some_and(|s| at.saturating_duration_since(s.at) > PAUSE) {
             self.samples.clear();
         }
-        let before = self.samples.back();
+        // Over less than this a share says little.
+        let before = self.samples.iter().rev().find(|s| at.saturating_duration_since(s.at) >= Duration::from_secs(1));
         let shares = now.parts.iter().map(|p| {
             let before = before?;
             let was = before.parts.iter().find(|b| b.part == p.part)?.used?;
             let over = at.saturating_duration_since(before.at).as_secs_f64() * f64::from(now.processors.max(1));
-            // One that was started again has had less than before.
-            let spent = p.used?.cpu.checked_sub(was.cpu)?.as_secs_f64();
+            // One that was started again has none of its own before.
+            let used = p.used.filter(|u| u.began == was.began)?;
+            let spent = used.cpu.checked_sub(was.cpu)?.as_secs_f64();
             (over > 0.0).then(|| (spent / over).min(1.0))
         });
         let shares = shares.collect();
@@ -475,23 +490,28 @@ impl Live {
                 self.seen.push(p.part.clone());
             }
         }
-        self.samples.push_back(Sample { at, parts: now.parts, shares });
+        let sample = Rc::new(Sample { at, parts: now.parts, shares, idle: now.idle });
+        // What is read because something was pressed is no bar of its own.
+        if self.samples.back().is_none_or(|s| at.saturating_duration_since(s.at) >= STEP) {
+            self.samples.push_back(sample.clone());
+        }
+        self.latest = Some(sample);
         while self.samples.len() > SAMPLES || self.samples.front().is_some_and(|s| at.saturating_duration_since(s.at) > MINUTE) {
             self.samples.pop_front();
         }
         if !self.samples.iter().any(|s| Some(s.at) == self.chosen) {
             self.chosen = None;
         }
-        (self.idle, self.installed, self.records) = (now.idle, now.installed, now.records);
+        (self.installed, self.records) = (now.installed, now.records);
     }
 
     fn latest(&self) -> Option<&Sample> {
-        self.samples.back()
+        self.latest.as_deref()
     }
 
     /// The moment that is shown.
     fn moment(&self) -> Option<&Sample> {
-        self.samples.iter().find(|s| Some(s.at) == self.chosen).or_else(|| self.latest())
+        self.samples.iter().find(|s| Some(s.at) == self.chosen).map(|s| &**s).or_else(|| self.latest())
     }
 
     fn find(&self, part: &Part) -> Option<&PartNow> {
@@ -696,8 +716,8 @@ impl Live {
         });
         items.push(Item::Shelf { id: ids::LIST, rows: rows.collect(), empty: Vec::new() });
         let order = order.iter().map(|&i| moment.parts[i].part.clone()).collect();
-        if self.idle > 0 {
-            items.push(kit::note(&text::idle(self.idle)));
+        if moment.idle > 0 {
+            items.push(kit::note(&text::idle(moment.idle)));
         }
         let count = if self.records.is_empty() { tr!("没有", "None").to_string() } else { self.records.len().to_string() };
         items.push(Item::Group(kit::group("", [kit::row(ids::RECORDS, text::records(), kit::link(&count))])));
@@ -737,7 +757,8 @@ impl Live {
             }
         }
         let all: Vec<Option<f64>> = self.samples.iter().map(|s| s.all(kind, of)).collect();
-        let most = all.iter().flatten().copied().fold(0.0, f64::max);
+        let peak = all.iter().flatten().copied().reduce(f64::max);
+        let most = peak.unwrap_or(0.0);
         let chosen = self.chosen.and_then(|at| self.samples.iter().position(|s| s.at == at));
         let since = self.latest().map_or(0, |l| l.at.saturating_duration_since(moment.at).as_secs_f64().round() as u64);
         Usage {
@@ -749,7 +770,7 @@ impl Live {
             room: SAMPLES,
             bars: all.iter().map(|u| u.map(|u| if most > 0.0 { (u * 1000.0 / most).round() as u32 } else { 0 })).collect(),
             chosen,
-            peak: text::peak(&amount(most, kind)),
+            peak: peak.map_or_else(|| text::minute().into(), |most| text::peak(&amount(most, kind))),
             when: if chosen.is_some() { text::then(since) } else { text::now().into() },
             back: chosen.map(|_| kit::button(ids::NOW, text::to_now())),
         }
@@ -773,7 +794,14 @@ impl Live {
         if let Some(place) = &p.place {
             items.push(Item::Zones(Zones {
                 // Three times the limit is the end of it.
-                at: place.claimed.filter(|_| place.limit > 0).map(|c| (c as f64 * 1000.0 / (place.limit as f64 * 3.0)).round().min(1000.0) as u32),
+                at: place.claimed.filter(|_| place.limit > 0).map(|c| {
+                    let zone = match health::of_memory(c, place.limit) {
+                        State::Unwell => 2,
+                        State::High => 1,
+                        _ => 0,
+                    };
+                    ((c as f64 * 1000.0 / (place.limit as f64 * 3.0)).round().min(1000.0) as u32, zone)
+                }),
                 names: [State::Well, State::High, State::Unwell].map(|s| s.name().into()),
                 borders: [bytes(place.limit), bytes(place.limit * 2)],
             }));
@@ -919,11 +947,11 @@ pub(super) fn event(event: &Event) -> (bool, Option<Way>) {
                 shown(|s| (s.copied, s.stuck) = (None, true));
             }
         }
-        Event::Click(id) if (ids::UNWELL..ids::RECORD).contains(id) => {
+        Event::Click(id) if *id >= ids::UNWELL => {
             let part = with_live(|l| l.unwell.get((id - ids::UNWELL) as usize).cloned()).flatten();
             return (true, part.and_then(|part| asked(hooks, &part, true)));
         }
-        Event::Click(id) if (ids::RECORD..ids::RECORD + 40).contains(id) => {
+        Event::Click(id) if (ids::RECORD..ids::RECORD + health::KEPT as Id).contains(id) => {
             let Some(record) = with_live(|l| l.listed.get((id - ids::RECORD) as usize).cloned()).flatten() else { return (true, None) };
             // Nothing is written by one that hung.
             let said = if matches!(record.trouble, Trouble::Quit { .. } | Trouble::NotStarted { .. }) { (hooks.said)(&record) } else { None };
@@ -989,7 +1017,7 @@ mod tests {
 
     fn part(part: Part, mb: u64, cpu_ms: u64, state: State) -> PartNow {
         let name = key(&part);
-        PartNow { ends: matches!(part, Part::Plugin(_)), part, name, state, used: Some(Used { memory: mb * MB, cpu: Duration::from_millis(cpu_ms) }), claimed: Some(mb * MB), ..PartNow::default() }
+        PartNow { ends: matches!(part, Part::Plugin(_)), part, name, state, used: Some(Used { memory: mb * MB, cpu: Duration::from_millis(cpu_ms), began: 1 }), claimed: Some(mb * MB), ..PartNow::default() }
     }
 
     fn record(id: &str, at: u64) -> Record {
@@ -1010,6 +1038,7 @@ mod tests {
             first: None,
             processes: Vec::new(),
             course: Vec::new(),
+            wrote: None,
         }
     }
 
@@ -1099,6 +1128,60 @@ mod tests {
         leave();
     }
 
+    /// What is pressed reads again, and that is no bar: the minute stays a minute. A process started again has no share until it was
+    /// read twice, however much it had of the processor by then.
+    #[test]
+    fn what_is_read_between_two_bars_is_none() {
+        let now = |began, ms, idle| {
+            let echo = part(plugin("echo"), 20, ms, State::Well);
+            RunningNow { parts: vec![PartNow { used: echo.used.map(|u| Used { began, ..u }), ..echo }], processors: 1, idle, ..RunningNow::default() }
+        };
+        begun(now(1, 50, 0));
+        let start = with_live(|l| l.samples[0].at).unwrap();
+        let take = |n: RunningNow, ms| with_live(|l| l.take(n, start + Duration::from_millis(ms)));
+        event(&Event::Choose(ids::KIND, 1));
+        assert_eq!((usage().total.as_str(), usage().peak.as_str()), ("正在读取", "最近 1 分钟"), "no highest yet, which is not 0");
+        take(now(1, 250, 0), 2000);
+        assert_eq!((usage().total.as_str(), usage().bars.len()), ("10.0%", 2));
+        for ms in [2010, 2500, 3300] {
+            take(now(2, 900, 3), ms);
+        }
+        assert_eq!((usage().total.as_str(), usage().bars.len()), ("正在读取", 2));
+        take(now(2, 900, 3), 4000);
+        take(now(2, 1100, 3), 6000);
+        assert_eq!((usage().total.as_str(), usage().bars.len()), ("10.0%", 4));
+        // How many did not run is of the moment too.
+        let idle = || drawn().items.iter().any(|i| matches!(i, Item::Text { text, .. } if text.contains("3 个扩展")));
+        assert!(idle());
+        event(&Event::Choose(ids::MINUTE, 1));
+        assert!(!idle());
+        leave();
+    }
+
+    /// However many are unhealthy, the button of each is its own.
+    #[test]
+    fn each_of_many_is_started_again_by_its_own_button() {
+        let parts = (0..60).map(|i| part(plugin(&format!("p{i}")), 1, 0, State::Unwell)).collect();
+        begun(RunningNow { parts, records: vec![record("echo", secs())], ..RunningNow::default() });
+        drawn();
+        acts();
+        event(&Event::Click(ids::UNWELL + 45));
+        assert_eq!(acts(), [RunningAct::Restart("p45".into())]);
+        leave();
+    }
+
+    /// The colour of the place goes by the limit itself: twice the limit is not past it.
+    #[test]
+    fn the_zone_is_the_one_it_is_judged_by() {
+        for (claimed, zone) in [(10 * MB, 0), (10 * MB + 1, 1), (20 * MB, 1), (20 * MB + 1, 2)] {
+            begun(RunningNow { parts: vec![PartNow { place: Some(Place { claimed: Some(claimed), limit: 10 * MB, from: String::new() }), ..part(plugin("echo"), 20, 0, State::High) }], ..RunningNow::default() });
+            drawn();
+            event(&Event::Select(ids::LIST, 0));
+            assert_eq!(of(|i| if let Item::Zones(z) = i { z.at.map(|at| at.1) } else { None }), zone);
+            leave();
+        }
+    }
+
     /// REQ-461 ⑥: what could not be read is never a 0.
     #[test]
     fn what_cannot_be_read_says_so() {
@@ -1178,7 +1261,7 @@ mod tests {
         begun(now.clone());
         drawn();
         event(&Event::Select(ids::LIST, 0));
-        assert!(drawn().items.iter().any(|i| matches!(i, Item::Zones(z) if z.at == Some(1000))), "past the end is at the end");
+        assert!(drawn().items.iter().any(|i| matches!(i, Item::Zones(z) if z.at == Some((1000, 2)))), "past the end is at the end");
         assert_eq!(with_live(|l| l.listed.len()), Some(1));
         now.parts.clear();
         NOW.with(|n| *n.borrow_mut() = now);

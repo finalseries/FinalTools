@@ -644,7 +644,7 @@ fn a_moment_of_the_minute_is_chosen(cx: &mut TestAppContext) {
 fn the_zones_show_where_it_stands(cx: &mut TestAppContext) {
     let zones = |at| Item::Zones(crate::centre::Zones { at, names: ["正常", "偏高", "不健康"].map(Into::into), borders: ["10 MB", "20 MB"].map(Into::into) });
     let verdict = Item::Verdict(crate::centre::Verdict { level: None, title: "不判断".into(), note: "刚启动".into() });
-    let (host, view, mut cx) = shown(cx, vec![verdict, zones(Some(500))]);
+    let (host, view, mut cx) = shown(cx, vec![verdict, zones(Some((500, 1)))]);
     assert!(cx.debug_bounds("ft-verdict").is_some());
     let all = cx.debug_bounds("ft-zones").unwrap();
     let at = |host: &Rc<Page>, cx: &mut VisualTestContext, to| {
@@ -652,8 +652,8 @@ fn the_zones_show_where_it_stands(cx: &mut TestAppContext) {
         again(&view, cx);
         cx.debug_bounds("ft-zones-at").map(|b| f32::from(b.center().x - all.center().x).round())
     };
-    assert_eq!(at(&host, &mut cx, Some(500)), Some(0.0));
-    assert!(at(&host, &mut cx, Some(1000)) > Some(200.0));
-    assert!(at(&host, &mut cx, Some(5000)) == at(&host, &mut cx, Some(1000)), "never past the end");
+    assert_eq!(at(&host, &mut cx, Some((500, 1))), Some(0.0));
+    assert!(at(&host, &mut cx, Some((1000, 2))) > Some(200.0));
+    assert!(at(&host, &mut cx, Some((5000, 2))) == at(&host, &mut cx, Some((1000, 2))), "never past the end");
     assert_eq!(at(&host, &mut cx, None), None);
 }
