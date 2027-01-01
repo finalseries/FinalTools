@@ -1618,8 +1618,6 @@ enum Back {
     Due { run: u64 },
     /// A plug-in used more than it should while it rested.
     Troubles(Vec<watch::Facts>),
-    /// A plug-in did this, on its own thread.
-    Did(Box<News>),
     /// Something about the preview is to be looked at.
     Preview(preview::Moment),
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
@@ -1812,6 +1810,8 @@ struct PluginLoop {
     /// How many of them came.
     came: u64,
     back: mpsc::Sender<Back>,
+    /// What the window is to hear of it as soon as it asks, whatever it took of `back` by then.
+    news: Arc<Mutex<Vec<News>>>,
     wake: Wake,
     live: Arc<AtomicU64>,
     /// The newest generation of this plug-in ([`Plugins::newest`]).
@@ -1879,9 +1879,7 @@ impl PluginLoop {
             let started = opener(start).map(|(running, actions)| {
                 self.running = Some(running);
                 if let Some(news) = self.status.watch.began() {
-                    if self.back.send(Back::Did(Box::new(news))).is_ok() {
-                        (self.wake)();
-                    }
+                    self.news.lock().unwrap_or_else(PoisonError::into_inner).push(news);
                 }
                 actions
             });
@@ -2890,6 +2888,8 @@ pub struct Plugins {
     opened: Vec<String>,
     /// What their processes did and came to since [`Plugins::take_news`].
     news: Vec<News>,
+    /// The same, from the plug-ins' own threads.
+    told: Arc<Mutex<Vec<News>>>,
     /// The looks into plug-ins' memory under way ([`Plugins::judge`]): each ends with its own.
     looks: Vec<mpsc::Receiver<()>>,
     /// What the processes that are over did, by plug-in, with its version then.
@@ -2983,6 +2983,7 @@ impl Plugins {
             pasting: None,
             opened: Vec::new(),
             news: Vec::new(),
+            told: Arc::default(),
             looks: Vec::new(),
             courses: HashMap::new(),
             own: None,
@@ -3451,6 +3452,7 @@ impl Plugins {
             calls: rx,
             came: 0,
             back: self.results_to.clone(),
+            news: self.told.clone(),
             wake: self.wake.clone(),
             live: self.live.clone(),
             newest,
@@ -3978,10 +3980,6 @@ impl Plugins {
             }
             Back::Troubles(troubles) => {
                 self.tell(troubles);
-                Outcome::default()
-            }
-            Back::Did(news) => {
-                self.tell_of(*news);
                 Outcome::default()
             }
             Back::Due { run } => {
@@ -6457,13 +6455,11 @@ mod panel_tests {
         p.set_dark(true);
         turns();
         assert_eq!(*seen.lock().unwrap(), [Got::Open], "its first tree is not taken yet");
-        for of in ["started", "opened"] {
-            let back = p.results.try_recv().unwrap();
-            assert!(if of == "started" { matches!(back, Back::Did(_)) } else { matches!(back, Back::Opened { .. }) });
-            p.take(back);
-            turns();
-            assert_eq!(*seen.lock().unwrap(), [Got::Open], "nor is it with that it {of}");
-        }
+        let back = p.results.try_recv().unwrap();
+        assert!(matches!(back, Back::Opened { .. }));
+        p.take(back);
+        turns();
+        assert_eq!(*seen.lock().unwrap(), [Got::Open], "nor is it with that it opened");
         let back = p.results.try_recv().unwrap();
         p.take(back);
         turns();

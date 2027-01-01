@@ -587,13 +587,11 @@ impl Plugins {
         Some((&open.calls.as_ref()?.status.watch, self.open_plugin()?))
     }
 
-    pub(super) fn tell_of(&mut self, news: News) {
-        self.news.push(news);
-    }
-
     /// What happened since this was asked last.
     pub(in crate::app) fn take_news(&mut self) -> Vec<News> {
-        std::mem::take(&mut self.news)
+        let mut news = std::mem::take(&mut *self.told.lock().unwrap_or_else(PoisonError::into_inner));
+        news.append(&mut self.news);
+        news
     }
 
     /// What the plug-ins did until now is in no record after this.
@@ -613,7 +611,6 @@ impl Plugins {
         for back in self.results.try_iter().collect::<Vec<_>>() {
             match back {
                 Back::Troubles(troubles) => self.tell(troubles),
-                Back::Did(news) => self.tell_of(*news),
                 other => drop(self.results_to.send(other)),
             }
         }
@@ -778,8 +775,6 @@ mod tests {
             p.poll();
             std::thread::sleep(Duration::from_millis(5));
         }
-        // What it did until then is heard of.
-        p.poll();
     }
 
     /// Its panel opens, it does `what`, and the panel closes.
@@ -920,6 +915,8 @@ mod tests {
     fn only_one_that_started_is_said_to_have() {
         let did = |p: &mut Plugins| p.take_news().into_iter().filter_map(|n| if let News::Did(_, step) = n { Some(step.did) } else { None }).collect::<Vec<_>>();
         let (data, mut p) = begun("watch-starts", "");
+        // Whatever else the window did not take yet.
+        assert!(p.news.iter().all(|n| !matches!(n, News::Did(..))) && p.told.lock().unwrap().len() == 1);
         assert_eq!(did(&mut p), [Did::Started]);
         let first = watch(&p).inner().course.with(&Course::default());
         assert!(matches!(&first[..], [s] if s.did == Did::Started && s.claimed.is_some()), "{first:?}");

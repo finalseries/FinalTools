@@ -676,10 +676,17 @@ impl Record {
         if let [before, now] = &self.highs[..] {
             block(tr!("和上一版比较", "Compared with the version before"), &compared(before, now));
         }
-        let was = |now: String, first: Option<String>| first.map_or(now.clone(), |first| format!("{first} → {now}"));
-        let (first, made) = (self.first.as_ref(), self.made.as_ref());
-        let title = if first.is_some() && made.is_some() { tr!("内存由什么组成，刚启动 → 出问题时", "What the memory is made of, just started → now") } else { tr!("内存由什么组成", "What the memory is made of") };
-        let row = |name: &str, of: &dyn Fn(&Made) -> String| made.map_or(String::new(), |m| trf!("{name}：{}\n", "{name}: {}\n", was(of(m), first.map(of))));
+        // One that ended could not be looked into any more: what it was as it started is still worth telling.
+        let both: Vec<&Made> = self.first.iter().chain(&self.made).collect();
+        let times = match (&self.first, &self.made) {
+            (Some(_), Some(_)) => tr!("，刚启动 → 出问题时", ", just started → now"),
+            (Some(_), None) => tr!("，只有刚启动时的", ", only as it had just started"),
+            _ => "",
+        };
+        let row = |name: &str, of: &dyn Fn(&Made) -> String| match both.iter().map(|m| of(m)).collect::<Vec<_>>() {
+            all if all.is_empty() => String::new(),
+            all => trf!("{name}：{}\n", "{name}: {}\n", all.join(" → ")),
+        };
         let mut text = [
             row(tr!("1 MB 以上的大块", "Blocks of 1 MB or more"), &|m| bytes(m.large)),
             row(tr!("小块", "Smaller blocks"), &|m| bytes(m.small)),
@@ -687,19 +694,18 @@ impl Record {
             row(tr!("其他", "Other"), &|m| bytes(m.other)),
         ]
         .concat();
-        if let Some(largest) = made.map(|m| &m.largest).filter(|l| !l.is_empty()) {
+        if let Some(largest) = both.last().map(|m| &m.largest).filter(|l| !l.is_empty()) {
             let all: Vec<String> = largest.iter().map(|b| bytes(*b)).collect();
             text.push_str(&trf!("最大的几块：{}\n", "The largest: {}\n", all.join(tr!("、", ", "))));
         }
-        block(title, &text);
+        block(&format!("{}{times}", tr!("内存由什么组成", "What the memory is made of")), &text);
         let text = [
             row(tr!("线程", "Threads"), &|m| m.threads.to_string()),
             row(tr!("句柄", "Handles"), &|m| m.handles.to_string()),
             row(tr!("窗口与图形对象", "Windows and drawing objects"), &|m| m.objects.to_string()),
         ]
         .concat();
-        let title = if first.is_some() && made.is_some() { tr!("资源，刚启动 → 出问题时", "Resources, just started → now") } else { tr!("资源", "Resources") };
-        block(title, &text);
+        block(&format!("{}{times}", tr!("资源", "Resources")), &text);
         let all: Vec<String> = self.processes.iter().map(|p| trf!("{}：申请 {}，实际占用 {}", "{}: {} reserved, {} in use", p.told(), bytes(p.claimed), bytes(p.used))).collect();
         block(tr!("进程", "Processes"), &all.join("\n"));
         if self.trouble.is_end() && matches!(self.part, Part::Plugin(_)) {
@@ -1194,6 +1200,12 @@ mod tests {
         let bare = record(Trouble::Quit { code: Some(0xC000_0005), ran: 7_300, row: 1, sent: false }, 1000).text(1000);
         assert!(bare.contains("意外退出，退出代码 0xC0000005\n这次运行了 2 小时 1 分钟\n") && bare.contains("【进程】\n没有\n") && bare.contains("【内存由什么组成】\n没有\n"), "{bare}");
         assert!(bare.contains("【出错处与调用经过】\n没有，这个扩展没有给出\n"), "{bare}");
+        // It ended, and was looked into as it started only.
+        let ended = Record { first: r.first.clone(), ..record(quit(7), 1000) };
+        let text = ended.text(1000);
+        assert!(text.contains("【内存由什么组成，只有刚启动时的】\n1 MB 以上的大块：5 MB\n") && text.contains("最大的几块：5 MB、4 MB\n"), "{text}");
+        assert!(text.contains("【资源，只有刚启动时的】\n线程：3\n句柄：308\n"), "{text}");
+        assert!(with(Lang::En, || ended.text(1000)).contains("[Resources, only as it had just started]\nThreads: 3\n"));
         let files = Record { part: Part::Files, ..record(Trouble::NotStarted { code: None, row: 1 }, 1000) }.text(1000);
         assert!(!files.contains("扩展") && !files.contains("出错处"), "{files}");
     }
