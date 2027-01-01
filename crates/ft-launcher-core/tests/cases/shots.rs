@@ -629,7 +629,9 @@ fn the_menu() {
     use ShotItem::*;
     let answer = || {
         let odd = Hit { place: Place::File(vec![0x44, 0x3A, 0x5C, 0xD800]), ..hit("odd", Class::Picture) };
-        found(Asked::Shots, vec![hit("a.png", Class::Shot), hit("a.mp4", Class::Film), clip(7)], vec![odd])
+        let film = Hit { name: "odd film".into(), class: Class::Film, place: Place::File(vec![0x44, 0x3A, 0x5C, 0xD801]), ..odd.clone() };
+        let of_films = [hit("a.mp4", Class::Film), hit("b.gif", Class::Film), film];
+        found(Asked::Shots, [hit("a.png", Class::Shot), clip(7)].into_iter().chain(of_films).collect(), vec![odd])
     };
     let mut h = H::new();
     h.type_with("截图 a", answer());
@@ -638,12 +640,14 @@ fn the_menu() {
     assert!(h.ev(Event::ShotMenuChosen { place: place("a.png"), item: Pin }).is_empty(), "it was not offered");
     h.s.replace_extensions([], Some(Text::new("FinalTools 截图", "FinalTools Screenshot")));
     assert_eq!(h.menu("a.png"), [CopyPicture, Pin, OpenLocation, CopyPath]);
-    assert_eq!(h.menu("a.mp4"), [OpenLocation, CopyPath]);
+    assert_eq!(h.menu("a.mp4"), [CopyFile, OpenLocation, CopyPath]);
+    assert_eq!(h.menu("b.gif"), [CopyFile, OpenLocation, CopyPath], "made from a recording");
+    assert_eq!(h.menu("odd film"), [OpenLocation], "its path is no text");
     assert_eq!(h.menu("Clip(7)"), [CopyPicture, Pin]);
     assert_eq!(h.menu("odd"), [CopyPicture, Pin, OpenLocation], "its path is no text");
     assert!(h.ev(Event::ShotMenuChosen { place: place("gone.png"), item: OpenLocation }).is_empty());
 
-    for (at, item, back) in [(place("a.png"), CopyPicture, true), (place("a.png"), OpenLocation, false), (Place::Clip(7), Pin, false)] {
+    for (at, item, back) in [(place("a.png"), CopyPicture, true), (place("b.gif"), CopyFile, true), (place("a.png"), OpenLocation, false), (Place::Clip(7), Pin, false)] {
         let mut h = H::new();
         h.s.replace_extensions([], Some(Text::new("FinalTools 截图", "FinalTools Screenshot")));
         h.type_with("截图 a", answer());
@@ -654,6 +658,10 @@ fn the_menu() {
         let failed = |h: &mut H, failure| h.ev(Event::ActionFinished { ticket, outcome: ActionOutcome::Failed(failure) });
         if let Place::Clip(_) = at {
             assert_eq!(failed(&mut h, Failure::Missing), [Effect::Notify(Notice::ShotGone), Effect::ShotGone { place: at }]);
+        } else if item == CopyFile {
+            // It leaves the results as well (REQ-1521).
+            let fx = failed(&mut h, Failure::Missing);
+            assert!(fx.contains(&Effect::Notify(Notice::FileFailed { name: "b.gif".into() })) && fx.contains(&Effect::ShotGone { place: at }), "{fx:?}");
         } else if item == CopyPicture {
             assert_eq!(failed(&mut h, Failure::ClipboardBusy), [Effect::Notify(Notice::ShotFailed { item, failure: Failure::ClipboardBusy })]);
         }

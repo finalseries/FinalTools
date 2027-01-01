@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use ft_actions_core::action::{Failure, Outcome, Power};
 use ft_actions_win::{Kind, Seen, Start, System};
-use ft_clip_core::content::{Content, ImageBody, TextBody};
+use ft_clip_core::content::{Content, FilePath, FilesBody, ImageBody, PathKind, TextBody};
 use ft_clip_core::dib;
 use ft_clip_core::history::Refusal;
 use ft_clip_core::model::ItemId;
@@ -253,7 +253,12 @@ impl ThisRun<'_> {
 
     /// With `Done` comes the clipboard's number for this write.
     fn copied(&self, engine: Arc<Engine>, content: Content) -> (Outcome, Option<u32>) {
-        match self.by_engine(engine, move |e| e.copy_for_user(content)) {
+        self.copied_if(engine, content, || Ok(()))
+    }
+
+    /// [`Self::copied`], if nothing speaks against it right before the write.
+    fn copied_if(&self, engine: Arc<Engine>, content: Content, check: impl FnOnce() -> Result<(), Failure> + Send + 'static) -> (Outcome, Option<u32>) {
+        match self.by_engine(engine, move |e| check().map(|()| e.copy_for_user(content))).flatten() {
             Ok(WriteOutcome::Written { seq }) => (Outcome::Done, Some(seq)),
             Ok(WriteOutcome::Busy) => (Outcome::Failed(Failure::ClipboardBusy), None),
             Ok(WriteOutcome::Emptied { .. }) => (Outcome::Failed(Failure::ClipboardEmptied), None),
@@ -280,6 +285,25 @@ impl ThisRun<'_> {
                 Some(bitmap) => ft_actions_win::write_bitmap(&bitmap, &|| self.go_ahead()).0,
                 None => Outcome::Failed(Failure::Refused),
             },
+            Found::Closed => Outcome::Failed(Failure::ClipboardBusy),
+        }
+    }
+
+    /// A file itself, as the history writes its file items (15's REQ-1523). `there` is asked right before the write, also after
+    /// a wait for the clipboard: for a file that is gone the clipboard stays as it is.
+    pub fn copy_file(&self, path: String, there: impl Fn() -> Result<(), Failure> + Send + 'static) -> Outcome {
+        match self.engine.settled(self.deadline) {
+            Found::Ready(engine) => self.copied_if(engine, Content::Files(FilesBody::new(vec![FilePath { path, kind: PathKind::File }])), there).0,
+            Found::StillStarting => Outcome::Failed(Failure::TooLate),
+            Found::Failed => {
+                let why = std::cell::Cell::new(None);
+                let go = || {
+                    why.set(there().err());
+                    why.get().is_none() && self.go_ahead()
+                };
+                let outcome = ft_actions_win::write_file(&path, &go).0;
+                why.get().map_or(outcome, Outcome::Failed)
+            }
             Found::Closed => Outcome::Failed(Failure::ClipboardBusy),
         }
     }
@@ -484,6 +508,12 @@ mod tests {
         let run = ThisRun { base: &base, engine: &engine, deadline: Instant::now() + RUN_WITHIN, started: 0, seen: &|_| {} };
         assert_eq!(run.snip(), Outcome::Done);
         assert_eq!(*base.0.lock().unwrap(), 1);
+
+        // A file that is gone is not copied, also without the engine (15's REQ-1523). Nothing here gets as far as the clipboard.
+        engine.publish(Slot::Failed);
+        for why in [Failure::Missing, Failure::Refused] {
+            assert_eq!(run.copy_file(r"D:\gone.mp4".into(), move || Err(why)), Outcome::Failed(why));
+        }
     }
 
     #[test]
