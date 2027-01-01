@@ -831,7 +831,7 @@ impl Live {
         }
         let mut rows = Vec::new();
         if let Some(place) = &p.place {
-            if here.is_some() {
+            if !p.is_stopped() {
                 rows.push(kit::row(ids::PLAIN, text::claimed(), kit::info(&text::has(place.claimed.or(p.claimed)))).detail(text::claimed_note()));
             }
             rows.push(kit::row(ids::PLAIN, text::limit(), kit::info(&bytes(place.limit))).detail(&place.from));

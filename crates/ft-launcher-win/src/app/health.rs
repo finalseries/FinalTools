@@ -6,7 +6,7 @@
 //! them while the page shows. The records are in one file in the data folder; one that cannot be written changes nothing else.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -122,6 +122,10 @@ mod text {
         tr!("没有启动成功，稍后会再试", "It could not start, and is tried again later")
     }
 
+    pub fn unread() -> &'static str {
+        tr!("读不到它的占用", "What it uses can’t be read")
+    }
+
     pub fn no_folder() -> &'static str {
         tr!("存放索引的文件夹不能使用", "The folder for its index can’t be used")
     }
@@ -154,7 +158,7 @@ struct Hub {
     dirty: bool,
     /// What happened, for a record of this program; what of it a plug-in's says too; and for one of the file search.
     main: Course,
-    around: Course,
+    around: VecDeque<(Instant, Step)>,
     search: Course,
     /// What went wrong with plug-ins that ended, for a while.
     ended: Vec<(String, Trouble, u64)>,
@@ -167,8 +171,8 @@ struct Hub {
     files_since: Option<u64>,
     /// How the file search stood last.
     stood: Option<Search>,
-    /// When the person cleared all this, also in seconds since 1970: what was found or happened before is not written down after.
-    cleared: Option<(Instant, u64)>,
+    /// When the person cleared all this: what was found before is not written down after.
+    cleared: Option<Instant>,
 }
 
 thread_local! {
@@ -255,7 +259,7 @@ impl Hub {
             unread,
             dirty,
             main: Course::default(),
-            around: Course::default(),
+            around: VecDeque::new(),
             search: Course::default(),
             ended: Vec::new(),
             away: Some(Instant::now()),
@@ -269,7 +273,7 @@ impl Hub {
 
     /// Whether what was found at `at` is of before the last clearing.
     fn is_over(&self, at: Instant) -> bool {
-        self.cleared.is_some_and(|(cleared, _)| at <= cleared)
+        self.cleared.is_some_and(|cleared| at <= cleared)
     }
 
     fn save(&mut self) -> bool {
@@ -304,10 +308,7 @@ impl Hub {
         self.keep();
     }
 
-    fn note(&mut self, mut record: Record, again: bool) {
-        if let Some((_, cleared)) = self.cleared {
-            record.course.retain(|s| s.at > cleared);
-        }
+    fn note(&mut self, record: Record, again: bool) {
         log(&format!("health: a record about {}", match &record.part {
             Part::Main => "the main program",
             Part::Screenshot => "the screenshot program",
@@ -346,15 +347,18 @@ impl Hub {
         let of = &f.of;
         if f.trouble.is_end() {
             self.ended.retain(|(id, ..)| *id != of.id);
-            self.ended.push((of.id.clone(), f.trouble, now()));
+            self.ended.push((of.id.clone(), f.trouble, f.when));
         }
         if self.is_over(f.at) {
             return;
         }
         // What it wrote while it ran, if nobody wrote since: a later text is a later failure's.
         let wrote = f.ran.and_then(|(began, over)| written(&self.said_in(&of.id)).filter(|w| (nanos(began)..=nanos(over)).contains(w)));
+        // What happened around it until then, and not what did before this was heard of.
+        let mut around = Course::default();
+        self.around.iter().filter(|(at, _)| *at <= f.at).for_each(|(_, step)| around.push(step.clone()));
         let record = self.record(Part::Plugin(of.id.clone()), of.name.clone(), of.version.clone(), f.trouble);
-        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&self.around), wrote, ..record };
+        let record = Record { clue: f.clue, made: f.made, first: f.first, processes: processes(f.processes, Some(&of.program)), course: f.course.with(&around), wrote, at: f.when, ..record };
         self.note(record, f.again);
     }
 
@@ -418,7 +422,10 @@ pub(super) fn did(did: Did) {
     on(|h| {
         let step = Step { at: now(), who: None, did, claimed };
         if matches!(did, Did::Summoned | Did::CentreOpened | Did::CentreLeft | Did::Woke) {
-            h.around.push(Step { claimed: None, ..step.clone() });
+            if h.around.len() >= health::STEPS {
+                h.around.pop_front();
+            }
+            h.around.push_back((Instant::now(), Step { claimed: None, ..step.clone() }));
         }
         h.main.push(step);
     });
@@ -515,6 +522,7 @@ fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
         Record { course, ..h.record(part, name, h.version.clone(), trouble) }
     });
     let Some(record) = record else { return };
+    let plain = record.clone();
     let (looks, looked) = mpsc::channel::<()>();
     let thread = std::thread::Builder::new().name("health-look".into()).spawn(move || {
         let found = Found { record, made: made_of(&pids), processes: each_of(&pids), at };
@@ -528,13 +536,18 @@ fn look_into(part: Part, trouble: Trouble, pids: Vec<u32>) {
             all.retain(|l| l.try_recv() == Err(mpsc::TryRecvError::Empty));
             all.push(looked);
         }
-        Err(_) => log("health: a program could not be looked into"),
+        Err(_) => {
+            log("health: a program could not be looked into");
+            on(|h| h.note(plain, true));
+        }
     }
 }
 
 /// [`WM_HEALTH`]
 pub(super) fn arrived() {
-    for f in std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner)) {
+    let mut all = std::mem::take(&mut *FOUND.lock().unwrap_or_else(PoisonError::into_inner));
+    all.sort_by_key(|f| f.at);
+    for f in all {
         on(|h| {
             if !h.is_over(f.at) {
                 h.note(Record { made: f.made, processes: processes(f.processes, None), ..f.record }, true);
@@ -556,11 +569,12 @@ pub(super) fn files_stand() {
             Index::Building => (Some(Search::Building), None),
             Index::CatchingUp => (Some(Search::CatchingUp), None),
             Index::Current => (Some(Search::Current), None),
-            Index::NoFolder => (Some(Search::Stopped), Some(())),
+            Index::NoFolder => (Some(Search::Stopped), Some(Trouble::NoFolder)),
         },
         // That it ended by itself is a crash record, if it is any (REQ-464 ①).
         Health::Stopped(Why::Ended) => (Some(Search::Stopped), None),
-        Health::Stopped(_) => (Some(Search::Stopped), Some(())),
+        Health::Stopped(Why::NoFolder) => (Some(Search::Stopped), Some(Trouble::NoFolder)),
+        Health::Stopped(_) => (Some(Search::Stopped), Some(Trouble::NotStarted { code: None, row: 1 })),
     };
     let claimed = usage::claimed(FILES_PID.load(Ordering::Acquire));
     let new = on(|h| {
@@ -578,8 +592,8 @@ pub(super) fn files_stand() {
         }
         true
     });
-    if new == Some(true) && bad.is_some() {
-        look_into(Part::Files, Trouble::NotStarted { code: None, row: 1 }, Vec::new());
+    if let Some(trouble) = bad.filter(|_| new == Some(true)) {
+        look_into(Part::Files, trouble, Vec::new());
     }
     files_read();
 }
@@ -662,7 +676,7 @@ fn files_now() -> Option<PartNow> {
                     let state = health::of_memory(r.claimed, place.limit);
                     (state, memory_why(state, r.claimed, place.limit).into_iter().collect(), Some(place))
                 }
-                (Index::Current, _, place) => (State::Unjudged, vec![tr!("读不到它的占用", "What it uses can’t be read").to_string()], place),
+                (Index::Current, _, place) => (State::Unjudged, vec![text::unread().to_string()], place),
             }
         }
     };
@@ -677,6 +691,7 @@ fn plugin_state(seen: &Seen, limit: u64) -> (State, Vec<String>) {
             Some(job) => text::works(job),
             None if seen.panel => text::panel().into(),
             None if seen.window => text::window().into(),
+            None if seen.unread => text::unread().into(),
             None => text::soon().into(),
         };
         return (State::Unjudged, vec![why]);
@@ -815,12 +830,13 @@ pub(super) fn count() -> (usize, u64) {
 pub(super) fn clear() -> bool {
     // What was found already goes with the rest, and what is being looked into is not written down when it comes.
     take_news();
+    with(|a| a.plugins.forget_done());
     on(|h| {
         match std::fs::remove_file(&h.file) {
             Err(e) if e.kind() != ErrorKind::NotFound => return false,
             _ => {}
         }
-        (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some((Instant::now(), now())));
+        (h.kept, h.unread, h.dirty, h.cleared) = (Kept::default(), false, false, Some(Instant::now()));
         (h.main, h.around, h.search) = Default::default();
         true
     })
@@ -866,7 +882,7 @@ mod tests {
     fn facts(id: &str, trouble: Trouble) -> Facts {
         let of = Of { id: id.into(), name: Name { zh: id.into(), en: id.into() }, version: "1.0.0".into(), program: "echo.exe".into(), memory: None };
         let each = |name: &str| (Some(name.to_string()), Reading { claimed: 30 * MB, used: 20 * MB, ..Reading::default() });
-        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), ran: None }
+        Facts { of: Arc::new(of), trouble, again: true, clue: None, made: None, first: None, processes: vec![each("echo.exe"), each("秘密.exe")], course: Course::default(), at: Instant::now(), when: now(), ran: None }
     }
 
     const QUIT: Trouble = Trouble::Quit { code: Some(7), ran: 60, row: 1, sent: false };
@@ -959,17 +975,22 @@ mod tests {
         let [r] = &kept.records[..] else { panic!("{kept:?}") };
         assert!(r.part == Part::Main && r.trouble == trouble && r.made.is_some() && r.processes.len() == 1, "{r:?}");
         assert_eq!(r.course.iter().map(|s| s.did).collect::<Vec<_>>(), [Did::Woke]);
+        // A plug-in's is of its moment too, though it is heard of later.
+        std::thread::sleep(Duration::from_millis(2));
+        let found = Facts { when: now() - 9, ..facts("echo", QUIT) };
+        std::thread::sleep(Duration::from_millis(2));
+        did(Did::CentreOpened);
+        let of_last = || on(|h| (h.kept.records.iter().find(|r| r.part != Part::Main).unwrap().clone(), h.kept.records.len())).unwrap();
+        on(|h| h.take(found));
+        let (r, _) = of_last();
+        assert!(r.at <= now() - 9 && r.course.iter().map(|s| s.did).eq([Did::Woke, Did::Summoned]), "{r:?}");
         // What happened before all was cleared is in no record after it.
         assert!(clear());
-        on(|h| {
-            h.cleared = h.cleared.map(|(at, secs)| (at, secs - 5));
-            let step = |ago, did| Step { at: now() - ago, who: None, did, claimed: None };
-            let mut course = Course::default();
-            course.push(step(9, Did::PanelOpened));
-            course.push(step(1, Did::PanelClosed));
-            h.take(Facts { course, at: Instant::now() + Duration::from_secs(1), ..facts("echo", QUIT) });
-            assert_eq!(h.kept.records[0].course.iter().map(|s| s.did).collect::<Vec<_>>(), [Did::PanelClosed]);
-        });
+        std::thread::sleep(Duration::from_millis(2));
+        did(Did::CentreLeft);
+        on(|h| h.take(facts("echo", QUIT)));
+        let (r, all) = of_last();
+        assert!(all == 1 && r.course.iter().map(|s| s.did).eq([Did::CentreLeft]), "{r:?}");
         HUB.with(|h| h.borrow_mut().take());
     }
 

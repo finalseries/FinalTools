@@ -384,6 +384,8 @@ pub enum Trouble {
     Hung { job: Option<Job>, ms: u64 },
     /// It did not come as far as to answer once.
     NotStarted { code: Option<u32>, row: u32 },
+    /// The file search runs, and can't use the folder for its index.
+    NoFolder,
 }
 
 impl Trouble {
@@ -405,6 +407,7 @@ impl Trouble {
             Trouble::Quit { .. } => tr!("意外退出", "Quit unexpectedly").into(),
             Trouble::Hung { .. } => tr!("没有反应，已经结束", "Stopped responding and was ended").into(),
             Trouble::NotStarted { .. } => tr!("没有启动成功", "Could not start").into(),
+            Trouble::NoFolder => tr!("存放索引的文件夹不能使用", "The folder for its index can’t be used").into(),
         }
     }
 
@@ -424,6 +427,7 @@ impl Trouble {
             Trouble::Hung { job: Some(job), ms } => trf!("没有反应，已经结束\n当时在处理{}，等了 {}", "Stopped responding and was ended\nIt was at {} for {}", job.name(), span(ms)),
             Trouble::Hung { job: None, ms } => trf!("没有反应，已经结束\n等了 {}", "Stopped responding and was ended\nAfter {}", span(ms)),
             Trouble::NotStarted { code: c, row: n } => trf!("没有启动成功，{}{}", "Could not start, {}{}", code(c), row(n)),
+            Trouble::NoFolder => self.short(),
         }
     }
 }
@@ -689,7 +693,7 @@ impl Kept {
     }
 
     /// Takes `new` in. One that is kept already becomes what this one says, and counts one more unless it is only the latest of
-    /// what it was about (`again` is false).
+    /// what it was about (`again` is false). One from before the one that is kept, which took longer to be looked into, only counts.
     pub fn take(&mut self, mut new: Record, again: bool, now: u64) {
         (new.times, new.alike) = (1, 1);
         new.processes.truncate(PROCESSES);
@@ -701,8 +705,9 @@ impl Kept {
             let old = self.records.remove(at);
             let one = u32::from(again);
             new.times = old.times.saturating_add(one);
-            if new.is_alike(&old) {
-                new.alike = old.alike.saturating_add(one);
+            new.alike = if new.is_alike(&old) { old.alike.saturating_add(one) } else { 1 };
+            if new.at < old.at {
+                new = Record { times: new.times, alike: if new.is_alike(&old) { new.alike } else { old.alike }, ..old };
             }
         }
         self.records.insert(0, new);
@@ -858,8 +863,11 @@ mod tests {
         // The same once more, only newer: nothing is counted.
         kept.take(record(quit(101), 21), false, 21);
         assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at), (2, 2, 21));
+        // One that happened before, and was looked into for longer, is counted and takes nobody's place.
+        kept.take(Record { app: "late".into(), ..record(quit(101), 15) }, true, 22);
+        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at, kept.records[0].app.as_str()), (3, 3, 21, "0.22.0"));
         kept.take(record(quit(5), 30), true, 30);
-        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].clue()), (3, 1, None));
+        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].clue()), (4, 1, None));
         kept.take(record(Trouble::Hung { job: Some(Job::Input), ms: 10_000 }, 40), true, 40);
         kept.take(Record { version: "1.1.0".into(), ..record(quit(5), 50) }, true, 50);
         kept.take(Record { part: Part::Main, ..record(quit(5), 60) }, true, 60);

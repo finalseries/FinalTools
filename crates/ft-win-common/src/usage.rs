@@ -42,6 +42,8 @@ pub struct Anatomy {
     pub objects: u32,
 }
 
+/// A page of memory, on every processor this runs on.
+const PAGE: usize = 4096;
 /// A block this large is a large one.
 pub const LARGE: u64 = 1 << 20;
 /// How many of the largest are told.
@@ -111,7 +113,7 @@ impl Open {
             if all {
                 // Bit 8 of a page says whether others may have it too.
                 let own = pages[1..].iter().take(there).filter(|p| **p & (1 << 8) == 0).count();
-                return Some(own as u64 * 4096);
+                return Some((own * PAGE) as u64);
             }
             if there < pages.len() {
                 return None;
@@ -194,10 +196,31 @@ pub fn program(pid: u32) -> Option<PathBuf> {
 
 /// What the memory of process `pid` is made of, which takes up to some tens of milliseconds; none where not all of it was seen.
 pub fn anatomy(pid: u32) -> Option<Anatomy> {
+    let process = Open::new(pid, PROCESS_QUERY_INFORMATION)?;
+    // It goes on meanwhile: what does not add up is looked at again.
+    let found = (0..3).find_map(|_| parts(&process).transpose()).and_then(Result::ok)?;
+    (!process.is_over()).then(|| Anatomy { threads: threads(pid), ..found })
+}
+
+/// How much of this memory of a program file, a page of which was written to, is the process's alone: a file may have parts that all
+/// who use it write to together.
+fn own_pages(process: &Open, base: usize, size: usize) -> Option<u64> {
+    use windows::Win32::System::ProcessStatus::{QueryWorkingSetEx, PSAPI_WORKING_SET_EX_INFORMATION};
+    let mut pages: Vec<PSAPI_WORKING_SET_EX_INFORMATION> = (base..base + size).step_by(PAGE).map(|at| PSAPI_WORKING_SET_EX_INFORMATION { VirtualAddress: at as *mut _, ..Default::default() }).collect();
+    // SAFETY: the handle is owned throughout the call, which fills in the list it is given, told by its size in bytes. Each answer is
+    // also one number, in which bit 15 says that others may have the page too, whether it is in memory or not.
+    // https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-psapi_working_set_ex_block
+    unsafe {
+        QueryWorkingSetEx(process.handle(), pages.as_mut_ptr().cast(), size_of_val(&pages[..]) as u32).ok()?;
+        Some((pages.iter().filter(|p| p.VirtualAttributes.Flags & (1 << 15) == 0).count() * PAGE) as u64)
+    }
+}
+
+/// One look at all of it, without the threads. `Ok(None)` when what was seen is more than there is; an error when it could not be
+/// seen.
+fn parts(process: &Open) -> Result<Option<Anatomy>, ()> {
     use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
     use windows::Win32::System::Threading::{GetGuiResources, GetProcessHandleCount, GR_GDIOBJECTS, GR_USEROBJECTS};
-    let process = Open::new(pid, PROCESS_QUERY_INFORMATION)?;
-    let claimed = process.memory()?.0;
     let (mut blocks, mut code) = (Vec::<(usize, u64)>::new(), 0u64);
     let (mut at, mut region) = (0usize, MEMORY_BASIC_INFORMATION::default());
     loop {
@@ -207,7 +230,7 @@ pub fn anatomy(pid: u32) -> Option<Anatomy> {
         if unsafe { VirtualQueryEx(process.handle(), Some(at as *const _), &mut region, size_of_val(&region)) } == 0 {
             // Past the last address it is this that is wrong with the question.
             if io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER.0 as i32) {
-                return None;
+                return Err(());
             }
             break;
         }
@@ -220,7 +243,7 @@ pub fn anatomy(pid: u32) -> Option<Anatomy> {
                     None => blocks.push((base, size as u64)),
                 }
             } else if region.Type == MEM_IMAGE && [PAGE_READWRITE, PAGE_EXECUTE_READWRITE].contains(&region.Protect) {
-                code += size as u64;
+                code += own_pages(process, region.BaseAddress as usize, size).ok_or(())?;
             }
         }
         let Some(next) = (region.BaseAddress as usize).checked_add(size).filter(|next| *next > at) else { break };
@@ -236,10 +259,11 @@ pub fn anatomy(pid: u32) -> Option<Anatomy> {
     // SAFETY: the handle is owned throughout the calls, of which one writes one number.
     // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguiresources
     let objects = unsafe {
-        let _ = GetProcessHandleCount(process.handle(), &mut handles);
+        GetProcessHandleCount(process.handle(), &mut handles).map_err(drop)?;
         GetGuiResources(process.handle(), GR_GDIOBJECTS) + GetGuiResources(process.handle(), GR_USEROBJECTS)
     };
-    (!process.is_over()).then(|| Anatomy { large, small, code, other: claimed.saturating_sub(large + small + code), largest: sizes, threads: threads(pid), handles, objects })
+    let (claimed, _) = process.memory().ok_or(())?;
+    Ok(claimed.checked_sub(large + small + code).map(|other| Anatomy { large, small, code, other, largest: sizes, threads: 0, handles, objects }))
 }
 
 /// How many threads process `pid` has; 0 when that is not told.
@@ -381,6 +405,7 @@ mod tests {
         assert!(after.large >= before.large + (90 << 20), "{before:?} {after:?}");
         assert!(after.largest[0] >= 96 << 20 && after.largest.len() <= LARGEST && after.largest.is_sorted_by(|a, b| a >= b));
         assert!(after.threads >= 1 && after.handles > 0 && after.code > 0);
+        assert!(after.large + after.small + after.code + after.other <= claimed(pid).unwrap() + (16 << 20), "{after:?}");
         assert_eq!(block[9], 1);
     }
 }
