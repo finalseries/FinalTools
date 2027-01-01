@@ -294,6 +294,17 @@ impl Moment {
         Moment(Some(Instant::now()), *turn)
     }
 
+    /// What `read` reads, with the moment of that: where a [`Moment::border`] comes meanwhile it is read again, so that both are on one
+    /// side of it.
+    pub fn of<T>(mut read: impl FnMut() -> T) -> (T, Moment) {
+        loop {
+            let (at, got) = (Moment::now(), read());
+            if at.1.border == Moment::now().1.border {
+                return (got, at);
+            }
+        }
+    }
+
     /// Now, for what happens around the plug-ins and is put between what they do later ([`Course::with`]): what one did before is not
     /// taken together with what it does after.
     pub fn around() -> Moment {
@@ -399,7 +410,9 @@ pub struct Course(Vec<Step>);
 
 impl Course {
     /// Takes `step` in where it belongs: one may be heard of late. Where there are too many the first two that are the same thing done
-    /// become one, if nothing happened around them in between; only where there are none the first of all goes.
+    /// become one, if nothing happened around them in between; only where there are none the first of all goes. Nothing is heard of later
+    /// that was between those two: what is done several times is only in a plug-in's own course, which takes each of its steps as it
+    /// happens, under one lock. What is heard of late is for FinalTools' own courses, which have none of them.
     pub fn push(&mut self, step: Step) {
         self.0.insert(self.0.partition_point(|s| s.order() <= step.order()), step);
         if self.0.len() > HELD {
@@ -1151,6 +1164,16 @@ mod tests {
         often.push(now(1));
         often.push(now(2));
         assert!(matches!(often.since(then).with(&Course::default())[..], [Step { did: Did::Done { times: 2, ms: 2, .. }, .. }]), "{often:?}");
+        // What is read while a border comes is read again after it.
+        let mut reads = 0;
+        let (read, at) = Moment::of(|| {
+            reads += 1;
+            if reads == 1 {
+                Moment::border();
+            }
+            (reads, Moment::now().1.border)
+        });
+        assert!(read.0 >= 2 && read.1 == at.1.border, "{read:?}");
         let turns = [Moment::now(), Moment::around(), Moment::now()].map(|m| m.1);
         assert!(turns[0].around < turns[1].around && turns[1].around <= turns[2].around, "{turns:?}");
         let mut other = Course::default();

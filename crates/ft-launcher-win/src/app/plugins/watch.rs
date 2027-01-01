@@ -375,9 +375,9 @@ impl Watch {
             return (false, false);
         }
         // Its time of the processor is of this moment; the rest takes longer to read.
-        let (cpu, at, clock) = (i.stop.cpu(), Moment::now(), i.clock());
+        let ((cpu, clock, read), at) = Moment::of(|| (i.stop.cpu(), i.clock(), sample(&i.stop.members())));
         let Some(rest) = i.rest.as_mut() else { return (false, false) };
-        let now_is = cpu.zip(sample(&i.stop.members()));
+        let now_is = cpu.zip(read);
         let judged = now_is.and_then(|(cpu, (each, all))| Some((each, rest.judge(clock, all.claimed, cpu, self.of.limit())?)));
         let (each, judged) = judged.unzip();
         // What it was before says nothing of now.
@@ -488,8 +488,8 @@ impl Inner {
         if over.is_none() && panel == self.panel && window == self.window {
             return false;
         }
-        let claimed = self.stop.claimed();
-        let (at, moment) = (now(), Moment::now());
+        let (claimed, moment) = Moment::of(|| self.stop.claimed());
+        let at = now();
         let mut add = |did| self.course.push(Step { at, who: None, did, claimed, moment });
         match (self.panel, panel) {
             (false, true) => add(Did::PanelOpened),

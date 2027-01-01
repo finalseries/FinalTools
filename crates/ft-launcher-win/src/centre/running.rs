@@ -581,17 +581,20 @@ impl Live {
         }
         // Over less than this a share says little.
         let before = self.samples.iter().rev().find(|s| at.saturating_duration_since(s.at) >= Duration::from_secs(1));
-        let shares = now.parts.iter().map(|p| {
+        let spent: Vec<Option<(f64, Instant, Instant)>> = now.parts.iter().map(|p| {
             let before = before?;
             let was = before.parts.iter().find(|b| b.part == p.part)?.used?;
             // One that was started again has none of its own before.
             let used = p.used.filter(|u| u.began == was.began)?;
-            let between = used.at.unwrap_or(at).saturating_duration_since(was.at.unwrap_or(before.at));
-            let over = between.as_secs_f64() * f64::from(now.processors.max(1));
             let spent = used.cpu?.checked_sub(was.cpu?)?.as_secs_f64();
-            (over > 0.0).then(|| (spent / over).min(1.0))
-        });
-        let shares = shares.collect();
+            Some((spent, was.at.unwrap_or(before.at), used.at.unwrap_or(at)))
+        }).collect();
+        // They are read one after the other: each share is of the whole time over which any was, so that all together are no more than
+        // there is.
+        let read = || spent.iter().flatten();
+        let over = read().map(|s| s.2).max().zip(read().map(|s| s.1).min()).map_or(Duration::ZERO, |(to, from)| to.saturating_duration_since(from));
+        let over = over.as_secs_f64() * f64::from(now.processors.max(1));
+        let shares = spent.iter().map(|s| s.filter(|_| over > 0.0).map(|(spent, ..)| (spent / over).min(1.0))).collect();
         // Once it is over its page shows it as it was last: it may be another version since, or called otherwise in another language.
         for view in &mut self.views {
             let View::Part(shown) = view else { continue };
@@ -675,7 +678,9 @@ impl Sample {
 
     /// All of those `of` holds for; none when none of them could be read.
     fn all(&self, kind: usize, of: impl Fn(&PartNow) -> bool) -> Option<f64> {
-        (0..self.parts.len()).filter(|i| of(&self.parts[*i])).filter_map(|i| self.use_of(i, kind)).reduce(|a, b| a + b)
+        let all = (0..self.parts.len()).filter(|i| of(&self.parts[*i])).filter_map(|i| self.use_of(i, kind)).reduce(|a, b| a + b);
+        // Windows counts that time in steps of its own.
+        if kind == 1 { all.map(|share| share.min(1.0)) } else { all }
     }
 
     /// The time of the processor was read, and there is none before to go by.
@@ -1361,6 +1366,29 @@ mod tests {
         assert!(idle());
         event(&Event::Choose(ids::MINUTE, 1));
         assert!(!idle());
+        leave();
+    }
+
+    /// Two that were read one after the other, and had the whole processor one after the other, had no more than all of it.
+    #[test]
+    fn all_together_have_no_more_than_there_is() {
+        let start = Instant::now();
+        let read = |mine: (u64, u64), others: (u64, u64)| {
+            let of = |p: Part, (ms, at)| {
+                let p = part(p, 20, ms, State::Well);
+                PartNow { used: p.used.map(|u| Used { at: Some(start + Duration::from_millis(at)), ..u }), ..p }
+            };
+            RunningNow { parts: vec![of(Part::Main, mine), of(plugin("echo"), others)], processors: 1, ..RunningNow::default() }
+        };
+        begun(RunningNow::default());
+        with_live(|l| {
+            l.samples.clear();
+            l.take(read((0, 0), (0, 500)), start, true);
+            l.take(read((2_000, 2_000), (500, 2_500)), start + Duration::from_millis(2_500), true);
+        });
+        event(&Event::Choose(ids::KIND, 1));
+        let u = usage();
+        assert_eq!((u.total.as_str(), u.shares.iter().map(|s| s.part).sum::<u32>()), ("100.0%", 1000), "{u:?}");
         leave();
     }
 
