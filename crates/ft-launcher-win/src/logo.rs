@@ -1,11 +1,9 @@
 //! The brand logo of the input row: the owner's in-app logo (a round silver-rimmed F), pre-rendered by the brand
 //! tool at the exact pixel sizes the row needs at 100, 125, 150, 175 and 200 percent, as premultiplied BGRA rows,
-//! top row first. The bytes are decoded from the committed base64 text at compile time: the row never loads or
+//! top row first. The bytes are decoded from the committed base64 text at compile time: the program never loads or
 //! decodes a picture file for the logo. Where it sits in the row is `ft-ui`'s business.
 
-use ft_ui::picture::Picture;
-
-use crate::base64::{decode, decoded_len};
+use crate::base64::decode;
 
 /// The pre-rendered sides, in pixels: the logo's 28 DIP at 96, 120, 144, 168 and 192 DPI.
 pub const SIDES: [u32; 5] = [28, 35, 42, 49, 56];
@@ -15,14 +13,6 @@ static PX35: [u8; 35 * 35 * 4] = decode(include_bytes!("../../../assets/brand/in
 static PX42: [u8; 42 * 42 * 4] = decode(include_bytes!("../../../assets/brand/in-app-logo-42.bgra.b64"));
 static PX49: [u8; 49 * 49 * 4] = decode(include_bytes!("../../../assets/brand/in-app-logo-49.bgra.b64"));
 static PX56: [u8; 56 * 56 * 4] = decode(include_bytes!("../../../assets/brand/in-app-logo-56.bgra.b64"));
-
-const LARGE_TEXT: &[u8] = include_bytes!("../../../assets/brand/setup-logo-208.png.b64");
-static LARGE: [u8; decoded_len(LARGE_TEXT)] = decode(LARGE_TEXT);
-
-/// The logo 208 pixels on a side, for where it is shown larger than in the row.
-pub fn large() -> Option<Picture> {
-    Picture::from_encoded(&LARGE)
-}
 
 /// The pixels pre-rendered at `side`, if that side is one of [`SIDES`].
 pub fn pixels(side: u32) -> Option<&'static [u8]> {

@@ -142,6 +142,8 @@ pub(super) struct Covers {
     before: HashMap<(ImageId, u32, u32), Picture>,
     /// The small cards in sight, as the host was told.
     seen: Rc<RefCell<HashSet<(Id, usize)>>>,
+    /// The small cards there are in this frame.
+    there: HashSet<(Id, usize)>,
 }
 
 impl Covers {
@@ -153,13 +155,16 @@ impl Covers {
         img(ImageSource::Render(made.0.clone()))
     }
 
-    /// The frame is made: what was drawn before and is not now leaves the atlas.
-    pub(super) fn finish_frame(&mut self, window: &mut Window) {
+    /// The frame is made: what was drawn before and is not now leaves the atlas. The small cards that were in sight and are
+    /// no longer there at all.
+    pub(super) fn finish_frame(&mut self, window: &mut Window) -> Vec<(Id, usize)> {
         for picture in std::mem::replace(&mut self.before, std::mem::take(&mut self.now)).into_values() {
             if !self.before.values().any(|p| *p == picture) {
                 let _ = window.drop_image(picture.0);
             }
         }
+        let there = std::mem::take(&mut self.there);
+        self.seen.borrow_mut().extract_if(|card| !there.contains(card)).collect()
     }
 
     /// The page is another: its cards are seen anew.
@@ -528,6 +533,7 @@ impl Centre {
         let host = self.host.clone();
         let cover = self.cover(&tale.cover, (SMALL_HIGH * COVER.0 / COVER.1, SMALL_HIGH), true, &on_card, scale);
         let beside = div().flex_1().min_w_0().h_full().flex().items_center().justify_center().child(shop::tile(tale.picture.as_ref(), SMALL_ICON, &on_card, scale));
+        self.covers.there.insert((id, i));
         let (seen, scroll, told) = (self.covers.seen.clone(), self.scroll.clone(), self.host.clone());
         let looked_at = canvas(
             move |at: Bounds<Pixels>, _, _| {
@@ -655,7 +661,8 @@ impl Centre {
         let (wide, scale) = (self.page_wide(window), window.scale_factor());
         let beside = columns(wide) > 1;
         let title = self.part_title(title, None, look, cx);
-        let (w, h) = if beside { (SHOWN.0.min(wide / 2.0), SHOWN.0.min(wide / 2.0) * SHOWN.1 / SHOWN.0) } else { (wide, wide * SHOWN.1 / SHOWN.0) };
+        let w = if beside { SHOWN.0.min(wide / 2.0) } else { wide };
+        let h = w * SHOWN.1 / SHOWN.0;
         let made: Vec<Div> = all
             .iter()
             .enumerate()

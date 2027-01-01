@@ -13,6 +13,7 @@ struct Front {
     told: RefCell<Vec<Event>>,
     /// The cards stand the other way round.
     back_to_front: Kept<bool>,
+    no_small: Kept<bool>,
 }
 
 const BOARD_ID: Id = 50;
@@ -70,7 +71,7 @@ impl CentreHost for Front {
         let items = vec![
             Item::Board(Board { id: BOARD_ID, tales, shown: self.shown.get(), all: Some(Button::new(ALL, "全部新鲜事")) }),
             Item::Sets { id: SETS, sets: (0..3).map(set).collect() },
-            Item::Tales { id: SMALL, title: "今天".into(), tales: (0..5).map(tale).collect() },
+            Item::Tales { id: SMALL, title: "今天".into(), tales: (0..if self.no_small.get() { 0 } else { 5 }).map(tale).collect() },
             Item::Goods { id: ROWS, shelves: vec![Shelf { rows: vec![row], ..Shelf::default() }], empty: Vec::new() },
         ];
         Rc::new(Scene { search: "搜索".into(), items, ..base })
@@ -327,6 +328,15 @@ fn the_cards_in_sight_are_told(cx: &mut TestAppContext) {
     redraw(&view, &mut cx);
     let now = seen(&host);
     assert!(now.contains(&(4, true)), "{now:?}");
+    // Gone from the page, they are out of sight; there again, they are told again.
+    host.no_small.set(true);
+    redraw(&view, &mut cx);
+    let gone = seen(&host);
+    assert!(gone.contains(&(4, false)) && gone.iter().all(|(_, sees)| !sees), "{gone:?}");
+    host.no_small.set(false);
+    redraw(&view, &mut cx);
+    redraw(&view, &mut cx);
+    assert!(seen(&host).iter().any(|(_, sees)| *sees));
     host.told_of.set(true);
     redraw(&view, &mut cx);
     host.told_of.set(false);

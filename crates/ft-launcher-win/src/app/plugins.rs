@@ -8870,6 +8870,7 @@ fn fetch_picture(get: Getter<'_>, image: &Image, kind: StorePicture, packed: &Pa
         let place = packed.lock().unwrap_or_else(|e| e.into_inner()).entry(image.sha256.clone()).or_default().clone();
         let mut place = place.lock().unwrap_or_else(|e| e.into_inner());
         match &*place {
+            Some(bytes) if bytes.len() as u64 != image.size => return Err(NOT_IT.into()),
             Some(bytes) => bytes.clone(),
             None => place.insert(Arc::new(fetch_file(get, image)?)).clone(),
         }
@@ -8885,6 +8886,8 @@ fn fetch_picture(get: Getter<'_>, image: &Image, kind: StorePicture, packed: &Pa
     picture.ok_or_else(|| "it is no picture".into())
 }
 
+const NOT_IT: &str = "it is not the file the index names";
+
 /// The file of `image`, its size and SHA-256 the index's.
 fn fetch_file(get: Getter<'_>, image: &Image) -> Result<Vec<u8>, String> {
     let bytes = match get(&image.url, image.size as usize) {
@@ -8893,7 +8896,7 @@ fn fetch_file(get: Getter<'_>, image: &Image) -> Result<Vec<u8>, String> {
         Err(e) => return Err(format!("{e:?}")),
     };
     if bytes.len() as u64 != image.size || ft_update_win::crypto::sha256(&bytes).is_none_or(|h| ft_update_core::hex::encode(&h) != image.sha256) {
-        return Err("it is not the file the index names".into());
+        return Err(NOT_IT.into());
     }
     Ok(bytes)
 }
@@ -8925,6 +8928,8 @@ struct StorePictures {
 struct Round {
     waiting: VecDeque<(Image, StorePicture)>,
     stop: Arc<AtomicBool>,
+    /// The files of this visit to the store.
+    packed: Packed,
     /// The threads that have not been told that nothing is left.
     threads: usize,
 }
@@ -9025,7 +9030,7 @@ impl StorePictures {
         self.coming = waiting.iter().filter(|(_, kind)| matches!(kind, StorePicture::New(_))).map(|(image, kind)| kind.key(&image.sha256)).collect();
         let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
         let more = waiting.len().min(PICTURE_THREADS.saturating_sub(round.threads));
-        *round = Round { waiting, stop: self.stop.clone(), threads: round.threads + more };
+        *round = Round { waiting, stop: self.stop.clone(), packed: self.packed.clone(), threads: round.threads + more };
         more
     }
 
@@ -9052,15 +9057,15 @@ impl StorePictures {
     }
 }
 
-/// The next picture, with the stop of its round; with none the thread that asked is to end. The round is free again once
+/// The next picture, with the stop of its round and the files there are; with none the thread that asked is to end. The round is free again once
 /// this returns: the threads fetch side by side.
-fn next_picture(round: &Mutex<Round>) -> Option<(Image, StorePicture, Arc<AtomicBool>)> {
+fn next_picture(round: &Mutex<Round>) -> Option<(Image, StorePicture, Arc<AtomicBool>, Packed)> {
     let mut round = round.lock().unwrap_or_else(|e| e.into_inner());
     let next = if round.stop.load(Ordering::SeqCst) { None } else { round.waiting.pop_front() };
     if next.is_none() {
         round.threads = round.threads.saturating_sub(1);
     }
-    next.map(|(image, kind)| (image, kind, round.stop.clone()))
+    next.map(|(image, kind)| (image, kind, round.stop.clone(), round.packed.clone()))
 }
 
 /// How many pictures are fetched at once.
@@ -9104,17 +9109,17 @@ fn fetch_pictures() {
 
 /// So many more threads for the round under way, which has them in its count.
 fn add_threads(threads: usize) {
-    let Some((round, releases, agent, mailbox, cancel, hwnd, packed)) = with_live(|l| {
+    let Some((round, releases, agent, mailbox, cancel, hwnd)) = with_live(|l| {
         let releases = l.releases.clone()?;
-        Some((l.pictures.round.clone(), releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd, l.pictures.packed.clone()))
+        Some((l.pictures.round.clone(), releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
     })
     .flatten() else {
         return;
     };
     for _ in 0..threads {
-        let (of, releases, agent, mailbox, cancel, packed) = (round.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone(), packed.clone());
+        let (of, releases, agent, mailbox, cancel) = (round.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone());
         let work = move || {
-            while let Some((image, kind, stop)) = next_picture(&of) {
+            while let Some((image, kind, stop, packed)) = next_picture(&of) {
                 let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
                 let picture = match fetch_picture(&get, &image, kind, &packed) {
                     Ok(picture) => Some(picture),
@@ -10761,7 +10766,7 @@ mod tests {
         let first = p.missing(&index);
         assert_eq!(p.begin(first), 4);
         assert_eq!(waiting(&p), ["n1", "n2", "ia", "ib"]);
-        let (_, _, stop) = next_picture(&p.round).unwrap();
+        let (_, _, stop, _) = next_picture(&p.round).unwrap();
         // While the first is fetched another shows: nothing is asked for twice.
         assert_eq!(p.show_new(new(&["n3", "n1"])), 0, "there are threads enough");
         assert_eq!(waiting(&p), ["n3", "ia", "ib"]);
@@ -10778,6 +10783,13 @@ mod tests {
         assert_eq!(waiting(&p), ["ia", "ib"], "it was given up");
         p.leave(Some(&index));
         assert!(p.failed.is_empty() && p.new.is_empty() && p.coming.is_empty());
+        // A thread that is still there when the store opens again takes the files of that visit.
+        p.looking = Some(None);
+        p.show_new(new(&["n1"]));
+        let again = p.missing(&index);
+        p.begin(again);
+        let (.., packed) = next_picture(&p.round).unwrap();
+        assert!(Arc::ptr_eq(&packed, &p.packed));
     }
 
     /// A picture of what is new that came before is made again from its file, without a request.
@@ -10794,6 +10806,8 @@ mod tests {
             assert!(fetch_picture(&none, &image, StorePicture::New(cut), &packed).is_ok());
         }
         assert!(fetch_picture(&none, &image, StorePicture::Shot, &packed).is_err(), "others are not kept so");
+        let other = Image { size: image.size + 1, ..image };
+        assert!(fetch_picture(&none, &other, StorePicture::New(Cut::Small), &packed).is_err(), "the size the index gives counts then too");
     }
 
     /// Wanted in two cuts at once it is asked for once; one that could not be had is asked for again.
@@ -10823,7 +10837,7 @@ mod tests {
     fn the_threads_take_their_pictures_side_by_side() {
         let mut p = StorePictures::default();
         p.begin(VecDeque::from([(image_at("a", b"a"), StorePicture::Icon), (image_at("b", b"b"), StorePicture::Shot)]));
-        while let Some((_, kind, stop)) = next_picture(&p.round) {
+        while let Some((_, kind, stop, _)) = next_picture(&p.round) {
             assert!(p.round.try_lock().is_ok(), "free while this one is fetched");
             stop.store(kind == StorePicture::Icon, Ordering::SeqCst);
         }
@@ -10837,7 +10851,7 @@ mod tests {
         let some = |of: &str, n: usize| (0..n).map(|i| (image_at(&format!("{of}{i}"), of.as_bytes()), StorePicture::Icon)).collect::<VecDeque<_>>();
         let mut p = StorePictures::default();
         assert_eq!(p.begin(some("a", 1)), 1);
-        let (_, _, first) = next_picture(&p.round).unwrap();
+        let (_, _, first, _) = next_picture(&p.round).unwrap();
         p.stop();
         assert_eq!(p.begin(some("b", 1)), 1, "the one still there may be held up for long");
         p.stop();
@@ -10847,7 +10861,7 @@ mod tests {
             assert_eq!(p.begin(some("c", 9)), 0);
         }
         assert!(first.load(Ordering::SeqCst), "its own round is over");
-        let (image, _, stop) = next_picture(&p.round).unwrap();
+        let (image, _, stop, _) = next_picture(&p.round).unwrap();
         assert!(image.url.ends_with("c0.png") && !stop.load(Ordering::SeqCst), "{}", image.url);
         // Each ends once: with the round stopped, or with nothing left.
         p.stop();

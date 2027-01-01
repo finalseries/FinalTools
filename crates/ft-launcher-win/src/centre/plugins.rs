@@ -1208,8 +1208,9 @@ fn new_pictures(l: &Live) -> Vec<(Image, Cut)> {
     if !may_connect(&l.now) || !matches!(l.page, PageId::PluginStore | PageId::PluginPage) {
         return out;
     }
-    let cards = cards(l);
-    let (at, many) = (card_shown(l, &cards), cards.len());
+    let all = news(l);
+    let cards = &all[..all.len().min(front::MAX_CARDS)];
+    let (at, many) = (card_shown(l, cards), cards.len());
     let shown = cards.get(at).map(|c| of(c.news, Cut::Large));
     if l.page == PageId::PluginStore {
         // On no other tab, and not among what is found.
@@ -1225,7 +1226,10 @@ fn new_pictures(l: &Live) -> Vec<(Image, Cut)> {
             out.push(of(card.news, Cut::Large));
             out.extend(card.news.sections.iter().filter_map(|s| Some((s.image.clone()?, Cut::Beside))));
         }
-        out.extend(l.in_sight.iter().filter_map(|(list, at)| on_card(l, *list, *at)).map(|c| of(c.news, Cut::Small)));
+        if matches!(l.of, Some(Place::News)) {
+            let groups = GROUPS.map(|(ago, _)| cards_then(l, &all, ago));
+            out.extend(l.in_sight.iter().filter_map(|(list, at)| groups.get(list.checked_sub(ids::CARDS)? as usize)?.get(*at)).map(|c| of(c.news, Cut::Small)));
+        }
         // It is there when the way leads back to it.
         out.extend(shown.filter(|s| l.asked.contains(s)));
     }
@@ -1907,7 +1911,7 @@ const PROGRAM: &str = "FinalTools";
 
 /// The program's logo as it stands where a plug-in has its icon.
 fn logo() -> Option<Picture> {
-    thread_local!(static LOGO: Option<Picture> = crate::logo::large());
+    thread_local!(static LOGO: Option<Picture> = crate::app::large_logo());
     LOGO.with(Clone::clone)
 }
 

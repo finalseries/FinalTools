@@ -2164,7 +2164,12 @@ impl Render for Centre {
             children.push(div().when(apart, |d| d.pt(px(10.0))).child(made).into_any_element());
         }
         self.rows.finish_frame(window);
-        self.covers.finish_frame(window);
+        let gone = self.covers.finish_frame(window);
+        if !gone.is_empty() {
+            // Not while the page is being made.
+            let host = self.host.clone();
+            window.defer(cx, move |_, _| gone.into_iter().for_each(|(id, i)| host.event(Event::Seen(id, i, false))));
+        }
         self.follow = None;
         // Rows bring their own space beside them.
         let rows = scene.items.iter().any(|i| matches!(i, Item::Shelf { .. }));
