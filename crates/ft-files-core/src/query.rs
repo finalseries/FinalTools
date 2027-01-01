@@ -112,36 +112,20 @@ impl Query {
             return Some(Rank::new(false, if whole { Place::Whole } else { Place::Start }, name, false));
         }
         // Where words begin depends on upper case, which the folded form does not show.
-        let starts = folded.map(|_| word_starts(name));
-        let begins = |p: usize| match &starts {
-            Some(s) => s.binary_search(&p).is_ok(),
+        let mut starts = None;
+        let mut begins = |p: usize| match folded {
+            Some(_) => starts.get_or_insert_with(|| word_starts(name)).binary_search(&p).is_ok(),
             None => begins_word(text, p),
         };
-        let mut best: Option<Place> = None;
-        self.phrase.each_in(text, |p| {
-            if best != Some(Place::Word) {
-                best = Some(if begins(p) { Place::Word } else { Place::Inside });
-            }
-        });
-        if let Some(place) = best {
+        if let Some(place) = self.phrase.place_in(text, &mut begins) {
             return Some(Rank::new(false, place, name, false));
         }
-        if self.words.is_empty() {
-            return None;
-        }
+        // The block scan already looked for the anchor. Try the other words first so a miss
+        // can skip scoring the anchor and, for folded names, finding word starts.
+        let (anchor, others) = self.words.split_first()?;
         let mut worst = Place::Word;
-        for w in &self.words {
-            let (mut found, mut word) = (false, false);
-            w.each_in(text, |p| {
-                found = true;
-                word = word || p == 0 || begins(p);
-            });
-            if !found {
-                return None;
-            }
-            if !word {
-                worst = Place::Inside;
-            }
+        for w in others.iter().chain([anchor]) {
+            worst = worst.max(w.place_in(text, &mut begins)?);
         }
         Some(Rank::new(true, worst, name, false))
     }
@@ -160,15 +144,20 @@ impl Query {
 }
 
 impl Needle {
-    /// [`Needle::each`] for one name, where setting up the vector loop does not pay.
-    fn each_in(&self, name: &[u8], mut f: impl FnMut(usize)) {
+    /// Once a match begins a word, no later occurrence can rank higher.
+    fn place_in(&self, name: &[u8], mut begins: impl FnMut(usize) -> bool) -> Option<Place> {
         let word = self.word();
-        let Some(last) = name.len().checked_sub(word.len()) else { return };
+        let last = name.len().checked_sub(word.len())?;
+        let mut best = None;
         for p in 0..=last {
             if name[p].eq_ignore_ascii_case(&word[0]) && name[p..p + word.len()].eq_ignore_ascii_case(word) {
-                f(p);
+                if p == 0 || begins(p) {
+                    return Some(Place::Word);
+                }
+                best = Some(Place::Inside);
             }
         }
+        best
     }
 }
 
@@ -365,6 +354,20 @@ mod tests {
     fn words_in_any_order_come_after_the_whole() {
         let names = ["预算 2026.xlsx", "旧的2026 预算表(最终版本).xlsx", "2026.xlsx", "预算2026"];
         assert_eq!(order("2026 预算", &names), ["旧的2026 预算表(最终版本).xlsx", "预算2026", "预算 2026.xlsx"]);
+    }
+
+    #[test]
+    fn scattered_words_need_the_anchor_and_rank_by_the_worst_boundary() {
+        let names = ["Ｒeport", "Ｔax", "Ｔax-xreport", "Report-xtax", "TaxＲeport", "old report tax"];
+        assert_eq!(order("report tax", &names), ["old report tax", "TaxＲeport", "Report-xtax", "Ｔax-xreport"]);
+        assert_eq!(order("tax report", &names), ["TaxＲeport", "old report tax", "Report-xtax", "Ｔax-xreport"]);
+        assert_eq!(order("report report", &["Ｒeport", "report report"]), ["report report", "Ｒeport"]);
+    }
+
+    #[test]
+    fn a_later_word_start_beats_an_earlier_match_inside_a_word() {
+        let names = ["xreport tax", "xreport tax - report tax", "xreport-tax", "xreport-tax-report"];
+        assert_eq!(order("report tax", &names), [names[1], names[0], names[3], names[2]]);
     }
 
     #[test]
