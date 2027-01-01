@@ -306,11 +306,21 @@ impl Library {
             .iter()
             .flat_map(|f| f.also.iter().chain([&f.id]));
         let folders: Vec<FolderId> = folders.copied().collect();
+        // Restore accepts aliases too, so the primary folder_ids cache is not enough.
+        if ids.len() >= BULK && folders.len() >= BULK {
+            let index: HashSet<_> = folders.into_iter().collect();
+            self.restore_in(ids, |id| index.contains(id))
+        } else {
+            self.restore_in(ids, |id| folders.contains(id))
+        }
+    }
+
+    fn restore_in(&mut self, ids: &[NoteId], exists: impl Fn(&FolderId) -> bool) -> Vec<NoteId> {
         self.change(ids, |h| {
             let changed = h.trashed.take().is_some();
             if changed {
                 h.with_folder = false;
-                h.folder = h.folder.filter(|id| folders.contains(id));
+                h.folder = h.folder.filter(&exists);
             }
             changed
         })
