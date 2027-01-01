@@ -1376,6 +1376,7 @@ mod store {
             v: 1,
             generated: 0,
             plugins,
+            ..File::default()
         });
         let entries = index::decode(&list, RELEASES).expect("the list").plugins;
         let update = |id: &str, version: &str| {

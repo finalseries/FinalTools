@@ -6,14 +6,14 @@ request to that repository, which the owner reviews and merges. This document co
 index and the package formats (fixed with the plug-in repository's tooling, PR 4), fetching and verifying them
 through the update module's adapters, installing into the data folder, `plugins.json`, and the management centre's
 插件 function with its two pages. The model (`design.md`), the process (`native.md`) and the panel (`panel.md`) are other
-documents' matter. The store's new look, its large cards for what is new and the fields they need are planned in `news.md`
-(2027-01-01), none of it built yet.
+documents' matter. The store's new look and its large cards for what is new are planned in `news.md` (2027-01-01);
+the fields they need are read and checked (section 2), and nothing of them is shown yet.
 
 ## 1. Shape
 
 | Layer | Crate | What |
 | --- | --- | --- |
-| Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `page` (what a plug-in's own page shows), `auto` (when plug-ins are updated unasked, and which), `text` |
+| Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `page` (what a plug-in's own page shows), `news` (what is new, and the collections), `front` (which of it the store opens with), `auto` (when plug-ins are updated unasked, and which), `text` |
 | Network and crypto | `ft-update-win` | `http::get_guarded` (WinHTTP, added for the store: redirects checked hop by hop), `crypto::sha256` and `crypto::verify_p256` (CNG); `http::get` and `get_to_file`, the update's, are unchanged |
 | Service | `ft-launcher-win/src/app/plugins.rs` | The state, the short-lived threads (the index, a package, the pictures), `WM_PLUGINS`, the pages' hooks, the 常规 switches' hooks; `plugins/auto.rs` runs `auto`'s steps |
 | Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店, a plug-in's page and 我的扩展 as items of the centre window, drawn by `ft-ui` (`centre/shop.rs`) |
@@ -56,7 +56,14 @@ page is only read: it decides nothing about what is installed or run. So one tha
 `en` (2027-01-01) has the page in English for an interface that is not in Chinese: `{ "summary", "features"?, "changes"?, "needs"?, "network"?,
 "running"?, "cost"?, "note"?, "shots"? }`, with up to 80 characters for the summary, 200 for a line and 48 for the title of a screenshot, since
 English takes about twice the letters on the same room. Without `shots` of its own it shows the page's; one without `en` is shown as it is.
-FinalTools 0.8.1 and earlier ignore the field. The plug-in repository's `ft-store` writes pages with a copy of this very file.
+FinalTools 0.8.1 and earlier ignore the field. The plug-in repository's `ft-store` writes pages with a copy of this very file and of `news.rs`.
+
+What is new (2027-01-01, `news.md` section 1 has each field and its limits): a page may also have `news` (`news::News`: what is new in the
+plug-in, with a picture and, for a feature, what it changed and how to use it), `category` (`files`, `ask`, `media` or `system`) and `online`
+(whether it connects to anything). The index itself may have `news`, a list of up to 5 features of FinalTools, and `collections`, up to 4 lists
+of 2 to 8 plug-ins that go together. Each of these that is off its shape is left out by itself and costs neither its page nor the index
+anything; an `en` that is off leaves only the English out. FinalTools 0.21.0 and earlier ignore them all. `front::cards` picks the large cards:
+at most 10, of the last 30 days, the newest first, without the plug-ins this build cannot install.
 
 `index.json.sig` is one base64 line (standard alphabet, padded, at most 1 KiB, one line feed after it allowed and no
 other white space anywhere, a carriage return or a second line feed among it): the 64-byte `r‖s` ECDSA P-256

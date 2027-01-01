@@ -38,7 +38,7 @@ fn main() {
     // once), with a licence file, deflated.
     let program = std::env::current_exe().and_then(std::fs::read).expect("this program's own file");
     let (plugins, packages): (Vec<_>, Vec<_>) = (1..=many).map(|n| shell(n, &program, &releases)).unzip();
-    let index_text = index::encode(&File { v: index::FORMAT, generated: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), plugins });
+    let index_text = index::encode(&File { v: index::FORMAT, generated: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), plugins, ..Default::default() });
     let pair = KeyPair::generate().expect("a key pair");
     let public = pair.public().expect("the public key");
     let signature = pair.sign(&sha256(index_text.as_bytes()).expect("a hash")).expect("a signature");
