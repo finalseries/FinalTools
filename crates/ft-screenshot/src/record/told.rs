@@ -3,7 +3,7 @@
 use super::{
     controls::{After, Button, Face, GifPanel, Panel},
     files,
-    gif::{self, Film, Job},
+    gif::{self, Film, Job, Made},
     job::now,
     monitor,
     mouse::{self, On},
@@ -12,7 +12,7 @@ use super::{
 use crate::{capture, overlay::snapshot, pin_window::monitor_work_at_cursor, report};
 use ft_shot_core::{
     notice::Notice,
-    record::{left_text, made_text, Choices, Ended, Format, Unmade, SECOND},
+    record::{both_text, left_text, made_text, Choices, Ended, Format, Unmade, SECOND},
     region::{DesktopRect, Layout, Monitor},
     wire::{FromHelper, State},
 };
@@ -102,7 +102,7 @@ pub struct Told {
     /// There is none any more once only a GIF is left, and none to make one from
     /// after a crash.
     film: Option<Film>,
-    again: Option<(Layout, Start)>,
+    pub(super) again: Option<(Layout, Start)>,
     choices: Choices,
     /// The GIF panel is open.
     panel: bool,
@@ -111,8 +111,8 @@ pub struct Told {
 }
 
 impl Told {
-    /// About what is left of recordings that did not end.
-    fn left(films: &[PathBuf]) -> Option<Self> {
+    /// About what is left of recordings that did not end. What is chosen stays so.
+    pub(super) fn left(films: &[PathBuf], choices: Choices) -> Option<Self> {
         let last = films.last()?;
         let work = monitor_work_at_cursor().ok()?;
         let on = monitor(&snapshot().ok()?, work)?;
@@ -125,7 +125,7 @@ impl Told {
             what: What::said(last, text),
             film: None,
             again: None,
-            choices: Choices::default(),
+            choices,
             panel: false,
             until: 0,
             report,
@@ -181,6 +181,20 @@ impl Told {
         }
     }
 
+    /// The screens can have changed since the last look, so they have to be the
+    /// same right now.
+    fn record_again(&mut self) -> Next {
+        let now = capture::input_desktop().then(snapshot).and_then(Result::ok);
+        self.again = self
+            .again
+            .take()
+            .filter(|(then, _)| now.as_ref() == Some(then));
+        match self.again {
+            Some(_) => Next::Again,
+            None => Next::Stay,
+        }
+    }
+
     /// Of the film. It is there.
     fn make(&mut self, ended: Ended, instead: bool) -> Result<(), Notice> {
         let Some(film) = self.film.clone() else {
@@ -217,13 +231,19 @@ impl Told {
         self.until = now() + TOLD;
         let (ended, instead) = (*ended, *instead);
         match (done, &self.film) {
-            (Ok((file, bytes)), _) => {
-                self.what = What::Said {
-                    text: made_text(ended, &files::leaf(&file), bytes),
+            (Ok(made), film) => {
+                let Made {
                     file,
-                    gif: true,
-                };
-                if instead {
+                    bytes,
+                    film_stays,
+                } = made;
+                let mut text = made_text(ended, &files::leaf(&file), bytes);
+                if let Some(film) = film.as_ref().filter(|_| film_stays) {
+                    text = both_text(&text, &files::leaf(&film.file));
+                }
+                let gif = true;
+                self.what = What::Said { file, text, gif };
+                if instead && !film_stays {
                     self.film = None;
                 }
             }
@@ -291,7 +311,7 @@ impl Told {
                 return Next::Over;
             }
             (_, Button::Close) => return Next::Over,
-            (_, Button::Again) => return Next::Again,
+            (_, Button::Again) => return self.record_again(),
             (_, Button::Gif) => {
                 self.panel = !self.panel;
                 self.until = now() + TOLD;
@@ -371,9 +391,9 @@ impl Leftovers {
     }
 
     /// Only while nothing else is on the screen.
-    pub fn poll(&mut self) -> Option<Told> {
+    pub fn poll(&mut self, choices: Choices) -> Option<Told> {
         let films = self.found.as_ref()?.try_recv().ok()?;
         self.found = None;
-        Told::left(&films)
+        Told::left(&films, choices)
     }
 }

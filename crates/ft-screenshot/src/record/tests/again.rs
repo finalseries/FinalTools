@@ -15,8 +15,10 @@ use ft_shot_core::{
 };
 use std::{
     fs::{File, OpenOptions},
+    os::windows::fs::OpenOptionsExt,
     time::Instant,
 };
+use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 const SIZE: (u32, u32) = (SMALL.width, SMALL.height);
 
@@ -125,7 +127,7 @@ fn a_gif_shows_what_the_film_does() {
             rate,
         };
         let job = gif::Job::start(plan(&film, choices, n == 2)).unwrap();
-        let (file, bytes) = wait_for(&job).unwrap();
+        let gif::Made { file, bytes, .. } = wait_for(&job).unwrap();
         let names = ["", " (2)", " (3)"].map(|n| format!("錄屏 20270101-101112{n}.gif"));
         assert_eq!(leaf(&file), names[n]);
         assert_eq!(fs::metadata(&file).unwrap().len(), bytes);
@@ -457,14 +459,72 @@ fn the_notice_makes_one_gif_after_the_other() {
     press(&mut told, Button::Gif);
     assert!(!told.hide());
     if capture::input_desktop() {
-        let mut told = end_of(film.clone(), mp4, here).tell(|_| ()).unwrap();
+        let mut told = end_of(film.clone(), mp4, here.clone())
+            .tell(|_| ())
+            .unwrap();
         assert_eq!(press(&mut told, Button::Again), Next::Again);
         assert!(told.again().is_some_and(|start| start.region == REGION));
+        // They changed since the last look.
+        let mut told = end_of(film.clone(), mp4, here.clone())
+            .tell(|_| ())
+            .unwrap();
+        told.again.as_mut().unwrap().0 = Layout::new(vec![AWAY]).unwrap();
+        assert_eq!(press(&mut told, Button::Again), Next::Stay);
+        assert!(told_slot(&told, Button::Again).is_none());
         // Other screens than when it ended.
         let other = Layout::new(vec![AWAY]).unwrap();
         let told = end_of(film, mp4, other).tell(|_| ()).unwrap();
         assert!(told_slot(&told, Button::Again).is_none());
     }
+}
+
+/// SC-SAFE-01, 02: a film that can not be deleted is told of, and a file that has
+/// its name by then is not it.
+#[test]
+fn only_the_film_goes_for_its_gif() {
+    let _guard = gdi();
+    let Some(hardware) = ready(SMALL) else { return };
+    let folder = Folder::new("held");
+    let film = film_of(&folder, 10, hardware);
+    let gif = Choices {
+        format: Format::Gif,
+        ..Choices::default()
+    };
+    // Others can read it, and no more.
+    let held = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&film.file)
+        .unwrap();
+    let layout = Layout::new(vec![AWAY]).unwrap();
+    let mut told = end_of(film.clone(), gif, layout).tell(|_| ()).unwrap();
+    until_made(&mut told);
+    assert_eq!(folder.names().len(), 2);
+    assert!(told_slot(&told, Button::Gif).is_some());
+    drop(held);
+
+    let own = || files::Own::of(&film.file).unwrap();
+    let first = own();
+    let away = folder.0.join("away.mp4");
+    fs::rename(&film.file, &away).unwrap();
+    fs::write(&film.file, b"another one").unwrap();
+    assert!(first.remove(&film.file));
+    assert!(away.is_file() && film.file.is_file());
+    assert!(own().remove(&film.file));
+    assert!(!film.file.exists());
+}
+
+/// SC-REQ-1146: the notice after a crash has no choices of its own.
+#[test]
+fn what_a_crash_left_changes_no_choice() {
+    let _guard = gdi();
+    let chosen = Choices {
+        format: Format::Gif,
+        size: GifSize::Half,
+        rate: GifRate::Ten,
+    };
+    let told = Told::left(&["a.mp4".into()], chosen);
+    assert!(told.is_none_or(|told| told.choices() == chosen));
 }
 
 /// SC-REQ-1147.

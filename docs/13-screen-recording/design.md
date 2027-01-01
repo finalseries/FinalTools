@@ -118,12 +118,14 @@ The helper records, not the host, as for all pictures. The film goes from the th
   out of the hints.
 - **It sends no input and hooks nothing.** `Esc` is a hot key of the bar, only before the recording begins.
 - **A GIF is made from the film**, also when it was chosen before. So a crash or a full disk leaves the film, and the film can be
-  made into another GIF. The film goes only after the GIF has its name.
+  made into another GIF. The film goes only after the GIF has its name, and until then it can be cancelled. Only that very file
+  is deleted, not one that has its name by then. If it can not be deleted, the notice says so.
 - **Each picture of a GIF has colours of its own.** Only what changed since the last one is in it, and only those pixels get a
   share of the 255 colours. What did not change stays clear. A difference of up to 2 of 255 counts as none, for an encoder leaves
   such differences everywhere and they would make the file many times as large. What is compared is the picture that was last
   shown, so small differences can not add up.
-- **The time of a GIF goes in hundredths of a second.** Each picture begins at the hundredth next to its place in the film, and
+- **The time of a GIF goes in hundredths of a second.** Each picture begins at the hundredth next to its even time, or
+  next to its own time in the film if that is more than 40 ms later, as after a gap in the film. That is counted from the start,
   not one after the other, so the error does not add up. A picture that stays is written once. One that stays for more than 655
   seconds, the most the format has, goes on as a clear picture of one pixel.
 - **Two threads make a GIF, with the usual priority.** Below it they got almost nothing while other programs were busy: a GIF that

@@ -155,7 +155,7 @@ struct Group {
 /// Chooses colours. It is large, so there is one for all pictures.
 struct Colors {
     count: Vec<u32>,
-    sum: Vec<[u32; 3]>,
+    sum: Vec<[u64; 3]>,
     /// Which colour a cell became.
     index: Vec<u8>,
 }
@@ -196,7 +196,7 @@ impl Colors {
             }
             self.count[cell] += 1;
             for (sum, color) in self.sum[cell].iter_mut().zip(pixel) {
-                *sum += u32::from(*color);
+                *sum += u64::from(*color);
             }
         }
         let mut groups = vec![self.group(used.clone())];
@@ -215,7 +215,7 @@ impl Colors {
             for cell in &group.cells {
                 self.index[*cell as usize] = n as u8;
                 for (sum, part) in sums.iter_mut().zip(self.sum[*cell as usize]) {
-                    *sum += u64::from(part);
+                    *sum += part;
                 }
             }
             colors.extend(sums.map(|sum| ((sum + group.pixels / 2) / group.pixels.max(1)) as u8));

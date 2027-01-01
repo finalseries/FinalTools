@@ -56,6 +56,7 @@ const NOTHING: State = State {
     loading: false,
     manager: false,
     recording: false,
+    gif: false,
 };
 
 on_private_stations! {

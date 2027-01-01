@@ -450,6 +450,13 @@ fn a_gif_keeps_the_time_of_its_film() {
     let mut beat = Beat::new(GifRate::Twenty);
     let begins: Vec<_> = (0..20).filter_map(|n| beat.take(n * SECOND / 4)).collect();
     assert_eq!(begins, (0..20).map(|n| n * 25).collect::<Vec<_>>());
+    // After a gap each has the time it has in the film, and is there long enough.
+    let of = |ms: &[u64]| {
+        let mut beat = Beat::new(GifRate::Ten);
+        ms.iter().filter_map(|ms| beat.take(ms * SECOND / 1000)).collect::<Vec<_>>()
+    };
+    assert_eq!(of(&[0, 367, 733, 860]), [0, 37, 70, 86]);
+    assert_eq!(of(&[0, 195, 200, 300]), [0, 20, 22, 30]);
     assert_eq!(Beat::end(10 * SECOND + SECOND / 30, 993), 1003);
     assert_eq!(Beat::end(SECOND, 100), 102);
 }
@@ -489,6 +496,8 @@ fn the_end_of_a_gif_is_told() {
     texts.dedup();
     assert_eq!(texts.len(), 2 * all.len());
     assert!(making_text(42, 5 << 20).contains("42%"));
+    let both = both_text(&of(Ended::Finished), "a.mp4");
+    assert!(both.contains("a.gif") && both.contains("a.mp4"));
 }
 
 fn pixels(bgra: &[u8]) -> Vec<Pixel> {
@@ -585,6 +594,14 @@ fn only_what_changed_is_in_the_next_picture() {
     lay(&part, width, &mut shown);
     assert_eq!(shown, picture);
     assert_eq!(changes.next(&picture), None);
+}
+
+/// SC-REQ-1149: a white screen with more pixels than fit in 32 bits stays white.
+#[test]
+fn a_large_even_picture_keeps_its_colour() {
+    let (width, height) = (4_200, 4_100);
+    let part = Changes::new((width, height)).next(&vec![[255, 255, 255, 0]; width * height]).unwrap();
+    assert_eq!(part.colors, [255; 3]);
 }
 
 /// SC-REQ-1149: with more colours than there is room for, each is near.

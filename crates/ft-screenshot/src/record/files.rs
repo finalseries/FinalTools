@@ -3,15 +3,15 @@ use ft_screenshot::output::{failure, Error};
 use ft_shot_core::{notice::SaveError, output::LocalTime, record::Left, settings::valid_folder};
 use std::{
     borrow::Cow,
-    fs::{self, OpenOptions},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    fs::{self, File, OpenOptions},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
     time::Duration,
 };
 use windows::{
     core::{HSTRING, PCWSTR},
     Win32::{
-        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_WRITE},
+        Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS, GENERIC_WRITE, HANDLE},
         Storage::FileSystem::*,
         System::{
             Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED},
@@ -149,6 +149,76 @@ pub fn remove(file: &Path) {
             _ => return,
         }
     }
+}
+
+/// One file, whatever has its name later. While this is there, no other one can
+/// get its number. It keeps nobody from doing anything with the file.
+pub struct Own(File);
+
+impl Own {
+    pub fn of(file: &Path) -> std::io::Result<Self> {
+        open_for(file, FILE_READ_ATTRIBUTES).map(Self)
+    }
+
+    /// Removes it if it is still called so. False if it is there after this.
+    pub fn remove(self, file: &Path) -> bool {
+        for _ in 0..20 {
+            match open_for(file, DELETE | FILE_READ_ATTRIBUTES) {
+                Ok(there) => match (number(&self.0), number(&there)) {
+                    (Some(own), Some(other)) if own != other => return true,
+                    (Some(_), Some(_)) if delete(&there) => return true,
+                    _ => (),
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+                Err(_) => (),
+            }
+            // A scanner can hold a new one for a moment.
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+}
+
+fn open_for(file: &Path, access: FILE_ACCESS_RIGHTS) -> std::io::Result<File> {
+    OpenOptions::new()
+        .access_mode(access.0)
+        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(file)
+}
+
+/// What tells it from every other file on this computer.
+// https://learn.microsoft.com/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information
+fn number(file: &File) -> Option<[u32; 5]> {
+    let mut of = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: an open file and a place for the answer.
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut of) }.ok()?;
+    let made = of.ftCreationTime;
+    Some([
+        of.dwVolumeSerialNumber,
+        of.nFileIndexHigh,
+        of.nFileIndexLow,
+        made.dwHighDateTime,
+        made.dwLowDateTime,
+    ])
+}
+
+/// It is gone when it is closed.
+// https://learn.microsoft.com/windows/win32/api/winbase/ns-winbase-file_disposition_info
+fn delete(file: &File) -> bool {
+    let gone = FILE_DISPOSITION_INFO {
+        DeleteFile: true.into(),
+    };
+    // SAFETY: an open file, and the size of what is given.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const gone).cast(),
+            size_of_val(&gone) as u32,
+        )
+    }
+    .is_ok()
 }
 
 /// Whether a program has the file open, as the recording does that writes it.

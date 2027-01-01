@@ -494,7 +494,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                 }
             }
         } else {
-            told = leftovers.poll();
+            told = leftovers.poll(choices);
         }
         if ended {
             if let Some(ids) = hidden.take() {

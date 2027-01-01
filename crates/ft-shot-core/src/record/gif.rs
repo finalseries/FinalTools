@@ -85,6 +85,7 @@ pub struct Choices {
 pub struct Beat {
     rate: u64,
     next: u64,
+    last: Option<u64>,
 }
 
 impl Beat {
@@ -93,9 +94,11 @@ impl Beat {
     /// The least a picture can last. Many programs show a shorter one for
     /// longer.
     const LEAST: u64 = 2;
+    /// A film without gaps has a picture within this of each even time.
+    const EVEN: u64 = SECOND / 25;
 
     pub fn new(rate: GifRate) -> Self {
-        Self { rate: rate.per_second().into(), next: 0 }
+        Self { rate: rate.per_second().into(), next: 0, last: None }
     }
 
     /// When the picture at this time of the film begins in the GIF. None if it
@@ -106,7 +109,15 @@ impl Beat {
             return None;
         }
         self.next = turn + 1;
-        Some((turn * 100 + self.rate / 2) / self.rate)
+        // Even times look best, but what comes after a gap has its own.
+        let begins = if at > turn * SECOND / self.rate + Self::EVEN {
+            (at * 100 + SECOND / 2) / SECOND
+        } else {
+            (turn * 100 + self.rate / 2) / self.rate
+        };
+        let begins = self.last.map_or(begins, |last| begins.max(last + Self::LEAST));
+        self.last = Some(begins);
+        Some(begins)
     }
 
     /// When the last picture is over, which began at `last`.
@@ -170,6 +181,11 @@ pub fn size_text(bytes: u64) -> String {
 pub fn made_text(ended: Ended, file: &str, bytes: u64) -> String {
     let size = size_text(bytes);
     ended.text(&trf!("{file}（{size}）", "{file} ({size})"))
+}
+
+/// The same if the film was to go and could not be deleted.
+pub fn both_text(made: &str, film: &str) -> String {
+    trf!("{made}。视频没能删除，还在：{film}", "{made}. The video couldn’t be deleted and is still in {film}")
 }
 
 /// While it is made.

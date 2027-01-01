@@ -3,7 +3,7 @@
 //! film stays until the GIF is there.
 use super::{
     encode::{self, Pictures},
-    files,
+    files::{self, Own},
     job::lock,
 };
 use crate::made;
@@ -17,7 +17,7 @@ use std::{
     io::{self, BufWriter, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering},
         mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender},
         Arc, Condvar, Mutex,
     },
@@ -54,12 +54,27 @@ pub struct Plan {
     pub tell: Box<dyn Fn(FromHelper) + Send + Sync>,
 }
 
-/// The file with its length, or why there is none.
-pub type Done = Result<(PathBuf, u64), Unmade>;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Made {
+    pub file: PathBuf,
+    pub bytes: u64,
+    /// The film was to go, and is still there.
+    pub film_stays: bool,
+}
+
+/// Or why there is none.
+pub type Done = Result<Made, Unmade>;
+
+/// It is made.
+const GOES_ON: u8 = 0;
+const CANCELLED: u8 = 1;
+/// It is there, and it is too late to cancel.
+const KEPT: u8 = 2;
 
 #[derive(Default)]
 struct Shared {
-    cancelled: AtomicBool,
+    /// The first to change it from [`GOES_ON`] decides.
+    state: AtomicU8,
     percent: AtomicU32,
     bytes: AtomicU64,
     done: Mutex<Option<Done>>,
@@ -68,14 +83,24 @@ struct Shared {
 
 impl Shared {
     fn go_on(&self) -> Result<(), Unmade> {
-        match self.cancelled.load(Ordering::Acquire) {
-            true => Err(Unmade::Cancelled),
-            false => Ok(()),
+        match self.state.load(Ordering::Acquire) {
+            CANCELLED => Err(Unmade::Cancelled),
+            _ => Ok(()),
         }
     }
 
+    fn decide(&self, state: u8) -> Result<(), Unmade> {
+        let (done, seen) = (Ordering::AcqRel, Ordering::Acquire);
+        let decided = self.state.compare_exchange(GOES_ON, state, done, seen);
+        decided.map(|_| ()).map_err(|_| Unmade::Cancelled)
+    }
+
+    fn cancel(&self) {
+        let _ = self.decide(CANCELLED);
+    }
+
     fn leave(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancel();
         let done = lock(&self.done);
         let _ = self
             .over
@@ -101,7 +126,7 @@ impl Job {
         let mine = shared.clone();
         Builder::new().name("shot-gif".into()).spawn(move || {
             let done = run(&plan, &mine);
-            if let Ok((file, _)) = &done {
+            if let Ok(Made { file, .. }) = &done {
                 let length = plan.film.length / (ft_shot_core::record::SECOND / 1000);
                 let length = u32::try_from(length).unwrap_or(u32::MAX);
                 (plan.tell)(made::saved(&plan.film.taken, file, Some(length)));
@@ -114,7 +139,7 @@ impl Job {
     }
 
     pub fn cancel(&self) {
-        self.0.cancelled.store(true, Ordering::Release);
+        self.0.cancel();
     }
 
     /// How much of the film is in it, in percent, and its bytes so far.
@@ -153,23 +178,29 @@ fn run(plan: &Arc<Plan>, shared: &Arc<Shared>) -> Done {
     }
     let folder = film.parent().ok_or(Unmade::Write)?;
     enough(folder)?;
+    // Another file can have its name once the GIF is there.
+    let own = plan.instead.then(|| Own::of(film));
     let (path, file) = create(film, folder)?;
-    let made = make(plan, folder, file, shared).and_then(|()| shared.go_on());
-    let given = made.and_then(|()| {
-        files::give_name(&path, folder, gif_names(&files::leaf(film))).ok_or(Unmade::Write)
-    });
-    match given {
-        Ok(gif) => {
-            if plan.instead {
-                files::remove(film);
+    let given = Own::of(&path).map_err(|e| failure(&e)).and_then(|gif| {
+        make(plan, folder, file, shared)?;
+        // Each name can take its time on a slow disk.
+        let names = gif_names(&files::leaf(film)).take_while(|_| shared.go_on().is_ok());
+        let Some(name) = files::give_name(&path, folder, names) else {
+            return Err(shared.go_on().err().unwrap_or(Unmade::Write));
+        };
+        match shared.decide(KEPT) {
+            Ok(()) => Ok(name),
+            Err(why) => {
+                gif.remove(&name);
+                Err(why)
             }
-            Ok((gif, shared.bytes.load(Ordering::Relaxed)))
         }
-        Err(why) => {
-            files::remove(&path);
-            Err(why)
-        }
-    }
+    });
+    Ok(Made {
+        file: given.inspect_err(|_| files::remove(&path))?,
+        bytes: shared.bytes.load(Ordering::Relaxed),
+        film_stays: own.is_some_and(|own| !own.is_ok_and(|own| own.remove(film))),
+    })
 }
 
 fn enough(folder: &Path) -> Result<(), Unmade> {
@@ -418,5 +449,23 @@ impl<W: Write> Gif<W> {
         self.lay(Beat::end(over, last))?;
         let mut to = self.encoder.into_inner().map_err(unwritten)?;
         to.flush().map_err(|e| failure(&e))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SC-REQ-1151: it was cancelled or it is there, never both.
+    #[test]
+    fn the_first_decides() {
+        let shared = Shared::default();
+        shared.cancel();
+        assert_eq!(shared.decide(KEPT), Err(Unmade::Cancelled));
+        assert_eq!(shared.go_on(), Err(Unmade::Cancelled));
+        let shared = Shared::default();
+        assert_eq!(shared.decide(KEPT), Ok(()));
+        shared.cancel();
+        assert_eq!(shared.go_on(), Ok(()));
     }
 }
