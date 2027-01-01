@@ -3,8 +3,10 @@
 //! own, which run until they end themselves. Their process is a [`PluginLoop`]'s as any plug-in's; what is different is
 //! that a panel comes and goes ([`Call::Open`], [`Call::Leave`]) while it goes on.
 
+use ft_common::health::{self, Did};
 use ft_common::lang::Text;
 use ft_common::trf;
+use super::watch::News;
 use super::*;
 use crate::centre::plugins::OwnPage;
 
@@ -16,7 +18,7 @@ const RAN_WELL: Duration = Duration::from_secs(10 * 60);
 pub const LEFT_STOPPED: Text = Text::new("多次意外退出，已停止运行。再次打开它会重新启动", "It quit unexpectedly several times and was stopped. Open it to start it again");
 
 pub(super) struct Background {
-    list: Vec<Resident>,
+    pub(super) list: Vec<Resident>,
     /// Processes started, for their numbers.
     runs: u64,
     /// The plug-ins were read since the program's start was over: from then on they are kept running.
@@ -52,9 +54,9 @@ pub(in crate::app) struct Asked {
     pub(super) on: bool,
 }
 
-struct Resident {
+pub(super) struct Resident {
     /// As it was when it was started.
-    plugin: Plugin,
+    pub(super) plugin: Plugin,
     /// Of its installation then.
     mark: Option<String>,
     /// Which of its processes this is.
@@ -78,7 +80,9 @@ struct Resident {
     previews: bool,
     /// It was stopped for doing nothing any more, which counts as a crash.
     hung: bool,
-    state: State,
+    /// What it stopped over, and when, until it runs again.
+    pub(super) trouble: Option<(health::Trouble, u64)>,
+    pub(super) state: State,
 }
 
 /// The process a plug-in has, for its settings ([`own`]).
@@ -104,7 +108,7 @@ pub(super) enum For {
     Preview,
 }
 
-enum State {
+pub(super) enum State {
     Runs { calls: Calls, stop: Stop, status: Arc<Status>, since: Instant },
     /// Crashed, and to be started again in a moment ([`Back::Due`]).
     Waits,
@@ -502,7 +506,7 @@ impl Plugins {
         }
     }
 
-    fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize, what: For) -> Option<(u64, Calls, Stop)> {
+    pub(super) fn start_background(&mut self, index: usize, gen: u64, books: &Arc<Books>, crashes: usize, what: For) -> Option<(u64, Calls, Stop)> {
         let plugin = self.runtime.plugins().get(index)?.clone();
         self.background.runs += 1;
         let run = self.background.runs;
@@ -511,7 +515,7 @@ impl Plugins {
             // One that was there for its settings and is on its way out saves nothing over what this one reads.
             self.edited.entry(plugin.id.clone()).or_default().store(0, Ordering::Release);
         }
-        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(what == For::Own), asked: AtomicBool::new(what == For::Answers), windows: AtomicBool::new(alone && gen != 0), ..Status::default() });
+        let status = Arc::new(Status { run, alone, may_stay: plugin.may_stay, stays: AtomicBool::new(plugin.background), edited: AtomicBool::new(what == For::Own), asked: AtomicBool::new(what == For::Answers), windows: AtomicBool::new(alone && gen != 0), watch: watch::Watch::new(&plugin), ..Status::default() });
         status.preview.wanted.store(what == For::Preview, Ordering::Release);
         let (calls, stop) = self.start_loop(index, gen, books, status.clone())?;
         let why = match what {
@@ -524,7 +528,7 @@ impl Plugins {
         log(&format!("plugin {}: started{why}", plugin.id));
         let state = State::Runs { calls: calls.clone(), stop: stop.clone(), status, since: Instant::now() };
         let mark = self.runtime.mark(&plugin.id);
-        self.background.list.push(Resident { mark, kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, previews: what == For::Preview, hung: false, state });
+        self.background.list.push(Resident { mark, kept: plugin.background, told: plugin.may_stay.then_some(plugin.background), owed: None, plugin, run, chosen: gen != 0, crashes, gauges: Vec::new(), strip: None, previews: what == For::Preview, hung: false, trouble: None, state });
         Some((run, calls, stop))
     }
 
@@ -585,6 +589,8 @@ impl Plugins {
     fn let_end(&mut self, id: &str, state: State) -> Option<Stop> {
         let State::Runs { calls, stop, status, .. } = state else { return None };
         status.stays.store(false, Ordering::Release);
+        self.let_go_of(&status);
+        self.tell_of(News::Did(status.watch.of(), Did::Ended));
         let _ = calls.send(Call::Close);
         self.stop_after(id, stop.clone(), CLOSE_GRACE);
         Some(stop)
@@ -668,6 +674,8 @@ impl Plugins {
             Fault::Time => TIMED_OUT,
             _ => EXITED,
         });
+        let facts = why.as_ref().and_then(|f| status.watch.ended(f, r.crashes as u32 + 1));
+        r.went_wrong(facts.as_ref());
         let mut wait = None;
         // What it asked is not written down yet: once it is, it is as any that was kept and ended.
         r.kept |= r.owed.is_some();
@@ -687,6 +695,9 @@ impl Plugins {
                 }
             }
         }
+        self.let_go_of(&status);
+        self.tell_of(News::Did(status.watch.of(), if facts.is_some() { Did::Quit } else { Did::Ended }));
+        self.news.extend(facts.map(|f| News::Trouble(Box::new(f))));
         if let Some(said) = said.filter(|_| !quiet) {
             self.background.said.push(trf!("{name}：{said}", "{name}: {said}"));
         }
@@ -758,7 +769,7 @@ impl Plugins {
                 if let Some(plugin) = self.open_plugin().filter(|p| p.background).cloned() {
                     self.background.runs += 1;
                     self.background.list.retain(|r| r.plugin.id != id);
-                    self.background.list.push(Resident { mark: None, plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, previews: false, hung: false, state: State::Down });
+                    self.background.list.push(Resident { mark: None, plugin, run: self.background.runs, kept: true, told: None, owed: None, chosen: false, crashes: 0, gauges: Vec::new(), strip: None, previews: false, hung: false, trouble: None, state: State::Down });
                 }
                 self.close();
             }

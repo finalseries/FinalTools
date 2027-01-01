@@ -1,0 +1,658 @@
+//! What a plug-in's process does and uses, for 运行状态 (04-preferences' REQ-461 to REQ-466): noted on the plug-in's own thread as
+//! it happens, and read by the window.
+//!
+//! Nothing here has a clock of its own. One that rests is judged when its rest ends, when the input window comes up and while the
+//! page shows, which is enough to say how it was: what it has at rest stays what it is until it does something.
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use ft_common::health::{self, Clue, Course, Did, Growth, Job, Judged, Made, Name, Over, Rest, State, Step, Trouble, MB};
+use ft_plugin_core::manifest::Plugin;
+use ft_win_common::usage::{self, Anatomy, Reading};
+
+use super::background::{Resident, State as Stage};
+use super::*;
+
+pub(in crate::app) fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// Which plug-in it is, as a record says it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(in crate::app) struct Of {
+    pub id: String,
+    pub name: Name,
+    pub version: String,
+    /// The file name of its own program.
+    pub program: String,
+    /// The most it should have for itself at rest, in MB, where its author said so.
+    pub memory: Option<u32>,
+}
+
+impl Of {
+    pub fn plugin(p: &Plugin) -> Of {
+        let program = Path::new(&p.entry).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        Of { id: p.id.clone(), name: Name { zh: p.name_in("zh").to_string(), en: p.name_in("en").to_string() }, version: p.version.to_string(), program, memory: p.memory }
+    }
+
+    /// That most, in bytes (REQ-462 ②).
+    pub fn limit(&self) -> u64 {
+        u64::from(self.memory.unwrap_or(health::COMMON)) * MB
+    }
+}
+
+/// What a plug-in's process did and uses.
+#[derive(Debug, Default)]
+pub(super) struct Watch {
+    of: Arc<Of>,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Default)]
+struct Inner {
+    stop: Stop,
+    started: Option<Instant>,
+    /// It got as far as having nothing to do once.
+    settled: bool,
+    doing: Option<(Job, Instant)>,
+    panel: bool,
+    window: bool,
+    rest: Option<Rest>,
+    judged: Option<Judged>,
+    /// Since when its memory and its share of the processor are more than twice what they should be.
+    memory: Option<u64>,
+    processor: Option<u64>,
+    /// Of this rest, what was told already.
+    told: (bool, bool),
+    course: Course,
+    growth: Growth,
+    /// What it was made of when it had just started.
+    first: Option<Made>,
+    /// The most it had at rest, until somebody took it.
+    highest: u64,
+}
+
+impl std::fmt::Debug for Inner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Inner({:?})", self.doing)
+    }
+}
+
+/// What a record says of a plug-in's process.
+#[derive(Clone, Debug)]
+pub(in crate::app) struct Facts {
+    pub of: Arc<Of>,
+    pub trouble: Trouble,
+    /// It is not what was told before, seen once more.
+    pub again: bool,
+    pub clue: Option<Clue>,
+    pub made: Option<Made>,
+    pub first: Option<Made>,
+    pub processes: Vec<(Option<String>, Reading)>,
+    pub course: Course,
+}
+
+/// What the page shows of a process that runs.
+#[derive(Clone, Debug, Default)]
+pub(in crate::app) struct Seen {
+    pub judged: Option<Judged>,
+    pub rests: bool,
+    pub doing: Option<Job>,
+    pub panel: bool,
+    pub window: bool,
+}
+
+fn made(a: Anatomy) -> Made {
+    Made { large: a.large, small: a.small, code: a.code, other: a.other, largest: a.largest, threads: a.threads, handles: a.handles, objects: a.objects }
+}
+
+/// Several processes as one.
+fn together(all: impl Iterator<Item = Made>) -> Option<Made> {
+    all.reduce(|a, b| {
+        let mut largest = [a.largest, b.largest].concat();
+        largest.sort_unstable_by(|a, b| b.cmp(a));
+        largest.truncate(usage::LARGEST);
+        Made { large: a.large + b.large, small: a.small + b.small, code: a.code + b.code, other: a.other + b.other, largest, threads: a.threads + b.threads, handles: a.handles + b.handles, objects: a.objects + b.objects }
+    })
+}
+
+/// What the memory of these processes is made of.
+pub(in crate::app) fn made_of(pids: &[u32]) -> Option<Made> {
+    together(pids.iter().filter_map(|pid| usage::anatomy(*pid)).map(made))
+}
+
+/// Each of these processes with the file name of its program.
+pub(in crate::app) fn each_of(pids: &[u32]) -> Vec<(Option<String>, Reading)> {
+    let name = |pid| Some(usage::program(pid)?.file_name()?.to_string_lossy().into_owned());
+    pids.iter().filter_map(|pid| Some((name(*pid), usage::read(*pid)?))).collect()
+}
+
+/// What `call` is to the plug-in.
+fn job_of(call: &Call) -> Job {
+    match call {
+        Call::Input(_) => Job::Input,
+        Call::Ask { .. } => Job::Answer,
+        Call::Event { .. } | Call::Strip(_) => Job::Press,
+        Call::Drop { .. } => Job::Drop,
+        Call::FileRead { .. } | Call::Written { .. } | Call::Http { .. } | Call::Saved { .. } | Call::Tool { .. } => Job::Reply,
+        Call::Preview(_) | Call::PreviewOver => Job::Preview,
+        Call::OwnOpen { .. } | Call::Set { .. } | Call::OwnClose => Job::Settings,
+        Call::Open { .. } => Job::Opening,
+        Call::Leave | Call::Close => Job::Closing,
+        _ => Job::News,
+    }
+}
+
+impl Watch {
+    pub(super) fn new(plugin: &Plugin) -> Watch {
+        Watch { of: Arc::new(Of::plugin(plugin)), inner: Mutex::default() }
+    }
+
+    pub(super) fn of(&self) -> Arc<Of> {
+        self.of.clone()
+    }
+
+    fn inner(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Its process is being started; `stop` is the way to it.
+    pub(super) fn starts(&self, stop: &Stop) {
+        let now = Instant::now();
+        let mut i = self.inner();
+        (i.stop, i.started, i.doing) = (stop.clone(), Some(now), Some((Job::Starting, now)));
+    }
+
+    /// It is about to be handed `call`: what it rested until now is over, and what came of that, if it is worth a record.
+    pub(super) fn takes(&self, call: &Call) -> Vec<Facts> {
+        let found = self.judge(Instant::now(), true);
+        let mut i = self.inner();
+        i.rest = None;
+        i.judged = None;
+        i.doing = Some((job_of(call), Instant::now()));
+        found
+    }
+
+    /// It has nothing to do just now, with its panel or a window of its own open or not. It `rests` when nobody looks at anything of
+    /// it either. This is asked often: also each time it did something by itself.
+    pub(super) fn idles(&self, panel: bool, window: bool, rests: bool) {
+        let mut i = self.inner();
+        let i = &mut *i;
+        let over = i.doing.take();
+        let changed = over.is_some() || panel != i.panel || window != i.window;
+        if !changed && rests == i.rest.is_some() {
+            return;
+        }
+        let claimed = i.stop.claimed();
+        if changed {
+            let at = now();
+            let limit = self.of.limit();
+            let mut add = |did| i.course.push(Step { at, who: None, did, claimed });
+            if !i.settled {
+                add(Did::Started);
+            }
+            match (i.panel, panel) {
+                (false, true) => add(Did::PanelOpened),
+                (true, false) => add(Did::PanelClosed),
+                _ => {}
+            }
+            match (i.window, window) {
+                (false, true) => add(Did::WindowOpened),
+                (true, false) => add(Did::WindowClosed),
+                _ => {}
+            }
+            let done = over.filter(|(job, _)| !matches!(job, Job::Starting | Job::Opening | Job::Closing));
+            if let Some((job, since)) = done {
+                add(Did::Done { job, times: 1, ms: since.elapsed().as_millis() as u64 });
+            }
+            if let Some(claimed) = claimed {
+                if let Some((job, _)) = done.filter(|(job, _)| *job != Job::News) {
+                    i.growth.did(Over::Job(job), claimed);
+                }
+                if i.panel && !panel {
+                    i.growth.did(Over::Panel, claimed);
+                }
+                if i.window && !window {
+                    i.growth.did(Over::Window, claimed);
+                }
+                i.memory = (claimed > 2 * limit).then(|| i.memory.unwrap_or(at));
+            }
+            (i.panel, i.window) = (panel, window);
+        }
+        if !i.settled {
+            i.settled = true;
+            i.first = made_of(&i.stop.members());
+        }
+        if !rests {
+            (i.rest, i.judged) = (None, None);
+        } else if i.rest.is_none() {
+            i.rest = i.stop.cpu().map(|cpu| Rest::new(Instant::now(), cpu));
+            (i.told, i.processor) = ((false, false), None);
+        }
+    }
+
+    /// Judges it, if it rests long enough. What is newly wrong comes back for a record, `looks` into its memory for that.
+    pub(super) fn judge(&self, at: Instant, looks: bool) -> Vec<Facts> {
+        let (found, pids) = {
+            let mut i = self.inner();
+            let i = &mut *i;
+            let Some(rest) = i.rest.as_mut().filter(|r| r.is_long(at)) else { return Vec::new() };
+            let (Some(claimed), Some(cpu)) = (i.stop.claimed(), i.stop.cpu()) else { return Vec::new() };
+            let Some(judged) = rest.judge(at, claimed, cpu, self.of.limit()) else { return Vec::new() };
+            i.judged = Some(judged);
+            i.highest = i.highest.max(claimed);
+            let then = now();
+            i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
+            i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(health::RESTS.as_secs())));
+            let bad = (i.memory.is_some(), i.processor.is_some());
+            let new = (bad.0 && !i.told.0, bad.1 && !i.told.1);
+            if !looks {
+                return Vec::new();
+            }
+            i.told = bad;
+            let found: Vec<Facts> = i.troubles(new, self.of.limit()).into_iter().map(|t| self.facts(i, t)).collect();
+            (found, i.stop.members())
+        };
+        if found.is_empty() {
+            return found;
+        }
+        // Not while others wait for what is known: this takes a moment.
+        looked_into(found, &pids)
+    }
+
+    /// Whether it was found to use too much, and that was not told yet.
+    fn owes(&self) -> bool {
+        let i = self.inner();
+        i.judged.is_some() && (i.memory.is_some() && !i.told.0 || i.processor.is_some() && !i.told.1)
+    }
+
+    /// What is wrong with it just now, whether or not that was told (REQ-464 ①, before it is restarted).
+    fn unwell(&self) -> Vec<Facts> {
+        let (found, pids) = {
+            let mut i = self.inner();
+            let i = &mut *i;
+            let bad = if i.judged.is_some() { (i.memory.is_some(), i.processor.is_some()) } else { (false, false) };
+            let told = i.told;
+            i.told = (told.0 || bad.0, told.1 || bad.1);
+            let all = i.troubles(bad, self.of.limit()).into_iter().map(|t| {
+                let again = !if matches!(t, Trouble::Memory { .. }) { told.0 } else { told.1 };
+                Facts { again, ..self.facts(i, t) }
+            });
+            (all.collect::<Vec<_>>(), i.stop.members())
+        };
+        if found.is_empty() {
+            return found;
+        }
+        looked_into(found, &pids)
+    }
+
+    /// It ended for `fault`, the `row`th time in a row.
+    pub(super) fn ended(&self, fault: &Fault, row: u32) -> Option<Facts> {
+        let mut i = self.inner();
+        let code = i.stop.exit_code();
+        let ran = i.started.map_or(0, |s| s.elapsed().as_secs());
+        let trouble = match fault {
+            Fault::Cancelled => return None,
+            Fault::Time => Trouble::Hung { job: i.doing.map(|(job, _)| job), ms: i.doing.map_or(0, |(_, since)| since.elapsed().as_millis() as u64) },
+            // The host ended it otherwise, and that code is the host's.
+            Fault::Launch(why) => Trouble::NotStarted { code: code.filter(|_| why == "Exited"), row },
+            Fault::Exited => Trouble::Quit { code, ran, row, sent: false },
+            Fault::Host(_) => Trouble::Quit { code: None, ran, row, sent: true },
+        };
+        let did = if matches!(trouble, Trouble::NotStarted { .. }) { None } else { Some(Did::Quit) };
+        if let Some(did) = did {
+            i.course.push(Step { at: now(), who: None, did, claimed: None });
+        }
+        Some(self.facts(&i, trouble))
+    }
+
+    fn facts(&self, i: &Inner, trouble: Trouble) -> Facts {
+        // What grows says nothing of why it ended.
+        let clue = if matches!(trouble, Trouble::Memory { .. }) { i.growth.clue() } else { None };
+        Facts { of: self.of.clone(), trouble, again: true, clue, made: None, first: i.first.clone(), processes: Vec::new(), course: i.course.clone() }
+    }
+
+    /// The most it had at rest since this was asked last.
+    fn take_highest(&self) -> Option<u64> {
+        Some(std::mem::take(&mut self.inner().highest)).filter(|h| *h > 0)
+    }
+
+    fn seen(&self) -> Seen {
+        let i = self.inner();
+        Seen { judged: i.judged, rests: i.rest.is_some(), doing: i.doing.map(|(job, _)| job), panel: i.panel, window: i.window }
+    }
+
+    #[cfg(test)]
+    pub(super) fn rested_for(&self, long: Duration) {
+        let mut i = self.inner();
+        let cpu = i.stop.cpu().unwrap_or_default();
+        i.rest = i.rest.map(|_| Rest::new(Instant::now().checked_sub(long).unwrap(), cpu));
+    }
+
+    #[cfg(test)]
+    pub(super) fn course(&self) -> Course {
+        self.inner().course.clone()
+    }
+}
+
+impl Inner {
+    fn troubles(&self, (memory, processor): (bool, bool), limit: u64) -> Vec<Trouble> {
+        let Some(judged) = self.judged else { return Vec::new() };
+        let mut all = Vec::new();
+        if let Some(since) = self.memory.filter(|_| memory) {
+            all.push(Trouble::Memory { claimed: judged.claimed, limit, since });
+        }
+        if let Some(since) = self.processor.filter(|_| processor) {
+            all.push(Trouble::Processor { share: judged.processor.1, over: judged.over.as_secs(), since });
+        }
+        all
+    }
+}
+
+fn looked_into(found: Vec<Facts>, pids: &[u32]) -> Vec<Facts> {
+    let (made, processes) = (made_of(pids), each_of(pids));
+    found.into_iter().map(|f| Facts { made: made.clone(), processes: processes.clone(), ..f }).collect()
+}
+
+/// What the window hears of the plug-ins' processes.
+#[derive(Clone, Debug)]
+pub(in crate::app) enum News {
+    /// Something a record about another part says too.
+    Did(Arc<Of>, Did),
+    /// Worth a record.
+    Trouble(Box<Facts>),
+    /// The most it had at rest since the last of these.
+    Rested(Arc<Of>, u64),
+}
+
+/// How a plug-in stands that runs, or is to.
+#[derive(Clone, Debug)]
+pub(in crate::app) struct Stand {
+    pub of: Arc<Of>,
+    pub stage: Standing,
+    /// The person is asked before it is ended or started again (REQ-463).
+    pub asks: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(in crate::app) enum Standing {
+    Runs { seen: Seen, pids: Vec<u32>, cpu: Option<Duration> },
+    /// It went wrong then, and is started again in a moment if it `waits`.
+    Failed { trouble: Trouble, at: u64, waits: bool },
+}
+
+impl Plugins {
+    /// The process of every plug-in that has one.
+    fn watches(&self) -> impl Iterator<Item = (&Watch, &Plugin)> {
+        let kept = self.background.list.iter().filter_map(|r| match &r.state {
+            Stage::Runs { status, .. } => Some((&status.watch, &r.plugin)),
+            _ => None,
+        });
+        kept.chain(self.panels_own())
+    }
+
+    /// That of the open panel, where it is nobody else's.
+    fn panels_own(&self) -> Option<(&Watch, &Plugin)> {
+        let open = self.open.as_ref().filter(|o| o.run == 0)?;
+        Some((&open.calls.as_ref()?.status.watch, self.open_plugin()?))
+    }
+
+    pub(super) fn tell_of(&mut self, news: News) {
+        self.news.push(news);
+    }
+
+    /// What happened since this was asked last.
+    pub(in crate::app) fn take_news(&mut self) -> Vec<News> {
+        std::mem::take(&mut self.news)
+    }
+
+    /// Judges those that rest. A record looks into the memory of one, which is done beside the window.
+    pub(in crate::app) fn judge(&mut self) {
+        let now = Instant::now();
+        let mut rested = Vec::new();
+        for (watch, _) in self.watches() {
+            watch.judge(now, false);
+            rested.extend(watch.take_highest().map(|most| News::Rested(watch.of.clone(), most)));
+        }
+        self.news.extend(rested);
+        let owing: Vec<Arc<Status>> = self.background.list.iter().filter_map(|r| match &r.state {
+            Stage::Runs { status, .. } if status.watch.owes() => Some(status.clone()),
+            _ => None,
+        }).collect();
+        if owing.is_empty() {
+            return;
+        }
+        let (back, wake) = (self.results_to.clone(), self.wake.clone());
+        self.runner.run("plugin health".into(), move |_| {
+            let troubles: Vec<Facts> = owing.iter().flat_map(|s| s.watch.judge(Instant::now(), true)).collect();
+            if !troubles.is_empty() && back.send(Back::Troubles(troubles)).is_ok() {
+                wake();
+            }
+            Turn::Ended
+        });
+    }
+
+    /// Those that run, and those kept in the background that stopped over something and do not run again yet.
+    pub(in crate::app) fn standing(&self) -> Vec<Stand> {
+        let open = self.open_plugin().map(|p| &p.id);
+        let runs = |watch: &Watch, stop: &Stop, plugin: &Plugin, rests: bool| {
+            let asks = plugin.close_first || open == Some(&plugin.id) || !rests;
+            Stand { of: watch.of.clone(), stage: Standing::Runs { seen: watch.seen(), pids: stop.members(), cpu: stop.cpu() }, asks }
+        };
+        let kept = self.background.list.iter().filter_map(|r| match &r.state {
+            Stage::Runs { status, stop, .. } => Some(runs(&status.watch, stop, &r.plugin, status.is_idle() && !status.windows.load(Ordering::Acquire))),
+            state => {
+                let (trouble, at) = r.trouble?;
+                Some(Stand { of: Arc::new(Of::plugin(&r.plugin)), stage: Standing::Failed { trouble, at, waits: matches!(state, Stage::Waits) }, asks: false })
+            }
+        });
+        let panel = self.panels_own().zip(self.open.as_ref()).map(|((watch, plugin), o)| runs(watch, &o.stop, plugin, false));
+        kept.chain(panel).collect()
+    }
+
+    /// Plug-in `id` is about to be ended by the person: what is wrong with it is written down as it is now.
+    pub(in crate::app) fn note_unwell(&mut self, id: &str) {
+        let found: Vec<Facts> = self.watches().filter(|(_, p)| p.id == id).flat_map(|(watch, _)| watch.unwell()).collect();
+        self.news.extend(found.into_iter().map(|f| News::Trouble(Box::new(f))));
+    }
+
+    /// Plug-in `id` is started again after it was ended, or stopped by itself. Whether it was; one that is not kept running is to
+    /// be opened otherwise.
+    pub(in crate::app) fn start_kept(&mut self, id: &str) -> bool {
+        let Some(index) = self.runtime.plugins().iter().position(|p| p.id == id && p.background) else { return false };
+        if self.is_withheld(id) || self.background.is_over() {
+            return false;
+        }
+        self.background.list.retain(|r| r.plugin.id != id || matches!(r.state, Stage::Runs { .. }));
+        if self.background.list.iter().any(|r| r.plugin.id == id) {
+            return true;
+        }
+        let started = self.start_background(index, 0, &Arc::default(), 0, background::For::Itself).is_some();
+        self.own_again(id);
+        started
+    }
+
+    /// The process that was the open panel's alone is over for `fault`: no other word of it comes.
+    pub(super) fn panel_ended(&mut self, fault: &Fault) {
+        let Some(open) = self.open.as_ref().filter(|o| o.run == 0) else { return };
+        let Some(watch) = open.calls.as_ref().map(|c| &c.status.watch) else { return };
+        if let Some(facts) = watch.ended(fault, 1) {
+            let quit = News::Did(watch.of(), Did::Quit);
+            self.news.extend([quit, News::Trouble(Box::new(facts))]);
+        }
+    }
+
+    /// Process `status` is none the window knows from here on: what it had at rest is kept.
+    pub(super) fn let_go_of(&mut self, status: &Status) {
+        status.watch.judge(Instant::now(), false);
+        self.news.extend(status.watch.take_highest().map(|most| News::Rested(status.watch.of.clone(), most)));
+    }
+}
+
+impl Resident {
+    /// What process it was stopped over is written down.
+    pub(super) fn went_wrong(&mut self, facts: Option<&Facts>) {
+        self.trouble = facts.map(|f| (f.trouble, now()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::panel_tests::{echo_program, gone, install_kind, native, temp_dir, until};
+    use super::*;
+
+    const KEPT: &str = r#","background":true"#;
+    const LONG: Duration = Duration::from_secs(61);
+
+    /// The echo plug-in, kept running, with this more in its manifest.
+    fn begun(name: &str, more: &str) -> (PathBuf, Plugins) {
+        let data = temp_dir(name);
+        install_kind(&data, "echo", &std::fs::read(echo_program()).unwrap(), &format!("{KEPT}{more}"));
+        let mut p = native(&data, Limits::default());
+        p.background.slow_restarts();
+        p.replace(Box::new(Installed::scan(&data, Limits::default())), HashMap::new());
+        rests(&mut p);
+        (data, p)
+    }
+
+    fn watch(p: &Plugins) -> &Watch {
+        p.watches().next().expect("it runs").0
+    }
+
+    /// Waits until it has nothing to do.
+    fn rests(p: &mut Plugins) {
+        let t = Instant::now();
+        while !watch(p).seen().rests {
+            assert!(t.elapsed() < Duration::from_secs(20), "{:?}", watch(p).seen());
+            p.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Its panel opens, it does `what`, and the panel closes.
+    fn visit(p: &mut Plugins, what: &str) {
+        assert!(p.open_row(0, &format!("echo {what}")).is_some());
+        p.settle();
+        p.close();
+        rests(p);
+    }
+
+    /// A minute of rest later: how it is.
+    fn later(p: &mut Plugins) -> State {
+        watch(p).rested_for(LONG);
+        p.judge();
+        watch(p).seen().judged.expect("it rested long enough").state()
+    }
+
+    fn troubles(p: &mut Plugins) -> Vec<Facts> {
+        p.take_news().into_iter().filter_map(|n| if let News::Trouble(f) = n { Some(*f) } else { None }).collect()
+    }
+
+    /// K-490, K-491: a plug-in is judged by what its author said, or by the common limit, and only at rest.
+    #[test]
+    fn a_plugin_is_judged_at_rest_by_its_own_limit() {
+        for (more, limit, after) in [("", 10, State::High), (r#","memory":100"#, 100, State::Well), (r#","memory":0"#, 10, State::High)] {
+            let (data, mut p) = begun(&format!("watch-limit-{limit}-{}", more.len()), more);
+            assert_eq!(watch(&p).of().limit(), limit * MB, "{more}");
+            assert!(watch(&p).seen().judged.is_none(), "it did not rest for a minute");
+            assert_eq!(later(&mut p), State::Well);
+            visit(&mut p, "!grow 12");
+            assert!(watch(&p).seen().judged.is_none(), "it did something since");
+            assert_eq!(later(&mut p), after, "{more}");
+            // While its panel is open nothing is judged, however much it has.
+            assert!(p.open_row(0, "echo !grow 30").is_some());
+            p.settle();
+            p.judge();
+            let seen = watch(&p).seen();
+            assert!(seen.judged.is_none() && !seen.rests && seen.panel, "{seen:?}");
+            let stands = p.standing();
+            assert!(matches!(&stands[..], [s] if s.asks), "{stands:?}");
+            p.close();
+            rests(&mut p);
+            assert!(troubles(&mut p).is_empty());
+            assert!(matches!(&p.standing()[..], [s] if !s.asks));
+            drop(p);
+            gone(&data);
+        }
+    }
+
+    /// K-492: what stays each time its panel was open is written down once, with how much, and one started again is well.
+    #[test]
+    fn one_that_keeps_more_each_time_is_told_once_with_the_steps() {
+        let (data, mut p) = begun("watch-grows", "");
+        for _ in 0..5 {
+            visit(&mut p, "!grow 5");
+        }
+        assert_eq!(later(&mut p), State::Unwell);
+        until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
+        let told = troubles(&mut p);
+        let [f] = &told[..] else { panic!("{told:?}") };
+        assert!(matches!(f.trouble, Trouble::Memory { claimed, limit, .. } if limit == 10 * MB && claimed > 25 * MB), "{f:?}");
+        let Some(Clue::Grows { what: Over::Panel, times, each }) = f.clue else { panic!("{:?}", f.clue) };
+        assert!(times >= 4 && each > 9 * MB / 2 && each < 6 * MB, "{times} {each}");
+        let made = f.made.as_ref().expect("looked into");
+        assert!(made.large > 25 * MB && made.threads > 0 && f.first.as_ref().is_some_and(|first| first.large < made.large), "{made:?}");
+        assert!(matches!(&f.processes[..], [(Some(name), r)] if name == "p.exe" && r.claimed > 25 * MB), "{:?}", f.processes);
+        let steps = f.course.with(&Course::default());
+        let closed: Vec<u64> = steps.iter().filter(|s| s.did == Did::PanelClosed).filter_map(|s| s.claimed).collect();
+        assert!(closed.len() == 5 && closed.is_sorted(), "{steps:?}");
+        // Seen again, it is no other.
+        assert_eq!(later(&mut p), State::Unwell);
+        assert!(p.take_news().iter().all(|n| !matches!(n, News::Trouble(_))));
+        // Before it is started again what it was is written once more, as the same.
+        p.note_unwell("echo");
+        assert!(matches!(&troubles(&mut p)[..], [f] if !f.again));
+        let _ = p.end_plugin("echo");
+        assert!(p.standing().is_empty(), "the person ended it: that is no failure");
+        assert!(p.start_kept("echo"));
+        rests(&mut p);
+        assert_eq!(later(&mut p), State::Well);
+        drop(p);
+        gone(&data);
+    }
+
+    /// K-493: one that quits, and one that does nothing any more until it is ended, are each told of, and stay so until they run
+    /// again.
+    #[test]
+    fn one_that_ended_by_itself_is_told_of_each_time() {
+        let (data, mut p) = begun("watch-ends", "");
+        for row in 1..=2 {
+            assert!(p.open_row(0, "echo !exit 7").is_some());
+            until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
+            let told = troubles(&mut p);
+            assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Quit { code: Some(7), sent: false, row: 1, .. }) && f.again), "{row} {told:?}");
+            let stands = p.standing();
+            assert!(matches!(&stands[..], [Stand { stage: Standing::Failed { trouble: Trouble::Quit { .. }, waits: true, .. }, asks: false, .. }]), "{stands:?}");
+            p.close();
+            assert!(p.start_kept("echo"));
+            rests(&mut p);
+            assert!(matches!(&p.standing()[..], [Stand { stage: Standing::Runs { .. }, .. }]));
+        }
+        drop(p);
+        gone(&data);
+        let data = temp_dir("watch-hangs");
+        install_kind(&data, "echo", &std::fs::read(echo_program()).unwrap(), "");
+        let mut p = native(&data, Limits { time_per_message: Duration::from_millis(1_500), ..Limits::default() });
+        assert!(p.open_row(0, "echo !spin").is_some());
+        until(&mut p, |p| p.news.iter().any(|n| matches!(n, News::Trouble(_))));
+        let told = troubles(&mut p);
+        assert!(matches!(&told[..], [f] if matches!(f.trouble, Trouble::Hung { job: Some(Job::Input | Job::Opening), ms } if ms >= 1_000)), "{told:?}");
+        assert!(p.standing().is_empty(), "nobody starts it again");
+        drop(p);
+        gone(&data);
+    }
+
+    /// What it was at rest is known for this version after it ended.
+    #[test]
+    fn the_most_it_had_at_rest_comes_with_its_end() {
+        let (data, mut p) = begun("watch-most", "");
+        visit(&mut p, "!grow 8");
+        watch(&p).rested_for(LONG);
+        let _ = p.end_plugin("echo");
+        let most: Vec<u64> = p.take_news().into_iter().filter_map(|n| if let News::Rested(of, most) = n { (of.version == "0.1.0").then_some(most) } else { None }).collect();
+        assert!(matches!(most[..], [m] if m > 8 * MB), "{most:?}");
+        drop(p);
+        gone(&data);
+    }
+}

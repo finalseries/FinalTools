@@ -100,9 +100,24 @@ impl Stop {
         self.started(Ender::exit_code)
     }
 
-    /// The bytes of memory that are its process's alone, while that runs.
+    /// What its processes have in memory for themselves, while it runs.
     pub fn memory(&self) -> Option<u64> {
         self.started(Ender::memory)
+    }
+
+    /// What they have for themselves at all.
+    pub fn claimed(&self) -> Option<u64> {
+        self.started(Ender::claimed)
+    }
+
+    /// The processor time of every process it has or had.
+    pub fn cpu(&self) -> Option<Duration> {
+        self.started(Ender::cpu)
+    }
+
+    /// The numbers of its processes, its own first.
+    pub fn members(&self) -> Vec<u32> {
+        self.started(|e| Some(e.members())).unwrap_or_default()
     }
 
     /// One whose process never comes as far as to be ended, for the tests.

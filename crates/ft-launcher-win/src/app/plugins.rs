@@ -134,6 +134,10 @@ mod native;
 mod own;
 mod preview;
 mod together;
+pub(super) mod watch;
+
+use ft_common::health::Did;
+use watch::News;
 
 pub(super) use background::Asked;
 pub(super) use preview::{Previewer, Shows};
@@ -1606,6 +1610,8 @@ enum Back {
     Stay { run: u64, on: bool, asked: u64 },
     /// The wait before process `run`'s plug-in is started again is over.
     Due { run: u64 },
+    /// A plug-in used more than it should while it rested.
+    Troubles(Vec<watch::Facts>),
     /// Something about the preview is to be looked at.
     Preview(preview::Moment),
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
@@ -1642,6 +1648,8 @@ struct Status {
     own: own::Sent,
     /// The preview beside the results.
     preview: preview::Shared,
+    /// What it does and uses, for 运行状态.
+    watch: watch::Watch,
     /// How many calls it was sent.
     sent: AtomicU64,
     /// How many of them it was done with when it last had nothing to do, and one; 0 while it is at work.
@@ -1848,6 +1856,7 @@ impl PluginLoop {
                 let _ = looks.as_ref().map(|l| l.send(Call::Look));
             });
             let app = self.service();
+            self.status.watch.starts(&self.stop);
             let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, stays: self.status.may_stay.then(|| self.status.stays.load(Ordering::Acquire)), before: std::mem::take(&mut self.before) };
             let started = opener(start).map(|(running, actions)| {
                 self.running = Some(running);
@@ -1860,6 +1869,12 @@ impl PluginLoop {
             use mpsc::{RecvTimeoutError, TryRecvError};
             let due = self.running.as_ref().filter(|_| self.may_take()).and_then(|r| r.due());
             let idle = self.running.is_some() && !self.closing && !self.at_work() && self.waiting.is_empty();
+            if idle {
+                let window = self.status.windows.load(Ordering::Acquire);
+                // One with windows of its own has no panel, though it was opened as one.
+                let panel = self.gen != 0 && !self.status.alone;
+                self.status.watch.idles(panel, window, !panel && !window && !self.status.is_edited() && !self.status.is_previewing() && self.question.is_none());
+            }
             self.status.done.store(if idle { self.came + 1 } else { 0 }, Ordering::Release);
             let got = match due {
                 _ if !block => self.calls.try_recv(),
@@ -1920,6 +1935,10 @@ impl PluginLoop {
             return Turn::Did;
         }
         let app = matches!(call, Call::Services | Call::Open { .. }).then(|| self.service()).flatten();
+        let troubles = self.status.watch.takes(&call);
+        if !troubles.is_empty() && self.back.send(Back::Troubles(troubles)).is_ok() {
+            (self.wake)();
+        }
         let Some(running) = self.running.as_mut() else { return self.finish() };
         // One that is still starting is handed nothing.
         self.status.preview.ready.store(true, Ordering::Release);
@@ -2838,6 +2857,8 @@ pub struct Plugins {
     pasting: Option<String>,
     /// Those that opened since [`Plugins::take_opened`].
     opened: Vec<String>,
+    /// What their processes did and came to since [`Plugins::take_news`].
+    news: Vec<News>,
     /// The settings of a plug-in's own that 我的扩展 shows.
     own: Option<own::Own>,
     /// They are over, or started again: the pages do not know yet.
@@ -2926,6 +2947,7 @@ impl Plugins {
             answers: answers::Desk::default(),
             pasting: None,
             opened: Vec::new(),
+            news: Vec::new(),
             own: None,
             own_news: false,
             wide: ft_common::placement::LAUNCHER_SURFACE.width_dip as f32,
@@ -3308,7 +3330,8 @@ impl Plugins {
             // The generation is live before the loop can end it.
             self.live.store(gen, Ordering::Release);
         }
-        let started = if goes_on { self.open_background(index, gen, &books, from.said) } else { self.start_loop(index, gen, &books, Arc::default()).map(|(calls, stop)| (0, calls, stop)) };
+        let status = Arc::new(Status { watch: watch::Watch::new(plugin), ..Status::default() });
+        let started = if goes_on { self.open_background(index, gen, &books, from.said) } else { self.start_loop(index, gen, &books, status).map(|(calls, stop)| (0, calls, stop)) };
         let Some((run, calls, stop)) = started else {
             log(&format!("plugin {id}: could not be opened"));
             self.live.store(0, Ordering::Release);
@@ -3322,6 +3345,7 @@ impl Plugins {
             }
             return true;
         }
+        self.news.push(News::Did(calls.status.watch.of(), Did::PanelOpened));
         self.open = Some(Open {
             gen,
             index,
@@ -3408,7 +3432,11 @@ impl Plugins {
             around: Made::default(),
             _alive: Alive(self.alive.clone()),
         };
-        self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block)).then_some((calls, stop))
+        let started = self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block));
+        if started {
+            self.news.push(News::Did(calls.status.watch.of(), Did::Started));
+        }
+        started.then_some((calls, stop))
     }
 
     /// Asks for a pass for the plug-in whose panel is `gen`, or whose process is `run`. Where the person has not allowed it yet,
@@ -3663,7 +3691,9 @@ impl Plugins {
         let Some(open) = self.open.take() else { return };
         self.live.store(0, Ordering::Release);
         if let Some(calls) = &open.calls {
-            if stays && !grace.is_zero() {
+            let leaves = stays && !grace.is_zero();
+            self.news.push(News::Did(calls.status.watch.of(), if leaves { Did::PanelClosed } else { Did::Ended }));
+            if leaves {
                 let _ = calls.send(Call::Leave);
                 return;
             }
@@ -3901,6 +3931,10 @@ impl Plugins {
                 self.lent(gen, run, request, outcome, pass, Some(leave));
                 Outcome::default()
             }
+            Back::Troubles(troubles) => {
+                self.news.extend(troubles.into_iter().map(|f| News::Trouble(Box::new(f))));
+                Outcome::default()
+            }
             Back::Due { run } => {
                 self.start_again(run);
                 Outcome::default()
@@ -3924,7 +3958,10 @@ impl Plugins {
                         self.want_pictures();
                         outcome
                     }
-                    Err(fault) => self.fault(fault),
+                    Err(fault) => {
+                        self.panel_ended(&fault);
+                        self.fault(fault)
+                    }
                 }
             }
         }
@@ -4346,6 +4383,7 @@ mod panel_tests {
             app: None,
             account: None,
             close_first: false,
+            memory: None,
             removal: None,
             en: None,
         }
@@ -10481,6 +10519,7 @@ mod tests {
             app: None,
             account: None,
             close_first: false,
+            memory: None,
             removal: None,
             en: None,
         }

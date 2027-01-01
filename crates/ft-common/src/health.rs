@@ -1,0 +1,936 @@
+//! 运行状态 (04-preferences' REQ-461 to REQ-466, SAFE-416): whether what the program and its plug-ins use is as it should be, and
+//! the 异常记录 that is kept where it is not.
+//!
+//! A record holds numbers, kinds and a few names, never a text from anywhere else: there is no field for one. How it reads is
+//! made when somebody looks ([`Record::text`]), so that it says how long ago things were then.
+
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::crash::known;
+use crate::{tr, trf};
+
+pub const MB: u64 = 1 << 20;
+/// The limit of a plug-in whose author gave none, in MB (REQ-462 ②).
+pub const COMMON: u32 = 10;
+/// How long one rests before it is judged, and the shortest time its share of the processor is taken over (REQ-462 ③).
+pub const RESTS: Duration = Duration::from_secs(60);
+/// How long what went wrong is told after it runs again (REQ-462 ⑥), in seconds.
+pub const TOLD: u64 = 10 * 60;
+/// The most records kept, and for how long in seconds (REQ-464 ④).
+pub const KEPT: usize = 20;
+pub const KEPT_SECS: u64 = 30 * 24 * 60 * 60;
+/// The most steps a record holds (REQ-464 ②).
+pub const STEPS: usize = 50;
+/// What is left after something was done is more than this, or it is none.
+const LEFT: u64 = MB / 2;
+/// The most processes a record lists.
+const PROCESSES: usize = 20;
+
+/// How something is, the more serious the greater.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum State {
+    /// 不判断
+    #[default]
+    Unjudged,
+    /// 正常
+    Well,
+    /// 偏高
+    High,
+    /// 不健康
+    Unwell,
+}
+
+impl State {
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Unjudged => tr!("不判断", "Not judged"),
+            State::Well => tr!("正常", "Normal"),
+            State::High => tr!("偏高", "High"),
+            State::Unwell => tr!("不健康", "Unhealthy"),
+        }
+    }
+}
+
+/// What `claimed` bytes are where `limit` is the most there should be.
+pub fn of_memory(claimed: u64, limit: u64) -> State {
+    match claimed {
+        c if c <= limit => State::Well,
+        c if c <= limit.saturating_mul(2) => State::High,
+        _ => State::Unwell,
+    }
+}
+
+/// The share of one processor that `spent` in `over` is, in thousandths, and what that is for one that rests.
+pub fn of_processor(spent: Duration, over: Duration) -> (State, u32) {
+    let share = (spent.as_micros() * 1000 / over.as_micros().max(1)).min(u32::MAX.into()) as u32;
+    let state = match share {
+        ..=100 => State::Well,
+        101..=500 => State::High,
+        _ => State::Unwell,
+    };
+    (state, share)
+}
+
+/// One that has nothing to do, since a moment.
+#[derive(Clone, Copy, Debug)]
+pub struct Rest {
+    since: Instant,
+    /// When its share of the processor was taken last, and the time it had had then.
+    from: (Instant, Duration),
+    share: Option<(State, u32, Duration)>,
+}
+
+/// What one that rests comes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Judged {
+    pub claimed: u64,
+    pub memory: State,
+    /// With the share of one processor, in thousandths.
+    pub processor: (State, u32),
+    /// What that is the average over.
+    pub over: Duration,
+}
+
+impl Judged {
+    pub fn state(&self) -> State {
+        self.memory.max(self.processor.0)
+    }
+}
+
+impl Rest {
+    /// It rests from `now` on, having had so much of the processor.
+    pub fn new(now: Instant, cpu: Duration) -> Rest {
+        Rest { since: now, from: (now, cpu), share: None }
+    }
+
+    /// Whether it rests long enough to be judged.
+    pub fn is_long(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.since) >= RESTS
+    }
+
+    /// Judges it by what it has now, if it rests long enough. Its share of the processor is the one since it was taken last, and
+    /// stays as it was while that is not long enough ago.
+    pub fn judge(&mut self, now: Instant, claimed: u64, cpu: Duration, limit: u64) -> Option<Judged> {
+        if !self.is_long(now) {
+            return None;
+        }
+        let over = now.saturating_duration_since(self.from.0);
+        if over >= RESTS || self.share.is_none() {
+            let (state, share) = of_processor(cpu.saturating_sub(self.from.1), over);
+            self.share = Some((state, share, over));
+            self.from = (now, cpu);
+        }
+        let (state, share, over) = self.share?;
+        Some(Judged { claimed, memory: of_memory(claimed, limit), processor: (state, share), over })
+    }
+}
+
+/// Whose record it is.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Part {
+    Main,
+    Screenshot,
+    Files,
+    /// By its id.
+    Plugin(String),
+}
+
+/// A name in both languages.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Name {
+    pub zh: String,
+    pub en: String,
+}
+
+impl Name {
+    pub fn here(&self) -> &str {
+        match crate::lang::current() {
+            crate::lang::Lang::Zh => &self.zh,
+            crate::lang::Lang::En => &self.en,
+        }
+    }
+}
+
+/// The kinds of things a plug-in has to do (REQ-464 ②).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Job {
+    Starting,
+    Opening,
+    Closing,
+    /// What was typed.
+    Input,
+    /// What was pressed or set in its panel.
+    Press,
+    /// Files dropped on it.
+    Drop,
+    /// What it asked for came: a file, an answer from the network.
+    Reply,
+    /// A question of the input window.
+    Answer,
+    Preview,
+    Settings,
+    /// Something it was told of, such as another theme.
+    News,
+}
+
+impl Job {
+    pub fn name(self) -> &'static str {
+        match self {
+            Job::Starting => tr!("启动", "starting"),
+            Job::Opening => tr!("打开", "opening"),
+            Job::Closing => tr!("关闭面板", "closing its panel"),
+            Job::Input => tr!("输入的内容", "what was typed"),
+            Job::Press => tr!("面板里的操作", "an action in its panel"),
+            Job::Drop => tr!("拖进来的文件", "dropped files"),
+            Job::Reply => tr!("读到的文件或网络的答复", "a file or an answer from the network"),
+            Job::Answer => tr!("输入窗的提问", "a question from the launcher"),
+            Job::Preview => tr!("文件预览", "a file preview"),
+            Job::Settings => tr!("它的设置", "its settings"),
+            Job::News => tr!("本程序的通知", "a notice from FinalTools"),
+        }
+    }
+}
+
+/// How the file search stands, as a step says it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Search {
+    Building,
+    CatchingUp,
+    Current,
+    Stopped,
+}
+
+/// What was done (REQ-464 ②).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Did {
+    Started,
+    Ended,
+    Quit,
+    Updated,
+    PanelOpened,
+    PanelClosed,
+    WindowOpened,
+    WindowClosed,
+    /// So many of them one after the other, and how long the longest took.
+    Done { job: Job, times: u32, ms: u64 },
+    Summoned,
+    CentreOpened,
+    CentreLeft,
+    Woke,
+    Files(Search),
+}
+
+impl Did {
+    fn says(self) -> String {
+        match self {
+            Did::Started => tr!("启动", "Started").into(),
+            Did::Ended => tr!("结束", "Ended").into(),
+            Did::Quit => tr!("意外退出", "Quit unexpectedly").into(),
+            Did::Updated => tr!("更新", "Updated").into(),
+            Did::PanelOpened => tr!("打开面板", "Opened its panel").into(),
+            Did::PanelClosed => tr!("关闭面板", "Closed its panel").into(),
+            Did::WindowOpened => tr!("打开窗口", "Opened its window").into(),
+            Did::WindowClosed => tr!("关闭窗口", "Closed its window").into(),
+            Did::Done { job, times: ..=1, ms } => trf!("处理完{}，用了 {}", "Done with {} in {}", job.name(), span(ms)),
+            Did::Done { job, times, ms } => trf!("处理完{} {times} 次，最长 {}", "Done with {} {times} times, {} at the longest", job.name(), span(ms)),
+            Did::Summoned => tr!("呼出输入窗", "Launcher opened").into(),
+            Did::CentreOpened => tr!("打开设置中心", "Settings opened").into(),
+            Did::CentreLeft => tr!("离开设置中心", "Settings closed").into(),
+            Did::Woke => tr!("电脑从睡眠恢复", "Computer woke from sleep").into(),
+            Did::Files(Search::Building) => tr!("文件搜索：正在建立索引", "File search: building the index").into(),
+            Did::Files(Search::CatchingUp) => tr!("文件搜索：正在补上变动", "File search: catching up").into(),
+            Did::Files(Search::Current) => tr!("文件搜索：已是最新", "File search: up to date").into(),
+            Did::Files(Search::Stopped) => tr!("文件搜索：停止", "File search: stopped").into(),
+        }
+    }
+}
+
+/// Who did it, in a record about somebody else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Who {
+    /// A plug-in of the store's.
+    Listed(Name),
+    /// Any other: it is not named (REQ-465 ③).
+    Other,
+}
+
+/// One thing that happened.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Step {
+    /// Seconds since 1970.
+    pub at: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub who: Option<Who>,
+    pub did: Did,
+    /// 申请的内存 after it, where that was read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claimed: Option<u64>,
+}
+
+/// The last [`STEPS`] things that happened, the oldest first.
+#[derive(Clone, Debug, Default)]
+pub struct Course(Vec<Step>);
+
+impl Course {
+    /// Adds `step`. Things of one kind done one after the other are one step.
+    pub fn push(&mut self, step: Step) {
+        if let (Some(last), Did::Done { job, times, ms }) = (self.0.last_mut(), step.did) {
+            if let Did::Done { job: before, times: so_far, ms: longest } = last.did {
+                if before == job && last.who == step.who {
+                    last.did = Did::Done { job, times: so_far.saturating_add(times), ms: longest.max(ms) };
+                    (last.at, last.claimed) = (step.at, step.claimed.or(last.claimed));
+                    return;
+                }
+            }
+        }
+        if self.0.len() >= STEPS {
+            self.0.remove(0);
+        }
+        self.0.push(step);
+    }
+
+    /// The last [`STEPS`] of both, in the order they happened.
+    pub fn with(&self, other: &Course) -> Vec<Step> {
+        let mut all: Vec<Step> = self.0.iter().chain(&other.0).cloned().collect();
+        all.sort_by_key(|s| s.at);
+        all.split_off(all.len().saturating_sub(STEPS))
+    }
+
+    /// What was read last.
+    pub fn claimed(&self) -> Option<u64> {
+        self.0.iter().rev().find_map(|s| s.claimed)
+    }
+}
+
+/// What is left after the same thing was done several times in a row: a memory that grows each time.
+#[derive(Clone, Debug, Default)]
+pub struct Growth {
+    /// Each thing that leaves something: what it had after the last one, how many left something in a row, and how much.
+    all: Vec<(Over, u64, u32, u64)>,
+}
+
+/// What was done over and over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Over {
+    /// Its panel opened and closed.
+    Panel,
+    /// Its window.
+    Window,
+    Job(Job),
+}
+
+impl Growth {
+    /// It did `what`, and has `claimed` after it.
+    pub fn did(&mut self, what: Over, claimed: u64) {
+        let Some((_, last, times, left)) = self.all.iter_mut().find(|(of, ..)| *of == what) else {
+            self.all.push((what, claimed, 0, 0));
+            return;
+        };
+        let more = claimed.saturating_sub(*last);
+        (*times, *left) = if more >= LEFT { (*times + 1, *left + more) } else { (0, 0) };
+        *last = claimed;
+    }
+
+    /// The one that left most, if it did at least twice. A panel's or a window's goes before what was done in it.
+    pub fn clue(&self) -> Option<Clue> {
+        let grown = || self.all.iter().filter(|(_, _, times, _)| *times >= 2);
+        let whole = grown().filter(|(what, ..)| !matches!(what, Over::Job(_))).max_by_key(|g| g.3);
+        let (what, _, times, left) = *whole.or_else(|| grown().max_by_key(|g| g.3))?;
+        Some(Clue::Grows { what, times, each: left / u64::from(times) })
+    }
+}
+
+/// 线索: what the numbers say by themselves (REQ-464 ③).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Clue {
+    /// Each time it did this, so many bytes more stayed on the average.
+    Grows { what: Over, times: u32, each: u64 },
+}
+
+impl Clue {
+    fn says(self) -> String {
+        let Clue::Grows { what, times, each } = self;
+        let each = bytes(each);
+        match what {
+            Over::Panel => trf!("每次打开再关闭面板，多留约 {each}，{times} 次都这样", "Each time its panel was opened and closed, about {each} stayed, {times} times in a row"),
+            Over::Window => trf!("每次打开再关闭窗口，多留约 {each}，{times} 次都这样", "Each time its window was opened and closed, about {each} stayed, {times} times in a row"),
+            Over::Job(job) => trf!("每次处理{}，多留约 {each}，{times} 次都这样", "After each time it handled {}, about {each} stayed, {times} times in a row", job.name()),
+        }
+    }
+}
+
+/// What is wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Trouble {
+    /// More than twice the limit, since then. In bytes.
+    Memory { claimed: u64, limit: u64, since: u64 },
+    /// So many thousandths of one processor while it rested, over so many seconds.
+    Processor { share: u32, over: u64, since: u64 },
+    /// It quit on its own: with this, after so many seconds, so often in a row. Or it was ended for what it `sent`, which was no
+    /// message FinalTools could take.
+    Quit { code: Option<u32>, ran: u64, row: u32, sent: bool },
+    /// It was ended for not answering while it was at this, after so many milliseconds.
+    Hung { job: Option<Job>, ms: u64 },
+    /// It did not come as far as to answer once.
+    NotStarted { code: Option<u32>, row: u32 },
+}
+
+impl Trouble {
+    /// Whether both are of one kind, and so one record (REQ-464 ④).
+    fn same(&self, other: &Trouble) -> bool {
+        std::mem::discriminant(self) == std::mem::discriminant(other)
+    }
+
+    /// Whether it stopped, and did not only use much.
+    pub fn is_end(&self) -> bool {
+        matches!(self, Trouble::Quit { .. } | Trouble::Hung { .. } | Trouble::NotStarted { .. })
+    }
+
+    /// In one line, for a page.
+    pub fn short(&self) -> String {
+        match *self {
+            Trouble::Memory { claimed, limit, .. } => trf!("申请了 {}，正常在 {} 以内", "It reserved {}; up to {} is normal", bytes(claimed), bytes(limit)),
+            Trouble::Processor { share, .. } => trf!("休息时用了一个处理器核心的 {}", "It used {} of one processor core at rest", percent(share)),
+            Trouble::Quit { .. } => tr!("意外退出", "Quit unexpectedly").into(),
+            Trouble::Hung { .. } => tr!("没有反应，已经结束", "Stopped responding and was ended").into(),
+            Trouble::NotStarted { .. } => tr!("没有启动成功", "Could not start").into(),
+        }
+    }
+
+    fn says(&self, now: u64) -> String {
+        let row = |row: u32| if row > 1 { trf!("，连续 {row} 次", ", {row} times in a row") } else { String::new() };
+        let code = |code: Option<u32>| match code {
+            // What Windows itself ends a program with is known by its hexadecimal form.
+            Some(c) if c >= 0x8000_0000 => trf!("退出代码 0x{c:08X}", "exit code 0x{c:08X}"),
+            Some(c) => trf!("退出代码 {c}", "exit code {c}"),
+            None => tr!("没有退出代码", "no exit code").into(),
+        };
+        match *self {
+            Trouble::Memory { claimed, limit, since } => trf!("申请了 {}，上限 {}\n{}开始超过上限的两倍", "It reserved {}; the limit is {}\nMore than twice the limit since {}", bytes(claimed), bytes(limit), ago(now, since)),
+            Trouble::Processor { share, over, since } => trf!("休息时用了一个处理器核心的 {}，是 {} 的平均\n{}开始", "It used {} of one processor core at rest, averaged over {}\nSince {}", percent(share), span(over * 1000), ago(now, since)),
+            Trouble::Quit { ran, row: n, sent: true, .. } => trf!("发来的内容不合规定，被本程序结束\n这次运行了 {}{}", "FinalTools ended it for a message it could not take\nIt had run for {}{}", span(ran * 1000), row(n)),
+            Trouble::Quit { code: c, ran, row: n, .. } => trf!("意外退出，{}\n这次运行了 {}{}", "Quit unexpectedly, {}\nIt had run for {}{}", code(c), span(ran * 1000), row(n)),
+            Trouble::Hung { job: Some(job), ms } => trf!("没有反应，已经结束\n当时在处理{}，等了 {}", "Stopped responding and was ended\nIt was at {} for {}", job.name(), span(ms)),
+            Trouble::Hung { job: None, ms } => trf!("没有反应，已经结束\n等了 {}", "Stopped responding and was ended\nAfter {}", span(ms)),
+            Trouble::NotStarted { code: c, row: n } => trf!("没有启动成功，{}{}", "Could not start, {}{}", code(c), row(n)),
+        }
+    }
+}
+
+/// What the memory is made of, and how much of other things there is (REQ-464 ②). In bytes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Made {
+    pub large: u64,
+    pub small: u64,
+    pub code: u64,
+    pub other: u64,
+    pub largest: Vec<u64>,
+    pub threads: u32,
+    pub handles: u32,
+    pub objects: u32,
+}
+
+/// One process of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Process {
+    /// None for one whose name is not told ([`Process::new`]).
+    pub name: Option<String>,
+    pub claimed: u64,
+    pub used: u64,
+}
+
+impl Process {
+    /// `name` is the file name of its program. It is kept only where it is the plug-in's `own` or one on the list that is the same
+    /// for everybody (REQ-465 ③).
+    pub fn new(name: &str, own: Option<&str>, claimed: u64, used: u64) -> Process {
+        let own = own.filter(|o| o.eq_ignore_ascii_case(name) && !name.contains(char::is_control));
+        Process { name: own.or_else(|| known(name)).map(str::to_string), claimed, used }
+    }
+
+    fn told(&self) -> &str {
+        self.name.as_deref().unwrap_or(tr!("其他程序", "Another program"))
+    }
+}
+
+/// The most a version of a plug-in had at rest (REQ-466).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct High {
+    pub version: String,
+    pub claimed: u64,
+}
+
+/// One 异常记录.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    pub part: Part,
+    pub name: Name,
+    /// Of what it is about, and of FinalTools.
+    pub version: String,
+    pub app: String,
+    pub windows: [u32; 4],
+    /// The memory of the computer, in bytes.
+    pub installed: u64,
+    /// Seconds since 1970, of the last time.
+    pub at: u64,
+    pub times: u32,
+    pub trouble: Trouble,
+    /// How often in a row, this time included, it was the same down to the code it ended with, or what it was at.
+    pub alike: u32,
+    pub clue: Option<Clue>,
+    /// The version before and this one.
+    pub highs: Vec<High>,
+    pub made: Option<Made>,
+    /// The same just after it started, for a plug-in.
+    pub first: Option<Made>,
+    pub processes: Vec<Process>,
+    pub course: Vec<Step>,
+}
+
+impl Record {
+    /// Whether both are kept as one (REQ-464 ④).
+    pub fn same(&self, other: &Record) -> bool {
+        (&self.part, &self.version) == (&other.part, &other.version) && self.trouble.same(&other.trouble)
+    }
+
+    /// 线索, in one line; none when the numbers say nothing by themselves.
+    pub fn clue(&self) -> Option<String> {
+        if let Some(clue) = self.clue {
+            return Some(clue.says());
+        }
+        let times = self.alike;
+        match self.trouble {
+            Trouble::Hung { job: Some(job), .. } if times >= 2 => Some(trf!("最近 {times} 次都是在处理{}时没有反应", "The last {times} times it was at {} when it stopped responding", job.name())),
+            Trouble::Quit { code: Some(_), .. } | Trouble::NotStarted { code: Some(_), .. } if times >= 2 => Some(trf!("最近 {times} 次的退出代码都一样", "The last {times} times it ended with the same code")),
+            _ => None,
+        }
+    }
+
+    /// Whether it happened the same way, as [`Record::alike`] counts it.
+    fn is_alike(&self, other: &Record) -> bool {
+        match (self.trouble, other.trouble) {
+            (Trouble::Hung { job: a, .. }, Trouble::Hung { job: b, .. }) => a == b,
+            (Trouble::Quit { code: a, .. }, Trouble::Quit { code: b, .. }) | (Trouble::NotStarted { code: a, .. }, Trouble::NotStarted { code: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    /// The whole of it as it is shown and copied, to the letter, with how long ago things were at `now` (REQ-465 ②).
+    pub fn text(&self, now: u64) -> String {
+        let [a, b, build, d] = self.windows;
+        let mut out = tr!("FinalTools 异常记录\n", "FinalTools problem report\n").to_string();
+        let windows = format!("Windows {a}.{b}.{build}.{d}");
+        let memory = if self.installed == 0 { String::new() } else { trf!(" · 内存 {} GB", " · {} GB of memory", self.installed.div_ceil(1 << 30)) };
+        if let Part::Plugin(_) = self.part {
+            out.push_str(&trf!("扩展「{}」{}\n", "Extension “{}” {}\n", self.name.here(), self.version));
+            out.push_str(&format!("FinalTools {} · {windows}{memory}\n", self.app));
+        } else {
+            out.push_str(&format!("{} {}\n{windows}{memory}\n", self.name.here(), self.version));
+        }
+        out.push_str(&trf!("一共 {} 次，最近一次在{}\n", "{} time(s), the last {}\n", self.times, ago(now, self.at)));
+        let none = tr!("没有", "None");
+        let mut block = |title: &str, text: &str| {
+            let text = text.trim_end();
+            out.push_str(&trf!("\n【{title}】\n{}\n", "\n[{title}]\n{}\n", if text.is_empty() { none } else { text }));
+        };
+        block(tr!("问题", "Problem"), &self.trouble.says(now));
+        if let Some(clue) = self.clue() {
+            block(tr!("线索", "Clue"), &clue);
+        }
+        if let [before, now] = &self.highs[..] {
+            block(tr!("和上一版比较", "Compared with the version before"), &compared(before, now));
+        }
+        let was = |now: String, first: Option<String>| first.map_or(now.clone(), |first| format!("{first} → {now}"));
+        let (first, made) = (self.first.as_ref(), self.made.as_ref());
+        let title = if first.is_some() && made.is_some() { tr!("内存由什么组成，刚启动 → 出问题时", "What the memory is made of, just started → now") } else { tr!("内存由什么组成", "What the memory is made of") };
+        let row = |name: &str, of: &dyn Fn(&Made) -> String| made.map_or(String::new(), |m| trf!("{name}：{}\n", "{name}: {}\n", was(of(m), first.map(of))));
+        let mut text = [
+            row(tr!("1 MB 以上的大块", "Blocks of 1 MB or more"), &|m| bytes(m.large)),
+            row(tr!("小块", "Smaller blocks"), &|m| bytes(m.small)),
+            row(tr!("程序文件", "Program files"), &|m| bytes(m.code)),
+            row(tr!("其他", "Other"), &|m| bytes(m.other)),
+        ]
+        .concat();
+        if let Some(largest) = made.map(|m| &m.largest).filter(|l| !l.is_empty()) {
+            let all: Vec<String> = largest.iter().map(|b| bytes(*b)).collect();
+            text.push_str(&trf!("最大的几块：{}\n", "The largest: {}\n", all.join(tr!("、", ", "))));
+        }
+        block(title, &text);
+        let text = [
+            row(tr!("线程", "Threads"), &|m| m.threads.to_string()),
+            row(tr!("句柄", "Handles"), &|m| m.handles.to_string()),
+            row(tr!("窗口与图形对象", "Windows and drawing objects"), &|m| m.objects.to_string()),
+        ]
+        .concat();
+        block(tr!("资源", "Resources"), &text);
+        let all: Vec<String> = self.processes.iter().map(|p| trf!("{}：申请 {}，实际占用 {}", "{}: {} reserved, {} in use", p.told(), bytes(p.claimed), bytes(p.used))).collect();
+        block(tr!("进程", "Processes"), &all.join("\n"));
+        if self.trouble.is_end() {
+            block(tr!("出错处与调用经过", "Where it failed"), tr!("没有，这个扩展没有给出", "None, the extension gave none"));
+        }
+        let all: Vec<String> = self.course.iter().rev().map(|s| told(s, now)).collect();
+        block(tr!("经过，最近的在前", "What happened, the latest first"), &all.join("\n"));
+        out
+    }
+
+    /// Held to what this program writes: whatever wrote it, nothing in it makes other lines or is longer than it may be.
+    fn is_sound(&self) -> bool {
+        let plain = |t: &str| t.chars().count() <= 64 && !t.contains(char::is_control);
+        let named = |n: &Name| plain(&n.zh) && plain(&n.en);
+        named(&self.name)
+            && plain(&self.version)
+            && plain(&self.app)
+            && self.highs.iter().all(|h| plain(&h.version))
+            && self.processes.len() <= PROCESSES
+            && self.processes.iter().all(|p| p.name.as_ref().is_none_or(|n| n.chars().count() <= 255 && !n.contains(char::is_control)))
+            && self.course.len() <= STEPS
+            && self.course.iter().all(|s| !matches!(&s.who, Some(Who::Listed(n)) if !named(n)))
+            && self.made.iter().chain(&self.first).all(|m| m.largest.len() <= 16)
+    }
+}
+
+/// Both versions' most, as a page and a record say it.
+pub fn compared(before: &High, now: &High) -> String {
+    trf!("{} 休息时最高 {}，{} 最高 {}", "At rest {} had {} at most, {} has {}", before.version, bytes(before.claimed), now.version, bytes(now.claimed))
+}
+
+fn told(s: &Step, now: u64) -> String {
+    let who = match &s.who {
+        None => String::new(),
+        Some(Who::Listed(name)) => trf!("「{}」", "“{}”: ", name.here()),
+        Some(Who::Other) => tr!("一个扩展：", "An extension: ").into(),
+    };
+    let after = s.claimed.map_or(String::new(), |c| trf!("，之后 {}", ", then {}", bytes(c)));
+    trf!("{}：{who}{}{after}", "{}: {who}{}{after}", ago(now, s.at), s.did.says())
+}
+
+/// Bytes as MB, with one digit after the point while there are few.
+pub fn bytes(b: u64) -> String {
+    let tenths = (b * 10 + MB / 2) / MB;
+    if tenths < 1000 {
+        format!("{}.{} MB", tenths / 10, tenths % 10)
+    } else {
+        format!("{} MB", grouped((b + MB / 2) / MB))
+    }
+}
+
+fn grouped(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Thousandths as a percentage.
+pub fn percent(thousandths: u32) -> String {
+    format!("{}.{}%", thousandths / 10, thousandths % 10)
+}
+
+/// How long ago `then` was at `now`, in seconds since 1970. One from the future, after the clock was set back, is just now.
+pub fn ago(now: u64, then: u64) -> String {
+    match now.saturating_sub(then) {
+        ..=4 => tr!("刚刚", "just now").into(),
+        s @ 5..=59 => trf!("{s} 秒前", "{s} s ago"),
+        s @ 60..=3599 => trf!("{} 分钟前", "{} min ago", s / 60),
+        s @ 3600..=86_399 => trf!("{} 小时前", "{} h ago", s / 3600),
+        s => trf!("{} 天前", "{} d ago", s / 86_400),
+    }
+}
+
+/// So many milliseconds.
+fn span(ms: u64) -> String {
+    match ms {
+        ..=999 => trf!("{ms} 毫秒", "{ms} ms"),
+        1000..=59_999 => trf!("{} 秒", "{} s", ms / 1000),
+        60_000..=3_599_999 => trf!("{} 分钟", "{} min", ms / 60_000),
+        _ => trf!("{} 小时 {} 分钟", "{} h {} min", ms / 3_600_000, ms % 3_600_000 / 60_000),
+    }
+}
+
+/// What is kept: the records, the newest first, and the most each plug-in had at rest, the version before first.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Kept {
+    #[serde(default)]
+    pub records: Vec<Record>,
+    #[serde(default)]
+    pub highs: BTreeMap<String, Vec<High>>,
+}
+
+impl Kept {
+    /// What a file held, with what this program never wrote left out.
+    pub fn checked(mut self, now: u64) -> Kept {
+        self.records.retain(Record::is_sound);
+        self.highs.retain(|id, all| all.len() <= 2 && id.len() <= 64 && all.iter().all(|h| h.version.len() <= 64 && !h.version.contains(char::is_control)));
+        self.tidy(now);
+        self
+    }
+
+    /// Takes `new` in. One that is kept already becomes what this one says, and counts one more unless it is only the latest of
+    /// what it was about (`again` is false).
+    pub fn take(&mut self, mut new: Record, again: bool, now: u64) {
+        (new.times, new.alike) = (1, 1);
+        new.processes.truncate(PROCESSES);
+        let cut = new.course.len().saturating_sub(STEPS);
+        new.course.drain(..cut);
+        if let Some(at) = self.records.iter().position(|r| r.same(&new)) {
+            let old = self.records.remove(at);
+            let one = u32::from(again);
+            new.times = old.times.saturating_add(one);
+            if new.is_alike(&old) {
+                new.alike = old.alike.saturating_add(one);
+            }
+        }
+        self.records.insert(0, new);
+        self.tidy(now);
+    }
+
+    /// Drops what is too old or too many (REQ-464 ④); whether there was any.
+    pub fn tidy(&mut self, now: u64) -> bool {
+        let before = self.records.len();
+        self.records.retain(|r| now.saturating_sub(r.at) <= KEPT_SECS);
+        self.records.sort_by_key(|r| std::cmp::Reverse(r.at));
+        self.records.truncate(KEPT);
+        self.records.len() != before
+    }
+
+    /// Plug-in `id`, in this version, had `claimed` at rest; whether that is worth keeping. Another version than the last one puts
+    /// that in the place of the one before.
+    pub fn rested(&mut self, id: &str, version: &str, claimed: u64) -> bool {
+        let all = self.highs.entry(id.to_string()).or_default();
+        if all.last().is_none_or(|h| h.version != version) {
+            // Gone back to the one before: what that had still counts.
+            let same = all.iter().position(|h| h.version == version).map(|at| all.remove(at));
+            all.push(same.unwrap_or(High { version: version.to_string(), claimed }));
+            if all.len() > 2 {
+                all.remove(0);
+            }
+            if let Some(h) = all.last_mut() {
+                h.claimed = h.claimed.max(claimed);
+            }
+            return true;
+        }
+        // What goes up and down a little is not written each time.
+        let Some(h) = all.last_mut().filter(|h| claimed >= h.claimed + MB / 4) else { return false };
+        h.claimed = claimed;
+        true
+    }
+
+    /// Both versions of plug-in `id`, the one before first; nothing while there is but one.
+    pub fn both(&self, id: &str) -> Vec<High> {
+        self.highs.get(id).filter(|all| all.len() == 2).cloned().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lang::{with, Lang};
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    fn step(at: u64, did: Did, mb: u64) -> Step {
+        Step { at, who: None, did, claimed: Some(mb * MB) }
+    }
+
+    fn record(trouble: Trouble, at: u64) -> Record {
+        Record {
+            part: Part::Plugin("echo".into()),
+            name: Name { zh: "回声".into(), en: "Echo".into() },
+            version: "1.0.0".into(),
+            app: "0.22.0".into(),
+            windows: [10, 0, 26300, 1],
+            installed: (32 << 30) - 5,
+            at,
+            times: 1,
+            trouble,
+            alike: 1,
+            clue: None,
+            highs: Vec::new(),
+            made: None,
+            first: None,
+            processes: Vec::new(),
+            course: Vec::new(),
+        }
+    }
+
+    fn quit(code: u32) -> Trouble {
+        Trouble::Quit { code: Some(code), ran: 180, row: 2, sent: false }
+    }
+
+    #[test]
+    fn past_the_limit_is_high_and_past_twice_that_unwell() {
+        for (mb, is) in [(0, State::Well), (10, State::Well), (11, State::High), (20, State::High), (21, State::Unwell)] {
+            assert_eq!(of_memory(mb * MB, 10 * MB), is, "{mb}");
+        }
+        assert_eq!(of_memory(10 * MB + 1, 10 * MB), State::High);
+        for (ms, is) in [(0, State::Well), (6_000, State::Well), (6_060, State::High), (30_000, State::High), (30_060, State::Unwell)] {
+            assert_eq!(of_processor(Duration::from_millis(ms), RESTS).0, is, "{ms}");
+        }
+        assert!(State::Unwell > State::High && State::High > State::Well && State::Well > State::Unjudged);
+    }
+
+    /// K-494, with the page read every two seconds: the average goes back to the last time it was taken, not to the last look.
+    #[test]
+    fn one_that_rests_is_judged_after_a_minute_and_then_by_each_minute() {
+        let t = Instant::now();
+        let mut rest = Rest::new(t, SECOND);
+        assert_eq!(rest.judge(t + 59 * SECOND, 5 * MB, 60 * SECOND, 10 * MB), None);
+        let mut now = rest.judge(t + 60 * SECOND, 5 * MB, 49 * SECOND, 10 * MB).unwrap();
+        assert_eq!((now.state(), now.memory, now.processor), (State::Unwell, State::Well, (State::Unwell, 800)));
+        // It does nothing from here on.
+        for s in (62..120).step_by(2) {
+            now = rest.judge(t + s * SECOND, 30 * MB, 49 * SECOND, 10 * MB).unwrap();
+            assert_eq!((now.memory, now.processor.1), (State::Unwell, 800), "{s}");
+        }
+        now = rest.judge(t + 120 * SECOND, 5 * MB, 49 * SECOND, 10 * MB).unwrap();
+        assert_eq!((now.state(), now.processor.1), (State::Well, 0));
+    }
+
+    #[test]
+    fn what_is_done_over_and_over_is_one_step_and_the_oldest_go() {
+        let mut course = Course::default();
+        for at in 1..=3 {
+            course.push(step(at, Did::Done { job: Job::Input, times: 1, ms: 10 * (4 - at) }, at));
+        }
+        course.push(step(4, Did::PanelClosed, 9));
+        assert_eq!(course.0, [step(3, Did::Done { job: Job::Input, times: 3, ms: 30 }, 3), step(4, Did::PanelClosed, 9)]);
+        for at in 0..60 {
+            course.push(step(10 + at, if at % 2 == 0 { Did::PanelOpened } else { Did::PanelClosed }, at));
+        }
+        assert_eq!((course.0.len(), course.0[0].at, course.claimed()), (STEPS, 20, Some(59 * MB)));
+        let mut other = Course::default();
+        other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
+        other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });
+        let both = course.with(&other);
+        assert_eq!((both.len(), both.iter().filter(|s| s.did == Did::Woke).count()), (STEPS, 1));
+        assert!(both.is_sorted_by_key(|s| s.at) && both.iter().all(|s| s.did != Did::Summoned));
+    }
+
+    #[test]
+    fn what_grows_each_time_is_a_clue_once_it_did_twice() {
+        let mut g = Growth::default();
+        for (n, mb) in [5, 10, 15, 20].into_iter().enumerate() {
+            g.did(Over::Job(Job::Input), mb * 2 * MB);
+            g.did(Over::Panel, mb * MB);
+            let clue = g.clue();
+            assert_eq!(clue.is_some(), n >= 2, "{n}");
+        }
+        assert_eq!(g.clue(), Some(Clue::Grows { what: Over::Panel, times: 3, each: 5 * MB }), "the panel's before what was done in it");
+        g.did(Over::Panel, 20 * MB);
+        assert_eq!(g.clue(), Some(Clue::Grows { what: Over::Job(Job::Input), times: 3, each: 10 * MB }), "not each time any more");
+        g.did(Over::Job(Job::Input), 3 * MB);
+        assert_eq!(g.clue(), None);
+    }
+
+    #[test]
+    fn records_of_one_kind_are_one_and_the_latest_counts() {
+        let mut kept = Kept::default();
+        kept.take(record(quit(101), 10), true, 10);
+        kept.take(record(quit(101), 20), true, 20);
+        assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].alike, kept.records[0].at), (1, 2, 2, 20));
+        assert_eq!(kept.records[0].clue().as_deref(), Some("最近 2 次的退出代码都一样"));
+        // The same once more, only newer: nothing is counted.
+        kept.take(record(quit(101), 21), false, 21);
+        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].at), (2, 2, 21));
+        kept.take(record(quit(5), 30), true, 30);
+        assert_eq!((kept.records[0].times, kept.records[0].alike, kept.records[0].clue()), (3, 1, None));
+        kept.take(record(Trouble::Hung { job: Some(Job::Input), ms: 10_000 }, 40), true, 40);
+        kept.take(Record { version: "1.1.0".into(), ..record(quit(5), 50) }, true, 50);
+        kept.take(Record { part: Part::Main, ..record(quit(5), 60) }, true, 60);
+        assert_eq!(kept.records.iter().map(|r| r.at).collect::<Vec<_>>(), [60, 50, 40, 30]);
+        for n in 0..30 {
+            kept.take(Record { version: format!("2.{n}.0"), ..record(quit(5), 100 + n) }, true, 100 + n);
+        }
+        assert_eq!((kept.records.len(), kept.records[KEPT - 1].at), (KEPT, 110));
+        assert!(!kept.tidy(110 + KEPT_SECS) && kept.tidy(111 + KEPT_SECS));
+        assert_eq!(kept.records.len(), KEPT - 1);
+    }
+
+    /// K-496.
+    #[test]
+    fn the_most_at_rest_is_kept_of_this_version_and_the_one_before() {
+        let mut kept = Kept::default();
+        assert!(kept.rested("echo", "1.0.0", 5 * MB) && !kept.rested("echo", "1.0.0", 3 * MB) && !kept.rested("echo", "1.0.0", 5 * MB + 1));
+        assert_eq!(kept.both("echo"), []);
+        assert!(kept.rested("echo", "2.0.0", 30 * MB));
+        let high = |v: &str, mb: u64| High { version: v.into(), claimed: mb * MB };
+        assert_eq!(kept.both("echo"), [high("1.0.0", 5), high("2.0.0", 30)]);
+        assert!(kept.rested("echo", "1.0.0", 2 * MB), "gone back");
+        assert_eq!(kept.both("echo"), [high("2.0.0", 30), high("1.0.0", 5)]);
+        assert!(kept.rested("echo", "3.0.0", 7 * MB));
+        assert_eq!(kept.both("echo"), [high("1.0.0", 5), high("3.0.0", 7)]);
+        assert_eq!(kept.both("other"), []);
+        assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12.0 MB，0.7.0 最高 86.0 MB");
+    }
+
+    /// K-492 and K-495: what is written says all there is, and no name but those that may stand there.
+    #[test]
+    fn a_record_reads_whole_in_both_languages() {
+        let made = Made { large: 80 * MB, small: 4 * MB, code: MB, other: MB, largest: vec![5 * MB, 4 * MB], threads: 4, handles: 308, objects: 2 };
+        let r = Record {
+            clue: Some(Clue::Grows { what: Over::Panel, times: 16, each: 47 * MB / 10 }),
+            highs: vec![High { version: "0.9.0".into(), claimed: 5 * MB }, High { version: "1.0.0".into(), claimed: 86 * MB }],
+            first: Some(Made { large: 5 * MB, threads: 3, ..made.clone() }),
+            made: Some(made),
+            processes: vec![Process::new("ECHO.exe", Some("echo.exe"), 86 * MB, 71 * MB), Process::new("secret-文件.exe", Some("echo.exe"), MB, MB)],
+            course: vec![
+                Step { who: Some(Who::Other), ..step(900, Did::Started, 1) },
+                Step { who: Some(Who::Listed(Name { zh: "音乐".into(), en: "Music".into() })), claimed: None, ..step(930, Did::Quit, 1) },
+                step(990, Did::PanelClosed, 86),
+            ],
+            ..record(Trouble::Memory { claimed: 86 * MB, limit: 10 * MB, since: 400 }, 1000)
+        };
+        let text = r.text(1000);
+        assert_eq!(
+            text,
+            "FinalTools 异常记录\n扩展「回声」1.0.0\nFinalTools 0.22.0 · Windows 10.0.26300.1 · 内存 32 GB\n一共 1 次，最近一次在刚刚\n\n\
+【问题】\n申请了 86.0 MB，上限 10.0 MB\n10 分钟前开始超过上限的两倍\n\n\
+【线索】\n每次打开再关闭面板，多留约 4.7 MB，16 次都这样\n\n\
+【和上一版比较】\n0.9.0 休息时最高 5.0 MB，1.0.0 最高 86.0 MB\n\n\
+【内存由什么组成，刚启动 → 出问题时】\n1 MB 以上的大块：5.0 MB → 80.0 MB\n小块：4.0 MB → 4.0 MB\n程序文件：1.0 MB → 1.0 MB\n其他：1.0 MB → 1.0 MB\n最大的几块：5.0 MB、4.0 MB\n\n\
+【资源】\n线程：3 → 4\n句柄：308 → 308\n窗口与图形对象：2 → 2\n\n\
+【进程】\necho.exe：申请 86.0 MB，实际占用 71.0 MB\n其他程序：申请 1.0 MB，实际占用 1.0 MB\n\n\
+【经过，最近的在前】\n10 秒前：关闭面板，之后 86.0 MB\n1 分钟前：「音乐」意外退出\n1 分钟前：一个扩展：启动，之后 1.0 MB\n"
+        );
+        with(Lang::En, || {
+            let text = r.text(1000 + 3600);
+            assert!(text.contains("Extension “Echo” 1.0.0") && text.contains("“Music”: Quit unexpectedly") && text.contains("Another program: 1.0 MB reserved"), "{text}");
+            assert!(text.chars().all(|c| c.is_ascii() || "“”→·".contains(c)), "{text}");
+        });
+        let bare = record(Trouble::Quit { code: Some(0xC000_0005), ran: 7_300, row: 1, sent: false }, 1000).text(1000);
+        assert!(bare.contains("意外退出，退出代码 0xC0000005\n这次运行了 2 小时 1 分钟\n") && bare.contains("【进程】\n没有\n") && bare.contains("【内存由什么组成】\n没有\n"), "{bare}");
+    }
+
+    #[test]
+    fn what_this_program_never_wrote_is_not_read() {
+        let good = Kept { records: vec![record(quit(1), 5)], highs: BTreeMap::from([("echo".to_string(), vec![High { version: "1.0.0".into(), claimed: 1 }])]) };
+        assert_eq!(good.clone().checked(5), good);
+        let text = |r: Record| Kept { records: vec![r], ..Kept::default() }.checked(5).records.len();
+        assert_eq!(text(Record { name: Name { zh: "a\n【问题】".into(), en: "a".into() }, ..record(quit(1), 5) }), 0);
+        assert_eq!(text(Record { version: "1".repeat(65), ..record(quit(1), 5) }), 0);
+        assert_eq!(text(Record { course: vec![step(1, Did::Woke, 1); STEPS + 1], ..record(quit(1), 5) }), 0);
+    }
+
+    #[test]
+    fn numbers_read_as_people_say_them() {
+        assert_eq!([0, MB / 19, 99 * MB, 100 * MB, 1234 * MB].map(bytes), ["0.0 MB", "0.1 MB", "99.0 MB", "100 MB", "1,234 MB"]);
+        assert_eq!([0, 7, 801].map(percent), ["0.0%", "0.7%", "80.1%"]);
+        assert_eq!([0, 5, 60, 7200, 90_000].map(|s| ago(100_000, 100_000 - s)), ["刚刚", "5 秒前", "1 分钟前", "2 小时前", "1 天前"]);
+        assert_eq!(ago(5, 9), "刚刚", "the clock was set back");
+    }
+}

@@ -1,0 +1,315 @@
+//! What a program uses, as Windows tells it (04-preferences' REQ-461, REQ-464): its memory, its share of the processor, and
+//! what its memory is made of. Everything here only reads, and needs no more rights than the person has.
+
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{FILETIME, HANDLE};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION};
+
+/// What one process uses at a moment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reading {
+    /// 申请的内存: the bytes that are the process's alone, in memory or not.
+    pub claimed: u64,
+    /// 实际占用: those of them that are in memory, which is what the Task Manager shows.
+    pub used: u64,
+    /// The time it had of all processors together since it started.
+    pub cpu: Duration,
+}
+
+/// What a process's own memory is made of, in bytes, and how much of other things it holds.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Anatomy {
+    /// In blocks of [`LARGE`] or more, and in smaller ones.
+    pub large: u64,
+    pub small: u64,
+    /// What its program files have for themselves.
+    pub code: u64,
+    /// What is in none of these.
+    pub other: u64,
+    /// The largest blocks, the largest first.
+    pub largest: Vec<u64>,
+    pub threads: u32,
+    pub handles: u32,
+    /// Windows, menus and the like, and what is drawn with.
+    pub objects: u32,
+}
+
+/// A block this large is a large one.
+pub const LARGE: u64 = 1 << 20;
+/// How many of the largest are told.
+pub const LARGEST: usize = 5;
+
+/// A process that is there, by its number.
+struct Open(OwnedHandle);
+
+impl Open {
+    fn new(pid: u32, rights: PROCESS_ACCESS_RIGHTS) -> Option<Open> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: a call by value; the one handle it gives is owned at once.
+        // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-openprocess
+        unsafe { OpenProcess(rights, false, pid).ok().map(|h| Open(OwnedHandle::from_raw_handle(h.0))) }
+    }
+
+    fn handle(&self) -> HANDLE {
+        HANDLE(self.0.as_raw_handle())
+    }
+
+    fn times(&self) -> Option<Duration> {
+        use windows::Win32::System::Threading::GetProcessTimes;
+        let [mut made, mut over, mut kernel, mut user] = [FILETIME::default(); 4];
+        // SAFETY: the handle is owned throughout the call, which writes the four times.
+        // https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getprocesstimes
+        unsafe { GetProcessTimes(self.handle(), &mut made, &mut over, &mut kernel, &mut user) }.ok()?;
+        // One that somebody still holds after its end has an end.
+        (over.dwLowDateTime == 0 && over.dwHighDateTime == 0).then(|| span(kernel) + span(user))
+    }
+
+    /// What is its alone, and how much of that is in memory where this Windows says it.
+    fn memory(&self) -> Option<(u64, Option<u64>)> {
+        use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2};
+        let mut more = PROCESS_MEMORY_COUNTERS_EX2::default();
+        // SAFETY: the handle is owned throughout both calls. Each fills the structure it is given, told by its size; one that
+        // does not know the larger fails.
+        // https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-getprocessmemoryinfo
+        unsafe {
+            if GetProcessMemoryInfo(self.handle(), std::ptr::from_mut(&mut more).cast(), size_of_val(&more) as u32).is_ok() {
+                return Some((more.PrivateUsage as u64, Some(more.PrivateWorkingSetSize as u64)));
+            }
+            let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+            GetProcessMemoryInfo(self.handle(), std::ptr::from_mut(&mut counters).cast(), size_of_val(&counters) as u32).ok()?;
+            Some((counters.PrivateUsage as u64, None))
+        }
+    }
+
+    /// The same counted page by page, for a Windows from before it says it.
+    fn in_memory(&self) -> Option<u64> {
+        use windows::Win32::System::ProcessStatus::QueryWorkingSet;
+        // The first number is how many follow, each about one page.
+        let mut pages = vec![0usize; 1 << 14];
+        for _ in 0..8 {
+            // SAFETY: the handle is owned throughout the call, which writes no more than the bytes it is given.
+            // https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingset
+            let all = unsafe { QueryWorkingSet(self.handle(), pages.as_mut_ptr().cast(), size_of_val(&pages[..]) as u32) }.is_ok();
+            let there = pages[0];
+            if all {
+                // Bit 8 of a page says whether others may have it too.
+                let own = pages[1..].iter().take(there).filter(|p| **p & (1 << 8) == 0).count();
+                return Some(own as u64 * 4096);
+            }
+            if there < pages.len() {
+                return None;
+            }
+            // More may come between the two calls.
+            pages = vec![0usize; there + there / 8 + 1];
+        }
+        None
+    }
+}
+
+fn span(t: FILETIME) -> Duration {
+    Duration::from_nanos(((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)).saturating_mul(100))
+}
+
+/// What process `pid` uses; none when it is gone or may not be asked.
+pub fn read(pid: u32) -> Option<Reading> {
+    let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let (claimed, used) = process.memory()?;
+    let used = match used {
+        Some(used) => used,
+        None => Open::new(pid, PROCESS_QUERY_INFORMATION)?.in_memory()?,
+    };
+    Some(Reading { claimed, used, cpu: process.times()? })
+}
+
+/// 申请的内存 of process `pid` alone, which takes less than [`read`].
+pub fn claimed(pid: u32) -> Option<u64> {
+    let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    process.times()?;
+    Some(process.memory()?.0)
+}
+
+/// The program process `pid` runs, with its folder.
+pub fn program(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Threading::{QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
+    let process = Open::new(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+    let mut text = vec![0u16; 1 << 15];
+    let mut length = text.len() as u32;
+    // SAFETY: the handle is owned throughout the call, which writes no more than `length` characters.
+    // https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-queryfullprocessimagenamew
+    unsafe { QueryFullProcessImageNameW(process.handle(), PROCESS_NAME_WIN32, PWSTR(text.as_mut_ptr()), &mut length) }.ok()?;
+    Some(std::ffi::OsString::from_wide(text.get(..length as usize)?).into())
+}
+
+/// What the memory of process `pid` is made of, which takes up to some tens of milliseconds.
+pub fn anatomy(pid: u32) -> Option<Anatomy> {
+    use windows::Win32::System::Memory::{VirtualQueryEx, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_PRIVATE, PAGE_EXECUTE_READWRITE, PAGE_READWRITE};
+    use windows::Win32::System::Threading::{GetGuiResources, GetProcessHandleCount, GR_GDIOBJECTS, GR_USEROBJECTS};
+    let process = Open::new(pid, PROCESS_QUERY_INFORMATION)?;
+    let claimed = process.memory()?.0;
+    let (mut blocks, mut code) = (Vec::<(usize, u64)>::new(), 0u64);
+    let (mut at, mut region) = (0usize, MEMORY_BASIC_INFORMATION::default());
+    // SAFETY: the handle is owned throughout the calls. Each asks about an address of the other process, which is read by
+    // nobody here, and writes one structure.
+    // https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-virtualqueryex
+    while unsafe { VirtualQueryEx(process.handle(), Some(at as *const _), &mut region, size_of_val(&region)) } != 0 {
+        let (base, size) = (region.AllocationBase as usize, region.RegionSize);
+        if region.State == MEM_COMMIT {
+            if region.Type == MEM_PRIVATE {
+                // The parts of one block follow each other.
+                match blocks.last_mut().filter(|(of, _)| *of == base) {
+                    Some((_, bytes)) => *bytes += size as u64,
+                    None => blocks.push((base, size as u64)),
+                }
+            } else if region.Type == MEM_IMAGE && [PAGE_READWRITE, PAGE_EXECUTE_READWRITE].contains(&region.Protect) {
+                code += size as u64;
+            }
+        }
+        let Some(next) = (region.BaseAddress as usize).checked_add(size).filter(|next| *next > at) else { break };
+        at = next;
+    }
+    let mut sizes: Vec<u64> = blocks.into_iter().map(|(_, bytes)| bytes).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    let large: u64 = sizes.iter().take_while(|s| **s >= LARGE).sum();
+    let small = sizes.iter().sum::<u64>() - large;
+    sizes.retain(|s| *s >= LARGE);
+    sizes.truncate(LARGEST);
+    let mut handles = 0;
+    // SAFETY: the handle is owned throughout the calls, of which one writes one number.
+    // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getguiresources
+    let objects = unsafe {
+        let _ = GetProcessHandleCount(process.handle(), &mut handles);
+        GetGuiResources(process.handle(), GR_GDIOBJECTS) + GetGuiResources(process.handle(), GR_USEROBJECTS)
+    };
+    Some(Anatomy { large, small, code, other: claimed.saturating_sub(large + small + code), largest: sizes, threads: threads(pid), handles, objects })
+}
+
+/// How many threads process `pid` has; 0 when that is not told.
+fn threads(pid: u32) -> u32 {
+    use windows::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    // SAFETY: the handle is owned at once and throughout the calls; the structure says its size, as they ask for.
+    // https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot
+    unsafe {
+        let Ok(all) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else { return 0 };
+        let all = OwnedHandle::from_raw_handle(all.0);
+        let mut entry = PROCESSENTRY32W { dwSize: size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+        let mut more = Process32FirstW(HANDLE(all.as_raw_handle()), &mut entry).is_ok();
+        while more {
+            if entry.th32ProcessID == pid {
+                return entry.cntThreads;
+            }
+            more = Process32NextW(HANDLE(all.as_raw_handle()), &mut entry).is_ok();
+        }
+    }
+    0
+}
+
+/// The memory this computer has for programs, in bytes, as the Task Manager counts it.
+pub fn installed() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
+    // SAFETY: the structure says its size, as the call asks for, and is written within it.
+    // https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-globalmemorystatusex
+    unsafe { GlobalMemoryStatusEx(&mut status) }.ok()?;
+    Some(status.ullTotalPhys)
+}
+
+/// How many processors the computer has: what all of them could do in a second is so many seconds.
+pub fn processors() -> u32 {
+    use windows::Win32::System::Threading::{GetActiveProcessorCount, ALL_PROCESSOR_GROUPS};
+    // SAFETY: a call by value.
+    unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1)
+}
+
+/// The numbers of the processes in `job`.
+pub(crate) fn members(job: HANDLE) -> io::Result<Vec<u32>> {
+    use windows::Win32::Foundation::ERROR_MORE_DATA;
+    use windows::Win32::System::JobObjects::{JobObjectBasicProcessIdList, QueryInformationJobObject};
+    // Two numbers of four bytes, how many there are and how many follow, then those.
+    let mut list = vec![0usize; 64];
+    loop {
+        // SAFETY: the job's handle is its owner's throughout the call, which writes no more than the bytes it is given.
+        // https://learn.microsoft.com/en-us/windows/win32/api/jobapi2/nf-jobapi2-queryinformationjobobject
+        let asked = unsafe { QueryInformationJobObject(Some(job), JobObjectBasicProcessIdList, list.as_mut_ptr().cast(), size_of_val(&list[..]) as u32, None) };
+        match asked {
+            Ok(()) => {
+                let there = list[0] >> 32;
+                return Ok(list[1..].iter().take(there).map(|pid| *pid as u32).collect());
+            }
+            Err(e) if e.code() == ERROR_MORE_DATA.to_hresult() && list.len() < 1 << 16 => list = vec![0; list.len() * 4],
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// The processor time of every process that is or was in `job`.
+pub(crate) fn job_time(job: HANDLE) -> io::Result<Duration> {
+    use windows::Win32::System::JobObjects::{JobObjectBasicAccountingInformation, QueryInformationJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION};
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: the job's handle is its owner's throughout the call, which fills the structure it is given.
+    unsafe { QueryInformationJobObject(Some(job), JobObjectBasicAccountingInformation, std::ptr::from_mut(&mut info).cast(), size_of_val(&info) as u32, None)? };
+    let ticks = info.TotalUserTime.saturating_add(info.TotalKernelTime).max(0) as u64;
+    Ok(Duration::from_nanos(ticks.saturating_mul(100)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, PoisonError};
+    use std::time::Instant;
+
+    /// They measure the one process they run in: one after the other.
+    static ALONE: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn this_process_tells_what_it_uses() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let pid = std::process::id();
+        let before = read(pid).unwrap();
+        assert!(before.used > 0 && before.used <= before.claimed + (64 << 20), "{before:?}");
+        // Written to, so that it is in memory.
+        let block = vec![7u8; 64 << 20];
+        let after = read(pid).unwrap();
+        assert!(after.claimed >= before.claimed + (60 << 20) && after.used >= before.used + (60 << 20), "{before:?} {after:?}");
+        assert!(claimed(pid).unwrap() >= before.claimed + (60 << 20));
+        assert_eq!(block[1 << 20], 7);
+        let (t, mut n) = (Instant::now(), 0u64);
+        while t.elapsed() < Duration::from_millis(200) {
+            n = std::hint::black_box(n + 1);
+        }
+        assert!(read(pid).unwrap().cpu >= before.cpu + Duration::from_millis(50), "the work above took time of a processor");
+        assert_eq!((read(0), claimed(0)), (None, None));
+        assert!(program(pid).unwrap().is_absolute());
+        assert!(installed().unwrap() > 1 << 29 && processors() >= 1);
+    }
+
+    /// What an older Windows would be asked for comes to the same.
+    #[test]
+    fn the_pages_counted_are_what_windows_says() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let process = Open::new(std::process::id(), PROCESS_QUERY_INFORMATION).unwrap();
+        let (_, Some(says)) = process.memory().unwrap() else { return };
+        let counted = process.in_memory().unwrap();
+        assert!(says.abs_diff(counted) < 24 << 20, "{says} and {counted}");
+    }
+
+    #[test]
+    fn a_large_block_is_told_from_the_small_ones() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
+        let pid = std::process::id();
+        let before = anatomy(pid).unwrap();
+        let block = vec![1u8; 96 << 20];
+        let after = anatomy(pid).unwrap();
+        assert!(after.large >= before.large + (90 << 20), "{before:?} {after:?}");
+        assert!(after.largest[0] >= 96 << 20 && after.largest.len() <= LARGEST && after.largest.is_sorted_by(|a, b| a >= b));
+        assert!(after.threads >= 1 && after.handles > 0 && after.code > 0);
+        assert_eq!(block[9], 1);
+    }
+}
