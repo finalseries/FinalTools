@@ -534,7 +534,8 @@ impl Centre {
             let rest = (line.len()..columns).map(|_| div().flex_1().min_w_0());
             lines.push(div().w_full().flex().flex_row().items_start().gap(px(BETWEEN)).children(made).children(rest));
         }
-        div().debug_selector(move || format!("ft-item-{id}")).w_full().flex().flex_col().gap(px(10.0)).children(title).child(div().w_full().flex().flex_col().gap(px(20.0)).children(lines)).into_any_element()
+        // The names of its cards are its own.
+        div().id(("ft-tales", id as usize)).debug_selector(move || format!("ft-item-{id}")).w_full().flex().flex_col().gap(px(10.0)).children(title).child(div().w_full().flex().flex_col().gap(px(20.0)).children(lines)).into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -570,7 +571,7 @@ impl Centre {
             .child(div().flex_1().min_w_0().text_size(px(15.0)).line_height(px(21.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text).child(shared(&tale.title)))
             .children(tale.end.as_ref().map(|act| self.act(id, i, act, t.mark, look)));
         let followed = self.follow.as_ref().is_some_and(|(of, key)| *of == id && *key == tale.key);
-        pressable(("ft-tale", (id as usize) << 32 | i), look, move |_| host.event(Event::Select(id, i)))
+        pressable(("ft-tale", i), look, move |_| host.event(Event::Select(id, i)))
             .debug_selector(move || format!("ft-tale-{id}-{i}"))
             .track_focus(&heads[i].1)
             .on_key_down(Self::walks(id, i, many, columns, heads, cx))
