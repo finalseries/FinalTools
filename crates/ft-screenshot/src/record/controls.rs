@@ -593,20 +593,23 @@ impl Face {
         let mut all = vec![
             told(text),
             pill(Button::Play, open, true),
-            Piece::Space(4),
-            Piece::Key(key(Button::Copy, copy.0, copy.1)),
-            Piece::Space(4),
+            Piece::Space(8),
             pill(Button::Folder, folder, false),
         ];
-        let make = after
-            .film
-            .then_some((Button::Gif, tr!("制作 GIF", "Make GIF")));
-        let again = after.again.then_some((Button::Again, again()));
-        for (button, name) in make.into_iter().chain(again) {
-            all.extend([Piece::Space(8), pill(button, name, false)]);
+        if after.film {
+            let make = pill(Button::Gif, tr!("制作 GIF", "Make GIF"), false);
+            all.extend([Piece::Space(8), make]);
+        }
+        // What has an icon only is together, and apart from what closes it.
+        all.extend([
+            Piece::Space(6),
+            Piece::Key(key(Button::Copy, copy.0, copy.1)),
+        ]);
+        if after.again {
+            all.push(Piece::Key(key(Button::Again, again(), Icon::Again)));
         }
         let close = key(Button::Close, tr!("关闭", "Close"), Icon::Cross);
-        all.extend([Piece::Space(4), Piece::Key(close), Piece::Space(8)]);
+        all.extend([Piece::Rule, Piece::Key(close), Piece::Space(8)]);
         Self::plain(all)
     }
 
