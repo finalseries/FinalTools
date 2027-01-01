@@ -64,7 +64,7 @@ pub struct Page {
     #[serde(default, deserialize_with = "lenient_part", skip_serializing_if = "Option::is_none")]
     pub news: Option<News>,
     /// Where the store lists it besides 全部; one this build does not know is none.
-    #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "lenient_word", skip_serializing_if = "Option::is_none")]
     pub category: Option<Category>,
     /// Whether it connects to anything, the local network too. What is not said is not known.
     #[serde(default, deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
@@ -112,6 +112,16 @@ pub(crate) fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) ->
 /// Such a part, or none when it is anything else.
 pub(crate) fn lenient_part<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
     Ok(of_object::<T, serde_json::Error>(Value::deserialize(from)?).ok())
+}
+
+/// One of an enumeration's names. An object of one field that is null would be read as its name.
+pub(crate) fn word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<T, D::Error> {
+    serde_json::from_value(Value::String(String::deserialize(from)?)).map_err(Error::custom)
+}
+
+/// Such a name, or none when it is anything else.
+fn lenient_word<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    Ok(word(Value::deserialize(from)?).ok())
 }
 
 /// A value that is not told when it cannot be read.
@@ -242,7 +252,10 @@ pub(crate) fn is_day(s: &str) -> bool {
 
 /// The days from the first of year 0 to `s`, for how far two days are apart; none for what [`is_day`] does not take.
 pub(crate) fn day_number(s: &str) -> Option<u32> {
-    let mut parts = s.split('-').filter(|_| is_day(s)).filter_map(|n| n.parse::<u32>().ok());
+    if !is_day(s) {
+        return None;
+    }
+    let mut parts = s.split('-').filter_map(|n| n.parse::<u32>().ok());
     let (year, month, day) = (parts.next()?, parts.next()?, parts.next()?);
     let leaps = year.div_ceil(4) - year.div_ceil(100) + year.div_ceil(400);
     Some(year * 365 + leaps + (1..month).map(|m| days_in(year, m)).sum::<u32>() + day - 1)
@@ -296,7 +309,7 @@ mod tests {
         let said = read(r#","category":"media","online":false"#);
         assert_eq!((said.category, said.online, said.in_english().category), (Some(Category::Media), Some(false), Some(Category::Media)));
         assert_eq!(serde_json::to_string(&said).unwrap(), r#"{"summary":"一句话","category":"media","online":false}"#);
-        for off in [r#","category":"games","online":"no","news":{"kind":"new"}"#, r#","category":3,"online":0,"news":["new"]"#, r#","category":null,"online":null,"news":null"#] {
+        for off in [r#","category":"games","online":"no","news":{"kind":"new"}"#, r#","category":3,"online":0,"news":["new"]"#, r#","category":{"files":null},"online":{},"news":"new""#, r#","category":null,"online":null,"news":null"#] {
             assert_eq!(read(off), read(""), "{off}");
         }
     }

@@ -9,7 +9,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::page::{Image, MAX_SHOT, Refusal, is_day, object, part, parts};
+use crate::page::{Image, MAX_SHOT, Refusal, is_day, object, part, parts, word};
 
 /// How wide a text may be: an ASCII character counts half, any other one.
 pub const MAX_CLAUSE: usize = 8;
@@ -64,6 +64,7 @@ impl Ink {
 /// One card.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct News {
+    #[serde(deserialize_with = "word")]
     pub kind: Kind,
     /// The first version with it, which need not be the one listed.
     pub since: String,
@@ -98,6 +99,7 @@ pub struct Cover {
     pub image: Image,
     /// `#RRGGBB`.
     pub background: String,
+    #[serde(deserialize_with = "word")]
     pub ink: Ink,
 }
 
@@ -141,6 +143,7 @@ pub struct Collection {
     pub lead: String,
     /// `#RRGGBB`.
     pub background: String,
+    #[serde(deserialize_with = "word")]
     pub ink: Ink,
     /// Their ids.
     pub plugins: Vec<String>,
@@ -241,8 +244,9 @@ impl Collection {
         rule(fits(&self.title, MAX_COLLECTION_TITLE), "collections.title")?;
         rule(fits(&self.lead, MAX_COLLECTION_LEAD), "collections.lead")?;
         rule(reads(&self.background, self.ink), "collections.background")?;
-        let once = self.plugins.iter().enumerate().all(|(at, id)| !self.plugins[..at].contains(id));
-        rule((MIN_TOGETHER..=MAX_TOGETHER).contains(&self.plugins.len()) && once, "collections.plugins")
+        // How many there are first: each id is looked for among those before it.
+        rule((MIN_TOGETHER..=MAX_TOGETHER).contains(&self.plugins.len()), "collections.plugins")?;
+        rule(self.plugins.iter().enumerate().all(|(at, id)| !self.plugins[..at].contains(id)), "collections.plugins")
     }
 
     pub fn check_english(&self) -> Result<(), Refusal> {
@@ -263,8 +267,10 @@ impl Collection {
 
 /// One line that is not empty and at most `max` wide.
 fn fits(text: &str, max: usize) -> bool {
+    // The separators of lines and of paragraphs are not control characters.
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
     let halves: usize = text.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
-    (1..=max * 2).contains(&halves) && !text.chars().any(char::is_control) && text.trim() == text
+    (1..=max * 2).contains(&halves) && !text.chars().any(breaks) && text.trim() == text
 }
 
 /// `MAJOR.MINOR.PATCH`, as a plug-in's version is written.
@@ -376,6 +382,8 @@ pub(crate) mod tests {
             ("/lead", json!("x".repeat(72)), json!("x".repeat(73)), "news.lead"),
             ("/lead", json!("一 二"), json!("一\n二"), "news.lead"),
             ("/lead", json!("一"), json!(" 一"), "news.lead"),
+            ("/lead", json!("一"), json!("一\u{2028}二"), "news.lead"),
+            ("/lead", json!("一"), json!("一\u{2029}二"), "news.lead"),
             ("/cover/url", json!("https://a.example/b.png"), json!("https://b.example/b.png"), "news.cover"),
             ("/cover/size", json!(MAX_SHOT), json!(MAX_SHOT + 1), "news.cover"),
             ("/cover/background", json!("#767676"), json!("#777777"), "news.cover"),
@@ -423,9 +431,9 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_list_is_no_part_of_a_card() {
+    fn a_list_or_an_object_in_place_of_another_shape_is_no_card() {
         let listed = json!(["https://a.example/cover.png", 1000, "0a".repeat(32)]);
-        for (at, to) in [("/cover", listed.clone()), ("/sections/0", json!(["一", "二"])), ("/sections/0/image", listed)] {
+        for (at, to) in [("/cover", listed.clone()), ("/sections/0", json!(["一", "二"])), ("/sections/0/image", listed), ("/kind", json!({ "feature": null })), ("/cover/ink", json!({ "light": null }))] {
             let mut v = feature();
             *v.pointer_mut(at).unwrap() = to;
             assert!(serde_json::from_value::<News>(v).is_err(), "{at}");
@@ -459,6 +467,13 @@ pub(crate) mod tests {
         assert_eq!(of(&|c| c.title = "长".repeat(13)), None);
         assert_eq!(of(&|c| c.lead = "长".repeat(25)), None);
         assert_eq!(of(&|c| c.en.as_mut().unwrap().title = "x".repeat(49)).unwrap().en, None);
+    }
+
+    #[test]
+    fn a_collections_ink_is_a_word() {
+        let of = |ink: Value| serde_json::from_value::<Collection>(json!({ "title": "一", "lead": "二", "background": "#000000", "ink": ink, "plugins": ["a", "b"] }));
+        assert_eq!(of(json!("light")).unwrap().check(), Ok(()));
+        assert!(of(json!({ "light": null })).is_err());
     }
 
     #[test]
