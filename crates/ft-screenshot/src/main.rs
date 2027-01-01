@@ -10,6 +10,7 @@ mod escape;
 mod image_clipboard;
 mod labels;
 mod made;
+mod menu;
 mod ocr;
 mod overlay;
 pub mod pin_window;

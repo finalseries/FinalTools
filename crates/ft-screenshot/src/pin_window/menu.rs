@@ -1,87 +1,44 @@
 use super::Notice;
+use crate::menu::{self, Item};
 use ft_shot_core::pin::{Command, MenuItem};
-use windows::{
-    core::PCWSTR,
-    Win32::{
-        Foundation::{HWND, LPARAM, POINT, WPARAM},
-        UI::WindowsAndMessaging::*,
-    },
+use windows::Win32::{
+    Foundation::{HWND, LPARAM, POINT, WPARAM},
+    UI::WindowsAndMessaging::*,
 };
 
-struct Popup(HMENU);
-impl Drop for Popup {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyMenu(self.0);
-        }
-    }
-}
-
-impl Popup {
-    fn build(items: &[MenuItem]) -> Result<Self, Notice> {
-        let menu = Self(unsafe { CreatePopupMenu() }.map_err(|_| Notice::OutOfMemory)?);
-        for (index, item) in items.iter().enumerate() {
-            // IDs index this snapshot. Extension values may include 0 or
-            // overlap built-ins and must never collide with cancellation.
-            let result = match item {
-                MenuItem::Separator => unsafe { AppendMenuW(menu.0, MF_SEPARATOR, 0, None) },
-                MenuItem::Action {
-                    label,
-                    enabled,
-                    checked,
-                    ..
-                } => {
-                    let mut flags = MF_STRING;
-                    if !enabled {
-                        flags |= MF_GRAYED
-                    }
-                    if *checked {
-                        flags |= MF_CHECKED
-                    }
-                    let text: Vec<_> = label.encode_utf16().chain([0]).collect();
-                    unsafe { AppendMenuW(menu.0, flags, index + 1, PCWSTR(text.as_ptr())) }
-                }
-            };
-            result.map_err(|_| Notice::OutOfMemory)?;
-        }
-        Ok(menu)
-    }
-}
-
-fn selected(items: &[MenuItem], id: usize) -> Option<Command> {
-    match items.get(id.checked_sub(1)?)? {
+fn items(of: &[MenuItem]) -> Vec<Item<Command>> {
+    let item = |item: &MenuItem| match *item {
+        MenuItem::Separator => Item::Line,
         MenuItem::Action {
             command,
-            enabled: true,
-            ..
-        } => Some(*command),
-        _ => None,
-    }
+            label,
+            enabled,
+            checked,
+        } => Item::Choice {
+            label: label.to_owned(),
+            act: command,
+            checked,
+            enabled,
+        },
+    };
+    of.iter().map(item).collect()
 }
 
-// https://learn.microsoft.com/windows/win32/api/winuser/nf-winuser-trackpopupmenuex
-pub(super) fn track(hwnd: HWND, pt: POINT, items: &[MenuItem]) -> Result<Option<Command>, Notice> {
-    let menu = Popup::build(items)?;
+pub(super) fn track(hwnd: HWND, pt: POINT, of: &[MenuItem]) -> Result<Option<Command>, Notice> {
     unsafe {
         let _ = SetForegroundWindow(hwnd);
-        let id = TrackPopupMenuEx(
-            menu.0,
-            (TPM_RETURNCMD | TPM_RIGHTBUTTON).0,
-            pt.x,
-            pt.y,
-            hwnd,
-            None,
-        );
+        let chosen = menu::track(hwnd, pt, TPM_RIGHTBUTTON, items(of));
+        // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-trackpopupmenuex
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-        Ok(selected(items, id.0 as usize))
+        chosen
     }
 }
 
 #[cfg(test)]
 #[test]
-fn native_flags_and_dispatch() {
+fn every_item_of_a_pin_keeps_its_command() {
     use ft_shot_core::pin::{menu_items, MenuExtension, MenuOptions};
-    let items = menu_items(
+    let of = menu_items(
         true,
         MenuOptions {
             extensions: &[MenuExtension {
@@ -92,18 +49,21 @@ fn native_flags_and_dispatch() {
             ..Default::default()
         },
     );
-    let menu = Popup::build(&items).unwrap();
-    let state = |i| unsafe { GetMenuState(menu.0, i, MF_BYPOSITION) };
-    assert_ne!(state(0) & MF_GRAYED.0, 0);
-    assert_eq!(selected(&items, 0), None);
-    assert_eq!(selected(&items, 1), None);
-    assert_eq!(selected(&items, 3), Some(Command::SaveAs));
-    assert_eq!(selected(&items, 4), Some(Command::Extension(0)));
-    assert_ne!(state(4) & MF_SEPARATOR.0, 0);
-    assert_ne!(state(6) & MF_CHECKED.0, 0);
-    assert_eq!(state(3) & MF_GRAYED.0, 0);
-    assert_eq!(
-        unsafe { GetMenuItemCount(Some(menu.0)) },
-        items.len() as i32
-    );
+    let seen: Vec<_> = (items(&of).into_iter())
+        .map(|i| match i {
+            Item::Choice {
+                act,
+                checked,
+                enabled,
+                ..
+            } => Some((act, checked, enabled)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seen.len(), of.len());
+    assert!(matches!(seen[0], Some((_, false, false))));
+    assert_eq!(seen[2], Some((Command::SaveAs, false, true)));
+    assert_eq!(seen[3], Some((Command::Extension(0), false, true)));
+    assert_eq!(seen[4], None);
+    assert!(matches!(seen[6], Some((_, true, true))));
 }

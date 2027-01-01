@@ -10,6 +10,7 @@ use super::{
     Class, Notice, Origin, Window,
 };
 use crate::labels::{keep, RENEWED};
+use crate::menu::{self, Item};
 use crate::ocr::recognizer::Read;
 use crate::theme::{Look, Theme};
 use ft_common::{
@@ -840,15 +841,45 @@ impl State {
         let text = !self.document.borrow().text().is_empty();
         let undo = self.document.borrow().can_undo();
         let paste = unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) }.is_ok();
-        let items = [
-            (wtr!("撤销(&U)\tCtrl+Z", "&Undo\tCtrl+Z"), undo),
-            (PCWSTR::null(), false),
-            (wtr!("剪切(&T)\tCtrl+X", "Cu&t\tCtrl+X"), selected),
-            (wtr!("复制(&C)\tCtrl+C", "&Copy\tCtrl+C"), selected),
-            (wtr!("粘贴(&P)\tCtrl+V", "&Paste\tCtrl+V"), paste),
-            (wtr!("删除(&D)\tDel", "&Delete\tDel"), selected),
-            (PCWSTR::null(), false),
-            (wtr!("全选(&A)\tCtrl+A", "Select &All\tCtrl+A"), text),
+        let item = |label: &str, act: fn(&Self), enabled| Item::Choice {
+            label: label.to_owned(),
+            act,
+            checked: false,
+            enabled,
+        };
+        let items = vec![
+            item(
+                tr!("撤销(&U)\tCtrl+Z", "&Undo\tCtrl+Z"),
+                |s| s.step(true),
+                undo,
+            ),
+            Item::Line,
+            item(
+                tr!("剪切(&T)\tCtrl+X", "Cu&t\tCtrl+X"),
+                |s| s.copy(Take::Cut),
+                selected,
+            ),
+            item(
+                tr!("复制(&C)\tCtrl+C", "&Copy\tCtrl+C"),
+                |s| s.copy(Take::Selection),
+                selected,
+            ),
+            item(
+                tr!("粘贴(&P)\tCtrl+V", "&Paste\tCtrl+V"),
+                |s| _ = s.send(WM_PASTE, 0, 0),
+                paste,
+            ),
+            item(
+                tr!("删除(&D)\tDel", "&Delete\tDel"),
+                |s| _ = s.send(WM_CLEAR, 0, 0),
+                selected,
+            ),
+            Item::Line,
+            item(
+                tr!("全选(&A)\tCtrl+A", "Select &All\tCtrl+A"),
+                Self::select_all,
+                text,
+            ),
         ];
         let mut at = POINT {
             x: l.0 as i16 as i32,
@@ -865,25 +896,9 @@ impl State {
                 }
                 let _ = ClientToScreen(self.edit, &mut at);
             }
-            let menu = Menu(CreatePopupMenu().map_err(|_| Notice::OutOfMemory)?);
-            for (i, (label, enabled)) in items.into_iter().enumerate() {
-                let flags = match (label.is_null(), enabled) {
-                    (true, _) => MF_SEPARATOR,
-                    (_, true) => MF_STRING,
-                    (_, false) => MF_STRING | MF_GRAYED,
-                };
-                AppendMenuW(menu.0, flags, i + 1, label).map_err(|_| Notice::OutOfMemory)?;
-            }
-            let flags = (TPM_RETURNCMD | TPM_RIGHTBUTTON).0;
-            match TrackPopupMenuEx(menu.0, flags, at.x, at.y, self.frame, None).0 {
-                1 => self.step(true),
-                3 => self.copy(Take::Cut),
-                4 => self.copy(Take::Selection),
-                5 => _ = self.send(WM_PASTE, 0, 0),
-                6 => _ = self.send(WM_CLEAR, 0, 0),
-                8 => self.select_all(),
-                _ => {}
-            }
+        }
+        if let Some(act) = menu::track(self.frame, at, TPM_RIGHTBUTTON, items)? {
+            act(self);
         }
         Ok(())
     }
@@ -1097,16 +1112,6 @@ fn tool() -> i32 {
 /// The resolution that makes the message font as large as the user wants it.
 fn scaled(dpi: u32, size: TextSize) -> u32 {
     dpi * size.percent() as u32 / 100
-}
-
-struct Menu(HMENU);
-
-impl Drop for Menu {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyMenu(self.0);
-        }
-    }
 }
 
 // https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-callwindowprocw
