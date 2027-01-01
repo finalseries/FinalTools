@@ -817,7 +817,7 @@ fn reinstall_entry<'a>(now: &'a PluginsNow, id: &str) -> Option<&'a Entry> {
 
 /// The one line about a plug-in.
 pub(super) fn summary(e: &Entry) -> String {
-    e.shown_page().map_or_else(|| e.shown_description().to_string(), |p| p.summary.clone())
+    e.shown_summary().to_string()
 }
 
 /// The picture of plug-in `id`: the store's, else its own.

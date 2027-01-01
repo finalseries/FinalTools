@@ -120,7 +120,7 @@ pub struct EntryFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<App>,
     /// As in `plugin.json`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "manifest::object", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
     /// What the store's page of it shows ([`Page`]), as written: one that is off its shape leaves the entry without a page.
     #[serde(default, skip_serializing_if = "Value::is_null")]
@@ -172,6 +172,12 @@ impl Entry {
     /// Its description, in the same way.
     pub fn shown_description(&self) -> &str {
         English::of(&self.en, lang::current().tag()).map_or(&self.description, |en| &en.description)
+    }
+
+    /// The one line of its page, in the same way, or what it says of itself where it has no page.
+    pub fn shown_summary(&self) -> &str {
+        let Some(page) = &self.page else { return self.shown_description() };
+        page.en.as_ref().filter(|_| lang::current() != lang::Lang::Zh).map_or(&page.summary, |en| &en.summary)
     }
 
     /// Its page, in the same way: `page` itself has both.
@@ -593,7 +599,7 @@ mod tests {
         let listed = read(good.clone());
         assert_eq!(listed.page.as_ref().unwrap().summary, "一句话");
         assert_eq!(listed.to_file().page, good);
-        for off in [Value::Null, serde_json::json!("text"), serde_json::json!(["一句话"]), serde_json::json!({}), serde_json::json!({"summary": 1}), icon("https://evil.example/icon.png")] {
+        for off in [Value::Null, serde_json::json!("text"), serde_json::json!(["一句话"]), serde_json::json!({}), serde_json::json!({"summary": 1}), serde_json::json!({"summary": "一句话", "en": ["One line"]}), icon("https://evil.example/icon.png")] {
             assert_eq!(read(off).page, None);
         }
     }
@@ -608,11 +614,14 @@ mod tests {
             let e = decode(&encode(&file(vec![written.clone()])), R).unwrap().plugins.remove(0);
             assert_eq!(e.to_file(), written);
             let shown = || (e.shown_name().to_string(), e.shown_description().to_string(), e.shown_page().unwrap().summary.clone());
+            assert_eq!(lang::with(lang::Lang::En, || e.shown_summary().to_string()), "One line");
+            assert_eq!(e.shown_summary(), "一句话");
             assert_eq!(shown(), ("ECHO".into(), "A test plug-in.".into(), "一句话".into()));
             assert_eq!(lang::with(lang::Lang::En, shown), ("Echo Tool".into(), "Shows what you drop on it.".into(), "One line".into()));
         }
         let alone = decode(&encode(&file(vec![entry("echo", "0.1.0")])), R).unwrap().plugins.remove(0);
         assert_eq!(lang::with(lang::Lang::En, || (alone.shown_name().to_string(), alone.shown_page().is_none())), ("ECHO".into(), true));
+        assert_eq!(alone.shown_summary(), "A test plug-in.");
         let off = EntryFile { en: Some(English { name: String::new(), ..english(None) }), ..entry("echo", "0.1.0") };
         let why = EntryRefusal::Manifest(manifest::Refusal::English);
         assert_eq!(decode(&encode(&file(vec![off])), R), Err(Refusal::Entry { at: 0, id: "echo".into(), why }));

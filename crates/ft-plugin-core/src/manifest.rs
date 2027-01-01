@@ -10,6 +10,7 @@
 use std::fmt;
 
 use crate::url::{self, Url};
+use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
@@ -124,8 +125,17 @@ pub struct Manifest {
     pub removal: Option<String>,
     /// The same texts in English, where the ones above are in another language. A host from before this passes it over, and shows
     /// those.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
+}
+
+/// A part that is an object or is not there. A list would be read as the fields in their order.
+pub fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    match Value::deserialize(from)? {
+        Value::Null => Ok(None),
+        part @ Value::Object(_) => serde_json::from_value(part).map(Some).map_err(Error::custom),
+        _ => Err(Error::custom("not an object")),
+    }
 }
 
 /// What the person is shown of a manifest, in English: where the interface is not in Chinese ([`Plugin::name_in`]).
@@ -687,6 +697,16 @@ mod tests {
             assert_eq!(with(change), Err(Refusal::English));
         }
         assert_eq!(check(&Manifest { removal: None, ..good() }), Err(Refusal::English), "there is nothing it stands for");
+        let written = |en: Value| {
+            let mut whole = serde_json::to_value(good()).unwrap();
+            whole["en"] = en;
+            decode(&whole.to_string()).map(|p| p.en.is_some())
+        };
+        assert_eq!(written(serde_json::json!({ "name": "Echo", "description": "Shows it.", "removal": "It stays." })), Ok(true));
+        assert_eq!(written(Value::Null), Ok(false));
+        for off in [serde_json::json!(["Echo", "Shows it.", "It stays."]), "Echo".into()] {
+            assert_eq!(written(off), Err(Refusal::Json));
+        }
     }
 
     #[test]

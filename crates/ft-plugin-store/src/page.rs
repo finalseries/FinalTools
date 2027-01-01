@@ -9,7 +9,9 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 
 pub const MAX_SUMMARY: usize = 40;
 /// Any other line.
@@ -56,8 +58,17 @@ pub struct Page {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shots: Vec<Shot>,
     /// The same in English, for an interface that is not in Chinese.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "object", skip_serializing_if = "Option::is_none")]
     pub en: Option<English>,
+}
+
+/// A part that is an object or is not there. A list would be read as the fields in their order.
+fn object<'de, D: Deserializer<'de>, T: DeserializeOwned>(from: D) -> Result<Option<T>, D::Error> {
+    match Value::deserialize(from)? {
+        Value::Null => Ok(None),
+        part @ Value::Object(_) => serde_json::from_value(part).map(Some).map_err(Error::custom),
+        _ => Err(Error::custom("not an object")),
+    }
 }
 
 /// A page's texts in English, and its screenshots where there are ones of the English interface.
