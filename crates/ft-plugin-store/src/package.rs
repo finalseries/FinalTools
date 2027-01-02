@@ -25,6 +25,11 @@ impl Package {
     pub fn file(&self, name: &str) -> Option<&[u8]> {
         self.files.iter().find(|f| f.name == name).map(|f| f.data.as_slice())
     }
+
+    /// The bytes of all its files.
+    pub fn size(&self) -> u64 {
+        self.files.iter().map(|f| f.data.len() as u64).sum()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,7 +67,18 @@ impl std::error::Error for Refusal {}
 
 /// The archive read and the manifest checked.
 pub fn read(bytes: &[u8]) -> Result<Package, Refusal> {
-    let files = zip::read(bytes, &LIMITS).map_err(Refusal::Archive)?;
+    of_files(zip::read(bytes, &LIMITS).map_err(Refusal::Archive)?)
+}
+
+/// An archive a person made of a plug-in's folder, or of what is in it ([`zip::read_loose`]), held to what one of the
+/// store's is but for its listing; and the names of what in that folder is not taken.
+pub fn read_own(bytes: &[u8]) -> Result<(Package, Vec<String>), Refusal> {
+    let (files, left) = zip::read_loose(bytes, &LIMITS, manifest::FILE).map_err(Refusal::Archive)?.ok_or(Refusal::NoManifest)?;
+    Ok((of_files(files)?, left))
+}
+
+/// The manifest among `files` checked, and that what it names is there. The files are within [`LIMITS`] already.
+pub fn of_files(files: Vec<zip::Entry>) -> Result<Package, Refusal> {
     let text = files.iter().find(|f| f.name == manifest::FILE).ok_or(Refusal::NoManifest)?;
     let text = std::str::from_utf8(&text.data).map_err(|_| Refusal::Manifest("not UTF-8".into()))?;
     let plugin = manifest::decode(text).map_err(|r| Refusal::Manifest(r.to_string()))?;
@@ -269,6 +285,35 @@ pub(crate) mod tests {
         assert_eq!(p.files.len(), 3);
         let with_icon = Manifest { icon: Some("icon.png".into()), ..manifest() };
         assert!(read(&package_of(&with_icon)).is_ok());
+    }
+
+    #[test]
+    fn a_package_of_ones_own_may_lie_in_a_folder_with_other_things() {
+        let text = manifest::encode(&manifest());
+        let of = |entries: &[(&str, &[u8])]| read_own(&zip::write(entries, true)).map(|(p, left)| (p.files.iter().map(|f| f.name.clone()).collect::<Vec<_>>(), left));
+        let taken = vec!["plugin.json".to_string(), "echo.exe".into()];
+        let (json, exe) = (text.as_bytes(), PROGRAM);
+        assert_eq!(of(&[("plugin.json", json), ("echo.exe", exe)]), Ok((taken.clone(), vec![])));
+        // As Explorer packs a folder, and as older programs write the names.
+        assert_eq!(of(&[("echo/", b""), ("echo/plugin.json", json), ("echo/echo.exe", exe)]), Ok((taken.clone(), vec![])));
+        assert_eq!(of(&[("echo\\plugin.json", json), ("echo\\echo.exe", exe)]), Ok((taken.clone(), vec![])));
+        // What may not be in a package stays out and is told, a folder once; what lies beside the folder is not asked about.
+        let odd: &[(&str, &[u8])] = &[("echo/plugin.json", json), ("echo/echo.exe", exe), ("echo/src/a.rs", b"a"), ("echo/src/b.rs", b"b"), ("echo/说明.txt", b"c"), ("echo/.install", b"1"), ("echo/../../up.exe", b"d"), ("note.txt", b"e")];
+        assert_eq!(of(odd), Ok((taken.clone(), vec!["src".into(), "说明.txt".into(), ".install".into(), "..".into()])));
+        // The one at the root is the plug-in, whatever a folder beside it has.
+        assert_eq!(of(&[("plugin.json", json), ("echo.exe", exe), ("old/plugin.json", b"{}")]), Ok((taken, vec!["old".into()])));
+        assert_eq!(of(&[("a/plugin.json", json), ("b/plugin.json", json)]), Err(Refusal::NoManifest), "which of them?");
+        assert_eq!(of(&[("a/b/plugin.json", json), ("a/b/echo.exe", exe)]), Err(Refusal::NoManifest), "too deep");
+        assert_eq!(of(&[("echo/plugin.json", json)]), Err(Refusal::NoEntry("echo.exe".into())));
+        assert_eq!(of(&[("echo/myplugin.json", json)]), Err(Refusal::NoManifest));
+        // What is taken is held to the same limits; what is not does not count.
+        let names: Vec<String> = (0..40).map(|n| format!("echo/src/{n}.rs")).collect();
+        let many: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).chain([("echo/plugin.json", json), ("echo/echo.exe", exe)]).collect();
+        assert!(of(&many).is_ok());
+        let names: Vec<String> = (0..40).map(|n| format!("echo/{n}.txt")).collect();
+        let many: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &b"x"[..])).chain([("echo/plugin.json", json), ("echo/echo.exe", exe)]).collect();
+        assert_eq!(of(&many), Err(Refusal::Archive(zip::Refusal::TooManyEntries)));
+        assert_eq!(read_own(b"not a zip").unwrap_err(), Refusal::Archive(zip::Refusal::NotZip));
     }
 
     #[test]

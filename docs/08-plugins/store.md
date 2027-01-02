@@ -15,7 +15,7 @@ which has the format of what is new and how each part looks; sections 2, 5 and 6
 | --- | --- | --- |
 | Pure logic | `ft-plugin-store` | `index` (the signed list), `zip` (the archive, read with limits), `package` (the archive against `plugin.json` and the index entry), `install` (staged, whole or not at all, over an `Fs` trait), `record` (`plugins.json`), `catalog` (what the store page lists), `page` (what a plug-in's own page shows), `news` (what is new, and the collections), `front` (which of it the store opens with), `auto` (when plug-ins are updated unasked, and which), `text` |
 | Network and crypto | `ft-update-win` | `http::get_guarded` (WinHTTP, added for the store: redirects checked hop by hop), `crypto::sha256` and `crypto::verify_p256` (CNG); `http::get` and `get_to_file`, the update's, are unchanged |
-| Service | `ft-launcher-win/src/app/plugins.rs` | The state, the short-lived threads (the index, a package, the pictures), `WM_PLUGINS`, the pages' hooks, the 常规 switches' hooks; `plugins/auto.rs` runs `auto`'s steps |
+| Service | `ft-launcher-win/src/app/plugins.rs` | The state, the short-lived threads (the index, a package, the pictures), `WM_PLUGINS`, the pages' hooks, the 常规 switches' hooks; `plugins/auto.rs` runs `auto`'s steps, `plugins/handed.rs` what comes from the person's own files (section 9) |
 | Screens | `ft-launcher-win/src/centre/plugins.rs` | 商店, a plug-in's page and 我的扩展 as items of the centre window, drawn by `ft-ui` (`centre/shop.rs`) |
 
 `ft-plugin-store` depends on `ft-plugin-core`, `ft-update-core` (the hex, base64 and the key), `serde`,
@@ -403,7 +403,8 @@ to enable, no keywords; its details say why, and offer 重新安装 (the index's
 first install) when the index lists a version this build runs, or say why not (no list yet, not listed, a
 later FinalTools needed), and 移除… always. One made for an earlier host API is not broken: marked 需要更新插件, it offers 更新,
 and what it saved stays. A folder put there by hand says 不是从商店安装, and is not started until 允许运行 was pressed under
-what a plug-in can do. Every enabled button acts, leads to another page, or opens a question whose buttons act; an
+what a plug-in can do; one installed from the person's own files (section 9) says it too and may run. Where the store lists the same version as either, or an earlier
+one, 换回商店版 puts that in its place, after a question; a later one is an update. 从文件安装… stands at the page's head, and is there with no plug-in installed too. Every enabled button acts, leads to another page, or opens a question whose buttons act; an
 install the app cannot start says why (the list changed, 商店列表里没有这个插件。). 常规 has 允许连接扩展商店 under the update's switches, and under it, while it is on,
 自动更新扩展; each is written to `plugins.json` before the switch moves. 截图与贴图, which is built in, is turned on and off on its own page in 设置.
 
@@ -416,6 +417,9 @@ install the app cannot start says why (the list changed, 商店列表里没有�
   those left to the person, the store turned off meanwhile, a press during another step.
 - 安装 of several: `plugins/getting.rs` against a server that answers none before all there is room for are asked for: side by side, the next once one is in,
   one that fails, the store turned off, a list fetched anew meanwhile, beside 全部更新, from 快速设置.
+- From the person's own files: `plugins/handed.rs` (a folder and a zip, each with the plug-in at its root or in its one folder; what is refused and why; the
+  store off; the answer to an earlier question, one that comes after the pages were left, and one while the store's version is coming; the way back to the store's version, and that
+  no update goes over it meanwhile), what is asked on each of the three pages, and in `ft-ui` the window taking files only for a page that wants them and not under a question.
 - `ft-plugin-store`: the zip reader's every refusal (device names, local headers that differ from the
   directory, a data descriptor's zeros among them, a zip64 end record or locator behind a classic record that fits), each its own test (names, case-only repeats, counts and
   sizes, the ratio, the announced size and the CRC, encryption and methods, zip64 markers and disks, headers that
@@ -473,3 +477,22 @@ another shows up to four rings that fill and the others 等待中. `<folder> <po
 their pages and pictures, each with the empty package, and its `news` and `collections`: what the pages look like with real texts. A release build with the test feature (the only build whose key can be the
 test's) started with `--data-dir` on a folder holding that file: 管理中心 › 扩展 › 商店 lists the plug-in, 安装 and then 安装 in the question put it
 under `plugins/<id>/`, 我的扩展 shows it, 启用 off and on moves the mark, 移除… asks and removes the folder and the entry.
+
+## 9. From a folder or a zip (2027-01-02, the owner's wish)
+
+A plug-in somebody made, or a version the store does not have yet, goes in without the store. Its folder, or a zip of it, is let go anywhere over 管理中心
+while 商店, a plug-in's page or 我的扩展 shows; the whole window says 松开，从文件安装扩展 while it is held. Without the pointer, 从文件安装… on 我的扩展
+says what can be chosen and leads to Windows' own dialog for a folder or for a zip. Needed is neither the store nor the network: it works with 允许连接扩展商店 off, and in a build that has no store.
+
+**What is taken.** One folder or one zip at a time. `plugin.json` lies at its root, or in the one folder in it that has one, as a folder packed whole comes. The files beside it
+are the plug-in, as in a package of the store's: it is held to the same manifest, the same program check and the same limits (section 3), but
+not to an index entry, a hash or a signature, since there is none. Folders beside `plugin.json`, and names no package may have, do not
+come along; the question names them, except those that begin with a dot. So the folder a plug-in is built into can be used as it is, if no more than the plug-in's files lie in it.
+
+**What is asked.** The files are read on a thread and kept in memory, and what is installed is what was asked about, even if they have changed or gone since. The question
+says the version, the size and the author the manifest gives, that it is not from the store and nobody has reviewed it, which version it replaces, whether it runs all the time,
+whether it asks for more than the one it replaces, `text::TRUST`, and where it came from. The keyboard is on 取消. What is no plug-in says why in the same place. Leaving the pages drops the question.
+
+**What becomes of it.** It goes in by the steps of section 4, whole or not at all, over the same id. Keywords, its place among the disabled and its data stay. `plugins.json` holds `allowed` and not `placed`
+for it, as for a folder put there by hand that was allowed: the yes to the question is the 允许运行. So it says 不是从商店安装, and neither 自动更新扩展 nor 全部更新
+touches it. What the account was asked for by the version before is asked anew. The way back is 更新 where the store's version is later, else 换回商店版 (section 6).

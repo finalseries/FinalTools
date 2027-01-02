@@ -333,6 +333,34 @@ pub struct Person {
     pub selected: bool,
 }
 
+/// Over all of the window: takes what is let go anywhere on it, and while files are held there says what comes of that. It
+/// is in front, so a button under the pointer, which keeps what is behind it from the pointer, does not keep files from it.
+fn files_held(says: &str, radius: f32, t: &Theme) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .p(px(14.0))
+        .rounded(px(radius))
+        .bg(gpui::Hsla::from(t.background).opacity(0.94))
+        .opacity(0.0)
+        .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.0))
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(13.0))
+                .border_2()
+                .border_dashed()
+                .border_color(t.accent.1)
+                .text_size(px(16.0))
+                .line_height(px(22.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(shared(says)),
+        )
+}
+
 /// Everything one frame draws.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Scene {
@@ -376,6 +404,9 @@ pub struct Scene {
     pub bar: Option<Bar>,
     /// How this page takes the place of the one before.
     pub comes: Comes,
+    /// Files let go anywhere over the window are this page's ([`Event::Dropped`]), and while they are held over it this says
+    /// what comes of it. Empty, only a page's own place takes them, without a word.
+    pub drops: String,
 }
 
 impl Scene {
@@ -911,7 +942,7 @@ enum Part {
 
 /// What a page is called, before the buttons beside it.
 fn page_title(title: &str) -> Div {
-    div().flex_1().min_w_0().pl(px(2.0)).text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(title))
+    div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().pl(px(2.0)).text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(title))
 }
 
 /// The parts of a page, each with whether a new block begins at it. The items between two titles, gaps, lists or
@@ -2191,6 +2222,8 @@ impl Render for Centre {
         // The column has the page's place where there is no room for both.
         let covered = roster.is_some() && Roster::alone(wide);
         let sheet = scene.sheet.as_ref().map(|s| self.sheet(s, &look, window, cx));
+        // Not under a question: it is answered first.
+        let takes = !scene.drops.is_empty() && scene.sheet.is_none();
         let (host, scroll) = (self.host.clone(), self.scroll.clone());
         let page = div()
             .id(("ft-page", scene.page as usize))
@@ -2305,7 +2338,12 @@ impl Render for Centre {
                             .children(foot)
                     })),
             ))
+            .when(takes, |d| {
+                let host = self.host.clone();
+                d.child(files_held(&scene.drops, glass::window_radius(self.rounded && !window.is_maximized()), &t).on_drop(move |paths: &ExternalPaths, _, _| host.event(roster::dropped_paths(paths))))
+            })
             .children(sheet)
+            .child(canvas(|_, _, _| {}, |_, _, window, _| crate::input_window::files_are_held_by_the_pointer(window)).absolute().size_0())
             // The window's edge, as the input window's; a maximised window has none.
             .child(glass::rim(&t, glass::window_radius(self.rounded && !window.is_maximized())))
     }
@@ -2339,6 +2377,10 @@ mod tests {
         leaves: Cell<usize>,
         unfolded: Cell<bool>,
         leaf: Cell<usize>,
+        /// The page takes files, over all of the window.
+        drops: Cell<bool>,
+        /// A question stands over it.
+        sheet: Cell<bool>,
         told: RefCell<Vec<Event>>,
     }
 
@@ -2377,7 +2419,7 @@ mod tests {
             if self.asks.get() {
                 items.insert(1, Item::Choice { id: ASK, label: "选择".to_string(), options: ["甲", "乙"].map(Opt::plain).to_vec(), selected: Some(1), enabled: !self.fixed.get() });
             }
-            Rc::new(Scene { chip: "设置".to_string(), search: "搜索".to_string(), home: Some("管理中心".to_string()), in_settings: true, nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get(), ..Scene::default() })
+            Rc::new(Scene { chip: "设置".to_string(), search: "搜索".to_string(), home: Some("管理中心".to_string()), in_settings: true, nav, page: self.visit.get(), title: "页".to_string(), items, focus: self.focus.get(), drops: if self.drops.get() { "松手".to_string() } else { String::new() }, sheet: self.sheet.get().then(|| Sheet::Ask { icon: None, picture: None, title: "问".to_string(), note: String::new(), texts: Vec::new(), buttons: vec![Button::new(CANCEL, "取消")] }), ..Scene::default() })
         }
 
         fn event(&self, event: Event) {
@@ -2433,6 +2475,42 @@ mod tests {
         assert_eq!(host.told(), [Event::Leave]);
         click(&mut cx, "ft-close");
         assert_eq!(host.told(), [Event::Close]);
+    }
+
+    /// Files let go anywhere over the window are the page's that takes them so, once, over a button too; on any other only
+    /// those let go over the page itself. Under a question none are.
+    #[gpui::test]
+    fn files_held_over_the_window_are_the_page_s(cx: &mut TestAppContext) {
+        use gpui::FileDropEvent;
+        let (host, view, mut cx) = shown(cx);
+        let places = [middle(&mut cx, "ft-nav-1"), middle(&mut cx, "ft-close"), cx.update(|window, _| window.viewport_size()).center()];
+        let paths = || ExternalPaths([std::path::PathBuf::from(r"C:\mine")].into_iter().collect());
+        let held = |cx: &mut VisualTestContext, at: Point<Pixels>| {
+            cx.simulate_event(FileDropEvent::Entered { position: at, paths: paths() });
+            cx.simulate_event(FileDropEvent::Pending { position: at });
+            cx.run_until_parked();
+        };
+        let let_go = |cx: &mut VisualTestContext, at: Point<Pixels>| {
+            cx.simulate_event(FileDropEvent::Submit { position: at });
+            cx.simulate_event(FileDropEvent::Exited);
+            cx.run_until_parked();
+        };
+        for (drops, sheet) in [(false, false), (true, true), (true, false)] {
+            host.drops.set(drops);
+            host.sheet.set(sheet);
+            redraw(&view, &mut cx);
+            host.told();
+            for (at, page) in places.into_iter().zip([false, false, true]) {
+                // A key was the last thing pressed: the window is opened with one, mostly.
+                cx.simulate_keystrokes("tab");
+                host.told();
+                held(&mut cx, at);
+                let_go(&mut cx, at);
+                let told: Vec<_> = host.told().into_iter().filter(|e| matches!(e, Event::Dropped(_))).collect();
+                let all = vec![Event::Dropped(vec![r"C:\mine".to_string()])];
+                assert_eq!(told, if (drops || page) && !sheet { all } else { Vec::new() }, "{drops} {sheet} {at:?}");
+            }
+        }
     }
 
     /// What a page lists under its row: there while it is unfolded, one Tab stop whose arrows go from row to row, and the one

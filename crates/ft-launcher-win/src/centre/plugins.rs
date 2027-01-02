@@ -23,6 +23,9 @@
 //! runs, and 移除 always. One made for an earlier FinalTools is not broken: it says 需要更新插件 and offers 更新. One
 //! whose folder was put there by hand is not started until 允许运行 was pressed. Every button that is enabled acts: one
 //! that cannot act is not enabled.
+//!
+//! On each of the pages a folder or a zip let go over the window is a plug-in to install ([`HandedNow`]), one the person made or
+//! a version the store does not have; 从文件安装… on 我的扩展 is the way there without the pointer.
 
 use ft_common::lang::Text;
 use ft_common::tr;
@@ -123,6 +126,13 @@ pub mod ids {
     /// On the page of all that is new, for today, yesterday and earlier: the cards, and the plug-ins without one.
     pub const CARDS: Id = 1660;
     pub const UPDATED: Id = 1665;
+    /// Installing from files of the person's own: the way there, the two kinds there are, and the answer to what it asks.
+    pub const FROM_FILE: Id = 1670;
+    pub const PICK_ZIP: Id = 1671;
+    pub const PICK_FOLDER: Id = 1672;
+    pub const TAKE: Id = 1673;
+    /// From one of those to the store's.
+    pub const BACK_TO_STORE: Id = 1674;
 }
 
 /// The index as the app holds it.
@@ -251,6 +261,34 @@ pub struct LastStep {
     pub text: String,
 }
 
+/// Files of the person's own that were handed over.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HandedNow {
+    /// They are a plug-in: it is asked whether it is to be installed.
+    Offer(Box<OfferNow>),
+    /// They are none, or it could not be installed.
+    Refused { title: String, why: String },
+}
+
+/// The plug-in they are.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OfferNow {
+    /// Another for each that is asked about.
+    pub number: u64,
+    /// Where the files are.
+    pub path: String,
+    pub id: String,
+    pub name: String,
+    pub version: Version,
+    pub author: String,
+    pub size: u64,
+    pub background: bool,
+    pub app: Option<App>,
+    pub picture: Option<Picture>,
+    /// What lies beside them and does not come along.
+    pub left: Vec<String>,
+}
+
 /// The page of a plug-in's own settings, with its pictures as they are drawn.
 #[derive(Clone, Debug)]
 pub struct OwnPage {
@@ -312,6 +350,7 @@ pub struct PluginsNow {
     pub alerts: Vec<String>,
     /// What the last step came to, or each of several that were under way together; the last one last.
     pub outcomes: Vec<LastStep>,
+    pub handed: Option<HandedNow>,
     /// The settings of a plug-in's own that are open, and whose they are.
     pub own: Option<(String, OwnNow)>,
     /// The installed plug-ins' own icons, by id.
@@ -363,6 +402,12 @@ pub enum PluginsAct {
     Install { id: String, version: Version },
     /// Bring in every update that needs no answer of its own ([`PluginsNow::together`]).
     UpdateAll,
+    /// Read these files of the person's own, and ask about the plug-in they are ([`PluginsNow::handed`]).
+    Hand(Vec<String>),
+    /// Install the one with this [`OfferNow::number`].
+    TakeHanded(u64),
+    /// It is not to be installed; or the person read why it is none.
+    DropHanded,
     /// Install the plug-in with this id as the store lists it, the index fetched first if there is none (快速设置).
     Want(String),
     /// The person said on the page that it is to go.
@@ -543,6 +588,10 @@ struct Live {
     /// The install or update that waits for its confirm: the id, and the version the confirm shows, which is the one it
     /// installs.
     ask: Option<(String, Version)>,
+    /// It is asked whether a zip or a folder is to be installed from.
+    from_file: bool,
+    /// Where what was just done leads.
+    onward: Option<Way>,
     /// The screenshot made large.
     large: Option<usize>,
     /// What was seen of the outcomes: the store says no more of these.
@@ -618,7 +667,7 @@ pub fn create(id: PageId, back: bool) -> bool {
     let asked = was.as_ref().map(|l| l.asked.clone()).unwrap_or_default();
     let kept = was.filter(|_| back || id == PageId::PluginPage);
     let mut live = match kept {
-        Some(l) => Live { page: id, ask: None, large: None, confirm_remove: None, card_before: None, in_sight: Vec::new(), trail: Vec::new(), visit: l.visits + 1, visits: l.visits + 1, ..l },
+        Some(l) => Live { page: id, ask: None, from_file: false, onward: None, large: None, confirm_remove: None, card_before: None, in_sight: Vec::new(), trail: Vec::new(), visit: l.visits + 1, visits: l.visits + 1, ..l },
         None => Live {
             page: id,
             // A step that came to nothing is said when the page is next opened; one that did what was asked shows on the
@@ -641,6 +690,8 @@ pub fn create(id: PageId, back: bool) -> bool {
             visit: 0,
             visits: 0,
             ask: None,
+            from_file: false,
+            onward: None,
             large: None,
             chosen: None,
             keywords: FieldText::new(),
@@ -695,6 +746,11 @@ fn take(l: &mut Live, now: PluginsNow) {
     if matches!(now.index, IndexNow::Ready { .. }) && !tabs(l).contains(&l.tab) {
         l.tab = Tab::Front;
     }
+    // One thing is asked at a time, and this is the last thing the person did.
+    if now.handed.is_some() && now.handed != l.now.handed {
+        (l.ask, l.large, l.from_file, l.confirm_remove) = (None, None, false, None);
+        super::focus_on(ids::CLOSE);
+    }
     l.now = now;
 }
 
@@ -738,7 +794,7 @@ pub(super) fn act(a: PluginsAct) {
 /// keywords (an update changes the defaults) unless the person typed in it.
 fn settle() {
     with_live(|l| {
-        let stands = |(id, version): &(String, Version)| !is_held(&l.now, id) && l.entries.iter().any(|e| &e.id == id && &e.version == version && verb_of(l, e).is_some());
+        let stands = |(id, version): &(String, Version)| !is_held(&l.now, id) && l.entries.iter().any(|e| &e.id == id && &e.version == version && word_of(l, e).is_some());
         if l.ask.as_ref().is_some_and(|a| !stands(a)) {
             l.ask = None;
         }
@@ -1283,6 +1339,16 @@ fn verb_of(l: &Live, e: &Entry) -> Option<&'static str> {
     verb(&standing(&l.now, e), broken_of(&l.now, &e.id))
 }
 
+/// The same, or the word for putting the store's version in the place of one of the person's own.
+fn word_of(l: &Live, e: &Entry) -> Option<&'static str> {
+    verb_of(l, e).or_else(|| goes_back(&l.now, e).then_some(text::BACK_TO_STORE.s()))
+}
+
+/// Whether `e` would put the store's version in the place of one of the person's own that is as new, or newer.
+fn goes_back(now: &PluginsNow, e: &Entry) -> bool {
+    e.runnable() && installed_of(now, &e.id).is_some_and(|p| p.hand_made && p.version >= e.version)
+}
+
 fn broken_mark(b: &BrokenNow) -> &'static str {
     if b.outdated { text::OUTDATED_MARK.s() } else { text::BROKEN_MARK.s() }
 }
@@ -1424,7 +1490,7 @@ fn loaded(l: &Live) -> Option<&InstalledNow> {
 /// 安装, 更新 or 重新安装 pressed for `id`: asked first, over the window, with 取消 under the keyboard.
 fn ask(id: &str) {
     let asks = with_live(|l| {
-        let e = l.entries.iter().find(|e| e.id == id).filter(|e| can_get(&l.now, id) && verb_of(l, e).is_some())?;
+        let e = l.entries.iter().find(|e| e.id == id).filter(|e| can_get(&l.now, id) && word_of(l, e).is_some())?;
         l.ask = Some((e.id.clone(), e.version));
         // What came of it, what was said of no plug-in, and what did what was asked: one that failed is still said.
         l.seen = l.now.outcomes.iter().filter(|o| o.ok || l.seen.contains(o) || o.plugin.as_deref().is_none_or(|of| of == id)).cloned().collect();
@@ -1482,6 +1548,9 @@ pub fn leads(event: &Event) -> Option<Way> {
 /// What the person did on one of the pages; true when the page took it.
 pub fn event(event: &Event) -> bool {
     let Some(page) = with_live(|l| l.page) else { return false };
+    if handed_event(event) {
+        return true;
+    }
     let over = match event {
         Event::Escape(SHEET) | Event::Click(ids::CLOSE) if with_live(|l| l.ask.is_some() || l.large.is_some()).unwrap_or(false) => {
             with_live(|l| (l.ask, l.large) = (None, None));
@@ -1509,6 +1578,53 @@ pub fn event(event: &Event) -> bool {
         PageId::PluginsInstalled => installed_event(event),
         _ => false,
     }
+}
+
+/// What the person did was for installing from files of their own.
+fn handed_event(event: &Event) -> bool {
+    let closes = matches!(event, Event::Escape(SHEET) | Event::Click(ids::CLOSE));
+    let (handed, from_file) = with_live(|l| (l.now.handed.clone(), l.from_file)).unwrap_or_default();
+    match (event, handed) {
+        (Event::Dropped(paths), _) => act(PluginsAct::Hand(paths.clone())),
+        (_, Some(_)) if closes => act(PluginsAct::DropHanded),
+        (Event::Click(ids::TAKE), Some(HandedNow::Offer(offer))) => {
+            act(PluginsAct::TakeHanded(offer.number));
+            with_live(|l| {
+                // To what there is now to set and to open.
+                if l.now.handed.is_none() && is_here(&l.now, &offer.id) {
+                    l.onward = Some(Way::Manage(offer.id.clone()));
+                }
+            });
+        }
+        (Event::Click(ids::FROM_FILE), _) => {
+            with_live(|l| l.from_file = true);
+            super::focus_on(ids::CLOSE);
+        }
+        _ if closes && from_file => drop(with_live(|l| l.from_file = false)),
+        (Event::Click(kind @ (ids::PICK_ZIP | ids::PICK_FOLDER)), _) if from_file => {
+            with_live(|l| l.from_file = false);
+            pick(*kind == ids::PICK_FOLDER);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// The system's dialog for a folder, or for a zip; what is chosen is handed over.
+fn pick(folder: bool) {
+    let Some(owner) = super::window() else { return };
+    super::dirty();
+    let title = text::FROM_FILE_TITLE.s();
+    let picked = if folder { crate::dialogs::pick_folder(owner, title) } else { crate::dialogs::pick_file(owner, title, (text::ZIP_FILES.s(), "*.zip")) };
+    // While it was up the program went on.
+    if let Some(path) = picked.filter(|_| with_live(|_| ()).is_some()) {
+        act(PluginsAct::Hand(vec![path]));
+    }
+}
+
+/// Where what the person just did leads, once.
+pub(super) fn onward() -> Option<Way> {
+    with_live(|l| l.onward.take()).flatten()
 }
 
 fn fetch_index() {
@@ -1643,6 +1759,11 @@ fn installed_event(event: &Event) -> bool {
             }
         }
         Event::Click(ids::UPDATE) => update(with_live(|l| loaded(l).filter(|p| can_get(&l.now, &p.id)).and_then(|p| p.update.clone())).flatten()),
+        Event::Click(ids::BACK_TO_STORE) => {
+            if let Some(id) = loaded_id() {
+                ask(&id);
+            }
+        }
         Event::Click(ids::REINSTALL) => {
             update(with_live(|l| l.chosen.as_deref().filter(|id| can_get(&l.now, id) && l.confirm_remove.is_none()).and_then(|id| reinstall_entry(&l.now, id)).cloned()).flatten());
         }
@@ -1795,7 +1916,7 @@ pub fn drawn(recording: bool, said: Option<&str>) -> Drawn {
             PageId::PluginsInstalled => installed_drawn(l, recording, said),
             _ => Drawn::default(),
         };
-        if let Some(asks) = asks(l) {
+        if let Some(asks) = handed(l).or_else(|| asks(l)) {
             out.sheet = Some(asks);
         }
         out
@@ -2206,9 +2327,11 @@ fn large(l: &Live) -> Option<Sheet> {
 fn asks(l: &Live) -> Option<Sheet> {
     let (id, version) = l.ask.as_ref()?;
     let e = l.entries.iter().find(|e| &e.id == id && &e.version == version)?;
-    let label = verb_of(l, e)?;
+    let label = word_of(l, e)?;
+    let back = goes_back(&l.now, e);
     let version = match standing(&l.now, e) {
         Standing::Updatable { installed } => text::from_to(&installed, &e.version),
+        Standing::Installed(installed) if back => text::from_to(&installed, &e.version),
         _ => e.version.to_string(),
     };
     let mut texts = Vec::new();
@@ -2224,10 +2347,51 @@ fn asks(l: &Live) -> Option<Sheet> {
     Some(Sheet::Ask {
         icon: None,
         picture: icon(&l.now, &l.entries, id),
-        title: text::ask(label, e.shown_name()),
+        title: if back { text::ask_back(e.shown_name()) } else { text::ask(label, e.shown_name()) },
         note: format!("{version} · {} · {}", text::size(e.size), e.author),
         texts,
         buttons: vec![kit::button(ids::CLOSE, text::CANCEL.s()), kit::strong_if(ids::INSTALL, label, can_get(&l.now, id))],
+    })
+}
+
+/// What is asked about files of the person's own, or said of them; or which there are, where the way there is the button's.
+fn handed(l: &Live) -> Option<Sheet> {
+    let now = &l.now;
+    let sheet = |title: String, texts: Vec<Item>, buttons: Vec<Button>| Sheet::Ask { icon: None, picture: None, title, note: String::new(), texts, buttons };
+    let o = match &now.handed {
+        Some(HandedNow::Refused { title, why }) => return Some(sheet(title.clone(), vec![kit::warn(why)], vec![kit::button(ids::CLOSE, text::CLOSE.s())])),
+        Some(HandedNow::Offer(offer)) => offer,
+        None => {
+            let buttons = vec![kit::button(ids::CLOSE, text::CANCEL.s()), kit::button(ids::PICK_FOLDER, text::PICK_FOLDER.s()), kit::button(ids::PICK_ZIP, text::PICK_ZIP.s())];
+            return l.from_file.then(|| sheet(text::FROM_FILE_TITLE.into(), vec![kit::text(text::FROM_FILE_NOTE.s())], buttons));
+        }
+    };
+    let here = installed_of(now, &o.id);
+    let verb = if is_here(now, &o.id) { text::REPLACE.s() } else { text::INSTALL.s() };
+    let mut texts = vec![kit::warn(text::OWN_FILE.s())];
+    if let Some(p) = here {
+        texts.push(kit::text(&text::replaces(&p.version, !p.hand_made)));
+    }
+    if o.background {
+        let starts = here.is_some_and(|p| !p.background && !p.stays());
+        texts.push(if starts { kit::warn(&text::starts_to_stay(&o.name, &o.version)) } else { kit::text(text::BACKGROUND.s()) });
+    }
+    if here.is_some_and(|p| o.app.as_ref().is_some_and(|app| app.asks_more_than(p.app.as_ref()))) {
+        texts.push(kit::warn(&text::asks_for_more(&o.name, &o.version)));
+    }
+    texts.push(kit::text(text::TRUST.s()));
+    if !o.left.is_empty() {
+        texts.push(kit::note(&text::left_out(&o.left)));
+    }
+    texts.push(kit::note(&text::from_file(&o.path)));
+    let version = here.map_or_else(|| o.version.to_string(), |p| text::from_to(&p.version, &o.version));
+    Some(Sheet::Ask {
+        icon: None,
+        picture: o.picture.clone(),
+        title: text::ask(verb, &o.name),
+        note: format!("{version} · {} · {}", text::size(o.size), o.author),
+        texts,
+        buttons: vec![kit::button(ids::CLOSE, text::CANCEL.s()), kit::strong_if(ids::TAKE, verb, true)],
     })
 }
 
@@ -2280,7 +2444,7 @@ fn installed_drawn(l: &Live, recording: bool, said_of_keys: Option<&str>) -> Dra
     let said: Vec<Item> = now.busy.iter().chain(doing).map(|b| kit::note(b)).chain(now.said().map(|o| line(&(o.text.clone(), !o.ok)))).collect();
     if now.installed.is_empty() && now.broken.is_empty() {
         items.extend(said);
-        items.push(Item::Shelf { id: ids::INSTALLED_LIST, rows: Vec::new(), empty: vec![kit::text(text::EMPTY_INSTALLED.s()), kit::buttons([kit::strong_if(ids::TO_STORE, text::GO_TO_STORE.s(), true)])] });
+        items.push(Item::Shelf { id: ids::INSTALLED_LIST, rows: Vec::new(), empty: vec![kit::text(text::EMPTY_INSTALLED.s()), kit::buttons([kit::strong_if(ids::TO_STORE, text::GO_TO_STORE.s(), true), kit::button(ids::FROM_FILE, text::FROM_FILE.s())])] });
         return Drawn { items, ..Drawn::default() };
     }
     // A page of the plug-in's own below the first has the whole place.
@@ -2302,7 +2466,7 @@ fn installed_drawn(l: &Live, recording: bool, said_of_keys: Option<&str>) -> Dra
     }
     items.extend(said);
     let sheet = l.own.sheet(l.chosen.as_deref().and_then(|id| icon(now, &l.entries, id))).or_else(|| removes(l));
-    Drawn { items, foot, tabs: None, lead: update_all(l).into_iter().chain([check]).collect(), sheet, bar, comes: l.own.comes() }
+    Drawn { items, foot, tabs: None, lead: update_all(l).into_iter().chain([check, kit::button(ids::FROM_FILE, text::FROM_FILE.s())]).collect(), sheet, bar, comes: l.own.comes() }
 }
 
 /// What 移除… asks first, unless the plug-in does.
@@ -2359,6 +2523,9 @@ fn installed_items(l: &Live, p: &InstalledNow, own: Vec<Item>, items: &mut Vec<I
     items.push(Item::Hero(Hero { line: about, switch: p.enabled.map(|on| (ids::ENABLE, text::ENABLE.to_string(), on, free)), buttons: opens.into_iter().collect(), ..head }));
     if p.hand_made {
         items.push(kit::note(text::HAND_MADE.s()));
+        if l.entries.iter().any(|e| e.id == p.id && goes_back(now, e)) {
+            items.push(kit::buttons([kit::button_if(ids::BACK_TO_STORE, text::BACK_TO_STORE.s(), can_get(now, &p.id))]));
+        }
     }
     if !p.may_run {
         items.push(kit::warn(text::TRUST.s()));
@@ -2554,7 +2721,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], leaving: None, alerts: vec![], outcomes: vec![], own: None, icons: HashMap::new(), pictures: HashMap::new(), program: "0.21.0" }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], leaving: None, alerts: vec![], outcomes: vec![], handed: None, own: None, icons: HashMap::new(), pictures: HashMap::new(), program: "0.21.0" }
     }
 
     fn came(id: &str, ok: bool, text: &str) -> LastStep {
@@ -2607,6 +2774,13 @@ pub(crate) mod tests {
                 n.outcomes = vec![came(&id, true, &format!("installed {id}"))];
             }
             PluginsAct::UpdateAll => n.together = 0,
+            PluginsAct::Hand(paths) => n.handed = Some(if paths == ["good"] { HandedNow::Offer(Box::new(offer("echo", "0.3.0"))) } else { HandedNow::Refused { title: "no".into(), why: "none".into() } }),
+            PluginsAct::TakeHanded(_) => {
+                let Some(HandedNow::Offer(o)) = n.handed.take() else { return n };
+                n.installed.retain(|p| p.id != o.id);
+                n.installed.push(InstalledNow { hand_made: true, ..installed_now(&o.id, &o.version.to_string()) });
+            }
+            PluginsAct::DropHanded => n.handed = None,
             PluginsAct::Want(id) => n.wanted.push(id),
             PluginsAct::Look(_) | PluginsAct::Found(_) | PluginsAct::New(_) | PluginsAct::Open(..) | PluginsAct::Source(_) => {}
             PluginsAct::AskToLeave(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Asked }),
@@ -2829,6 +3003,87 @@ pub(crate) mod tests {
     /// What asks before an install, by its heading.
     fn asking() -> Option<String> {
         drawn().sheet.and_then(|s| if let Sheet::Ask { title, .. } = s { Some(title) } else { None })
+    }
+
+    fn offer(id: &str, version: &str) -> OfferNow {
+        OfferNow { number: 1, path: r"D:\mine".into(), id: id.into(), name: format!("{id} tool"), version: Version::parse(version).unwrap(), author: "me".into(), size: 2 << 20, background: false, app: None, picture: None, left: vec!["src".into()] }
+    }
+
+    /// The texts of what is asked, and its buttons.
+    fn asked_of() -> (Vec<String>, Vec<Id>) {
+        let Some(Sheet::Ask { texts, buttons, .. }) = drawn().sheet else { return Default::default() };
+        (texts.into_iter().filter_map(|i| if let Item::Text { text, .. } = i { Some(text) } else { None }).collect(), buttons.into_iter().map(|b| b.id).collect())
+    }
+
+    #[test]
+    fn files_let_go_over_any_of_the_pages_are_asked_about_and_then_managed() {
+        let mut n = now();
+        n.installed = vec![installed_now("echo", "0.1.0")];
+        n.index = ready(vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")]);
+        with_fake(n.clone(), move || {
+            for page in [PageId::PluginStore, PageId::PluginPage, PageId::PluginsInstalled] {
+                forget();
+                set(n.clone());
+                enter(if page == PageId::PluginPage { PageId::PluginStore } else { page });
+                if page == PageId::PluginPage {
+                    enter_of("unit");
+                }
+                asked();
+                did(Event::Dropped(vec!["good".into()]));
+                assert_eq!(asked(), [PluginsAct::Hand(vec!["good".into()])]);
+                assert_eq!(asking(), Some(text::ask(text::REPLACE.s(), "echo tool")));
+                let (texts, buttons) = asked_of();
+                let replaces = text::replaces(&Version::parse("0.1.0").unwrap(), true);
+                assert!([text::OWN_FILE.s(), &replaces, text::TRUST.s(), &text::left_out(&["src".into()])].iter().all(|t| texts.iter().any(|s| s == t)), "{texts:?}");
+                assert_eq!(buttons, [ids::CLOSE, ids::TAKE]);
+                click(ids::CLOSE);
+                assert_eq!((asked(), asking(), onward()), (vec![PluginsAct::DropHanded], None, None));
+                did(Event::Dropped(vec!["good".into()]));
+                did(Event::Escape(SHEET));
+                assert_eq!(asking(), None);
+                did(Event::Dropped(vec!["good".into()]));
+                asked();
+                click(ids::TAKE);
+                assert_eq!(asked(), [PluginsAct::TakeHanded(1)]);
+                assert_eq!((onward(), onward()), (Some(Way::Manage("echo".into())), None));
+                // What cannot be installed is said in the same place, with nothing to press but the way out.
+                did(Event::Dropped(vec!["bad".into()]));
+                assert_eq!((asking().as_deref(), asked_of()), (Some("no"), (vec!["none".to_string()], vec![ids::CLOSE])));
+                click(ids::CLOSE);
+                assert_eq!(asking(), None);
+            }
+        });
+    }
+
+    #[test]
+    fn a_version_of_ones_own_leads_back_to_the_stores() {
+        let mut n = now();
+        n.installed = vec![InstalledNow { hand_made: true, ..installed_now("echo", "0.3.0") }, installed_now("unit", "1.0.0")];
+        n.index = ready(vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")]);
+        with_fake(n, || {
+            enter(PageId::PluginsInstalled);
+            choose_installed("unit");
+            assert!(button(ids::BACK_TO_STORE).is_none());
+            choose_installed("echo");
+            click(ids::BACK_TO_STORE);
+            assert_eq!(asking(), Some(text::ask_back("echo tool")));
+            asked();
+            click(ids::INSTALL);
+            assert_eq!(asked(), [install_of("echo", "0.2.0")]);
+            assert!(button(ids::BACK_TO_STORE).is_none());
+        });
+    }
+
+    #[test]
+    fn the_way_without_the_pointer_says_what_can_be_chosen() {
+        with_fake(now(), || {
+            enter(PageId::PluginsInstalled);
+            assert!(enabled(ids::FROM_FILE), "with none installed too");
+            click(ids::FROM_FILE);
+            assert_eq!(asked_of(), (vec![text::FROM_FILE_NOTE.to_string()], vec![ids::CLOSE, ids::PICK_FOLDER, ids::PICK_ZIP]));
+            did(Event::Escape(SHEET));
+            assert_eq!(asking(), None);
+        });
     }
 
     fn install_of(id: &str, version: &str) -> PluginsAct {
@@ -4004,6 +4259,10 @@ pub(crate) mod tests {
                     let goes = leads(&Event::Click(b)).is_some();
                     if !goes {
                         click(b);
+                    }
+                    if b == ids::FROM_FILE {
+                        assert_eq!(asking().as_deref(), Some(text::FROM_FILE_TITLE.s()));
+                        continue;
                     }
                     if asking().is_some() {
                         click(if button(ids::CONFIRM_REMOVE).is_some() { ids::CONFIRM_REMOVE } else { ids::INSTALL });

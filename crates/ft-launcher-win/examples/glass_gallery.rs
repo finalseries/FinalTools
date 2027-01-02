@@ -1406,6 +1406,7 @@ mod store {
                 leaving: None,
                 alerts: Vec::new(),
                 outcomes: Vec::new(),
+                handed: None,
                 own: None,
                 icons,
                 pictures: have,

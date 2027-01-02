@@ -892,6 +892,8 @@ fn page_event(page: PageId, event: &Event) {
             } else if !plugins::event(event) && matches!(event, Event::Escape(_)) {
                 // An Esc the page has no use for is the window's, as anywhere else on it.
                 on_told(Told::Ui(Event::Leave));
+            } else if let Some(way) = plugins::onward() {
+                leads_to(way);
             }
         }
     }
@@ -1128,6 +1130,7 @@ fn build_scene() -> Scene {
         seek: SEEK.with(|s| s.borrow().clone()),
         bar: drawn.bar,
         comes: drawn.comes,
+        drops: if plugins::is_plugins(page) { ft_plugin_store::text::DROP_HERE.to_string() } else { String::new() },
     }
 }
 

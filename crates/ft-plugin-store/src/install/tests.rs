@@ -716,6 +716,46 @@ fn a_folder_put_there_by_hand_runs_once_allowed_and_only_that_one() {
     assert!(started.settings("echo").install.is_some() && !may(&started), "settings of its own, and no leave to run");
 }
 
+/// A package of the person's own over the store's: the same installation with its settings, allowed and no longer the store's;
+/// and the store's over that again, of whatever version.
+#[test]
+fn a_package_of_ones_own_takes_the_place_of_the_stores_and_gives_it_back() {
+    let fs = Fake::default();
+    let mut record = Record::default();
+    let found = || scan(&fs, &plugins()).unwrap().remove(0);
+    install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "1").unwrap();
+    set_keywords(&fs, &plugins(), &mut record, "echo", Some(vec!["mine".into()])).unwrap();
+    fs.place.set(1);
+    let placed = install_own(&fs, &plugins(), &mut record, &pkg("0.2.0"), "2").unwrap();
+    assert_eq!(placed.mark, "1");
+    assert!(!found().from_store(&record) && found().may_run(&record));
+    assert_eq!(record.settings("echo").keywords, Some(vec!["mine".to_string()]));
+    fs.place.set(2);
+    assert!(!found().may_run(&record), "a copy of it");
+    install_recorded(&fs, &plugins(), &mut record, &pkg("0.1.0"), "3").unwrap();
+    assert!(found().from_store(&record));
+    assert_eq!(found().plugin.unwrap().version.to_string(), "0.1.0");
+    assert_eq!(record.settings("echo").keywords, Some(vec!["mine".to_string()]));
+    // One that could not be put in place changes nothing of what is known of the one there.
+    let before = record.clone();
+    *fs.fail.borrow_mut() = Some(("write", "echo.exe"));
+    assert!(install_own(&fs, &plugins(), &mut record, &pkg("0.2.0"), "4").is_err());
+    assert_eq!(record, before);
+}
+
+/// Over a folder put there by hand, what is kept for that one stays its own, and the new one is allowed by it.
+#[test]
+fn a_package_of_ones_own_over_a_folder_made_by_hand_is_allowed() {
+    let fs = Fake::default();
+    put(&fs, &plugins().join("echo"), "0.1.0");
+    fs.write(&plugins().join("echo").join(KEPT), b"kept-1").unwrap();
+    let mut record = Record::default();
+    install_own(&fs, &plugins(), &mut record, &pkg("0.2.0"), "1").unwrap();
+    let found = scan(&fs, &plugins()).unwrap().remove(0);
+    assert!(found.may_run(&record) && !found.from_store(&record));
+    assert_eq!(found.kept.as_deref(), Some("kept-1"));
+}
+
 /// One for an earlier host in a folder of another name is in the wrong place, and no update mends that.
 #[test]
 fn an_outdated_plugin_in_a_folder_of_another_name_is_not_offered_an_update() {
