@@ -4,7 +4,7 @@ use ft_common::lang::Text;
 use ft_launcher_core::{
     catalog::EntryKey,
     placement::{Dpi, MonitorInfo, PlaceInput, RectPx},
-    session::{Action, ActionOutcome, Command, Effect, Event, Extension, Key, MenuItem, Notice, Pick, Section, Session, PIN_PLACE},
+    session::{Action, ActionOutcome, Asked, Choice, Command, Confirm, Effect, EndPlugin, Event, Extension, Key, MenuItem, Notice, Pick, Section, Session, PIN_PLACE},
     settings::Settings,
     user::UserData,
 };
@@ -309,4 +309,66 @@ fn a_kept_place_becomes_the_plugins_pin() {
 
     assert!(!s.replace_plugins(vec![waits, place.clone()]));
     assert_eq!((s.view().pins.len(), s.user().pinned.len()), (1, 2), "removed: its pin does not show");
+}
+
+/// 04-preferences' REQ-463: the end of a plug-in is asked about in the confirm step, Cancel chosen, and what is agreed to is what was
+/// asked about. Only keys made once the step was on the screen choose.
+#[test]
+fn the_end_of_a_plugin_is_asked_about_and_handed_back() {
+    let volume = plugin("volume", "音量");
+    let end = |again| EndPlugin { key: volume.key.clone(), name: "音量".into(), again, process: 7 };
+    let key = |key, made| Event::KeyMade { key, composing: false, held: false, made };
+    for again in [false, true] {
+        let mut s = session();
+        s.replace_plugins(vec![volume.clone()]);
+        let asked = Some(Confirm { action: Asked::EndPlugin(end(again)), choice: Choice::Cancel });
+        assert_eq!(s.handle(3, Event::EndPluginAsked { what: end(again), over_panel: false }), [Effect::Redraw]);
+        assert_eq!(s.confirm(), asked);
+        let step = s.confirm_unshown().unwrap();
+        s.handle(4, Event::StepShown { step, at: 100 });
+        // Enter takes what is chosen, which is Cancel.
+        assert_eq!(s.handle(5, key(Key::Enter, 110)), [Effect::Redraw]);
+        assert!(s.confirm().is_none() && s.visible());
+
+        s.handle(6, Event::EndPluginAsked { what: end(again), over_panel: false });
+        let step = s.confirm_unshown().unwrap();
+        s.handle(7, Event::StepShown { step, at: 200 });
+        s.handle(8, key(Key::Down, 210));
+        assert_eq!(s.handle(9, key(Key::Enter, 220)), [Effect::Redraw, Effect::EndPlugin(end(again))]);
+        assert!(s.confirm().is_none() && s.visible());
+        // Switching an action off is nothing to it, and one that is gone is not asked about.
+        s.handle(10, Event::EndPluginAsked { what: end(again), over_panel: false });
+        s.handle(11, Event::ActionSettingsChanged(Default::default()));
+        assert_eq!(s.confirm(), asked);
+        s.handle(12, key(Key::Enter, 230));
+        s.handle(13, Event::WindowMenu);
+        s.replace_plugins(Vec::new());
+        assert!(s.handle(14, Event::EndPluginAsked { what: end(again), over_panel: false }).is_empty() && s.confirm().is_none());
+    }
+}
+
+/// Over a panel, what cancels the step does nothing to the text the panel was opened with, nor hides the window.
+#[test]
+fn a_step_over_a_panel_leaves_what_is_under_it() {
+    let volume = plugin("volume", "音量");
+    let what = EndPlugin { key: volume.key.clone(), name: "音量".into(), again: true, process: 7 };
+    let escape = Event::Key { key: Key::Escape, composing: false };
+    for (cancels, over_panel, text) in [
+        (escape.clone(), true, "vol"),
+        (escape, false, ""),
+        (Event::TextChanged("x".into()), true, "vol"),
+        (Event::TextChanged("x".into()), false, "x"),
+        (Event::Key { key: Key::Backspace, composing: false }, true, "vol"),
+    ] {
+        let mut s = session();
+        s.replace_plugins(vec![volume.clone()]);
+        s.handle(3, Event::TextChanged("vol".into()));
+        s.handle(4, Event::EndPluginAsked { what: what.clone(), over_panel });
+        assert!(s.confirm().is_some());
+        let effects = s.handle(5, cancels.clone());
+        assert!(s.confirm().is_none() && s.visible(), "{cancels:?}");
+        // The box has that text again where the panel closed meanwhile.
+        assert_eq!(effects == [Effect::SetText("vol".into()), Effect::Redraw], over_panel, "{effects:?}");
+        assert_eq!(s.text(), text, "{cancels:?} {over_panel}");
+    }
 }

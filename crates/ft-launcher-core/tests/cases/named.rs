@@ -10,7 +10,7 @@ use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, ScanOutcome, SOURCES};
 use ft_launcher_core::persist::{decode_user_data, encode_user_data};
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, PointPx, RectPx};
 use ft_launcher_core::session::{
-    Action, ActionOutcome, ActionSettings, Choice, Command, Confirm, Effect, Event, Failure, Key, MenuItem, Notice, Pick, Section,
+    Action, ActionOutcome, ActionSettings, Asked, Choice, Command, Confirm, Effect, Event, Failure, Key, MenuItem, Notice, Pick, Section,
     Session, Spot,
 };
 use ft_launcher_core::settings::Settings;
@@ -166,7 +166,7 @@ fn ran(fx: &[Effect]) -> Option<(u64, Named)> {
 }
 
 fn asking(n: Named, choice: Choice) -> Option<Confirm> {
-    Some(Confirm { action: n, choice })
+    Some(Confirm { action: Asked::Named(n), choice })
 }
 
 fn off(named: &[Named]) -> ActionSettings {
@@ -1175,7 +1175,7 @@ fn a_window_without_room_for_the_step_neither_asks_nor_runs() {
             assert_eq!(fx, [Effect::Redraw], "{lines}");
             assert_eq!(h.s.confirm(), asking(Named::ShutDown, Choice::Cancel));
         } else {
-            assert_eq!(fx, [Effect::Notify(Notice::NoRoomToConfirm(Named::ShutDown))], "{lines}");
+            assert_eq!(fx, [Effect::Notify(Notice::NoRoomToConfirm(Asked::Named(Named::ShutDown)))], "{lines}");
             assert_eq!(h.s.confirm(), None);
             assert!(h.s.visible());
         }
@@ -1188,7 +1188,7 @@ fn a_step_closes_when_the_window_loses_room() {
     let mut h = two_pins();
     click_open(&mut h, 500);
     let fx = h.at(100, Event::MonitorsChanged(short_monitor(2)));
-    assert!(fx.contains(&Effect::Notify(Notice::NoRoomToConfirm(Named::ShutDown))), "{fx:?}");
+    assert!(fx.contains(&Effect::Notify(Notice::NoRoomToConfirm(Asked::Named(Named::ShutDown)))), "{fx:?}");
     assert_eq!(h.s.confirm(), None);
     assert!(ran(&fx).is_none());
 }
@@ -1462,7 +1462,7 @@ impl Desk {
                     && self.arming.is_some_and(|(t, p, double)| {
                         !double && matches!(p, Place::L2 | Place::L2b) && shown.is_some_and(|at| after(t, at) && t.wrapping_sub(at) >= DC)
                     });
-                before.is_some_and(|c| c.action == n) && (by_enter || by_click)
+                before.as_ref().is_some_and(|c| c.action == Asked::Named(n)) && (by_enter || by_click)
             } else {
                 // 锁屏 runs at once: by a fresh Enter, or by a click whose press went down with no step open.
                 !open && (fresh_enter || matches!(released, Some((Place::L4, None | Some((_, false))))))

@@ -864,7 +864,7 @@ fn said(record: &Record) -> Option<String> {
     Some(text.trim().to_string()).filter(|t| !t.is_empty())
 }
 
-fn act(act: RunningAct) -> Acted {
+pub(super) fn act(act: RunningAct) -> Acted {
     match act {
         RunningAct::End(id) => {
             unwell(&id);

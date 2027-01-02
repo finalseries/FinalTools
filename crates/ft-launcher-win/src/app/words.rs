@@ -67,7 +67,7 @@ pub(super) fn notice_text(n: &Notice) -> String {
         Notice::NoRoomToConfirm(n) => trf!(
             "没有执行「{}」：这里放不下它的确认步骤。请把输入窗移到更高的屏幕上，或缩小显示比例，再试一次。",
             "“{}” wasn’t run because there isn’t enough room to ask for confirmation. Move the launcher to a taller display or lower the display scale, then try again.",
-            n.row().display
+            asked_face(n).0
         ),
         Notice::AttachedFailed { kind, engine, failure } => attached_failed_text(*kind, engine.as_deref(), *failure),
         Notice::ColorCopied(c) => trf!("已复制颜色值 {}", "Copied color {}", c.hex()),
@@ -350,7 +350,18 @@ pub(super) fn window_look(item: &WindowItem) -> (u8, char, String) {
     (group, glyph, label.into())
 }
 
-/// What the confirm step says will happen.
+/// What the line that goes on shows: its words and its glyph.
+pub(super) fn asked_face(asked: &Asked) -> (String, char) {
+    match asked {
+        Asked::Named(n) => (n.row().display.s().into(), named_glyph(*n)),
+        Asked::EndPlugin(what) => {
+            let (glyph, label) = ending::face(what.again);
+            (label.into(), glyph)
+        }
+    }
+}
+
+/// What the confirm step of a named action says will happen.
 pub(super) fn confirm_prompt(n: Named) -> &'static str {
     match n {
         Named::SignOut => tr!("注销：关闭所有程序并注销当前用户。确定吗？", "Sign Out: This closes all apps and signs out the current user. Continue?"),
@@ -429,7 +440,7 @@ mod tests {
     #[test]
     fn the_no_room_notice_names_the_action() {
         for n in [Named::SignOut, Named::Restart, Named::ShutDown, Named::ClearUsageHistory] {
-            let text = notice_text(&Notice::NoRoomToConfirm(n));
+            let text = notice_text(&Notice::NoRoomToConfirm(Asked::Named(n)));
             assert!(text.contains(&format!("「{}」", n.row().display)) && text.contains("没有执行"), "{text}");
         }
     }
