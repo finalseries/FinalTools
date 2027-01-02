@@ -26,6 +26,9 @@
 //! the one the keyboard is on, Down inwards and to the middle at last. Enter or Space press it, and Backspace the middle where that leads
 //! back.
 //!
+//! **Switches.** The cards of what is on or off ([`switches`]) leave the focus in the input box. While nothing is typed there the arrows
+//! go from card to card, and the plug-in is told and marks the one they are on; Tab stops at each card and each of its choices.
+//!
 //! **Forms.** Space or Enter turns a focused toggle and opens a focused select, whose options are a menu ([`menu`]). A text
 //! area has every key but Tab for itself: Enter is a new line there. Ctrl+Enter submits it on a panel without actions.
 //!
@@ -73,6 +76,7 @@ mod parts;
 mod rings;
 mod sound;
 mod spots;
+mod switches;
 mod ticket;
 
 #[cfg(test)]
@@ -367,6 +371,7 @@ fn height_with(node: &Node, sizes: Sizes, room: f32) -> f32 {
         }
         Kind::Dials { dials, rest, .. } => dials::height(dials, rest),
         Kind::Rings(_) => sizes.rings,
+        Kind::Switches { switches, .. } => switches::height(switches),
         Kind::List { rows } => rows.len().clamp(1, sizes.rows) as f32 * ROW_HEIGHT + 2.0 * LIST_BORDER,
         Kind::Progress { .. } => PROGRESS_HEIGHT,
         Kind::Window { height, .. } => *height as f32 - 2.0 * PAD,
@@ -427,8 +432,13 @@ pub fn takes(accept: &[String], path: &Path) -> bool {
     }
 }
 
+/// The id of the tree's first switches.
+pub(crate) fn switches_of(tree: &Tree) -> Option<&str> {
+    switches::first(&tree.root).map(|(id, ..)| id)
+}
+
 /// The ids the Tab key stops at, in the tree's order: enabled buttons, sliders, choices, toggles and selects, text fields and
-/// areas, lists with rows, galleries with tiles, rings, and the spots of pictures as `picture/spot`.
+/// areas, lists with rows, galleries with tiles, rings, switches, and the spots of pictures as `picture/spot`.
 pub fn focusable(tree: &Tree) -> Vec<String> {
     let mut out = Vec::new();
     collect_focusable(&tree.root, &mut out);
@@ -443,6 +453,7 @@ fn collect_focusable(node: &Node, out: &mut Vec<String>) {
         Kind::List { rows } if !rows.is_empty() => out.push(node.id.clone()),
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => out.push(node.id.clone()),
         Kind::Dials { dials, rest, .. } => out.extend(dials::buttons(&node.id, dials, rest)),
+        Kind::Switches { switches, .. } => out.extend(switches::stops(&node.id, switches)),
         Kind::Rings(r) if rings::has_stops(r) => out.push(node.id.clone()),
         Kind::Picture { spots, .. } => out.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
@@ -1146,6 +1157,21 @@ impl Panel {
                 return (Took::Once, false);
             }
         }
+        // With nothing in the box for the caret to go through, the arrows go from one switch to the next.
+        if box_idle && !shift && matches!(key, "left" | "right" | "up" | "down") {
+            if let Some((id, all, at)) = switches::first(&tree.root) {
+                if let Some(to) = switches::beside(key, at, all) {
+                    self.reveal(&tile_of(id, to));
+                    host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Chosen { id: id.into(), option: to.into() })));
+                    return (Took::Handled, false);
+                }
+                // Under the last of them is what comes after them.
+                let last = switches::stops(id, all).last();
+                let after = focusable(tree).last() != last.as_ref();
+                let to_box = key == "down" && after && self.step(tree, last.as_deref(), Step::Next, window, cx).is_none();
+                return (Took::Handled, to_box);
+            }
+        }
         // With nothing in the box for the caret to go through, Left and Right are the first slider's.
         let lent = if box_idle && !shift && matches!(key, "left" | "right") { first_slider(&tree.root) } else { None };
         if let Some(id) = focused.as_deref().or(lent) {
@@ -1244,9 +1270,9 @@ impl Panel {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Submitted { id, value })));
                 } else if matches!(tree.find(&id).map(|n| &n.kind), Some(Kind::Button { enabled: true, .. })) {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::Clicked { id })));
-                } else if let Some(event) = dials::pressed(&id).filter(|e| matches!(e, ui::Event::RowButton { list, row, button } if tree.dial_has(list, row, button))) {
+                } else if let Some(event) = dials::pressed(&id).filter(|e| matches!(e, ui::Event::RowButton { list, row, button } if tree.card_has(list, row, button))) {
                     host.event(InputEvent::Panel(PanelEvent::Component(event)));
-                } else if let Some((list, row)) = id.split_once('/').filter(|(of, dial)| tree.small_dial(of, dial)) {
+                } else if let Some((list, row)) = id.split_once('/').filter(|(of, card)| tree.is_card(of, card)) {
                     host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowClicked { list: list.into(), row: row.into() })));
                 } else if let Some((of, spot)) = id.split_once('/').filter(|(of, spot)| tree.has_spot(of, spot) && self.drawn.borrow().contains_key(&id)) {
                     // One that is drawn: without its picture a spot is nowhere.
@@ -1573,6 +1599,7 @@ impl Panel {
                 let more = if staying(&scene.tree.root) == Some(&node.id) { (scene.least - panel_height(scene, LIST_ROWS)).max(0.0) } else { 0.0 };
                 self.dials(&node.id, (dials, rest), more, scene, host, look, window, cx, animate)
             }
+            Kind::Switches { switches, at, .. } => self.switches(&node.id, (switches, at), scene, host, look, window, animate),
             Kind::Rings(rings) => self.ring_parts(&node.id, rings, scene, host, look, window, cx),
             Kind::List { rows } => self.list(&node.id, rows, scene, host, look, window, cx),
             Kind::Progress { value: None } if look.talk => {
@@ -2180,6 +2207,7 @@ fn collect(node: &Node, fields: &mut FieldSpecs, lists: &mut HashMap<String, Vec
         Kind::Gallery { tiles, .. } if !tiles.is_empty() => buttons.push(node.id.clone()),
         Kind::Rings(r) if rings::has_stops(r) => buttons.push(node.id.clone()),
         Kind::Dials { dials, rest, .. } => buttons.extend(dials::buttons(&node.id, dials, rest)),
+        Kind::Switches { switches, .. } => buttons.extend(switches::stops(&node.id, switches)),
         Kind::Picture { spots, .. } => buttons.extend(spots.iter().map(|s| tile_of(&node.id, &s.id))),
         _ => {}
     }

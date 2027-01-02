@@ -6,7 +6,7 @@ use std::io::Cursor;
 use std::sync::{Arc, Weak};
 
 use ft_plugin_core::moving::Frames;
-use gpui::{RenderImage, Rgba};
+use gpui::{Hsla, RenderImage, Rgba};
 use image::{DynamicImage, Frame, ImageFormat, ImageReader, Limits, RgbaImage};
 
 /// The most pixels a decoded picture keeps on either side: a larger one is scaled down to fit, so a plug-in's
@@ -35,6 +35,8 @@ thread_local! {
 struct Drawn {
     of: Weak<RenderImage>,
     width: u32,
+    /// All of it in this colour.
+    ink: Option<[u8; 3]>,
     made: Picture,
 }
 
@@ -178,19 +180,40 @@ impl Picture {
         if width == 0 || w < width * 3 / 2 {
             return self.clone();
         }
-        DRAWN.with(|drawn| {
-            let mut drawn = drawn.borrow_mut();
+        self.kept(width, None, || self.shrunk(width, (h * width).div_ceil(w).max(1)))
+    }
+
+    /// The shape of the picture in one colour, for a box `width` physical pixels wide: a sign whose colour is the host's. Main
+    /// thread only.
+    pub(crate) fn in_colour(&self, width: u32, ink: Hsla) -> Picture {
+        let ink = Rgba::from(ink);
+        let bgr = [ink.b, ink.g, ink.r].map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+        self.kept(width, Some(bgr), || {
+            let small = self.drawn_at(width);
+            let (w, h) = small.size();
+            let mut pixels = small.0.as_bytes(0)?.to_vec();
+            pixels.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[..3].copy_from_slice(&bgr));
+            Some(Picture(Arc::new(RenderImage::new(vec![Frame::new(RgbaImage::from_raw(w, h, pixels)?)]))))
+        })
+    }
+
+    /// What was made of it for this width and colour, made now if it was not before.
+    fn kept(&self, width: u32, ink: Option<[u8; 3]>, make: impl FnOnce() -> Option<Picture>) -> Picture {
+        let found = DRAWN.with_borrow_mut(|drawn| {
             drawn.retain(|d| d.of.strong_count() > 0);
-            if let Some(d) = drawn.iter().find(|d| d.width == width && std::ptr::eq(d.of.as_ptr(), Arc::as_ptr(&self.0))) {
-                return d.made.clone();
-            }
-            let Some(made) = self.shrunk(width, (h * width).div_ceil(w).max(1)) else { return self.clone() };
+            drawn.iter().find(|d| (d.width, d.ink) == (width, ink) && std::ptr::eq(d.of.as_ptr(), Arc::as_ptr(&self.0))).map(|d| d.made.clone())
+        });
+        if let Some(made) = found {
+            return made;
+        }
+        let Some(made) = make() else { return self.clone() };
+        DRAWN.with_borrow_mut(|drawn| {
             if drawn.len() >= MAX_DRAWN {
                 drawn.remove(0);
             }
-            drawn.push(Drawn { of: Arc::downgrade(&self.0), width, made: made.clone() });
-            made
-        })
+            drawn.push(Drawn { of: Arc::downgrade(&self.0), width, ink, made: made.clone() });
+        });
+        made
     }
 
     /// The picture that fills a box of so many physical pixels, its middle alone where it has another shape: what the box

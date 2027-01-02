@@ -131,7 +131,7 @@ fn one_from_before_the_questions_reads_what_is_new_as_what_it_knew() {
         Open { api: u32 },
     }
     let older = |message: Value| serde_json::from_value::<Older>(message);
-    let hello = ToProcess::Hello { api: 2, data_dir: "x".into(), dark: true, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, host: 7, stays: None };
+    let hello = ToProcess::Hello { api: 2, data_dir: "x".into(), dark: true, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, switches: true, host: 7, stays: None };
     assert_eq!(older(serde_json::to_value(hello).unwrap()).unwrap(), Older::Hello { api: 2, dark: true });
     let open = |answer| serde_json::to_value(ToPlugin::Open { api: 2, record: None, app: None, account: None, answer }).unwrap();
     assert_eq!(older(open(Some(3))).unwrap(), Older::Open { api: 2 });
