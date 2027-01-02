@@ -1225,10 +1225,12 @@ fn panel_takes(event: &PanelEvent, shows: bool) -> bool {
     shows || matches!(event, PanelEvent::Component(ft_plugin_core::ui::Event::Changed { .. } | ft_plugin_core::ui::Event::Slid { .. }))
 }
 
-/// What the menu at the bottom left of the window offers: with a plug-in's panel open, what is the plug-in's comes first.
+/// What the menu at the bottom left of the window offers: with a plug-in's panel open, what is done with the plug-in
+/// comes first, and its settings and the page for a report are at the bottom, nearest to the press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FooterItem {
-    Settings,
+    /// `named`: with the program's name, where the plug-in's own settings are beside it.
+    Settings { named: bool },
     Plugins,
     Window(WindowItem),
     Changelog,
@@ -1247,7 +1249,7 @@ enum FooterItem {
 fn launcher_items() -> Vec<FooterItem> {
     let window = ft_launcher_core::session::WINDOW_ITEMS.map(FooterItem::Window);
     let project = [FooterItem::Changelog, FooterItem::Feedback, FooterItem::About];
-    [FooterItem::Settings, FooterItem::Plugins].into_iter().chain(window).chain(project).chain([FooterItem::Quit]).collect()
+    [FooterItem::Settings { named: false }, FooterItem::Plugins].into_iter().chain(window).chain(project).chain([FooterItem::Quit]).collect()
 }
 
 /// `app`: it works with a service of the person's. `process`: that it runs in, and whether it goes on once its panel closes: where
@@ -1257,30 +1259,32 @@ fn plugin_items(app: bool, pinned: bool, process: Option<(u64, bool)>, esc: bool
     let end = |again, process| FooterItem::PluginEnd { again, process };
     let restart = process.map(|(process, _)| end(true, process));
     let quit = process.filter(|(_, goes_on)| *goes_on).map(|(process, _)| end(false, process));
-    [FooterItem::PluginSettings].into_iter().chain(app).chain([FooterItem::PluginPin { pinned }, FooterItem::Settings]).chain(restart).chain(quit).chain([FooterItem::PluginClose { esc }]).collect()
+    let acts = [FooterItem::PluginPin { pinned }].into_iter().chain(restart).chain(quit).chain([FooterItem::PluginClose { esc }]);
+    acts.chain([FooterItem::Settings { named: true }]).chain(app).chain([FooterItem::PluginSettings, FooterItem::Feedback]).collect()
 }
 
 fn footer_look(item: &FooterItem) -> (u8, char, String) {
     let (group, glyph, label) = match item {
-        FooterItem::PluginSettings => (0, '\u{E713}', tr!("扩展设置", "Extension Settings")),
-        FooterItem::PluginApp => (0, '\u{E71B}', tr!("应用连接", "App Connection")),
         FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', tr!("固定到输入窗", "Pin to Launcher")),
         FooterItem::PluginPin { pinned: true } => (0, '\u{E77A}', tr!("取消固定", "Unpin")),
-        FooterItem::Settings => (1, '\u{E713}', tr!("设置", "Settings")),
+        FooterItem::PluginEnd { again, .. } => {
+            let (glyph, label) = ending::face(*again);
+            (0, glyph, label)
+        }
+        FooterItem::PluginClose { esc: true } => (0, '\u{E711}', tr!("关闭扩展\tEsc", "Close Extension\tEsc")),
+        FooterItem::PluginClose { esc: false } => (0, '\u{E711}', tr!("关闭扩展", "Close Extension")),
+        FooterItem::Settings { named: false } => (1, '\u{E713}', tr!("设置", "Settings")),
         FooterItem::Plugins => (1, '\u{EA86}', tr!("管理扩展", "Manage Extensions")),
         FooterItem::Window(item) => {
             let (group, glyph, label) = window_look(item);
             return (group + 2, glyph, label);
         }
+        FooterItem::Settings { named: true } => (4, '\u{E713}', tr!("FinalTools 设置", "FinalTools Settings")),
+        FooterItem::PluginApp => (4, '\u{E71B}', tr!("应用连接", "App Connection")),
+        FooterItem::PluginSettings => (4, '\u{E713}', tr!("扩展设置", "Extension Settings")),
         FooterItem::Changelog => (4, '\u{E81C}', tr!("更新日志", "Release Notes")),
         FooterItem::Feedback => (4, '\u{ED15}', tr!("发送反馈", "Send Feedback")),
         FooterItem::About => (4, '\u{E946}', tr!("关于 FinalTools", "About FinalTools")),
-        FooterItem::PluginEnd { again, .. } => {
-            let (glyph, label) = ending::face(*again);
-            (5, glyph, label)
-        }
-        FooterItem::PluginClose { esc: true } => (5, '\u{E711}', tr!("关闭扩展\tEsc", "Close Extension\tEsc")),
-        FooterItem::PluginClose { esc: false } => (5, '\u{E711}', tr!("关闭扩展", "Close Extension")),
         FooterItem::Quit => (5, '\u{E7E8}', tr!("退出 FinalTools", "Quit FinalTools")),
     };
     (group, glyph, label.into())
@@ -1312,7 +1316,7 @@ fn footer_menu() {
     let settings = |page| open_settings_at(|h| settings::Entry::Notice { launcher: h }, page);
     match (chosen, plugin) {
         (None, _) => {}
-        (Some(FooterItem::Settings), _) => settings(None),
+        (Some(FooterItem::Settings { .. }), _) => settings(None),
         (Some(FooterItem::Plugins), _) => settings(Some(settings::PageId::PluginsInstalled)),
         (Some(FooterItem::Window(item)), _) => dispatch(Event::WindowMenuChosen(item)),
         (Some(FooterItem::Changelog), _) => open_project_page(ft_update_core::manifest::RELEASES),
@@ -1513,15 +1517,15 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 mod tests {
     use super::*;
 
-    /// The menu at the bottom left: 设置 is in both, each group is in one piece, and what a plug-in's is about is that plug-in
-    /// before the program.
+    /// The menu at the bottom left: 设置 is in both, each group is in one piece, and a plug-in's ends with its
+    /// settings and the page for a report (the owner's wish of 2027-01-02).
     #[test]
     fn the_menu_at_the_bottom_left_has_the_settings() {
         let labels = |items: Vec<FooterItem>| items.iter().map(|i| footer_look(i).2).collect::<Vec<_>>();
         assert_eq!(labels(launcher_items()), ["设置", "管理扩展", "添加文件…", "添加文件夹…", "清空使用历史", "更新日志", "发送反馈", "关于 FinalTools", "退出 FinalTools"]);
-        assert_eq!(labels(plugin_items(true, false, None, true)), ["扩展设置", "应用连接", "固定到输入窗", "设置", "关闭扩展\tEsc"]);
-        assert_eq!(labels(plugin_items(false, true, Some((1, false)), false)), ["扩展设置", "取消固定", "设置", "重新启动扩展", "关闭扩展"]);
-        assert_eq!(labels(plugin_items(false, true, Some((1, true)), false)), ["扩展设置", "取消固定", "设置", "重新启动扩展", "结束扩展", "关闭扩展"]);
+        assert_eq!(labels(plugin_items(true, false, None, true)), ["固定到输入窗", "关闭扩展\tEsc", "FinalTools 设置", "应用连接", "扩展设置", "发送反馈"]);
+        assert_eq!(labels(plugin_items(false, true, Some((1, false)), false)), ["取消固定", "重新启动扩展", "关闭扩展", "FinalTools 设置", "扩展设置", "发送反馈"]);
+        assert_eq!(labels(plugin_items(false, true, Some((1, true)), false)), ["取消固定", "重新启动扩展", "结束扩展", "关闭扩展", "FinalTools 设置", "扩展设置", "发送反馈"]);
         for items in [launcher_items(), plugin_items(true, true, Some((1, true)), true)] {
             assert!(items.iter().map(|i| footer_look(i).0).is_sorted());
         }

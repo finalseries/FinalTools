@@ -64,8 +64,11 @@ recorded as the frame is laid out (the headless tests click components by id thr
 
 **The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
 plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
-not of the plug-in's: 扩展设置 (its page in 我的扩展), 应用连接 (its row in 服务, for one that works with a service), 固定到输入窗 or 取消固定,
-设置, 重新启动扩展, 结束扩展 where the plug-in goes on once its panel closes, and 关闭扩展. At its right end stand the panel's `actions`, the one that has the key `esc` last; where it has none, 返回 `Esc`, but not where the plug-in's own window has
+not of the plug-in's. What is done with the plug-in comes first: 固定到输入窗 or 取消固定, 重新启动扩展, 结束扩展 where the plug-in goes on
+once its panel closes, and 关闭扩展. Under a line follow FinalTools 设置, 应用连接 (its row in 服务, for one that works with a service),
+扩展设置 (its page in 我的扩展) and, at the bottom, 发送反馈, the same page as in the program's own menu (`docs/01-launcher/design.md`,
+section 4; the owner's order of 2027-01-02). At its right end stand the panel's `actions`, the one that has the key `esc` last;
+where it has none, 返回 `Esc`, but not where the plug-in's own window has
 that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
