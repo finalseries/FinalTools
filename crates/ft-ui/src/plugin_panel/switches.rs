@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ft_plugin_core::protocol::MAX_RINGS;
 use ft_plugin_core::ui::{self, Kind, Node, Switch, SwitchChoice, SwitchLook};
-use gpui::{div, img, prelude::*, px, relative, AnyElement, Div, ElementId, FontWeight, Hsla, ImageSource, MouseButton, SharedString, Stateful, Window};
+use gpui::{div, img, prelude::*, px, relative, AnyElement, Div, ElementId, FocusHandle, FontWeight, Hsla, ImageSource, MouseButton, SharedString, Stateful, Window};
 
 use super::{one_line, recorder, tile_of, Look, Panel, PanelEvent, PanelScene};
 use crate::gauge;
@@ -139,13 +139,14 @@ impl Paint {
         }
         if t.high_contrast {
             // The system's colours alone: on is its highlight.
-            let (disc, sign) = if s.on { accent } else { (well(t), text) };
-            return Paint { disc, sign, says: text, chosen: accent, ring: None };
+            let ring = (s.on && is_large(s)).then_some(accent.0);
+            let (disc, sign) = if s.on && ring.is_none() { accent } else { (well(t), text) };
+            return Paint { disc, sign, says: text, chosen: accent, ring };
         }
         if !s.on {
             return Paint { disc: well(t), sign: text, says: secondary, chosen: accent, ring: None };
         }
-        match s.look {
+        let of = match s.look {
             SwitchLook::Works => {
                 let orange = of(0xff9f0a, 0xff9500);
                 Paint { disc: orange.opacity(if t.dark { 0.2 } else { 0.16 }), sign: of(0xff9f0a, 0xf08300), says: of(0xffb340, 0xa85200), chosen: (orange, gpui::rgb(0x2b1600).into()), ring: Some(orange) }
@@ -155,6 +156,11 @@ impl Paint {
                 Paint { disc: red, sign: gpui::white(), says: of(0xff7a72, 0xc9211a), chosen: (red, gpui::white()), ring: None }
             }
             SwitchLook::Plain => Paint { disc: text, sign: Hsla::from(t.background), says: secondary, chosen: (text, Hsla::from(t.background)), ring: None },
+        };
+        // A ring is seen on a pale circle alone.
+        match is_large(s) && of.ring.is_none() {
+            true => Paint { disc: of.disc.opacity(if t.dark { 0.2 } else { 0.16 }), sign: of.disc, ring: Some(of.disc), ..of },
+            false => of,
         }
     }
 }
@@ -170,9 +176,13 @@ fn marked(radius: f32, look: &Look) -> Div {
     div().absolute().top(px(-1.0)).left(px(-1.0)).right(px(-1.0)).bottom(px(-1.0)).rounded(px(radius + 1.0)).border_2().border_color(look.accent)
 }
 
-/// A press on `face` leaves the focus where it is: what is typed next is for the box.
-fn stays(face: Stateful<Div>) -> Stateful<Div> {
-    face.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+/// A press on `face` leaves the focus with the box, or gives it back: what is typed next is for that.
+fn stays(face: Stateful<Div>, the_box: &FocusHandle) -> Stateful<Div> {
+    let the_box = the_box.clone();
+    face.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        window.focus(&the_box, cx);
+        window.prevent_default();
+    })
 }
 
 impl Panel {
@@ -256,33 +266,12 @@ impl Panel {
             .child(line(&s.title, NAME, name).font_weight(FontWeight::SEMIBOLD))
             .children(value)
             .children((!s.note.is_empty()).then(|| line(&s.note, NOTE, says)));
-        let mut face = div()
-            .id(ElementId::Name(SharedString::from(format!("ft-plugin-switch-{key}"))))
-            .relative()
-            .w_full()
-            .flex_1()
-            .min_h_0()
-            .px(px(AROUND))
-            .flex()
-            .items_center()
-            .gap(px(OFF))
-            .rounded(px(glass::CARD_RADIUS))
-            .child(recorder(self.drawn.clone(), key.clone()))
-            .child(disc)
-            .child(words);
-        if let Some(h) = &handle {
-            face = face.track_focus(h);
-        }
-        if s.enabled {
-            let (host, list, row) = (host.clone(), id.to_string(), s.id.clone());
-            let hover = t.hover;
-            face = stays(face).cursor_pointer().hover(move |d| glass::lit(d, t, hover)).on_click(move |_, _, _| host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowClicked { list: list.clone(), row: row.clone() }))));
-        }
         let choices = large.then(|| {
             let each: Vec<AnyElement> = s.choices.iter().map(|c| self.switch_choice(&key, id, s, c, paint, host, look, window)).collect();
             div().w_full().flex_none().px(px(AROUND)).pb(px(AROUND)).flex().flex_row().gap(px(8.0)).children(each)
         });
-        div()
+        let mut card = div()
+            .id(ElementId::Name(SharedString::from(format!("ft-plugin-switch-{key}"))))
             .relative()
             .min_w_0()
             .w_full()
@@ -292,10 +281,19 @@ impl Panel {
             .flex_col()
             .rounded(px(glass::CARD_RADIUS))
             .raised(t)
+            .child(recorder(self.drawn.clone(), key.clone()))
             .children((at || focused).then(|| marked(glass::CARD_RADIUS, look)))
-            .child(face)
-            .children(choices)
-            .into_any_element()
+            .child(div().w_full().flex_1().min_h_0().px(px(AROUND)).flex().items_center().gap(px(OFF)).child(disc).child(words))
+            .children(choices);
+        if let Some(h) = &handle {
+            card = card.track_focus(h);
+        }
+        if s.enabled {
+            let (host, list, row) = (host.clone(), id.to_string(), s.id.clone());
+            let hover = t.hover;
+            card = stays(card, &self.box_focus).cursor_pointer().hover(move |d| glass::lit(d, t, hover)).on_click(move |_, _, _| host.event(InputEvent::Panel(PanelEvent::Component(ui::Event::RowClicked { list: list.clone(), row: row.clone() }))));
+        }
+        card.into_any_element()
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -336,7 +334,8 @@ impl Panel {
         if s.enabled {
             let event = ui::Event::RowButton { list: id.into(), row: s.id.clone(), button: c.id.clone() };
             let (host, hover) = (host.clone(), t.raised_hover);
-            face = stays(face).cursor_pointer().when(!on, |d| d.hover(move |d| glass::lit(d, t, hover))).on_click(move |_, _, _| host.event(InputEvent::Panel(PanelEvent::Component(event.clone()))));
+            // What is under it is not pressed with it, and not lit.
+            face = stays(face, &self.box_focus).block_mouse_except_scroll().cursor_pointer().when(!on, |d| d.hover(move |d| glass::lit(d, t, hover))).on_click(move |_, _, _| host.event(InputEvent::Panel(PanelEvent::Component(event.clone()))));
         }
         face.into_any_element()
     }
@@ -369,6 +368,20 @@ mod tests {
         let two = some(true, 2);
         assert_eq!((beside("right", "0", &two), beside("down", "0", &two)), (Some("1"), None));
         assert_eq!(beside("down", "0", &some(false, 4)), Some("2"));
+    }
+
+    /// However much is left is seen on a large one, whatever its colour is.
+    #[test]
+    fn a_large_one_that_is_on_has_a_ring_of_every_look() {
+        let light = crate::theme::tests_theme();
+        for t in [Theme { dark: true, ..light }, Theme { high_contrast: true, ..light }, light] {
+            for look in [SwitchLook::Works, SwitchLook::Stops, SwitchLook::Plain] {
+                let large = Switch { on: true, look, left: Some(50), ..some(true, 1).remove(0) };
+                let paint = Paint::of(&large, &t);
+                assert!(paint.ring.is_some_and(|r| r != paint.disc) && paint.sign != paint.disc, "{look:?} {paint:?}");
+                assert_eq!(Paint::of(&Switch { on: false, ..large }, &t).ring, None);
+            }
+        }
     }
 
     #[test]

@@ -3299,11 +3299,13 @@ mod tests {
         let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
         let [all, awake, half, hour, dark, mic] = ["s", "s/awake", "s/awake/30", "s/awake/60", "s/dark", "s/mic"].map(|id| drawn(id, cx));
         assert!(awake.right() < dark.left() && dark.bottom() < mic.top() && dark.size == mic.size && dark.right() <= all.right(), "{awake:?} {dark:?} {mic:?} in {all:?}");
-        assert!(awake.bottom() <= half.top() && half.right() < hour.left() && hour.right() < awake.right() && (half.size.width - hour.size.width).abs() < px(1.0), "{awake:?} {half:?} {hour:?}");
+        assert!(awake.center().y < half.top() && half.bottom() < awake.bottom() && half.right() < hour.left() && hour.right() < awake.right() && (half.size.width - hour.size.width).abs() < px(1.0), "{awake:?} {half:?} {hour:?}");
         let card = |row: &str| PanelEvent::Component(pui::Event::RowClicked { list: "s".into(), row: row.into() });
         let set = |button: &str| PanelEvent::Component(pui::Event::RowButton { list: "s".into(), row: "awake".into(), button: button.into() });
-        for (at, wanted) in [(awake, vec![card("awake")]), (half, vec![set("30")]), (dark, vec![card("dark")]), (mic, vec![])] {
-            gpui::VisualTestContext::from_window(window, cx).simulate_click(at.center(), Modifiers::none());
+        let between = gpui::point((half.right() + hour.left()) / 2.0, half.center().y);
+        let under = gpui::point(half.center().x, awake.bottom() - px(4.0));
+        for (at, wanted) in [(awake.center(), vec![card("awake")]), (between, vec![card("awake")]), (under, vec![card("awake")]), (half.center(), vec![set("30")]), (dark.center(), vec![card("dark")]), (mic.center(), vec![])] {
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
             assert_eq!(host.told(), wanted);
             assert_eq!(focused_control(cx, &view, window), None, "the box keeps the focus");
         }
@@ -3316,6 +3318,10 @@ mod tests {
         assert_eq!(host.told(), [goes("dark")], "nothing is left of it or under it");
         cx.simulate_keystrokes(window, "tab tab enter tab tab enter");
         assert_eq!(host.told(), [set("30"), card("dark")]);
+        // The focus was on a card: a press gives it back to the box.
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("s/dark"));
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(half.center(), Modifiers::none());
+        assert_eq!((host.told(), focused_control(cx, &view, window)), (vec![set("30")], None));
     }
 
     /// What is too long is cut off: a line's right part, and two buttons side by side on each of two cards.
