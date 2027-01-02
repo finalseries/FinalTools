@@ -1308,22 +1308,25 @@ fn footer_menu() {
     if nested_loop_running(h.hwnd) || crate::dialogs::system_dialog_open() {
         return;
     }
-    let Some((plugin, confirm, esc)) = with(|a| {
+    let now = || with(|a| {
         let open = a.plugins.open_plugin().filter(|_| panel_shows(a));
         let process = |id: &str| a.plugins.ending(id).map(|(process, _)| (process, a.plugins.outlives_panel()));
         let plugin = open.map(|p| (p.id.clone(), p.app.is_some(), a.session.user().pinned.contains(&ft_launcher_core::session::plugin_key(&p.id)), process(&p.id)));
         (plugin, a.session.confirm().is_some(), esc_closes(a.plugins.panel_scene().as_ref()))
-    }) else {
-        return;
-    };
+    });
+    let Some((plugin, confirm, _)) = now() else { return };
     if confirm {
         // As the window's menu: it answers the step with no.
         return dispatch(Event::WindowMenu);
     }
     let items = plugin.as_ref().map_or_else(launcher_items, |(_, _, pinned, _)| plugin_items(*pinned));
     let mut chosen = show_menu(items, footer_look, footer_place(false));
-    if let (Some(FooterItem::PluginMore), Some((_, app, _, process))) = (chosen, &plugin) {
-        chosen = show_menu(plugin_more(*app, *process, esc), footer_look, footer_place(false));
+    if chosen == Some(FooterItem::PluginMore) {
+        // Of the plug-in as it is by now: it may have closed or started again under the first menu.
+        chosen = match now() {
+            Some((Some((id, app, _, process)), false, esc)) if plugin.as_ref().is_some_and(|p| p.0 == id) => show_menu(plugin_more(app, process, esc), footer_look, footer_place(false)),
+            _ => None,
+        };
     }
     after_modal();
     // The plug-in may have closed under the menu.
