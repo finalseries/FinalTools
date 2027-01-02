@@ -220,7 +220,7 @@ fn a_backup_from_before_the_result_settings_still_imports() {
     }
     assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));
     // Then the recordings came.
-    for key in Settings::SWITCHES.into_iter().chain([Key::RecordShown, Key::RecordRate, Key::RecordFolder]) {
+    for key in Settings::SWITCHES.into_iter().chain([Key::RecordRate, Key::RecordFolder]) {
         data.as_object_mut().unwrap().remove(key.name());
     }
     assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));

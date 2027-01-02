@@ -45,6 +45,8 @@ pub(crate) struct Link {
     moving: bool,
     previews: bool,
     rings: bool,
+    switches: bool,
+    bar: bool,
     answers: bool,
     pastes: bool,
     hosted: bool,
@@ -210,6 +212,14 @@ impl Link {
         self.rings
     }
 
+    pub(crate) fn takes_switches(&self) -> bool {
+        self.switches
+    }
+
+    pub(crate) fn takes_bar(&self) -> bool {
+        self.bar
+    }
+
     pub(crate) fn takes_answers(&self) -> bool {
         self.answers
     }
@@ -289,11 +299,11 @@ pub fn run<P: Plugin>() -> ! {
         exit(2);
     };
     let hello = read_frame(&mut input).ok().flatten().and_then(|frame| Some(wire::decode(&frame).ok()?.0));
-    let Some(ToProcess::Hello { data_dir, dark, language, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, host: of_host, stays, .. }) = hello else { exit(2) };
+    let Some(ToProcess::Hello { data_dir, dark, language, gauges, strip, blocks, hosted, stacks, six, settings, moving, previews, rings, answers, pastes, switches, bar, host: of_host, stays, .. }) = hello else { exit(2) };
     let quitting = Arc::new(AtomicBool::new(false));
     let data_dir = PathBuf::from(data_dir);
     let crash = Crash { file: data_dir.join("crash.txt"), over: Mutex::default() };
-    let link = Arc::new(Link { out: Mutex::new(output), data_dir, dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone(), crash });
+    let link = Arc::new(Link { out: Mutex::new(output), data_dir, dark: AtomicBool::new(dark), language: Mutex::new(language), gauges, strip, blocks, stacks, six, settings, moving, previews, rings, answers, pastes, switches, bar, hosted, stays: AtomicU8::new(stays.map_or(NOT_ASKED, u8::from)), host: of_host, quitting: quitting.clone(), crash });
     let of = link.clone();
     std::panic::set_hook(Box::new(move |info| {
         let why = info.to_string();

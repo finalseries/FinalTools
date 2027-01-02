@@ -48,6 +48,7 @@ The plug-in says what is there and what it says; the panel decides the rest.
 | `actions` | In the window's bar at the bottom, at its right end: the first action (a `danger` one in the warning colour) with `Ctrl+Enter`, and after it, when there is more than one action, 操作 `Ctrl+K`, which opens the menu of them all, each with its keys |
 | a kind this program does not know | One line in the hint style: 这一部分要用更新版本的 FinalTools 才能显示 |
 | `dials` | Three or more: cards of one width and height side by side, everything in the middle under the rings. One or two: cards that lie, the rings at the left, the words beside them and the buttons in one row. A ring turns to a new number in 0.7 seconds, or at once where the system does not animate. A button is a pill over the card's width; a `strong` one is filled in the accent. A `glow` is drawn around it and under its words (section 5). With `stays` the panel is as high as the tree before it made it, and the cards fill that (the first that say so, where several do); one alone has larger rings then. With a `rest` the cards always stand and are less high, and the small ones are under them, four side by side, each a button |
+| `switches` | Cards 84 units high in two columns, 10 apart (`plugin_panel/switches.rs`): a circle of 46 with the sign, and beside it the title in 15 px semibold and the note in 13. With `choices` the first is large, as high as two cards: a circle of 84 with a ring in it, a number of 32 px, and the choices as pills along its bottom; the next two stand one over the other at its right, the others under it. Off, a circle is grey and the sign has the text's colour; on, it is pale orange with an orange sign, red with a white one, or the text's colour with the ground's. Under high contrast on is the system's highlight. The ring turns as a dial's. A press gives the box the focus back. The marked card has a line of 2 units in the accent around it while the box has the focus |
 | `rings` | A round middle and up to six rings around it (`plugin_panel/rings.rs`), the first the thickest, each further one thinner and paler. A slice is a piece of a ring with a gap of 1.5 units to the next, as wide everywhere. Eight colours for a light ground and eight for a dark one, the same whatever the accent is; the slices of a `rest` are grey, and under high contrast all are outlines on the system's ground. 260 units high; alone in a large panel as high as everything else leaves room for, at least 240, with a circle of at most 460. The slice that is on, by the pointer or the keyboard, and those it is in keep their colour while the others go faint, and the middle says its label and value; `chosen` has a line in the text colour around it, the keyboard one in the accent. In the `list` the row of `chosen` has the mark of a selected row, or while the keyboard is on another row a frame in the accent. The middle with `back` is a button with an arrow; while `busy` a light goes around it (a faint ring where the system does not animate). To another tree the slices go in 0.45 seconds, from wherever they are; new ones come out of the edge of the one they are in. Where the system does not animate they are there at once |
 | `gallery` | Tiles of one size in the plug-in's columns, sharing the width: the picture whole in a place 104 units high, a line in the hint style under it. A `busy` tile has the sweep of a progress bar along its bottom, a `failed` one a mark, over its picture if it has one, and its line in the warning colour. The chosen tile has a frame in the accent, paler while the gallery has not the focus; with none chosen the focus is a frame around them all. It does not scroll by itself |
 | `picture` | 160 units high (`large`: 300), scaled down to fit, the caption under it in the hint style; a placeholder box until the picture is there. Its `spots` lie on the picture as it is drawn, not on the room beside it, and there are none until it is there: the pointer over one is a hand and a tint, and the focus is a frame in the accent while the keyboard is what is used. A press counts when it is let go on the spot it began on |
@@ -64,12 +65,14 @@ recorded as the frame is laid out (the headless tests click components by id thr
 
 **The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
 plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
-not of the plug-in's. What is done with the plug-in comes first: 固定到输入窗 or 取消固定, 重新启动扩展, 结束扩展 where the plug-in goes on
-once its panel closes, and 关闭扩展. Under a line follow FinalTools 设置, 应用连接 (its row in 服务, for one that works with a service),
-扩展设置 (its page in 我的扩展) and, at the bottom, 发送反馈, the same page as in the program's own menu (`docs/01-launcher/design.md`,
-section 4; the owner's order of 2027-01-02). At its right end stand the panel's `actions`, the one that has the key `esc` last;
+not of the plug-in's. It is short, with what is asked for most at the top (the owner's wish of 2027-01-02): 扩展设置 (its page in 我的扩展),
+发送反馈, the same page as in the program's own menu (`docs/01-launcher/design.md`, section 4), 加入 Discord (the invitation in the
+README, opened in the default browser), 固定到输入窗 or 取消固定, and 更多…, which brings a second menu in the place of the first:
+重新启动扩展, 结束扩展 where the plug-in goes on once its panel closes, 关闭扩展, 应用连接 (its row in 服务, for one that works with a
+service) and FinalTools 设置. At its right end stand the panel's `actions`, the one that has the key `esc` last;
 where it has none, 返回 `Esc`, but not where the plug-in's own window has
-that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
+that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it. The one `action` it may have stands there, with no keys beside it, and 返回 `Esc` stays at
+its right.
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
 out: `plugin_panel::wanted_height` adds the components up by the sizes above (a text by its line breaks, a list by
@@ -309,7 +312,7 @@ after keystrokes.
   `Event::PluginOpened`, which keeps it under the pin's key and learns nothing. Pinned, it shows among the pins alone; switched
   off or not installed it does not show, and keeps its place. Its menu there has 从最近区移除 too.
 - **A plug-in that runs can be ended from its menu** (the owner's wish of 2027-01-02): 重新启动扩展 and 结束扩展 stand after the other
-  items of its row, its pin and its place in 最近, and in the menu at the bottom left of its panel. They do what the two buttons of
+  items of its row, its pin and its place in 最近, and behind 更多… in the menu at the bottom left of its panel. They do what the two buttons of
   运行状态 do, by the same rule (04's REQ-463): with a window or its panel open, at work, or with `close_first`, the person is asked first,
   in the window's own confirm step with 取消 chosen (`Event::EndPluginAsked`), and so they are about a process that came in the place of
   the one the menu was shown for. The host adds the items as it shows the menu and ends the plug-in itself (`app/ending.rs`); the

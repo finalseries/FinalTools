@@ -232,7 +232,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
     if let Some(c) = a.session.confirm() {
         // Over a panel the chip would name what the session has attached under it, which is not the panel's.
         let covered = a.plugins.is_open();
-        return Scene { lines: confirm_scene(c), chip: chip.filter(|_| !covered), shown, covered, ..Scene::default() };
+        return Scene { lines: confirm_scene(c), chip: chip.filter(|_| !covered), shown, covered, confirm: true, ..Scene::default() };
     }
     let one_line = a.session.attachment().is_some();
     let v = a.session.view();

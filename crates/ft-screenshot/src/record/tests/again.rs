@@ -367,12 +367,19 @@ fn a_recording_begins_anew_with_what_there_is() {
     job(&this, 5);
     // For this film only.
     click(&mut this, Button::Keys);
+    click(&mut this, Button::KeysPanel);
+    click(&mut this, Button::Shown(ft_shot_core::record::Shown::All));
     let (drawn, stored) = (this.drawn, this.ears.stored);
-    assert_ne!(drawn.keys, stored.keys);
+    assert!(drawn.keys != stored.keys && drawn.shown != stored.shown);
     // Taken back: it goes on, with all there was.
     click(&mut this, Button::Again);
     answer(&mut this, IDCANCEL.0 as usize);
     assert!(this.confirm_hwnd().is_none());
+    // It can have had that much before it was paused.
+    match &this.phase {
+        Phase::Running { job, .. } => wait(job, |view| view.stage == Stage::Running),
+        _ => panic!("it does not record"),
+    };
     job(&this, 8);
     assert_eq!(stage(&this), Stage::Running);
     click(&mut this, Button::Again);
@@ -390,12 +397,12 @@ fn a_recording_begins_anew_with_what_there_is() {
     }
     assert!(matches!(this.phase, Phase::Counting { .. }));
     assert!(folder.names().is_empty(), "{:?}", folder.names());
-    assert!(this.over.marks() == marks && this.drawn.keys == drawn.keys);
+    assert!(this.over.marks() == marks && this.drawn == drawn);
     assert!(has(&this, Button::Mark(Mark::Undo)));
     // Back to what the settings have.
     click(&mut this, Button::Cancel);
     assert!(matches!(this.phase, Phase::Ready) && !this.retaken);
-    assert!(this.over.marks() == marks && this.drawn.keys == stored.keys);
+    assert!(this.over.marks() == marks && this.drawn == super::drawn(stored));
 }
 
 fn told_slot(told: &Told, button: Button) -> Option<DesktopRect> {

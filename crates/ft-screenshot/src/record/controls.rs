@@ -1,4 +1,4 @@
-//! The one bar of a recording (SC-REQ-1102 to 1104, 1120, 1137 to 1146): what
+//! The one bar of a recording (SC-REQ-1102 to 1104, 1120, 1137 to 1146, 1154): what
 //! is on it, where that is, and how it looks. The tools for marks are on its
 //! left and unfold to that side, so that what is on the right stays where it
 //! is. The panel, the notes and the name of a button are plates of their own
@@ -42,6 +42,10 @@ pub enum Button {
     /// Those of what is shown of the keys and the mouse.
     Keys,
     Pointer,
+    /// Opens and closes the keys panel.
+    KeysPanel,
+    /// Which keys are shown.
+    Shown(Shown),
     /// Opens and closes the sound panel.
     Sounds,
     Volume(Source),
@@ -97,6 +101,9 @@ const LINE: i32 = 22;
 const TIP: i32 = 28;
 const PANEL: i32 = 360;
 const ROW: i32 = 30;
+/// The keys panel, and a choice with its explanation below it.
+const KEYS: i32 = 330;
+const TALL: i32 = 50;
 /// The GIF panel, and one of the things to choose from in it.
 const GIF: i32 = 322;
 const OPTION: i32 = 68;
@@ -291,7 +298,7 @@ fn switches(common: &Common) -> Vec<Piece> {
     };
     let (system, microphone) = (computer(), tr!("麦克风", "Microphone"));
     let (keys, pointer) = (
-        tr!("显示按键", "Show Keys"),
+        show_keys(),
         tr!("显示鼠标点击与轨迹", "Show Mouse Clicks and Trail"),
     );
     vec![
@@ -318,6 +325,14 @@ fn switches(common: &Common) -> Vec<Piece> {
             ..key(Button::Keys, keys, Icon::Keyboard)
         }),
         Piece::Key(Key {
+            shape: Shape::Chevron,
+            ..key(
+                Button::KeysPanel,
+                tr!("选择显示哪些按键", "Keys to Show"),
+                Icon::Chevron,
+            )
+        }),
+        Piece::Key(Key {
             off: !common.drawn.pointer,
             ..key(Button::Pointer, pointer, Icon::Mouse)
         }),
@@ -327,6 +342,10 @@ fn switches(common: &Common) -> Vec<Piece> {
 
 fn computer() -> &'static str {
     tr!("电脑声音", "Computer Audio")
+}
+
+fn show_keys() -> &'static str {
+    tr!("显示按键", "Show Keys")
 }
 
 /// Before it records: what comes of it (SC-REQ-1145).
@@ -435,6 +454,8 @@ pub struct GifPanel {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Panel {
     Sounds(SoundPanel),
+    /// 按鍵面板 (SC-REQ-1154).
+    Keys(Drawn),
     Style(StylePanel),
     Gif(GifPanel),
 }
@@ -443,6 +464,7 @@ impl Panel {
     fn opener(&self) -> Button {
         match self {
             Self::Sounds(_) => Button::Sounds,
+            Self::Keys(_) => Button::KeysPanel,
             Self::Style(_) => Button::Style,
             Self::Gif(_) => Button::Gif,
         }
@@ -725,6 +747,8 @@ enum Part {
     Level(Source),
     Rule,
     Choice(Choice),
+    /// With its detail below the name.
+    Explained(Choice),
     Size(StylePanel),
     Colors(Color, Hsv),
     Mark(toolbar::Button),
@@ -749,6 +773,7 @@ impl Laid {
         };
         let (w, h) = match panel {
             Panel::Sounds(panel) => this.sounds(panel, dpi),
+            Panel::Keys(drawn) => this.keys(*drawn, dpi),
             Panel::Style(panel) => this.style(panel, dpi),
             Panel::Gif(panel) => this.gif(panel, dpi),
         };
@@ -817,6 +842,41 @@ impl Laid {
             y += ROW;
         }
         (PANEL, y + 10)
+    }
+
+    fn keys(&mut self, drawn: Drawn, dpi: u32) -> (i32, i32) {
+        let part = |x, y, w, h| sized(at(dpi, x), at(dpi, y), (at(dpi, w), at(dpi, h)));
+        let switch = Switch {
+            on: drawn.keys,
+            enabled: true,
+        };
+        let mut y = 14;
+        // The whole line is the switch.
+        self.slot(Button::Keys, true, part(8, y - 5, KEYS - 16, 30));
+        self.parts.extend([
+            (Part::Icon(Icon::Keyboard, switch), part(16, y, 20, 20)),
+            (Part::Text(show_keys().to_owned(), 1.), part(46, y, 200, 20)),
+            (Part::Switch(switch), part(KEYS - 48, y + 2, 30, 17)),
+        ]);
+        y += 32;
+        for shown in Shown::ALL {
+            let detail = match shown {
+                Shown::Shortcuts => tr!("一般打字不显示", "Ordinary typing isn’t shown"),
+                Shown::All => super::bar::typing(),
+            };
+            let button = Button::Shown(shown);
+            let r = part(12, y, KEYS - 24, TALL);
+            self.slot(button, true, r);
+            let choice = Choice {
+                button: Some(button),
+                name: shown.label().to_owned(),
+                detail: detail.to_owned(),
+                chosen: shown == drawn.shown,
+            };
+            self.parts.push((Part::Explained(choice), r));
+            y += TALL + 2;
+        }
+        (KEYS, y + 10)
     }
 
     fn gif(&mut self, panel: &GifPanel, dpi: u32) -> (i32, i32) {
@@ -1358,14 +1418,20 @@ impl Plan {
             }
             Part::Level(_) => b.canvas.fill(r, 99., WHITE, 0.18),
             Part::Rule => b.canvas.fill(r, 0., WHITE, 0.14),
-            Part::Choice(choice) => {
+            Part::Choice(choice) | Part::Explained(choice) => {
+                let below = matches!(part, Part::Explained(_));
                 let alpha = if choice.button.is_some() { 1. } else { 0.45 };
                 if choice.button.is_some_and(|button| hot.over(button)) {
                     b.canvas.fill(r, 8. * s, WHITE, 0.14);
                 } else if choice.chosen {
                     b.canvas.fill(r, 8. * s, WHITE, 0.09);
                 }
-                let (x, y) = (r.x + 15. * s, r.center().1);
+                // The first of two lines, or the only one.
+                let line = match below {
+                    true => Rect::new(r.x, r.y + 5. * s, r.w, 20. * s),
+                    false => r,
+                };
+                let (x, y) = (r.x + 15. * s, line.center().1);
                 let ring = |of: f32| Rect::new(x - of, y - of, 2. * of, 2. * of);
                 if choice.button != Some(Button::Next) {
                     b.canvas
@@ -1377,9 +1443,16 @@ impl Plan {
                 let (left, right) = (place.left + at(self.fine, 30), place.right);
                 let room = right - left - at(self.fine, 10);
                 let name = short(&choice.name, 13, self.fine, room);
-                let used = wide(&name, 13, self.fine) + at(self.fine, 10);
-                let text = |left: i32| Rect::new((left - b.origin.x) as f32, r.y, 0., r.h);
-                let (first, second) = (text(left), text(left + used));
+                let used = match below {
+                    true => 0,
+                    false => wide(&name, 13, self.fine) + at(self.fine, 10),
+                };
+                let x = |left: i32| (left - b.origin.x) as f32;
+                let first = Rect::new(x(left), line.y, 0., line.h);
+                let second = match below {
+                    true => Rect::new(x(left), r.y + 25. * s, 0., 18. * s),
+                    false => Rect::new(x(left + used), line.y, 0., line.h),
+                };
                 b.text_from(first, &name, 13., false, (WHITE, alpha))?;
                 if !choice.detail.is_empty() && room > used + at(self.fine, 24) {
                     let detail = short(&choice.detail, 12, self.fine, room - used);

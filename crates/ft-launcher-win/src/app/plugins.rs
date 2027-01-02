@@ -1165,8 +1165,8 @@ pub fn event_fits(tree: &Tree, event: &pui::Event) -> bool {
         pui::Event::TileClicked { id, tile } => tree.has_tile(id, tile),
         pui::Event::SpotClicked { id, spot } => tree.has_spot(id, spot),
         pui::Event::SliceClicked { id, slice } => tree.has_slice(id, slice),
-        pui::Event::RowClicked { list, row } => tree.small_dial(list, row) || list_row(tree, list, row).is_some(),
-        pui::Event::RowButton { list, row, button } => tree.dial_has(list, row, button) || list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
+        pui::Event::RowClicked { list, row } => tree.is_card(list, row) || list_row(tree, list, row).is_some(),
+        pui::Event::RowButton { list, row, button } => tree.card_has(list, row, button) || list_row(tree, list, row).is_some_and(|r| r.buttons.iter().any(|b| &b.id == button)),
         // Drops are numbered by the host and checked when they come in ([`Plugins::panel_event`]).
         pui::Event::Dropped { id, .. } => matches!(tree.find(id).map(|n| &n.kind), Some(Kind::DropZone { .. })),
         pui::Event::Entered { .. } => true,
@@ -4401,7 +4401,7 @@ fn esc_off(node: &mut Node) {
     }
 }
 
-/// Every picture the tree names: `picture` and `icon` components, galleries' tiles, and dials' and list rows' icons.
+/// Every picture the tree names: `picture` and `icon` components, galleries' tiles, and the icons of dials, switches and list rows.
 fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
     match &node.kind {
         Kind::Column { children } | Kind::Row { children } => children.iter().for_each(|c| collect_pictures(c, f)),
@@ -4409,6 +4409,7 @@ fn collect_pictures(node: &Node, f: &mut dyn FnMut(pui::Picture)) {
         Kind::List { rows } => rows.iter().filter_map(|r| r.icon).for_each(&mut *f),
         Kind::Gallery { tiles, .. } => tiles.iter().filter_map(|t| t.picture).for_each(&mut *f),
         Kind::Dials { dials, rest, .. } => dials.iter().chain(rest).filter_map(|d| d.icon).for_each(&mut *f),
+        Kind::Switches { switches, .. } => switches.iter().filter_map(|s| s.icon).for_each(&mut *f),
         Kind::Chat(chat) => chat.faces.iter().filter_map(|c| c.picture).for_each(&mut *f),
         _ => {}
     }
@@ -6024,7 +6025,7 @@ mod panel_tests {
         // SAFETY: a class of Windows' own, and a window that is destroyed below, on this thread.
         let made = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
         let own = made.0 as usize as u64;
-        let tree = |window| Action::Ui(Tree { root: Node { id: "w".into(), kind: Kind::Window { window, height: 300, back: false, keys: false } } });
+        let tree = |window| Action::Ui(Tree { root: Node { id: "w".into(), kind: Kind::Window { window, height: 300, back: false, keys: false, action: None } } });
         let mut h = scripted(Box::new(move |got, _| {
             Ok(match got {
                 Got::Open => vec![tree(own)],

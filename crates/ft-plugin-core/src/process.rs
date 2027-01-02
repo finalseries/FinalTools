@@ -52,7 +52,8 @@ pub enum ToProcess {
     /// ([`ToProcess::Preview`]), and takes [`crate::protocol::FromPlugin::Preview`]. `rings`: it draws [`crate::ui::Kind::Rings`]. `stays`: whether the plug-in, whose manifest has
     /// `may_stay`, is kept running now. Without it, this host keeps no such plug-in, and would end one for asking. `answers`: it asks
     /// the plug-in ([`ToProcess::Ask`]) and shows what it says. `pastes`: it takes [`crate::protocol::FromPlugin::Paste`] and draws
-    /// [`crate::ui::TextStyle::Display`]; one from before them would end the plug-in for either. `language`: what the interface is in,
+    /// [`crate::ui::TextStyle::Display`]; one from before them would end the plug-in for either. `switches`: it draws [`crate::ui::Kind::Switches`]. `bar`: it
+    /// puts the `action` of a [`crate::ui::Kind::Window`] on its bar. `language`: what the interface is in,
     /// as a tag: `zh-CN` or `en` now, and others may come. Empty from a host from before it.
     Hello {
         api: u32,
@@ -84,6 +85,10 @@ pub enum ToProcess {
         answers: bool,
         #[serde(default)]
         pastes: bool,
+        #[serde(default)]
+        switches: bool,
+        #[serde(default)]
+        bar: bool,
         #[serde(default)]
         host: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -264,7 +269,7 @@ mod tests {
 
     #[test]
     fn a_process_message_is_never_read_as_a_plug_ins_nor_the_other_way() {
-        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, host: 7, stays: Some(true) }, ToProcess::Ask { ask: 3, text: "love".into(), from: AskFrom::Keyword }, ToProcess::Stays { on: false }, ToProcess::Theme { dark: false }, ToProcess::Language { language: "zh-CN".into() }, ToProcess::Shown, ToProcess::Preview { number: 7, folder: true }, ToProcess::PreviewOver, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
+        let to = [ToProcess::Hello { api: API, data_dir: r"C:\数据\echo".into(), dark: true, language: "en".into(), gauges: true, strip: true, blocks: true, hosted: true, stacks: true, six: true, settings: true, moving: true, previews: true, rings: true, answers: true, pastes: true, switches: true, bar: true, host: 7, stays: Some(true) }, ToProcess::Ask { ask: 3, text: "love".into(), from: AskFrom::Keyword }, ToProcess::Stays { on: false }, ToProcess::Theme { dark: false }, ToProcess::Language { language: "zh-CN".into() }, ToProcess::Shown, ToProcess::Preview { number: 7, folder: true }, ToProcess::PreviewOver, ToProcess::Strip(Act::Sought { at: 7 }), ToProcess::Removing, ToProcess::Quit];
         for m in to {
             let frame = wire::encode(&m, &[]);
             assert_eq!(wire::decode::<ToProcess>(&frame).unwrap().0, m);

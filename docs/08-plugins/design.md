@@ -306,6 +306,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `document` | `text` (up to 32,768 characters), formatted as below | `link_clicked { id, link }`: the address |
 | `actions` | `actions: [{ id, label, shortcut, enabled, danger }]` (1 to 24; `shortcut` empty or as below, `esc` for one, `enabled` default on, `danger` default off) | `acted { id, action }` |
 | `dials` | `dials: [{ id, icon?, rings, title, subtitle, value, unit, level, label, note, lines, buttons, foot, pale }]` (1 to 5): cards about things of which a part is left (below) | `row_button { list, row, button }` for a button, the dial as the row |
+| `switches` | `switches: [{ id, title, icon?, on, look, note, value, unit, left, choices: [{ id, label, on }], enabled }]` (1 to 8; the first alone may have `choices`, up to 5, and with them `value` and `unit`), `at` (one's id, or empty), `hint` (one line, default empty): things that are on or off (below) | `row_clicked { list, row }` for a card, `row_button { list, row, button }` for a choice, `chosen { id, option }` for the card an arrow key goes to |
 | `rings` | `title`, `value`, `note` (in the middle, one line each), `slices: [{ id, within, share, label, value, hue, rest }]` (up to 600 in all of a tree, in up to 6 rings), `chosen` (a slice's id, or empty), `back`, `busy` (both default off), `list` (the id of a `list`, or empty): what one thing is made of, and those parts again (below) | `slice_clicked { id, slice }`; `clicked { id }` for the middle, with `back` |
 | `gallery` | `tiles: [{ id, picture?, label, state }]` (up to 200; `state` is `ready`, `busy` or `failed`), `columns` (1 to 8), `chosen` (a tile's id, or empty) | `tile_clicked { id, tile }` for a press, an arrow key that goes to the tile, and Enter |
 | `picture` | `picture` (`{ source: "file", file }` for a dropped file, which the host reads itself, or `{ source: "sent", picture }` for one the plug-in sent), `caption`, `large` (default off: for the picture the panel is about), `spots: [{ id, x, y, width, height, round }]` (up to 32, default none: places on it that are buttons, in parts of its own width and height from its top left corner; `round`, default off, is the ellipse in that box) | `spot_clicked { id, spot }` |
@@ -313,7 +314,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `chat` | `who`, `faces`, `model`, `groups`, `open`, `waiting`, `turns`, `begins`, `busy`, `taken`: what of the panel is what of a talk (below) | |
 | `ticket` | `paper`, `stub`, `torn`, `stopped`, `next`, `kept`, `soon`, `over`: what of the panel is what of a ticket (below) | |
 | `divider` | | |
-| `window` | `window` (the handle of a window of the plug-in's own process), `height` (units under the input row; with `large` in the manifest it is as high as that), `back` (default off: Esc is the plug-in's), `keys` (default off: every key but Alt+F4 is the plug-in's, and the box takes none). The whole tree alone: in another component it is a fault | `key { key, ctrl, alt, shift, win, held }` |
+| `window` | `window` (the handle of a window of the plug-in's own process), `height` (units under the input row; with `large` in the manifest it is as high as that), `back` (default off: Esc is the plug-in's), `keys` (default off: every key but Alt+F4 is the plug-in's, and the box takes none), `action` (`{ id, label, enabled, danger }`, default none: one button on the bar under it). The whole tree alone: in another component it is a fault | `key { key, ctrl, alt, shift, win, held }`, `acted { id, action }` for the button |
 
 **A component, once released, stays.** From the first release that has them, components, their fields and their events are
 only added to: none is taken away, renamed or made to mean something else, and a field added later has a default that
@@ -344,7 +345,9 @@ shows, moves and hides it (`panel.md`, section 5, says what the window has to be
 tree once it can be seen, and draws. The box stays the person's to type in. `key` says a key pressed there that the box has no
 use for, in lower case (`up`, `pagedown`, `enter`, `space`, `f5`, `l`); `ctrl`, `alt`, `shift`, `win` and `held` are left out when off. `held`: the key repeats, which is
 told of those that move something alone. A plug-in in a host whose `hello` did not say `hosted` sends no such tree and shows its
-window itself.
+window itself. The window never reaches the bar at the bottom, so what must not lie over what it draws can be the `action` there, as where another program's picture fills
+it. It is pressed with the pointer alone: a `shortcut` is a fault, for all keys but the host's are the window's. Only a host whose `hello` said `bar`
+(`takes_bar()`) draws it; one from before it passes over it and shows the window.
 
 A slider's `min` is under its `max`, its `value` between them and its `step` at least 1; anything else is a fault. The
 person can set `min` and each whole count of steps from it (the keys count from where the slider is), and always `max`,
@@ -372,6 +375,19 @@ same `id` in the same component of the next tree turns its rings from the old nu
 `title` over that and the first line of `note` beside it, in the halo's colour. A press on one is `row_clicked`, with the component as the list, for the plug-in to say more
 about it, as by making it one of the large ones. Only for a host whose `hello` said `stacks`; one from before it shows none of them. `stays` on the component (default off)
 is for a tree about one of the dials before it, such as a question: the panel keeps the height it had, and the cards fill it.
+
+**Switches** are things a person turns on and off, such as whether the computer may sleep. Each is a card that is a button as a whole: `icon`
+in a circle, `title`, and `note`, how it is now in a few words. `on` gives the circle a colour, and `look` says which: `works`, orange, for something that is
+at work; `stops`, red, for something that is kept from working; `plain`, the text's own, for the other of two ways. Of the icon only the shape
+counts, which is what is not clear in the picture: the host gives it its colour, so one picture does for light and dark and for on and off. The
+first may be set to more than on: then it has `choices` and is large, with a `value` and its `unit`, and `left`, 0 to 100, how much there is still of the time
+it is on, as a ring. Like a toggle a switch changes only with the next tree.
+
+The input box keeps the focus, also after a press, and what was typed there goes with one and with the first action, which the plug-in is told as `input`. Its arrows, while nothing is typed there, go from one card to the one that is seen that way, which the plug-in is
+told with `chosen`; it answers with that one as `at`, which the host marks. What Enter does is the panel's first action, so the plug-in
+gives that the name of what would happen to the marked one. One that knows a switch by what is typed marks it as well, and `hint` is what the
+empty box says then, in the placeholder colour: what can be typed. Only to a host whose `hello` said `switches`
+(`takes_switches()`): one from before it shows a line in their place, so for that one a plug-in sends toggles.
 
 **Rings** show a whole and its parts, such as what fills a drive. `title`, `value` and `note` stand in the middle and say what the whole is. Each
 of the `slices` comes after the one it is in, which `within` names by its place in the list; without it, it is in the first ring. `share` is how

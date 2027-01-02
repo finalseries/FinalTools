@@ -109,6 +109,8 @@ fn caps(keys: &str, t: &Theme) -> impl Iterator<Item = Div> {
     let t = *t;
     let keys: Vec<String> = keys
         .split('+')
+        // What only the pointer does has none.
+        .filter(|_| !keys.is_empty())
         .map(|k| {
             if k == "Enter" {
                 "\u{21B5}".into()
@@ -454,4 +456,14 @@ pub(crate) fn draw(
                 .gap(px(BETWEEN))
                 .children(right),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn what_has_no_keys_has_no_cap() {
+        let t = crate::theme::tests_theme();
+        let count = |keys| super::caps(keys, &t).count();
+        assert_eq!((count(""), count("Enter"), count("Ctrl+Enter")), (0, 1, 2));
+    }
 }

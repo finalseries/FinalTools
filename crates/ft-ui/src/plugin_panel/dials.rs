@@ -166,6 +166,7 @@ pub(super) fn rings_under(node: &ui::Node, out: &mut HashSet<String>) {
     match &node.kind {
         ui::Kind::Column { children } | ui::Kind::Row { children } => children.iter().for_each(|c| rings_under(c, out)),
         ui::Kind::Dials { dials, rest, .. } => out.extend(dials.iter().chain(rest).flat_map(|d| (0..d.rings.len()).map(|k| ring_of(&node.id, &d.id, k)))),
+        ui::Kind::Switches { switches, .. } => out.extend(switches.iter().map(|s| super::switches::ring_of(&node.id, &s.id))),
         _ => {}
     }
 }
@@ -452,7 +453,7 @@ impl Panel {
     }
 
     /// How far the ring remembered under `key` is filled now, on its way to `value`.
-    fn turned(&mut self, key: String, value: u8, still: bool, animate: &mut bool) -> f32 {
+    pub(super) fn turned(&mut self, key: String, value: u8, still: bool, animate: &mut bool) -> f32 {
         let (to, now) = (f32::from(value) / 100.0, Instant::now());
         let turn = self.turns.entry(key).or_insert(Turn { from: 0.0, to: 0.0, since: now });
         if turn.to != to {
