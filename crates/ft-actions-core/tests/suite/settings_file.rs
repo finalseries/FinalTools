@@ -34,6 +34,7 @@ fn spec_2_8_every_setting_survives_the_file() {
             Engine::new("必应", "https://www.bing.com/search?q={q}", false).unwrap(),
         ],
         terminal: TerminalSetting::new(Terminal::Custom, r#""C:\Program Files\T\t.exe" --cwd "{path}""#).unwrap(),
+        pinned_border: false,
         disabled: BTreeSet::from([Builtin::Named(Named::ShutDown), Builtin::Content(ContentKind::WebSearch)]),
     };
     assert_eq!(decode(&encode(&s)), Ok(s));
@@ -53,6 +54,7 @@ fn spec_2_8_the_stored_shape() {
     assert_eq!(value["v"], 1);
     assert_eq!(value["data"]["bring_in_seconds"], 3);
     assert_eq!(value["data"]["terminal"], "system-default");
+    assert_eq!(value["data"]["pinned_border"], true);
     assert_eq!(value["data"]["engines"][2]["template"], "https://www.baidu.com/s?wd={q}");
     let off = ActionSettings { disabled: BTreeSet::from([Named::Lock.into()]), ..ActionSettings::default() };
     let value: serde_json::Value = serde_json::from_str(&encode(&off)).unwrap();

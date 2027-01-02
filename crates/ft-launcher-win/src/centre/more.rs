@@ -45,6 +45,7 @@ pub mod ids {
     pub const TOGGLE: Id = 1355;
     pub const DEFAULTS: Id = 1356;
     pub const TERMINAL: Id = 1361;
+    pub const PINNED_BORDER: Id = 1362;
     pub const COMMAND: Id = 1363;
     pub const COMMAND_REASON: Id = 1364;
     // 数据
@@ -110,6 +111,8 @@ pub mod text {
     pub const TERMINAL_NOTE: Text = Text::new("执行「在终端打开」时使用的程序。", "The app that Open in Terminal uses.");
     pub const COMMAND: Text = Text::new("自定义终端命令", "Custom terminal command");
     pub const COMMAND_NOTE: Text = Text::new("用 {path} 代表起始目录。", "Use {path} for the starting folder.");
+    pub const PINNED_BORDER: Text = Text::new("置顶窗口的边框", "Show a border around pinned windows");
+    pub const PINNED_BORDER_NOTE: Text = Text::new("给用「窗口置顶」置顶的窗口加一圈细边框，颜色跟随系统。", "Windows you keep in front with Always on Top get a thin border in the Windows accent color.");
     pub const ENGINES_NOTE: Text = Text::new("启用的搜索引擎按这个顺序出现在输入窗里，拖动可以调整。", "The search engines that are on appear in the launcher in this order. Drag to rearrange them.");
     pub const NO_ENGINES: Text = Text::new("列表里没有搜索引擎", "No search engines in the list");
     pub const UP: Text = Text::new("上移", "Move Up");
@@ -881,6 +884,7 @@ fn command(id: Id, did: Did) -> bool {
             let template = || field_text(ids::ENGINE_TEMPLATE);
             let edit = match id {
                 ids::BRING_IN => chosen.and_then(|r| BRING_IN.get(r)).map(|(b, _)| *b).filter(|b| *b != base.bring_in).map(ActionsEdit::BringIn),
+                ids::PINNED_BORDER if clicked => Some(ActionsEdit::PinnedBorder(!base.pinned_border)),
                 ids::TERMINAL => match chosen.and_then(|r| TERMINALS.get(r)).map(|(t, _)| *t) {
                     // G1-3: 自定义命令 with a stored command that does not pass: a pending choice with its field,
                     // saved once a command passes.
@@ -972,6 +976,7 @@ fn command(id: Id, did: Did) -> bool {
                 let _ = with_live(|l| l.draft = next);
                 let at = match &edit {
                     ActionsEdit::BringIn(_) => ids::BRING_IN,
+                    ActionsEdit::PinnedBorder(_) => ids::PINNED_BORDER,
                     ActionsEdit::Terminal(_) => {
                         say(ids::COMMAND_REASON, "");
                         ids::TERMINAL
@@ -1187,6 +1192,7 @@ impl Live {
         if choice == Terminal::Custom {
             rows.push(kit::row(ids::COMMAND, text::COMMAND.s(), self.field(ids::COMMAND)).detail(text::COMMAND_NOTE.s()).warns(self.line(ids::COMMAND_REASON)));
         }
+        rows.push(self.row(ids::PINNED_BORDER, text::PINNED_BORDER.s(), text::PINNED_BORDER_NOTE.s(), Set::Switch(a.pinned_border)));
         kit::group("", rows)
     }
 
@@ -1601,11 +1607,15 @@ mod tests {
         install(hooks());
 
         assert!(create(PageId::ActionSettings));
-        assert_eq!(groups_shown()[0].rows.len(), 2);
+        assert_eq!(groups_shown()[0].rows.len(), 3);
         assert!(event(&Event::Choose(ids::TERMINAL, 4)));
         assert!(!row_of(ids::COMMAND).warns.is_empty(), "nothing is saved before a command does");
         assert!(event(&Event::Choose(ids::TERMINAL, 2)));
-        assert_eq!((groups_shown()[0].rows.len(), row_of(ids::TERMINAL).warns), (2, String::new()));
+        assert_eq!((groups_shown()[0].rows.len(), row_of(ids::TERMINAL).warns), (3, String::new()));
+        for on in [false, true] {
+            assert!(event(&Event::Click(ids::PINNED_BORDER)));
+            assert_eq!((STORED.with(|s| s.borrow().pinned_border), row_of(ids::PINNED_BORDER).set == Set::Switch(on)), (on, true));
+        }
         forget();
     }
 

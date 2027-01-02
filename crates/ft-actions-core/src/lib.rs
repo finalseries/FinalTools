@@ -8,6 +8,7 @@
 pub mod action;
 pub mod content;
 pub mod offer;
+pub mod on_top;
 pub mod recognize;
 pub mod registry;
 pub mod search;

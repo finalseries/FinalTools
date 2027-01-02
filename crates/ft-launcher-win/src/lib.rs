@@ -28,6 +28,7 @@ mod menu_frame;
 pub mod paste_slot;
 pub mod picker;
 pub mod monitors;
+pub mod on_top;
 mod sealed;
 pub mod shots;
 pub mod snip;

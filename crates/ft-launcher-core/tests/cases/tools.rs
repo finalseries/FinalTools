@@ -105,7 +105,7 @@ fn tool(fx: &[Effect], want: Tool) -> u64 {
 /// never leaves this program before the tool's window has it.
 #[test]
 fn picker_and_info_ask_for_their_tool_with_the_launcher_shown() {
-    for (q, n, t) in [("取色", Named::ColorPicker, Tool::ColorPicker), ("窗口信息", Named::WindowInfo, Tool::WindowInfo), ("剪贴板历史", Named::ClipboardHistory, Tool::ClipboardHistory), ("笔记", Named::Notes, Tool::Notes), ("新建笔记", Named::NewNote, Tool::NewNote), ("扩展", Named::MyPlugins, Tool::MyPlugins)] {
+    for (q, n, t) in [("取色", Named::ColorPicker, Tool::ColorPicker), ("窗口信息", Named::WindowInfo, Tool::WindowInfo), ("剪贴板历史", Named::ClipboardHistory, Tool::ClipboardHistory), ("笔记", Named::Notes, Tool::Notes), ("新建笔记", Named::NewNote, Tool::NewNote), ("扩展", Named::MyPlugins, Tool::MyPlugins), ("窗口置顶", Named::AlwaysOnTop, Tool::AlwaysOnTop), ("取消全部置顶", Named::UnpinAll, Tool::UnpinAll)] {
         let mut h = H::new(UserData::default(), &[]);
         tool(&h.run(q, n), t);
         assert!(h.s.view().picks().count() > 0, "{q}: still showing its rows");
@@ -196,6 +196,8 @@ fn a_failed_tool_notices_and_records_nothing() {
         ("窗口信息", Named::WindowInfo, Tool::WindowInfo, Failure::NoWindow),
         ("取色", Named::ColorPicker, Tool::ColorPicker, Failure::Unsupported),
         ("取色", Named::ColorPicker, Tool::ColorPicker, Failure::NoFocus),
+        // K-56.
+        ("置顶", Named::AlwaysOnTop, Tool::AlwaysOnTop, Failure::Elevated),
     ] {
         h.summon();
         let ticket = tool(&h.run(q, n), t);
@@ -206,7 +208,7 @@ fn a_failed_tool_notices_and_records_nothing() {
     }
     h.summon();
     h.run("截图", Named::Screenshot);
-    let fx = h.ev(Event::ActionFinished { ticket: 4, outcome: ActionOutcome::Failed(Failure::Disabled) });
+    let fx = h.ev(Event::ActionFinished { ticket: 5, outcome: ActionOutcome::Failed(Failure::Disabled) });
     assert_eq!(fx, [Effect::Notify(Notice::ActionFailed { action: Action::Named(Named::Screenshot), failure: Failure::Disabled })]);
     assert_eq!(h.user_bytes(), before);
 }

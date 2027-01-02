@@ -3,6 +3,7 @@
 mod action;
 mod custom_shell;
 mod offer;
+mod on_top;
 mod quit_action;
 mod recognize;
 mod registry;

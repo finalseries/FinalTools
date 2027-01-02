@@ -86,8 +86,10 @@ pub enum Failure {
     ClipboardLate,
     /// The action's time ran out, or the launcher was summoned again, before it acted.
     TooLate,
-    /// Window info: no window was in front at summon, or it has closed since (REQ-334).
+    /// Window info, always on top: no window was in front at summon, or it has closed since (REQ-334, REQ-367).
     NoWindow,
+    /// Always on top: the window runs as administrator and this program does not (REQ-367).
+    Elevated,
     /// Screenshot: the system's snipping tool is switched off by policy (REQ-336).
     Disabled,
     /// A tool's window did not get the foreground and the keyboard focus, so it did not stay.

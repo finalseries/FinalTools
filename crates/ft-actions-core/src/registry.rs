@@ -29,6 +29,10 @@ pub enum Named {
     NewNote,
     /// 08-plugins' 我的扩展: the page of the installed plug-ins. Its names, typed whole, also list them in the input window.
     MyPlugins,
+    /// 窗口置顶 (REQ-361): the window in front at summon stays over the others, or no longer does.
+    AlwaysOnTop,
+    /// 取消全部置顶 (REQ-363): no window this program keeps on top stays there.
+    UnpinAll,
     /// 04-preferences' 退出 (its REQ-407): the one close path of the program.
     Quit,
     /// 04-preferences' 设置 (its REQ-401 way 1): opens the settings window. Never switched off (its SAFE-401).
@@ -49,7 +53,7 @@ pub struct NamedRow {
 }
 
 /// In the order of [`Named`].
-pub static NAMED: [NamedRow; 16] = [
+pub static NAMED: [NamedRow; 18] = [
     NamedRow {
         action: Named::Lock,
         id: "lock",
@@ -181,6 +185,20 @@ pub static NAMED: [NamedRow; 16] = [
             "附加元件",
             "增益集",
         ],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::AlwaysOnTop,
+        id: "always-on-top",
+        display: Text::new("窗口置顶", "Always on Top"),
+        names: &["窗口置顶", "置顶", "取消置顶", "Always on Top", "視窗置頂", "窗口置頂", "置頂", "取消置頂"],
+        confirm: false,
+    },
+    NamedRow {
+        action: Named::UnpinAll,
+        id: "unpin-all",
+        display: Text::new("取消全部置顶", "Unpin All Windows"),
+        names: &["取消全部置顶", "Unpin All Windows", "取消全部置頂"],
         confirm: false,
     },
     NamedRow {
@@ -346,6 +364,8 @@ impl Named {
             | Named::Notes
             | Named::NewNote
             | Named::MyPlugins
+            | Named::AlwaysOnTop
+            | Named::UnpinAll
             | Named::Quit
             | Named::Settings => None,
         }

@@ -48,6 +48,8 @@ features = [
     # The order of the languages of Windows, for the one text in pictures is read in (15-shots).
     "Foundation_Collections",
     "System_UserProfile",
+    # The accent colour, for the border of a window that is kept on top (03-actions).
+    "UI_ViewManagement",
     "Win32_Foundation",
     # Unicode normalisation of a typed amount and its unit.
     "Win32_Globalization",

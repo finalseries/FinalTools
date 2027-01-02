@@ -756,6 +756,8 @@ fn command_press(b: table::Binding, pressed: Hotkey) {
     // The one reading of the window in front a summon makes, classified the same way (D9 included).
     let fg = foreground();
     let Press { front: fg, origin } = press_at(fg);
+    // 03's SAFE-313: what it acts on is followed from here.
+    let _followed = (key.named() == Some(Named::AlwaysOnTop)).then(|| on_top::Pressed::new(origin));
     refresh_monitors();
     let pointer = gui::message_pointer();
     let Some((at, known, visible)) = with(|a| (a.monitors.place_input(pointer), !a.monitors.infos.is_empty(), a.surface.shown() == Some(Mode::Launcher))) else {

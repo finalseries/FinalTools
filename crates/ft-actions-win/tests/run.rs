@@ -355,7 +355,7 @@ fn a_system_without_power_is_inert() {
 fn the_other_named_actions_never_reach_the_system() {
     use ft_actions_core::registry::Named;
     let fake = PowerFake::default();
-    for n in [Named::ClearUsageHistory, Named::WindowInfo, Named::ClipboardHistory, Named::ColorPicker, Named::Notes, Named::NewNote, Named::MyPlugins] {
+    for n in [Named::ClearUsageHistory, Named::WindowInfo, Named::ClipboardHistory, Named::ColorPicker, Named::Notes, Named::NewNote, Named::MyPlugins, Named::AlwaysOnTop, Named::UnpinAll] {
         assert_eq!(run(&Action::Named(n), &fake), Outcome::Failed(Failure::Refused), "{n:?}");
     }
     assert!(fake.asked.lock().unwrap().is_empty());

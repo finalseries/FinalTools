@@ -50,6 +50,8 @@ pub struct ActionSettings {
     /// 搜索引擎列表, in display order (REQ-321).
     pub engines: Vec<Engine>,
     pub terminal: TerminalSetting,
+    /// 置顶窗口的边框 (REQ-364).
+    pub pinned_border: bool,
     /// The built-in actions switched off; they appear nowhere (spec 2.8).
     pub disabled: BTreeSet<Builtin>,
 }
@@ -103,6 +105,7 @@ impl Default for ActionSettings {
             bring_in: BringIn::ThreeSeconds,
             engines: default_engines(),
             terminal: TerminalSetting::default(),
+            pinned_border: true,
             disabled: BTreeSet::new(),
         }
     }
@@ -127,6 +130,7 @@ struct Raw {
     engines: Vec<RawEngine>,
     terminal: Terminal,
     custom_command: String,
+    pinned_border: bool,
     /// Action ids. An id this build does not know is skipped, so a file from a newer build still loads.
     disabled: Vec<String>,
 }
@@ -153,6 +157,7 @@ impl From<&ActionSettings> for Raw {
                 .collect(),
             terminal: s.terminal.choice(),
             custom_command: s.terminal.custom_command().to_owned(),
+            pinned_border: s.pinned_border,
             disabled: s.disabled.iter().filter(|b| **b != SETTINGS).map(|b| b.id().to_owned()).collect(),
         }
     }
@@ -207,6 +212,7 @@ pub fn decode(text: &str) -> Result<ActionSettings, LoadError> {
         bring_in,
         engines,
         terminal,
+        pinned_border: raw.pinned_border,
         disabled: raw.disabled.iter().filter_map(|id| Builtin::from_id(id)).filter(|b| *b != SETTINGS).collect(),
     })
 }

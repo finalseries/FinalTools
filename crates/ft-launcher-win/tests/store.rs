@@ -84,7 +84,7 @@ fn val(g: Group, n: u16) -> Value {
         Group::Launcher => Value::Launcher(Settings { pinned_limit: n, ..Settings::default() }),
         Group::Clipboard => Value::Clipboard(ClipSettings { max_items: u32::from(n), ..ClipSettings::default() }),
         Group::Actions => {
-            let disabled = NAMED.iter().enumerate().filter(|(i, _)| n & (1 << i) != 0).filter_map(|(_, r)| Builtin::from_id(r.id)).collect();
+            let disabled = NAMED.iter().enumerate().filter(|(i, _)| u32::from(n) & (1 << i) != 0).filter_map(|(_, r)| Builtin::from_id(r.id)).collect();
             Value::Actions(ActionSettings { disabled, ..ActionSettings::default() })
         }
         Group::Preferences => {
