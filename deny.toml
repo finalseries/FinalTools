@@ -17,6 +17,7 @@ allow = [
 ]
 confidence-threshold = 0.93
 unused-allowed-license = "allow"
+private = { ignore = true }       # this workspace's own crates (publish = false) may be under the GPL; dependencies may not
 exceptions = []                 # per-crate; each addition is a code-owner-reviewed PR
 
 [sources]
