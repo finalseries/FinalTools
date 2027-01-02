@@ -16,6 +16,8 @@ struct Window {
 struct Fake {
     windows: Vec<Window>,
     asked: Vec<(isize, bool)>,
+    /// What was looked at and asked, in turn.
+    seen: std::cell::RefCell<Vec<(&'static str, isize)>>,
 }
 
 impl Fake {
@@ -45,6 +47,7 @@ impl Fake {
 
 impl Desk for Fake {
     fn target(&self, window: isize) -> Option<Target> {
+        self.seen.borrow_mut().push(("look", window));
         self.windows.iter().find(|w| w.target.window == window).map(|w| w.target)
     }
 
@@ -54,6 +57,7 @@ impl Desk for Fake {
 
     fn ask(&mut self, window: isize, on: bool) -> Result<(), Failure> {
         self.asked.push((window, on));
+        self.seen.borrow_mut().push(("ask", window));
         let w = self.window(window);
         if let Some(failure) = w.refuses {
             return Err(failure);
@@ -160,7 +164,7 @@ fn safe_313_a_window_with_the_handle_of_one_that_closed_is_left_alone() {
     desk.window(2).on_top = true;
     desk.asked.clear();
     top.release(&mut desk);
-    assert!(!top.release_again(&mut desk));
+    assert!(!top.still_there(&desk));
     assert!(desk.asked.is_empty(), "{:?}", desk.asked);
 }
 
@@ -352,18 +356,45 @@ fn req_366_the_end_asks_again_only_while_a_window_is_still_its_own() {
     top.release(&mut desk);
     assert_eq!((kept(&top), top.followed().map(|t| t.window).collect::<Vec<_>>()), (vec![], vec![1, 2, 3]));
     desk.asked.clear();
-    assert!(top.release_again(&mut desk));
-    assert_eq!(desk.asked, [(2, false), (3, false)], "the first came down");
+    assert!(top.still_there(&desk));
+    assert!(desk.asked.is_empty(), "only looked at");
     // Somebody else puts the first on top, and the third closes: its program opens one with its handle, on top.
     desk.window(1).on_top = true;
     desk.closes(3);
     top.closed(3);
     desk.opens(3, 3);
     desk.window(3).on_top = true;
-    desk.asked.clear();
-    assert!(top.release_again(&mut desk));
-    assert_eq!(desk.asked, [(2, false)]);
+    top.release_again(&mut desk);
+    assert_eq!(desk.asked, [(2, false)], "the first had come down");
+    assert!(top.still_there(&desk));
     desk.wakes(2);
-    assert!(!top.release_again(&mut desk));
-    assert_eq!((desk.on_top(), top.followed().count()), (vec![1, 3], 0));
+    assert!(!top.still_there(&desk));
+    desk.window(2).on_top = true;
+    top.release_again(&mut desk);
+    assert_eq!(desk.asked, [(2, false)], "done with");
+    assert_eq!((desk.on_top(), top.followed().count()), (vec![1, 2, 3], 0));
+}
+
+/// Looking at one window takes its time, and another's handle can change hands meanwhile.
+#[test]
+fn safe_313_each_window_is_asked_right_after_it_was_looked_at() {
+    let in_turn = [("look", 1), ("ask", 1), ("look", 2), ("ask", 2)];
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    for end in [false, true] {
+        for n in [1, 2] {
+            toggled(&mut top, &mut desk, n as u64, n);
+            desk.window(n).busy = true;
+        }
+        desk.seen.take();
+        if end { top.release(&mut desk) } else { assert!(top.unpin_all(&mut desk, 3)) }
+        assert_eq!(desk.seen.take(), in_turn);
+        if end {
+            top.release_again(&mut desk);
+            assert_eq!(desk.seen.take(), in_turn);
+        }
+        for n in [1, 2] {
+            desk.wakes(n);
+        }
+        top.answer(&mut desk, 3);
+    }
 }

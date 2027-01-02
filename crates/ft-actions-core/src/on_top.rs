@@ -145,11 +145,7 @@ impl OnTop {
 
     /// REQ-363: asks for every window this program keeps on top to be let go. False when there is none.
     pub fn unpin_all(&mut self, desk: &mut impl Desk, ticket: u64) -> bool {
-        let held = self.held(desk);
-        for t in &held {
-            // One that refuses stays there, and is told of with the answer.
-            let _ = desk.ask(t.window, false);
-        }
+        let held = self.ask_held(desk);
         self.ours.clone_from(&held);
         let any = !held.is_empty();
         if any {
@@ -160,10 +156,23 @@ impl OnTop {
         any
     }
 
-    /// Those of its windows that are still the same windows, and on top or yet to answer.
-    fn held(&self, desk: &impl Desk) -> Vec<Target> {
-        let held = |t: &Target| desk.target(t.window) == Some(*t) && (self.awaited(*t).is_some() || desk.is_on_top(t.window));
-        self.ours.iter().copied().filter(held).collect()
+    /// Whether one of its windows is still the same window, and on top or yet to answer.
+    fn holds(&self, desk: &impl Desk, t: Target) -> bool {
+        desk.target(t.window) == Some(t) && (self.awaited(t).is_some() || desk.is_on_top(t.window))
+    }
+
+    /// Asks all it holds to come down, each as soon as it was looked at: the next may take its time, and this one's handle
+    /// could be another's by then. Those it asked; one that refuses stays there, and is told of with the answer.
+    fn ask_held(&self, desk: &mut impl Desk) -> Vec<Target> {
+        let mut held = self.ours.clone();
+        held.retain(|t| {
+            let holds = self.holds(desk, *t);
+            if holds {
+                let _ = desk.ask(t.window, false);
+            }
+            holds
+        });
+        held
     }
 
     /// The windows that `ticket` waits for, and what they are to be.
@@ -224,29 +233,42 @@ impl OnTop {
     /// The order of the windows changed: one that is not on top any more, with nothing waited for, was let go by
     /// somebody else. Whether there was one.
     pub fn reordered(&mut self, desk: &impl Desk) -> bool {
-        let held = self.held(desk);
+        let held: Vec<Target> = self.windows().filter(|t| self.holds(desk, *t)).collect();
         let lost = held.len() != self.ours.len();
         self.ours = held;
         lost
     }
 
-    /// REQ-366: the program ends, and lets go of every window it keeps on top. [`OnTop::release_again`] looks after those.
+    /// REQ-366: the program ends, and lets go of every window it keeps on top. [`OnTop::still_there`] and
+    /// [`OnTop::release_again`] look after those.
     pub fn release(&mut self, desk: &mut impl Desk) {
-        let held = self.held(desk);
-        for t in &held {
-            let _ = desk.ask(t.window, false);
-        }
+        let held = self.ask_held(desk);
         *self = OnTop { ours: Vec::new(), asked: held.into_iter().map(|t| Asked { ticket: 0, what: What::One(t, false, Since::Nothing) }).collect() };
     }
 
-    /// Asks those that are still on top after [`OnTop::release`] once more. Whether there was one. A window that came down,
-    /// closed or is another one is left alone from then on: who puts it on top later is somebody else.
-    pub fn release_again(&mut self, desk: &mut impl Desk) -> bool {
-        let left: Vec<Target> = self.live().map(|(t, _)| t).filter(|t| desk.target(t.window) == Some(*t) && desk.is_on_top(t.window)).collect();
-        self.asked.retain(|a| matches!(&a.what, What::One(t, _, Since::Nothing) if left.contains(t)));
-        for t in &left {
-            let _ = desk.ask(t.window, false);
-        }
-        !left.is_empty()
+    /// Whether a window is still on top after [`OnTop::release`]. One that came down, closed or is another one is left alone
+    /// from then on: who puts it on top later is somebody else.
+    pub fn still_there(&mut self, desk: &impl Desk) -> bool {
+        self.asked.retain(|a| is_there(desk, a).is_some());
+        !self.asked.is_empty()
+    }
+
+    /// Asks those that are still there once more, each as soon as it was looked at.
+    pub fn release_again(&mut self, desk: &mut impl Desk) {
+        self.asked.retain(|a| {
+            let there = is_there(desk, a);
+            if let Some(t) = there {
+                let _ = desk.ask(t.window, false);
+            }
+            there.is_some()
+        });
+    }
+}
+
+/// The window of `asked` while it has not done what the end of the program asked of it.
+fn is_there(desk: &impl Desk, asked: &Asked) -> Option<Target> {
+    match asked.what {
+        What::One(t, _, Since::Nothing) if desk.target(t.window) == Some(t) && desk.is_on_top(t.window) => Some(t),
+        _ => None,
     }
 }

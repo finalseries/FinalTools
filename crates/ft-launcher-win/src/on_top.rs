@@ -455,7 +455,7 @@ pub fn release() {
     });
     // While many windows change their order at once, the system now and then says yes to one of them and does nothing
     // (measured). Nobody is there to ask again later.
-    while with(|s| s.top.followed().next().is_some()) == Some(true) && Instant::now() < until {
+    while with(|s| s.top.still_there(&System)) == Some(true) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
         let mut msg = MSG::default();
         // SAFETY: looks at this thread's queue and takes nothing out. Windows tells its events meanwhile.
