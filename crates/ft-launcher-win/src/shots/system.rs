@@ -196,6 +196,11 @@ pub mod stand_in {
     }
 }
 
+/// The day it is on this computer.
+pub fn today() -> Day {
+    Clock.today()
+}
+
 /// The calendar and time zone of this computer.
 pub struct Clock;
 

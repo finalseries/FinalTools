@@ -39,11 +39,13 @@ use ft_plugin_core::manifest::App;
 use ft_plugin_core::settings::{Page, Value};
 use ft_plugin_core::version::Version;
 use ft_plugin_store::catalog::{self, Standing};
+use ft_plugin_store::front::{self, Ago, Card, Front};
 use ft_plugin_store::index::Entry;
-use ft_plugin_store::page::Category;
+use ft_plugin_store::news::{self, Kind, News};
+use ft_plugin_store::page::{Category, Image};
 use ft_plugin_store::record::{check_keywords, join_keywords, parse_keywords};
 use ft_plugin_store::text;
-use ft_ui::centre::{Act, Banner, Bar, Block, Cell, Comes, Fact, Fold, Group, Hero, Leaf, Set, Setting, Sheet, Shelf, Shot, Sign, Tabs, Ware, SEARCH, SHEET};
+use ft_ui::centre::{Act, Banner, Bar, Block, Board, Cell, Comes, Cover, Fact, Fold, Group, Hero, Leaf, Set, Setting, Sheet, Shelf, Shot, Sign, Tabs, Tale, Together, Told, Ware, SEARCH, SHEET};
 use ft_ui::picture::Picture;
 
 use super::kit::{self, Button, Event, FieldText, Id, Item, Says, Tone};
@@ -105,6 +107,22 @@ pub mod ids {
     pub const TO_UPDATES: Id = 1640;
     /// 查看全部 of the first category, and from there on of each in its turn.
     pub const SEE_ALL: Id = 1641;
+    /// The large cards of what is new.
+    pub const BOARD: Id = 1650;
+    /// To all that is new.
+    pub const ALL_NEW: Id = 1651;
+    /// The plug-ins that go together.
+    pub const SETS: Id = 1652;
+    /// From a plug-in's page to what its feature changed, and from there to its page.
+    pub const STORY: Id = 1653;
+    pub const DETAILS: Id = 1654;
+    /// To where FinalTools itself is updated.
+    pub const TO_UPDATE: Id = 1655;
+    /// The plug-ins of one that goes together.
+    pub const GROUP: Id = 1656;
+    /// On the page of all that is new, for today, yesterday and earlier: the cards, and the plug-ins without one.
+    pub const CARDS: Id = 1660;
+    pub const UPDATED: Id = 1665;
 }
 
 /// The index as the app holds it.
@@ -114,7 +132,7 @@ pub enum IndexNow {
     NotFetched,
     Fetching,
     /// The list in hand; `refresh_failed` is the line of the last fetch when it failed after this list came.
-    Ready { entries: Arc<Vec<Entry>>, age_secs: u64, refresh_failed: Option<String> },
+    Ready { entries: Arc<Vec<Entry>>, front: Arc<Front>, age_secs: u64, refresh_failed: Option<String> },
     /// The line that says why.
     Failed(String),
 }
@@ -300,6 +318,8 @@ pub struct PluginsNow {
     pub icons: HashMap<String, Picture>,
     /// The store's pictures that are there, by their SHA-256 as the index writes it.
     pub pictures: HashMap<String, Picture>,
+    /// The version of FinalTools that runs.
+    pub program: &'static str,
 }
 
 impl PluginsNow {
@@ -337,6 +357,8 @@ pub enum PluginsAct {
     Look(Option<String>),
     /// The store shows these for what is looked for, each with its first screenshot: those are fetched too.
     Found(Vec<String>),
+    /// What is new shows these pictures, or is about to: they alone of its pictures are kept as they are drawn.
+    New(Vec<(Image, Cut)>),
     /// Install or update the plug-in the index lists under this id, at the version the page showed.
     Install { id: String, version: Version },
     /// Bring in every update that needs no answer of its own ([`PluginsNow::together`]).
@@ -372,6 +394,66 @@ pub enum PluginsAct {
     Keywords(String, Option<Vec<String>>),
 }
 
+/// How large a picture of what is new is needed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// For a large card.
+    Large,
+    /// For a small one.
+    Small,
+    /// Beside what is told of a feature.
+    Beside,
+}
+
+impl Cut {
+    /// What the picture with this SHA-256 is kept under.
+    pub fn key(self, sha256: &str) -> String {
+        let cut = match self {
+            Cut::Large => "card",
+            Cut::Small => "small card",
+            Cut::Beside => "beside",
+        };
+        format!("{sha256} {cut}")
+    }
+}
+
+/// What the page that is no tab of the store ([`PageId::PluginPage`]) is about.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Place {
+    /// The plug-in with this id.
+    Plugin(String),
+    /// The new feature of that one.
+    Story(String),
+    /// The new feature of FinalTools itself with this title.
+    Own(String),
+    /// All that is new.
+    News,
+    /// The plug-ins that go together under this title.
+    Together(String),
+}
+
+impl Place {
+    /// The plug-in it is about.
+    fn plugin(&self) -> Option<&str> {
+        match self {
+            Place::Plugin(id) | Place::Story(id) => Some(id),
+            Place::Own(_) | Place::News | Place::Together(_) => None,
+        }
+    }
+}
+
+impl From<String> for Place {
+    fn from(id: String) -> Place {
+        Place::Plugin(id)
+    }
+}
+
+impl From<&str> for Place {
+    fn from(id: &str) -> Place {
+        Place::Plugin(id.into())
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct PluginsHooks {
     /// The values the pages show now; `None` before the app's service started.
@@ -386,8 +468,10 @@ pub struct PluginsHooks {
 pub enum Way {
     /// The store, looking for this.
     Store(String),
-    /// The page of this plug-in.
-    Page(String),
+    /// The page of this plug-in, or another of the store's.
+    Page(Place),
+    /// The settings page on which FinalTools itself is updated.
+    Update,
     /// 我的扩展, with this plug-in chosen.
     Manage(String),
     /// The input window, with this plug-in up.
@@ -432,6 +516,16 @@ struct Live {
     now: PluginsNow,
     /// The last list there was: what the pages show while another is fetched.
     entries: Arc<Vec<Entry>>,
+    front: Arc<Front>,
+    /// The day it is here, `YYYY-MM-DD`.
+    today: String,
+    /// The large card that shows, and the one that did before it.
+    card: Option<String>,
+    card_before: Option<String>,
+    /// The cards that are in sight on the page of all that is new.
+    in_sight: Vec<(Id, usize)>,
+    /// The pictures of what is new that were asked for last.
+    asked: Vec<(Image, Cut)>,
     /// The store's box, and what it shows while that is empty.
     query: String,
     tab: Tab,
@@ -439,10 +533,10 @@ struct Live {
     searches: u32,
     /// The plug-ins whose first screenshots were asked for last.
     found: Vec<String>,
-    /// The plug-in whose page [`PageId::PluginPage`] is.
-    of: Option<String>,
-    /// Those whose pages led to it, the last one last, each with the number of its place; and the number of this one.
-    trail: Vec<(String, u32)>,
+    /// What [`PageId::PluginPage`] is about.
+    of: Option<Place>,
+    /// The pages that led to it, the last one last, each with the number of its place; and the number of this one.
+    trail: Vec<(Place, u32)>,
     visit: u32,
     /// The last number given to one: none is given twice, so that no page begins where another was left.
     visits: u32,
@@ -515,14 +609,16 @@ pub fn create(id: PageId, back: bool) -> bool {
     let was = LIVE.with(|l| l.borrow_mut().take());
     let of = was.as_ref().and_then(|l| l.of.clone());
     // While another list is fetched the page shows the one there was.
-    let entries = was.as_ref().map(|l| l.entries.clone()).unwrap_or_default();
+    let (entries, front) = was.as_ref().map(|l| (l.entries.clone(), l.front.clone())).unwrap_or_default();
     if id == PageId::PluginPage && of.is_none() {
         LIVE.with(|l| *l.borrow_mut() = was);
         return false;
     }
+    // Those a page no longer shows are let go by what the next one asks for ([`look_at_what_is_new`]).
+    let asked = was.as_ref().map(|l| l.asked.clone()).unwrap_or_default();
     let kept = was.filter(|_| back || id == PageId::PluginPage);
     let mut live = match kept {
-        Some(l) => Live { page: id, ask: None, large: None, confirm_remove: None, trail: Vec::new(), visit: l.visits + 1, visits: l.visits + 1, ..l },
+        Some(l) => Live { page: id, ask: None, large: None, confirm_remove: None, card_before: None, in_sight: Vec::new(), trail: Vec::new(), visit: l.visits + 1, visits: l.visits + 1, ..l },
         None => Live {
             page: id,
             // A step that came to nothing is said when the page is next opened; one that did what was asked shows on the
@@ -530,6 +626,12 @@ pub fn create(id: PageId, back: bool) -> bool {
             seen: now.outcomes.iter().filter(|o| o.ok).cloned().collect(),
             now: now.clone(),
             entries,
+            front,
+            today: today(),
+            card: None,
+            card_before: None,
+            in_sight: Vec::new(),
+            asked,
             query: String::new(),
             tab: Tab::default(),
             searches: 0,
@@ -554,7 +656,7 @@ pub fn create(id: PageId, back: bool) -> bool {
     own_at_once();
     if with_live(|l| may_connect(&l.now)).unwrap_or(false) {
         if id != PageId::PluginsInstalled {
-            look_first(with_live(|l| l.of.clone().filter(|_| id == PageId::PluginPage)).flatten());
+            look_first(with_live(|l| l.of.as_ref().filter(|_| id == PageId::PluginPage).and_then(with_shots)).flatten());
         }
         if with_live(|l| wants_index(id, back, &l.now)).unwrap_or(false) {
             act(PluginsAct::Renew);
@@ -581,10 +683,14 @@ pub fn language_changed() {
 fn take(l: &mut Live, now: PluginsNow) {
     l.seen.retain(|o| now.outcomes.contains(o));
     match &now.index {
-        IndexNow::Ready { entries, .. } => l.entries.clone_from(entries),
+        IndexNow::Ready { entries, front, .. } => {
+            l.entries.clone_from(entries);
+            l.front.clone_from(front);
+        }
         IndexNow::Fetching => {}
-        IndexNow::NotFetched | IndexNow::Failed(_) => l.entries = Arc::default(),
+        IndexNow::NotFetched | IndexNow::Failed(_) => (l.entries, l.front) = Default::default(),
     }
+    l.today = today();
     // The list that came has none of the category shown, and so no tab for it.
     if matches!(now.index, IndexNow::Ready { .. }) && !tabs(l).contains(&l.tab) {
         l.tab = Tab::Front;
@@ -653,6 +759,18 @@ fn settle() {
             l.places.push(place);
         }
     });
+    look_at_what_is_new();
+}
+
+/// The app hears which pictures of what is new the page needs, when those are others.
+fn look_at_what_is_new() {
+    let new = with_live(|l| {
+        let new = new_pictures(l);
+        (new != l.asked).then(|| l.asked.clone_from(&new)).map(|()| new)
+    });
+    if let Some(new) = new.flatten() {
+        act(PluginsAct::New(new));
+    }
 }
 
 /// The plug-in chosen hears what its settings are set to.
@@ -711,12 +829,13 @@ pub fn place() -> u32 {
 /// where there is none.
 pub(super) fn step_back() -> bool {
     let up = with_live(|l| {
-        let (id, visit) = l.trail.pop().filter(|_| l.page == PageId::PluginPage)?;
-        (l.ask, l.large, l.visit, l.of) = (None, None, visit, Some(id.clone()));
-        Some(id)
+        let (place, visit) = l.trail.pop().filter(|_| l.page == PageId::PluginPage)?;
+        (l.ask, l.large, l.visit, l.of) = (None, None, visit, Some(place.clone()));
+        l.in_sight.clear();
+        Some(place)
     });
-    if let Some(id) = up.flatten() {
-        look_at(id);
+    if let Some(place) = up.flatten() {
+        look_at(&place);
         return true;
     }
     let below = with_live(|l| (l.page == PageId::PluginsInstalled && l.own.place().is_some()).then(|| l.own.commit_all())).flatten();
@@ -751,10 +870,16 @@ pub fn query() -> String {
 /// The store looks for `text`.
 pub fn search(text: &str) {
     with_live(|l| looks_for(l, text));
+    look_at_what_is_new();
 }
 
 fn is_searching(l: &Live) -> bool {
     !l.query.trim().is_empty()
+}
+
+/// The store shows 发现, where what is new stands.
+fn shows_front(l: &Live) -> bool {
+    l.tab == Tab::Front && !is_searching(l)
 }
 
 fn looks_for(l: &mut Live, text: &str) {
@@ -765,33 +890,39 @@ fn looks_for(l: &mut Live, text: &str) {
     }
 }
 
-/// The page of plug-in `id` is the one to show next.
-pub fn turn_to(id: &str) {
-    with_live(|l| l.of = Some(id.to_string()));
+/// The page that is the one to show next.
+pub fn turn_to(place: &Place) {
+    with_live(|l| l.of = Some(place.clone()));
 }
 
-/// From the page of a plug-in to that of `id`; false where no such page shows.
-pub(super) fn go_on(id: &str) -> bool {
+/// From the page of a plug-in, or another like it, to that of `place`; false where no such page shows.
+pub(super) fn go_on(place: &Place) -> bool {
     let goes = with_live(|l| {
         let from = l.of.clone().filter(|_| l.page == PageId::PluginPage)?;
         l.trail.push((from, l.visit));
         l.visits += 1;
-        (l.ask, l.large, l.visit, l.of) = (None, None, l.visits, Some(id.to_string()));
+        (l.ask, l.large, l.visit, l.of) = (None, None, l.visits, Some(place.clone()));
+        l.in_sight.clear();
         Some(())
     });
     if goes.flatten().is_some() {
-        look_at(id.to_string());
+        look_at(place);
         return true;
     }
     false
 }
 
 /// The pictures of the plug-in whose page shows now are fetched first.
-fn look_at(id: String) {
+fn look_at(place: &Place) {
     settle();
     if with_live(|l| may_connect(&l.now)).unwrap_or(false) {
-        look_first(Some(id));
+        look_first(with_shots(place));
     }
+}
+
+/// The plug-in whose screenshots the page shows.
+fn with_shots(place: &Place) -> Option<String> {
+    if let Place::Plugin(id) = place { Some(id.clone()) } else { None }
 }
 
 /// The pictures of this plug-in, or only the icons, are fetched, and no longer those of what was found before.
@@ -800,10 +931,20 @@ fn look_first(of: Option<String>) {
     act(PluginsAct::Look(of));
 }
 
-/// Where the way back from a plug-in's page leads, when that is the store or another plug-in's page.
+/// What a page is called where the way back leads to it.
+fn called(l: &Live, place: &Place) -> String {
+    match place {
+        Place::Plugin(id) => l.entries.iter().find(|e| e.id == *id).map_or(id.as_str(), Entry::shown_name).to_string(),
+        Place::Story(_) | Place::Own(_) => text::STORY.to_string(),
+        Place::News => text::ALL_NEW.to_string(),
+        Place::Together(title) => together(l, title).map_or(title.as_str(), |c| c.shown().0).to_string(),
+    }
+}
+
+/// Where the way back from a plug-in's page, or another like it, leads, when that is the store or another such page.
 pub fn leads_back(store: bool) -> Option<String> {
     with_live(|l| match l.trail.last() {
-        Some((id, _)) => Some(l.entries.iter().find(|e| e.id == *id).map_or(id.as_str(), Entry::shown_name).to_string()),
+        Some((place, _)) => Some(called(l, place)),
         None if !store => None,
         None if is_searching(l) => Some(tr!("搜索结果", "Search Results").to_string()),
         None => Some(l.tab.title().to_string()),
@@ -960,24 +1101,162 @@ fn listed_here(l: &Live) -> Vec<&Entry> {
 
 /// Others of the category of the plug-in whose page it is.
 fn alike(l: &Live) -> Vec<&Entry> {
-    let Some((e, category)) = shown_entry(l).and_then(|e| Some((e, category_of(e)?))) else { return Vec::new() };
+    let of = shown_entry(l).filter(|_| matches!(l.of, Some(Place::Plugin(_))));
+    let Some((e, category)) = of.and_then(|e| Some((e, category_of(e)?))) else { return Vec::new() };
     l.entries.iter().filter(|other| category_of(other) == Some(category) && other.id != e.id).take(FIRST).collect()
 }
 
-/// The plug-in on row `row` of one of the store's lists.
+/// The plug-in on row `row` of one of the store's lists, or whose card it is.
 fn on_list(l: &Live, list: Id, row: usize) -> Option<&Entry> {
-    let rows = match (l.page, list) {
-        (PageId::PluginStore, ids::STORE_LIST) => listed_here(l),
-        (PageId::PluginPage, ids::ALIKE) => alike(l),
-        _ => return None,
+    let rows = match (l.page, list, &l.of) {
+        (PageId::PluginStore, ids::STORE_LIST, _) => listed_here(l),
+        (PageId::PluginPage, ids::ALIKE, _) => alike(l),
+        (PageId::PluginPage, ids::GROUP, Some(Place::Together(title))) => together(l, title).map(|c| of_these(l, &c.plugins)).unwrap_or_default(),
+        (PageId::PluginPage, _, Some(Place::News)) if list >= ids::UPDATED => updated_then(l, GROUPS.get((list - ids::UPDATED) as usize)?.0),
+        _ => return on_card(l, list, row)?.entry,
     };
     rows.get(row).copied()
 }
 
+/// The card on place `at` of one of the rows of cards.
+fn on_card(l: &Live, list: Id, at: usize) -> Option<Card<'_>> {
+    let cards = match (l.page, list, &l.of) {
+        (PageId::PluginStore, ids::BOARD, _) => cards(l),
+        (PageId::PluginPage, _, Some(Place::News)) if (ids::CARDS..ids::UPDATED).contains(&list) => news_then(l, GROUPS.get((list - ids::CARDS) as usize)?.0),
+        _ => return None,
+    };
+    cards.get(at).copied()
+}
+
+/// The page that a press on a row, a card or what goes together leads to.
+fn behind(l: &Live, list: Id, at: usize) -> Option<Place> {
+    if (l.page, list) == (PageId::PluginStore, ids::SETS) {
+        return l.front.collections.get(at).map(|c| Place::Together(c.title.clone()));
+    }
+    Some(match on_card(l, list, at) {
+        Some(Card { entry: None, news }) => Place::Own(news.title.clone()),
+        Some(Card { entry: Some(e), news }) if news.kind == Kind::Feature => Place::Story(e.id.clone()),
+        Some(Card { entry: Some(e), .. }) => e.id.clone().into(),
+        None => on_list(l, list, at)?.id.clone().into(),
+    })
+}
+
+/// The times of what is new, each a part of the page of it.
+const GROUPS: [(Ago, Text); 3] = [(Ago::Today, text::TODAY), (Ago::Yesterday, text::YESTERDAY), (Ago::Earlier, text::EARLIER)];
+
+/// All that is new, and of it the large cards.
+fn news(l: &Live) -> Vec<Card<'_>> {
+    front::news(&l.front.news, &l.entries, &l.today)
+}
+
+fn cards(l: &Live) -> Vec<Card<'_>> {
+    let mut all = news(l);
+    all.truncate(front::MAX_CARDS);
+    all
+}
+
+/// What is new of one of [`GROUPS`]: with a card, and without.
+fn news_then(l: &Live, ago: Ago) -> Vec<Card<'_>> {
+    cards_then(l, &news(l), ago)
+}
+
+fn updated_then(l: &Live, ago: Ago) -> Vec<&Entry> {
+    rows_then(l, &front::updated(&l.entries, &l.today), ago)
+}
+
+/// The same, of all there is.
+fn cards_then<'a>(l: &Live, all: &[Card<'a>], ago: Ago) -> Vec<Card<'a>> {
+    all.iter().filter(|c| front::ago(&c.news.date, &l.today) == ago).copied().collect()
+}
+
+fn rows_then<'a>(l: &Live, all: &[(&'a Entry, &str)], ago: Ago) -> Vec<&'a Entry> {
+    all.iter().filter(|(_, day)| front::ago(day, &l.today) == ago).map(|(e, _)| *e).collect()
+}
+
+/// What tells a card from the others.
+fn key_of(card: &Card) -> String {
+    card.entry.map_or_else(|| format!("FinalTools {}", card.news.title), |e| e.id.clone())
+}
+
+/// The large card that shows, of `cards`.
+fn card_shown(l: &Live, cards: &[Card]) -> usize {
+    l.card.as_ref().and_then(|key| cards.iter().position(|c| key_of(c) == *key)).unwrap_or(0)
+}
+
+fn together<'a>(l: &'a Live, title: &str) -> Option<&'a news::Collection> {
+    l.front.collections.iter().find(|c| c.title == title)
+}
+
+fn of_these<'a>(l: &'a Live, ids: &[String]) -> Vec<&'a Entry> {
+    ids.iter().filter_map(|id| l.entries.iter().find(|e| e.id == *id)).collect()
+}
+
+/// The news that the page tells of.
+fn told_of(l: &Live) -> Option<Card<'_>> {
+    match l.of.as_ref()? {
+        Place::Own(title) => l.front.news.iter().find(|n| n.title == *title).map(|news| Card { entry: None, news }),
+        // The list that came meanwhile may have other news of it.
+        Place::Story(_) => shown_entry(l).and_then(|e| Some(Card { entry: Some(e), news: e.page.as_ref()?.news.as_ref().filter(|n| n.kind == Kind::Feature)? })),
+        _ => None,
+    }
+}
+
+/// The pictures of what is new for what shows. Of the large ones no more than four are kept: the card that shows, those
+/// beside it, and the one it came after, which is on its way out.
+fn new_pictures(l: &Live) -> Vec<(Image, Cut)> {
+    let of = |news: &News, cut: Cut| (news.cover.image.clone(), cut);
+    let mut out: Vec<(Image, Cut)> = Vec::new();
+    if !may_connect(&l.now) || !matches!(l.page, PageId::PluginStore | PageId::PluginPage) {
+        return out;
+    }
+    let all = news(l);
+    let cards = &all[..all.len().min(front::MAX_CARDS)];
+    let (at, many) = (card_shown(l, cards), cards.len());
+    let shown = cards.get(at).map(|c| of(c.news, Cut::Large));
+    if l.page == PageId::PluginStore {
+        // On no other tab, and not among what is found.
+        if !shows_front(l) {
+            return out;
+        }
+        let before = l.card_before.as_ref().and_then(|key| cards.iter().find(|c| key_of(c) == *key));
+        let beside = [1, many.saturating_sub(1)].into_iter().filter(|_| many > 1).map(|by| &cards[(at + by) % many]);
+        out.extend(shown);
+        out.extend(beside.chain(before).map(|c| of(c.news, Cut::Large)));
+    } else {
+        if let Some(card) = told_of(l) {
+            out.push(of(card.news, Cut::Large));
+            out.extend(card.news.sections.iter().filter_map(|s| Some((s.image.clone()?, Cut::Beside))));
+        }
+        if matches!(l.of, Some(Place::News)) {
+            let groups = GROUPS.map(|(ago, _)| cards_then(l, &all, ago));
+            out.extend(l.in_sight.iter().filter_map(|(list, at)| groups.get(list.checked_sub(ids::CARDS)? as usize)?.get(*at)).map(|c| of(c.news, Cut::Small)));
+        }
+        // It is there when the way leads back to it.
+        out.extend(shown.filter(|s| l.asked.contains(s)));
+    }
+    let mut keys = Vec::new();
+    out.retain(|(image, cut)| {
+        let key = cut.key(&image.sha256);
+        let first = !keys.contains(&key);
+        keys.push(key);
+        first
+    });
+    out
+}
+
+/// The day it is by this computer's calendar. In a test it is always the same.
+fn today() -> String {
+    if cfg!(test) {
+        return "2027-01-01".into();
+    }
+    let day = crate::shots::today();
+    format!("{:04}-{:02}-{:02}", day.year, day.month, day.day)
+}
+
 /// The entry of the plug-in whose page it is.
 fn shown_entry(l: &Live) -> Option<&Entry> {
-    let id = l.of.as_ref()?;
-    l.entries.iter().find(|e| &e.id == id)
+    let id = l.of.as_ref()?.plugin()?;
+    l.entries.iter().find(|e| e.id == id)
 }
 
 /// Why this build cannot install an entry that stands so.
@@ -1170,20 +1449,28 @@ fn update(entry: Option<Entry>) {
 /// Where what the person did leads, when it is off the page.
 pub fn leads(event: &Event) -> Option<Way> {
     with_live(|l| {
-        let shown = || l.of.clone().filter(|id| is_here(&l.now, id));
+        let shown = || l.of.as_ref()?.plugin().filter(|id| is_here(&l.now, id)).map(String::from);
         match (l.page, event) {
-            (_, Event::Select(list @ (ids::STORE_LIST | ids::ALIKE), row)) => on_list(l, *list, *row).map(|e| Way::Page(e.id.clone())),
-            (PageId::PluginStore, Event::Enter(SEARCH)) if is_searching(l) => listed_here(l).first().map(|e| Way::Page(e.id.clone())),
-            (_, Event::Press(list @ (ids::STORE_LIST | ids::ALIKE), row)) => {
-                let e = on_list(l, *list, *row).filter(|e| verb_of(l, e).is_none())?;
+            (_, Event::Select(list, row)) => behind(l, *list, *row).map(Way::Page),
+            (PageId::PluginStore, Event::Enter(SEARCH)) if is_searching(l) => listed_here(l).first().map(|e| Way::Page(e.id.clone().into())),
+            (_, Event::Press(list, row)) => {
+                let card = on_card(l, *list, *row);
+                if card.is_some_and(|c| c.entry.is_none() && is_to_come(l, c.news)) {
+                    return Some(Way::Update);
+                }
+                let e = card.map_or_else(|| on_list(l, *list, *row), |c| c.entry).filter(|e| verb_of(l, e).is_none())?;
                 let p = installed_of(&l.now, &e.id)?;
                 Some(if p.opens() { Way::Open(e.id.clone()) } else { Way::Manage(e.id.clone()) })
             }
             (PageId::PluginStore, Event::Click(ids::TO_UPDATES)) => listed_ids(&l.now).next().cloned().map(Way::Manage),
+            (PageId::PluginStore, Event::Click(ids::ALL_NEW)) => Some(Way::Page(Place::News)),
+            (PageId::PluginPage, Event::Click(ids::STORY)) => shown_entry(l).map(|e| Way::Page(Place::Story(e.id.clone()))),
+            (PageId::PluginPage, Event::Click(ids::DETAILS)) => shown_entry(l).map(|e| Way::Page(e.id.clone().into())),
+            (PageId::PluginPage, Event::Click(ids::TO_UPDATE)) => told_of(l).filter(|c| c.entry.is_none() && is_to_come(l, c.news)).map(|_| Way::Update),
             (PageId::PluginPage, Event::Click(ids::MANAGE)) => shown().map(Way::Manage),
             (PageId::PluginPage, Event::Click(ids::OPEN)) => shown().filter(|id| installed_of(&l.now, id).is_some_and(InstalledNow::opens)).map(Way::Open),
             (PageId::PluginsInstalled, Event::Click(ids::OPEN)) => loaded(l).filter(|p| p.opens()).map(|p| Way::Open(p.id.clone())),
-            (PageId::PluginsInstalled, Event::Click(ids::VIEW)) => l.chosen.clone().filter(|id| l.entries.iter().any(|e| &e.id == id)).map(Way::Page),
+            (PageId::PluginsInstalled, Event::Click(ids::VIEW)) => l.chosen.clone().filter(|id| l.entries.iter().any(|e| &e.id == id)).map(|id| Way::Page(id.into())),
             (PageId::PluginsInstalled, Event::Click(ids::TO_STORE)) => Some(Way::Store(String::new())),
             (PageId::PluginsInstalled, Event::Click(id)) => l.own.opens(*id).and_then(|input| Some(Way::OpenWith(loaded(l)?.id.clone(), input))),
             _ => None,
@@ -1250,6 +1537,7 @@ fn turn_tab(tab: impl FnOnce(&Live) -> Option<Tab>) {
         l.tab = tab(l)?;
         Some(!std::mem::take(&mut l.query).is_empty())
     });
+    look_at_what_is_new();
     if emptied.flatten() == Some(true) {
         super::boxed();
     }
@@ -1261,7 +1549,8 @@ fn store_event(event: &Event) -> bool {
         Event::Choose(ids::TABS, at) => turn_tab(|l| tabs(l).get(*at).copied()),
         Event::Click(ids::SHOW_ALL) => turn_tab(|_| Some(Tab::All)),
         Event::Click(id) if (ids::SEE_ALL..ids::SEE_ALL + CATEGORIES.len() as Id).contains(id) => turn_tab(|_| CATEGORIES.get((id - ids::SEE_ALL) as usize).map(|c| Tab::Of(*c))),
-        Event::Press(ids::STORE_LIST, row) => press_on(ids::STORE_LIST, *row),
+        Event::Press(list @ (ids::STORE_LIST | ids::BOARD), row) => press_on(*list, *row),
+        Event::Choose(ids::BOARD, at) => turn_card(*at),
         Event::Click(ids::REFRESH | ids::RETRY) => fetch_index(),
         Event::Click(ids::UPDATE_ALL) if with_live(|l| updates(l).is_some()).unwrap_or(false) => bring_all(),
         _ => return false,
@@ -1269,14 +1558,34 @@ fn store_event(event: &Event) -> bool {
     true
 }
 
+/// Another of the large cards shows.
+fn turn_card(at: usize) {
+    with_live(|l| {
+        let all = cards(l);
+        let shown = all.get(card_shown(l, &all)).map(key_of);
+        let Some(next) = all.get(at).map(key_of).filter(|next| shown.as_ref() != Some(next)) else { return };
+        (l.card_before, l.card) = (shown, Some(next));
+    });
+    settle();
+}
+
 fn page_event(event: &Event) -> bool {
     match event {
         Event::Click(ids::GET) => {
-            if let Some(id) = with_live(|l| l.of.clone()).flatten() {
+            if let Some(id) = with_live(|l| l.of.as_ref()?.plugin().map(String::from)).flatten() {
                 ask(&id);
             }
         }
-        Event::Press(ids::ALIKE, row) => press_on(ids::ALIKE, *row),
+        Event::Press(list, row) => press_on(*list, *row),
+        Event::Seen(list, at, seen) => {
+            with_live(|l| {
+                l.in_sight.retain(|one| *one != (*list, *at));
+                if *seen {
+                    l.in_sight.push((*list, *at));
+                }
+            });
+            settle();
+        }
         Event::Click(ids::RETRY) => fetch_index(),
         Event::Choose(ids::SHOTS | SHEET, at) => {
             with_live(|l| {
@@ -1515,8 +1824,14 @@ fn store_drawn(l: &Live) -> Drawn {
     let shown = |id: &str| parts.iter().flat_map(|p| &p.entries).any(|e| e.id == id);
     items.extend(now.getting.iter().filter(|g| !g.waits && !shown(&g.id)).map(|g| kit::note(&g.line)));
     items.extend(now.outcomes.iter().filter(|o| !l.seen.contains(o) && !o.plugin.as_deref().is_some_and(shown)).map(|o| line(&(o.text.clone(), !o.ok))));
-    items.extend(updates(l).into_iter().flat_map(|b| [Item::Banner(b), Item::Gap]));
     let searching = is_searching(l);
+    if shows_front(l) {
+        items.extend(board(l).into_iter().flat_map(|b| [Item::Board(b), Item::Gap]));
+    }
+    items.extend(updates(l).into_iter().flat_map(|b| [Item::Banner(b), Item::Gap]));
+    if shows_front(l) && !l.front.collections.is_empty() {
+        items.extend([Item::Sets { id: ids::SETS, sets: l.front.collections.iter().map(|c| set(l, c)).collect() }, Item::Gap]);
+    }
     let some = parts.iter().any(|p| !p.entries.is_empty());
     let shelves = parts.iter().map(|p| Shelf {
         title: p.title.clone(),
@@ -1558,8 +1873,59 @@ fn updates(l: &Live) -> Option<Banner> {
         pictures: waiting.iter().map(|id| icon(now, &l.entries, id)).collect(),
         name: text::updates(waiting.len()),
         line: waiting.iter().map(|id| name(id)).collect::<Vec<_>>().join(tr!("、", ", ")),
-        button: update_all(l).unwrap_or_else(|| kit::button(ids::TO_UPDATES, text::SEE.s())),
+        button: Some(update_all(l).unwrap_or_else(|| kit::button(ids::TO_UPDATES, text::SEE.s()))),
     })
+}
+
+/// The large cards, and the way to all that is new, which is there without a card too.
+fn board(l: &Live) -> Option<Board> {
+    let cards = cards(l);
+    let all = !cards.is_empty() || !front::updated(&l.entries, &l.today).is_empty();
+    all.then(|| Board { id: ids::BOARD, shown: card_shown(l, &cards), tales: cards.iter().map(|c| tale(l, c, Cut::Large)).collect(), all: Some(kit::button(ids::ALL_NEW, text::SEE_NEW.s())) })
+}
+
+/// A card, with its picture so large.
+fn tale(l: &Live, card: &Card, cut: Cut) -> Tale {
+    let news = card.news.shown();
+    let (picture, name, end) = match card.entry {
+        Some(e) => (icon(&l.now, &l.entries, &e.id), e.shown_name().to_string(), act_of(l, e)),
+        None => (logo(), PROGRAM.to_string(), is_to_come(l, &news).then(|| Act { label: text::UPDATE.into(), enabled: true, ..Act::default() })),
+    };
+    let feature = news.kind == Kind::Feature;
+    Tale {
+        key: key_of(card),
+        cover: Cover { picture: l.now.pictures.get(&cut.key(&news.cover.image.sha256)).cloned(), ground: news::colour(&news.cover.background).unwrap_or_default(), ink: news.cover.ink.rgb() },
+        mark: if feature { text::NEW_FEATURE } else { text::IS_NEW }.into(),
+        fresh: !feature,
+        when: text::came(&news.date, &l.today, feature.then_some(news.since.as_str())),
+        title: news.title.clone(),
+        line: news.lead.clone(),
+        points: news.points.clone(),
+        picture,
+        name,
+        end,
+        more: if feature { text::STORY.into() } else { String::new() },
+    }
+}
+
+/// What the program itself is called, in either language.
+const PROGRAM: &str = "FinalTools";
+
+/// The program's logo as it stands where a plug-in has its icon.
+fn logo() -> Option<Picture> {
+    thread_local!(static LOGO: Option<Picture> = crate::app::large_logo());
+    LOGO.with(Clone::clone)
+}
+
+/// Whether a feature of FinalTools itself is of a version later than the one that runs.
+fn is_to_come(l: &Live, news: &News) -> bool {
+    Version::parse(&news.since).zip(Version::parse(l.now.program)).is_some_and(|(since, runs)| runs < since)
+}
+
+/// Plug-ins that go together, as a card.
+fn set(l: &Live, c: &news::Collection) -> Together {
+    let (title, line) = c.shown();
+    Together { key: c.title.clone(), title: title.into(), line: line.into(), ground: news::colour(&c.background).unwrap_or_default(), ink: c.ink.rgb(), pictures: of_these(l, &c.plugins).into_iter().map(|e| icon(&l.now, &l.entries, &e.id)).collect() }
 }
 
 /// What a picture of the store is kept under where it is only shown small.
@@ -1584,14 +1950,19 @@ fn ware(l: &Live, e: &Entry) -> Ware {
         Standing::Broken => (broken_of(now, &e.id).map(why).unwrap_or_default(), Tone::Warning),
         _ => (summary(e), Tone::Secondary),
     });
-    let end = if let Some(g) = now.getting(&e.id) {
+    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end: act_of(l, e), ..Ware::default() }
+}
+
+/// The button of a plug-in's row, or card.
+fn act_of(l: &Live, e: &Entry) -> Option<Act> {
+    let now = &l.now;
+    if let Some(g) = now.getting(&e.id) {
         Some(Act { label: underway(g).into(), sign: ring(g), ..Act::default() })
-    } else if let Some(label) = verb(&standing, broken_of(now, &e.id)) {
+    } else if let Some(label) = verb_of(l, e) {
         Some(Act { label: label.into(), strong: false, enabled: can_get(now, &e.id), sign: None })
     } else {
         installed_of(now, &e.id).map(|p| Act { label: if p.opens() { text::OPEN } else { text::MANAGE }.into(), strong: false, enabled: true, sign: None })
-    };
-    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end, ..Ware::default() }
+    }
 }
 
 /// In the button's place while it comes: how much of it has, when that is known.
@@ -1620,13 +1991,124 @@ fn fact(name: &str, text: impl Into<String>) -> Option<Fact> {
     (!text.is_empty()).then(|| Fact { name: name.into(), text, ..Fact::default() })
 }
 
+/// The page that is no tab of the store.
 fn page_items(l: &Live) -> Vec<Item> {
     let now = &l.now;
     let mut out: Vec<Item> = now.alerts.iter().map(|a| kit::warn(a)).collect();
-    let Some(e) = shown_entry(l) else {
-        out.extend(if l.entries.is_empty() && !matches!(now.index, IndexNow::Ready { .. }) { no_list(now) } else { vec![kit::note(text::NOT_LISTED.s())] });
+    if l.entries.is_empty() && !matches!(now.index, IndexNow::Ready { .. }) {
+        out.extend(no_list(now));
         return out;
+    }
+    let shown = match &l.of {
+        Some(Place::Plugin(_)) => shown_entry(l).map(|e| plugin_items(l, e)),
+        Some(Place::Story(_) | Place::Own(_)) => told_of(l).map(|card| story_items(l, &card)),
+        Some(Place::News) => Some(news_items(l)),
+        Some(Place::Together(title)) => together(l, title).map(|c| together_items(l, c)),
+        None => None,
     };
+    out.extend(shown.unwrap_or_else(|| vec![kit::note(text::NOT_LISTED.s())]));
+    out
+}
+
+/// What of a step with plug-ins no row on the page says: what the last one came to, and that the list could not be had.
+fn said_here(l: &Live, shown: &dyn Fn(&str) -> bool) -> Vec<Item> {
+    let now = &l.now;
+    let status = store_status(now).filter(|(_, warns)| *warns);
+    let said = now.outcomes.iter().filter(|o| !l.seen.contains(o) && !o.plugin.as_deref().is_some_and(shown));
+    status.iter().map(line).chain(said.map(|o| line(&(o.text.clone(), !o.ok)))).collect()
+}
+
+/// All that is new, by when it came.
+fn news_items(l: &Live) -> Vec<Item> {
+    let mut out = vec![Item::Name { title: text::ALL_NEW.into(), note: String::new() }];
+    let (told, listed) = (news(l), front::updated(&l.entries, &l.today));
+    out.extend(said_here(l, &|id| listed.iter().any(|(e, _)| e.id == id)));
+    let mut some = false;
+    for (at, (ago, title)) in GROUPS.iter().enumerate() {
+        let (cards, rows) = (cards_then(l, &told, *ago), rows_then(l, &listed, *ago));
+        let mut title = title.to_string();
+        some |= !cards.is_empty() || !rows.is_empty();
+        if !cards.is_empty() {
+            let tales = cards.iter().map(|c| tale(l, c, Cut::Small)).collect();
+            out.extend([Item::Gap, Item::Tales { id: ids::CARDS + at as Id, title: std::mem::take(&mut title), tales }]);
+        }
+        if !rows.is_empty() {
+            let brought = |e: &Entry| text::version_brought(&e.version, e.shown_page().and_then(|p| p.changes.first().cloned()).as_deref());
+            let rows = rows.into_iter().map(|e| {
+                let ware = ware(l, e);
+                // A step, or why it cannot be installed, goes before what is new.
+                if said_of(l, e, true).is_none() && ware.tone == Tone::Secondary { Ware { line: brought(e), ..ware } } else { ware }
+            });
+            out.extend([Item::Gap, Item::Goods { id: ids::UPDATED + at as Id, shelves: vec![Shelf { title, more: None, rows: rows.collect() }], empty: Vec::new() }]);
+        }
+    }
+    if !some {
+        out.extend([Item::Gap, kit::note(text::NOTHING_NEW.s())]);
+    }
+    out
+}
+
+/// The plug-ins that go together.
+fn together_items(l: &Live, c: &news::Collection) -> Vec<Item> {
+    let (title, note) = c.shown();
+    let mut out = vec![Item::Name { title: title.into(), note: note.into() }];
+    out.extend(said_here(l, &|id| c.plugins.iter().any(|p| p == id)));
+    out.extend([Item::Gap, Item::Goods { id: ids::GROUP, shelves: vec![Shelf { title: String::new(), more: None, rows: of_these(l, &c.plugins).into_iter().map(|e| ware(l, e)).collect() }], empty: Vec::new() }]);
+    out
+}
+
+/// What a feature changed, and how to use it.
+fn story_items(l: &Live, card: &Card) -> Vec<Item> {
+    let now = &l.now;
+    let news = card.news.shown();
+    let opening = tale(l, card, Cut::Large);
+    let (picture, name) = (opening.picture.clone(), opening.name.clone());
+    let mut out = vec![Item::Opening(Box::new(opening))];
+    match card.entry {
+        Some(e) => {
+            let standing = standing(now, e);
+            let button = match verb_of(l, e) {
+                Some(label) => {
+                    let (label, sign) = now.getting(&e.id).map_or((label, None), |g| (underway(g), ring(g)));
+                    Some(Button { sign, ..kit::strong_if(ids::GET, label, can_get(now, &e.id)) })
+                }
+                None if installed_of(now, &e.id).is_some_and(InstalledNow::opens) => Some(kit::strong_if(ids::OPEN, text::OPEN.s(), true)),
+                None => is_here(now, &e.id).then(|| kit::button(ids::MANAGE, text::MANAGE.s())),
+            };
+            out.push(Item::Banner(Banner { pictures: vec![picture], name, line: summary(e), button }));
+            out.extend(said_of(l, e, true).map(|(text, tone)| Item::Text { text, tone }));
+            if !cannot(&standing).is_empty() {
+                out.push(kit::warn(cannot(&standing)));
+            }
+            out.extend(store_status(now).filter(|(_, warns)| *warns).as_ref().map(line));
+        }
+        None => {
+            let button = is_to_come(l, &news).then(|| kit::strong_if(ids::TO_UPDATE, text::UPDATE.s(), true));
+            out.push(Item::Banner(Banner { pictures: vec![picture], name, line: text::version_here(now.program), button }));
+        }
+    }
+    if !news.before.is_empty() {
+        out.extend([Item::Gap, Item::Change([(text::BEFORE.into(), news.before.clone()), (text::NOW.into(), news.now.clone())])]);
+    }
+    let told = news.sections.iter().map(|s| Told { title: s.title.clone(), text: s.text.clone(), shown: s.image.as_ref().map(|i| now.pictures.get(&Cut::Beside.key(&i.sha256)).cloned()) });
+    out.extend([Item::Gap, Item::Told { title: text::CHANGED.into(), told: told.collect() }, Item::Gap, Item::Steps { title: text::HOW.into(), steps: news.steps.clone() }]);
+    if !news.requires.is_empty() {
+        out.push(kit::note(&text::requires(&news.requires)));
+    }
+    if let Some(e) = card.entry {
+        let page = e.shown_page().map(Cow::into_owned).unwrap_or_default();
+        if news.since == e.version.to_string() && !page.changes.is_empty() {
+            let block = Block { title: text::version_of(&news.since), note: text::day(&page.released), lines: page.changes, ..Block::default() };
+            out.extend([Item::Gap, Item::About { title: text::IN_FULL.into(), blocks: vec![block] }]);
+        }
+        out.extend([Item::Gap, kit::buttons([kit::button(ids::DETAILS, text::DETAILS.s())])]);
+    }
+    out
+}
+
+fn plugin_items(l: &Live, e: &Entry) -> Vec<Item> {
+    let now = &l.now;
+    let mut out: Vec<Item> = Vec::new();
     let standing = standing(now, e);
     let (broken, installed) = (broken_of(now, &e.id), installed_of(now, &e.id));
     let mut buttons: Vec<Button> = Vec::new();
@@ -1668,6 +2150,10 @@ fn page_items(l: &Live) -> Vec<Item> {
     cells.push(cell(text::IN_BACKGROUND, if e.background { text::STAYS_RUNNING } else { text::ENDS }.s(), ""));
     cells.push(cell(text::SIZE, &text::size(e.size), &text::version_of(&version)));
     out.push(Item::Cells(cells));
+    let news = front::news(&[], std::slice::from_ref(e), &l.today).into_iter().find(|c| c.news.kind == Kind::Feature);
+    if let Some(news) = news.map(|c| c.news.shown()) {
+        out.push(Item::Banner(Banner { pictures: Vec::new(), name: text::CHANGED.into(), line: news.points.join(" · "), button: Some(kit::button(ids::STORY, text::STORY.s())) }));
+    }
     if !page.shots.is_empty() {
         out.push(Item::Shots { id: ids::SHOTS, shots: page.shots.iter().map(|s| shot(now, s)).collect() });
     }
@@ -1963,7 +2449,7 @@ pub(super) fn shot_event(event: &Event) -> bool {
 /// Test builds only: the pages' own state, `plugins_page\t<page>\t<search>\t<plug-in of the page>\t<installed one chosen>`.
 #[cfg(feature = "desktop-tests")]
 pub fn test_lines() -> String {
-    with_live(|l| format!("plugins_page\t{:?}\t{}\t{}\t{}\n", l.page, l.query, l.of.as_deref().unwrap_or("-"), l.chosen.as_deref().unwrap_or("-"))).unwrap_or_default()
+    with_live(|l| format!("plugins_page\t{:?}\t{}\t{}\t{}\n", l.page, l.query, l.of.as_ref().map_or("-".into(), |of| of.plugin().map_or_else(|| format!("{of:?}"), String::from)), l.chosen.as_deref().unwrap_or("-"))).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -1971,11 +2457,15 @@ pub(crate) mod tests {
     use super::*;
     use std::sync::Mutex;
 
+    mod news_tests;
+
     /// The app as a test has it: what it shows, and what was asked of it.
     static ASKED: Mutex<Vec<PluginsAct>> = Mutex::new(Vec::new());
     /// The pages of the store it was told of.
     static LOOKED: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
     static FOUND: Mutex<Vec<Vec<String>>> = Mutex::new(Vec::new());
+    /// The pictures of what is new it was asked for.
+    static NEW: Mutex<Vec<Vec<(Image, Cut)>>> = Mutex::new(Vec::new());
     static NOW: Mutex<Option<PluginsNow>> = Mutex::new(None);
     /// How many times the pages told the app they were left.
     static LEFT: Mutex<usize> = Mutex::new(0);
@@ -2064,7 +2554,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn now() -> PluginsNow {
-        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], leaving: None, alerts: vec![], outcomes: vec![], own: None, icons: HashMap::new(), pictures: HashMap::new() }
+        PluginsNow { shot: ft_shot_core::watch::Status::Enabled, store_allowed: true, offline: None, index: IndexNow::NotFetched, installed: vec![], broken: vec![], together: 0, wanted: vec![], busy: None, getting: vec![], leaving: None, alerts: vec![], outcomes: vec![], own: None, icons: HashMap::new(), pictures: HashMap::new(), program: "0.21.0" }
     }
 
     fn came(id: &str, ok: bool, text: &str) -> LastStep {
@@ -2097,6 +2587,10 @@ pub(crate) mod tests {
                 FOUND.lock().unwrap().push(ids);
                 return n;
             }
+            PluginsAct::New(new) => {
+                NEW.lock().unwrap().push(new);
+                return n;
+            }
             _ => {}
         }
         ASKED.lock().unwrap().push(a.clone());
@@ -2105,7 +2599,7 @@ pub(crate) mod tests {
                 use ft_shot_core::watch::Status;
                 n.shot = if on { Status::Enabled } else { Status::Disabled };
             }
-            PluginsAct::Refresh | PluginsAct::Renew => n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")].into(), age_secs: 0, refresh_failed: None },
+            PluginsAct::Refresh | PluginsAct::Renew => n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0"), entry("unit", "1.0.0")].into(), front: Default::default(), age_secs: 0, refresh_failed: None },
             PluginsAct::Install { id, version } => {
                 n.installed.retain(|p| p.id != id);
                 n.broken.retain(|b| b.id != id);
@@ -2114,7 +2608,7 @@ pub(crate) mod tests {
             }
             PluginsAct::UpdateAll => n.together = 0,
             PluginsAct::Want(id) => n.wanted.push(id),
-            PluginsAct::Look(_) | PluginsAct::Found(_) | PluginsAct::Open(..) | PluginsAct::Source(_) => {}
+            PluginsAct::Look(_) | PluginsAct::Found(_) | PluginsAct::New(_) | PluginsAct::Open(..) | PluginsAct::Source(_) => {}
             PluginsAct::AskToLeave(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Asked }),
             PluginsAct::WaitNoLonger(id) => n.leaving = Some(LeavingNow { id, step: Leaving::Unheard("it is silent".into()) }),
             PluginsAct::Remove(id) => {
@@ -2171,6 +2665,7 @@ pub(crate) mod tests {
         asked();
         LOOKED.lock().unwrap().clear();
         FOUND.lock().unwrap().clear();
+        NEW.lock().unwrap().clear();
         *LEFT.lock().unwrap() = 0;
         std::thread::spawn(move || {
             install(PluginsHooks { current, act: fake_act, leave: || *LEFT.lock().unwrap() += 1 });
@@ -2182,7 +2677,7 @@ pub(crate) mod tests {
     }
 
     fn ready(entries: Vec<Entry>) -> IndexNow {
-        IndexNow::Ready { entries: entries.into(), age_secs: 1, refresh_failed: None }
+        IndexNow::Ready { entries: entries.into(), front: Default::default(), age_secs: 1, refresh_failed: None }
     }
 
     /// Page `id` entered from the column. The installed ones are left with the list that was given: that both lists are
@@ -2198,7 +2693,7 @@ pub(crate) mod tests {
 
     /// The page of plug-in `id`, entered from the one that shows.
     fn enter_of(id: &str) {
-        turn_to(id);
+        turn_to(&id.into());
         assert!(create(PageId::PluginPage, false));
     }
 
@@ -2247,7 +2742,7 @@ pub(crate) mod tests {
                         out.extend(empty);
                     }
                 }
-                Item::Banner(b) => out.extend([Item::Heading(b.name), kit::note(&b.line), kit::buttons([b.button])]),
+                Item::Banner(b) => out.extend([Item::Heading(b.name), kit::note(&b.line), kit::buttons(b.button)]),
                 Item::Hero(h) => {
                     out.extend(h.switch.map(|(id, says, on, enabled)| kit::switch_if(id, &says, on, enabled)));
                     out.extend([Item::Heading(h.name), kit::text(&h.line), kit::note(&h.note), kit::buttons(h.buttons)]);
@@ -2482,7 +2977,7 @@ pub(crate) mod tests {
     #[test]
     fn the_pages_share_the_ready_list_until_it_is_replaced_or_cleared() {
         let entries = Arc::new(vec![paged()]);
-        let index = IndexNow::Ready { entries: entries.clone(), age_secs: 1, refresh_failed: None };
+        let index = IndexNow::Ready { entries: entries.clone(), front: Default::default(), age_secs: 1, refresh_failed: None };
         with_fake(PluginsNow { index, ..now() }, move || {
             enter(PageId::PluginStore);
             let held = || with_live(|l| l.entries.clone()).unwrap();
@@ -2492,7 +2987,7 @@ pub(crate) mod tests {
             assert!(Arc::ptr_eq(&entries, &held()));
 
             let picture = Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap();
-            let index = IndexNow::Ready { entries: entries.clone(), age_secs: 12, refresh_failed: Some(text::UNREACHABLE.into()) };
+            let index = IndexNow::Ready { entries: entries.clone(), front: Default::default(), age_secs: 12, refresh_failed: Some(text::UNREACHABLE.into()) };
             set(PluginsNow { index, pictures: [("a".repeat(64), picture.clone())].into(), ..now() });
             refresh();
             assert!(Arc::ptr_eq(&entries, &held()));
@@ -3010,7 +3505,7 @@ pub(crate) mod tests {
     fn a_failed_refresh_keeps_the_list_and_says_it_failed() {
         let mut n = now();
         n.installed = vec![installed_now("echo", "0.2.0")];
-        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0")].into(), age_secs: 60, refresh_failed: Some(text::UNREACHABLE.into()) };
+        n.index = IndexNow::Ready { entries: vec![entry("echo", "0.2.0")].into(), front: Default::default(), age_secs: 60, refresh_failed: Some(text::UNREACHABLE.into()) };
         with_fake(n.clone(), move || {
             enter(PageId::PluginStore);
             assert_eq!(asked(), [PluginsAct::Renew], "a list a minute old is fetched again");
@@ -3227,10 +3722,10 @@ pub(crate) mod tests {
             assert_eq!(leads_back(false), None, "it was opened from elsewhere");
             let first = place();
             assert_eq!(leads(&Event::Select(ids::ALIKE, 1)), Some(Way::Page("f3".into())));
-            assert!(go_on("f3"));
+            assert!(go_on(&"f3".into()));
             assert_eq!((alike().as_str(), leads_back(true)), ("f1 f2 f4 f5", Some("f1 tool".into())));
             let second = place();
-            assert!(go_on("f1"), "round to the first: another page");
+            assert!(go_on(&"f1".into()), "round to the first: another page");
             let third = place();
             assert!(first != second && second != third && first != third);
             assert!(step_back());
@@ -3238,7 +3733,7 @@ pub(crate) mod tests {
             assert!(step_back());
             assert_eq!(place(), first);
             assert!(!step_back(), "the store is next");
-            assert!(go_on("f4"));
+            assert!(go_on(&"f4".into()));
             assert!(![first, second, third].contains(&place()), "it does not begin where one left before was");
             assert!(step_back() && place() == first);
             assert_eq!(LOOKED.lock().unwrap().iter().flatten().map(String::as_str).collect::<Vec<_>>(), ["f3", "f1", "f3", "f1", "f4", "f1"]);
@@ -3291,7 +3786,7 @@ pub(crate) mod tests {
 
     #[test]
     fn both_lists_are_fetched_again_each_time_they_are_opened() {
-        let aged = |age_secs| IndexNow::Ready { entries: vec![entry("echo", "0.2.0")].into(), age_secs, refresh_failed: None };
+        let aged = |age_secs| IndexNow::Ready { entries: vec![entry("echo", "0.2.0")].into(), front: Default::default(), age_secs, refresh_failed: None };
         let failed = || IndexNow::Failed(text::UNREACHABLE.into());
         let of = |index, busy: Option<&str>| PluginsNow { index, busy: busy.map(str::to_string), ..now() };
         for page in [PageId::PluginStore, PageId::PluginsInstalled] {

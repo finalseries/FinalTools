@@ -1092,7 +1092,7 @@ mod tests {
     fn an_old_one_is_updated() {
         let old = Previewer::Old(ID.into());
         let one = pages::installed_now(ID, "0.1.0");
-        let list = |failed: Option<&str>| IndexNow::Ready { entries: Vec::new().into(), age_secs: 1, refresh_failed: failed.map(str::to_string) };
+        let list = |failed: Option<&str>| IndexNow::Ready { entries: Vec::new().into(), front: Default::default(), age_secs: 1, refresh_failed: failed.map(str::to_string) };
         let page = |update, index| PluginsNow { index, outcomes: Vec::new(), wanted: Vec::new(), getting: Vec::new(), installed: vec![crate::centre::plugins::InstalledNow { update, ..one.clone() }], ..pages::now() };
         let (new, asked) = (Get::default(), Get { asked: true, ..Get::default() });
         assert_eq!(next(&new, &old, &page(None, list(None))), Next::Ask);

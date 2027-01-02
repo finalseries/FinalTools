@@ -173,7 +173,8 @@ impl Centre {
     /// The row's button, or how it stands.
     pub(super) fn act(&self, id: Id, r: usize, act: &Act, colour: gpui::Rgba, look: &Look) -> AnyElement {
         let t = look.t;
-        let name = ("ft-ware-act", r);
+        // Two lists of one page have a button of the same row each.
+        let name = ("ft-ware-act", (id as usize) << 16 | r);
         if let Some(sign) = act.sign {
             let host = self.host.clone();
             let made = sign::button(name, (sign, self.tells(&act.label)), CONTROL, (act.strong, act.enabled), look, move |_| host.event(Event::Press(id, r)));
@@ -292,7 +293,7 @@ impl Centre {
     }
 
     /// The keyboard's place on each of these rows, by its key.
-    pub(super) fn heads_of<'a>(&mut self, id: Id, keys: impl Iterator<Item = &'a str>, cx: &mut Context<Self>) -> Rc<Vec<(String, FocusHandle)>> {
+    pub(super) fn heads_of<'a>(&mut self, id: Id, keys: impl Iterator<Item = &'a str>, cx: &mut Context<Self>) -> super::goods::Heads {
         let heads = self.heads.entry(id).or_default();
         Rc::new(keys.map(|key| (key.to_string(), heads.entry(key.to_string()).or_insert_with(|| button_focus(cx)).clone())).collect())
     }

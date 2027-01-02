@@ -20,6 +20,8 @@ const SHOT: f32 = 206.0;
 /// The plug-ins shown on [`Banner`], each over a part of the one before.
 const FACES: usize = 5;
 const FACE: f32 = 34.0;
+/// The keyboard's place on each row, by the row's key.
+pub(super) type Heads = Rc<Vec<(String, FocusHandle)>>;
 /// The title of a part of the page.
 const TITLE: (f32, f32) = (17.0, 24.0);
 
@@ -51,7 +53,7 @@ pub struct Banner {
     pub pictures: Vec<Option<Picture>>,
     pub name: String,
     pub line: String,
-    pub button: Button,
+    pub button: Option<Button>,
 }
 
 /// A fact in a few words, in a row of them.
@@ -63,7 +65,7 @@ pub struct Cell {
 }
 
 /// How many stand side by side on a page so wide.
-fn columns(wide: f32) -> usize {
+pub(super) fn columns(wide: f32) -> usize {
     if wide < TWO { 1 } else { 2 }
 }
 
@@ -149,24 +151,72 @@ impl Centre {
         if title.is_empty() {
             return None;
         }
-        let more = more.map(|b| {
-            let (host, id) = (self.host.clone(), b.id);
-            let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
-            pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id)))
-                .debug_selector(move || format!("ft-item-{id}"))
-                .track_focus(&focus)
-                .flex_none()
-                .mr(px(-6.0))
-                .px(px(6.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .text_color(look.t.mark)
-                .hover(|s| glass::lit(s, &look.t, look.hover))
-                .child(shared(&b.label))
-        });
+        let more = more.map(|b| self.leads_on(b, look, cx));
         let name = div().flex_1().min_w_0().text_size(px(TITLE.0)).line_height(px(TITLE.1)).font_weight(FontWeight::BOLD).text_color(look.t.text).child(shared(title));
         Some(div().w_full().flex().flex_row().items_center().gap(px(12.0)).child(name).children(more).into_any_element())
+    }
+
+    /// A button that is its words alone.
+    pub(super) fn leads_on(&mut self, b: &Button, look: &Look, cx: &mut Context<Self>) -> AnyElement {
+        let (host, id) = (self.host.clone(), b.id);
+        let focus = self.buttons.entry(id).or_insert_with(|| button_focus(cx)).clone();
+        pressable(("ft-button", id as usize), look, move |_| host.event(Event::Click(id)))
+            .debug_selector(move || format!("ft-item-{id}"))
+            .track_focus(&focus)
+            .flex_none()
+            .mr(px(-6.0))
+            .px(px(6.0))
+            .rounded(px(6.0))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .text_color(look.t.mark)
+            .hover(|s| glass::lit(s, &look.t, look.hover))
+            .child(shared(&b.label))
+            .into_any_element()
+    }
+
+    /// What the keys do on row `r` of a list: they walk it, and go on into what is before and after it.
+    pub(super) fn walks(id: Id, r: usize, shelves: &Rc<Vec<usize>>, columns: usize, heads: &Heads, cx: &Context<Self>) -> impl Fn(&KeyDownEvent, &mut Window, &mut App) + 'static {
+        let (shelves, heads, view) = (shelves.clone(), heads.clone(), cx.entity());
+        move |event, window, cx| {
+            if event.keystroke.modifiers.modified() {
+                return;
+            }
+            let key = event.keystroke.key.as_str();
+            let Some(to) = walked(&shelves, columns, r, key) else { return };
+            cx.stop_propagation();
+            match to {
+                None => Self::beyond(&view, id, false, window, cx),
+                Some(to) if to == r && key == "down" => Self::beyond(&view, id, true, window, cx),
+                Some(to) => {
+                    let (key, focus) = heads[to].clone();
+                    window.focus(&focus, cx);
+                    view.update(cx, |this, cx| {
+                        this.follow = Some((id, key));
+                        cx.notify();
+                    });
+                }
+            }
+        }
+    }
+
+    /// The keyboard goes from list `id` to the one after it on the page, or to the last of the one before it, over the first of
+    /// which is the box.
+    pub(super) fn beyond(view: &Entity<Self>, id: Id, down: bool, window: &mut Window, cx: &mut App) {
+        view.update(cx, |this, cx| {
+            let scene = this.host.scene();
+            let lists: Vec<(Id, Vec<&str>)> = scene.items.iter().filter_map(Item::wares).map(|(id, keys)| (id, keys.collect::<Vec<_>>())).filter(|(_, keys)| !keys.is_empty()).collect();
+            let Some(at) = lists.iter().position(|(list, _)| *list == id) else { return };
+            let to = if down { lists.get(at + 1).and_then(|(list, keys)| Some((*list, *keys.first()?))) } else { at.checked_sub(1).and_then(|at| Some((lists[at].0, *lists[at].1.last()?))) };
+            if let Some((list, key)) = to {
+                let focus = this.heads_of(list, std::iter::once(key), cx)[0].1.clone();
+                window.focus(&focus, cx);
+                this.follow = Some((list, key.to_string()));
+                cx.notify();
+            } else if !down && !scene.search.is_empty() {
+                window.focus(&this.search.focus_handle(cx), cx);
+            }
+        });
     }
 
     pub(super) fn goods(&mut self, id: Id, shelves: &[Shelf], empty: &[Item], look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -195,11 +245,11 @@ impl Centre {
 
     /// One row, under a hairline where there is one over it, and its screenshot.
     #[allow(clippy::too_many_arguments)]
-    fn good(&self, id: Id, r: usize, row: &Ware, under: bool, heads: &Rc<Vec<(String, FocusHandle)>>, (shelves, columns): (&Rc<Vec<usize>>, usize), look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn good(&self, id: Id, r: usize, row: &Ware, under: bool, heads: &Heads, (shelves, columns): (&Rc<Vec<usize>>, usize), look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = look.t;
         let scale = window.scale_factor();
         let wide = (self.page_wide(window) - BETWEEN * (columns - 1) as f32) / columns as f32;
-        let (for_press, for_shot, for_keys, shelves, view) = (self.host.clone(), self.host.clone(), heads.clone(), shelves.clone(), cx.entity());
+        let (for_press, for_shot) = (self.host.clone(), self.host.clone());
         let line = div()
             .w_full()
             .line_clamp(2)
@@ -211,23 +261,7 @@ impl Centre {
         let head = pressable(("ft-ware", r), look, move |_| for_press.event(Event::Select(id, r)))
             .debug_selector(move || format!("ft-ware-{id}-{r}"))
             .track_focus(&heads[r].1)
-            .on_key_down(move |event: &KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
-                }
-                let Some(to) = walked(&shelves, columns, r, &event.keystroke.key) else { return };
-                cx.stop_propagation();
-                let Some(to) = to else {
-                    let search = view.read(cx).search.focus_handle(cx);
-                    return window.focus(&search, cx);
-                };
-                let (key, focus) = for_keys[to].clone();
-                window.focus(&focus, cx);
-                view.update(cx, |this, cx| {
-                    this.follow = Some((id, key));
-                    cx.notify();
-                });
-            })
+            .on_key_down(Self::walks(id, r, shelves, columns, heads, cx))
             .h(px(HIGH))
             .mx(px(-AROUND))
             .px(px(AROUND - 1.0))
@@ -275,7 +309,7 @@ impl Centre {
     pub(super) fn banner(&mut self, banner: &Banner, look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let t = look.t;
         let scale = window.scale_factor();
-        let button = self.buttons_as(std::slice::from_ref(&banner.button), Kind::Card, look, window, cx);
+        let button = self.buttons_as(banner.button.as_slice(), Kind::Card, look, window, cx);
         let faces = banner.pictures.iter().take(FACES).enumerate().map(|(i, p)| {
             // Each keeps off the one under it.
             div().flex_none().when(i > 0, |d| d.ml(px(-10.0))).p(px(2.0)).rounded(px(10.0)).bg(t.background).child(shop::tile(p.as_ref(), FACE, look, scale))
@@ -291,7 +325,7 @@ impl Centre {
             .py(px(10.0))
             .rounded(px(glass::CARD_RADIUS))
             .raised(&t)
-            .child(div().flex_none().flex().flex_row().children(faces))
+            .children((!banner.pictures.is_empty()).then(|| div().flex_none().flex().flex_row().children(faces)))
             .child(
                 div()
                     .flex_1()

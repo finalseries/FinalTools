@@ -413,7 +413,7 @@ fn p01_the_store_lists_installs_disables_and_removes_a_plug_in() {
 
     // 常规: the switch off; 商店's 刷新 then makes no request.
     show_page(&l, &setup, "常规");
-    query(&l, &setup, "the switch shown", |m| m.values().any(|v| v == text::SWITCH_NOTE));
+    query(&l, &setup, "the switch shown", |m| m.values().any(|v| v.starts_with(text::SWITCH_NOTE.s())));
     click(&l, ID_STORE);
     wait_store(&l, &setup, "the switch off", |s| s.switch == "off");
     assert!(wait_until(WAIT, || read_record(&setup).is_some_and(|r| !r.store_allowed)), "plugins.json says off");

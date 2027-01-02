@@ -4,6 +4,7 @@ use ft_common::lang::{gap, sentences, Text};
 use ft_common::{tr, trf};
 use ft_plugin_core::version::Version;
 
+use crate::front::{Ago, ago};
 use crate::page::Category;
 
 /// The two pages under 插件.
@@ -35,6 +36,25 @@ pub const GO_TO_STORE: Text = Text::new("逛商店", "Browse Store");
 pub const VIEW: Text = Text::new("在商店查看", "View in Store");
 /// Brings the plug-in up in the input window.
 pub const OPEN: Text = Text::new("打开", "Open");
+/// The mark on a card.
+pub const IS_NEW: Text = Text::new("新扩展", "New Extension");
+pub const NEW_FEATURE: Text = Text::new("新功能", "New Feature");
+/// From a card of a feature to the page that tells of it.
+pub const STORY: Text = Text::new("更新介绍", "Learn More");
+/// All that is new, and the way there.
+pub const ALL_NEW: Text = Text::new("新鲜事", "What’s New");
+pub const SEE_NEW: Text = Text::new("全部新鲜事", "See All New");
+pub const TODAY: Text = Text::new("今天", "Today");
+pub const YESTERDAY: Text = Text::new("昨天", "Yesterday");
+pub const EARLIER: Text = Text::new("更早", "Earlier");
+pub const NOTHING_NEW: Text = Text::new("最近 30 天没有新东西。", "Nothing new in the last 30 days.");
+/// On the page that tells of a feature.
+pub const BEFORE: Text = Text::new("以前", "Before");
+pub const NOW: Text = Text::new("现在", "Now");
+pub const CHANGED: Text = Text::new("更新了什么", "What Changed");
+pub const HOW: Text = Text::new("怎么用", "How to Use It");
+pub const IN_FULL: Text = Text::new("完整更新内容", "Full Release Notes");
+pub const DETAILS: Text = Text::new("查看详情", "View Details");
 /// On a plug-in's page.
 pub const DOES: Text = Text::new("能做什么", "What It Does");
 pub const NEWS: Text = Text::new("新内容", "What’s New");
@@ -184,6 +204,47 @@ pub fn updates(plugins: usize) -> String {
 /// A version, or the one there is and the one it goes to ([`from_to`]).
 pub fn version_of(version: &str) -> String {
     trf!("版本 {version}", "Version {version}")
+}
+
+/// On a card: the day something came, and the version when it is a feature.
+pub fn came(date: &str, today: &str, version: Option<&str>) -> String {
+    let day = match ago(date, today) {
+        Ago::Today if date == today => TODAY.to_string(),
+        Ago::Yesterday => YESTERDAY.to_string(),
+        _ => month_day(date),
+    };
+    match version {
+        Some(v) => trf!("{day} · 版本 {v}", "{day} · Version {v}"),
+        None => day,
+    }
+}
+
+/// `YYYY-MM-DD` without its year; empty for a day there is not.
+fn month_day(date: &str) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let number = |at: std::ops::Range<usize>| date.get(at).and_then(|p| p.parse::<usize>().ok());
+    match number(5..7).zip(number(8..10)).filter(|_| crate::page::is_day(date)) {
+        Some((m, d)) => trf!(zh: ("{m} 月 {d} 日"), en: ("{} {d}", MONTHS[m - 1])),
+        None => String::new(),
+    }
+}
+
+/// What a version changed, on the page of all that is new.
+pub fn version_brought(version: &Version, change: Option<&str>) -> String {
+    match change {
+        Some(change) => trf!("版本 {version}：{change}", "Version {version}: {change}"),
+        None => version_of(&version.to_string()),
+    }
+}
+
+/// What has to be there before a feature can be used.
+pub fn requires(what: &str) -> String {
+    trf!("需要：{what}", "Requires: {what}")
+}
+
+/// FinalTools itself, beside its name.
+pub fn version_here(version: &str) -> String {
+    trf!("你现在用的是版本 {version}", "You have version {version}")
 }
 
 /// The heading of what asks before an install, an update or a reinstall.
@@ -396,9 +457,18 @@ mod tests {
     }
 
     #[test]
+    fn a_card_says_when_it_came() {
+        let on = |date| came(date, "2027-01-01", None);
+        assert_eq!([on("2027-01-01"), on("2026-12-31"), on("2026-12-05"), on("2027-01-03")], ["今天", "昨天", "12 月 5 日", "1 月 3 日"], "a day to come by its date");
+        assert_eq!(came("2026-12-31", "2027-01-01", Some("0.4.0")), "昨天 · 版本 0.4.0");
+        let v = Version { major: 0, minor: 4, patch: 1 };
+        assert_eq!([version_brought(&v, Some("更快")), version_brought(&v, None)], ["版本 0.4.1：更快", "版本 0.4.1"]);
+    }
+
+    #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, FRONT, ALL, OTHERS, SEE_ALL, SEE, PRIVACY, ABOUT, ALIKE, OPENS_WITH, NETWORK, ONLINE, OFFLINE, IN_BACKGROUND, STAYS_RUNNING, ENDS, SIZE, ALSO, TRY_ANOTHER, SHOW_ALL, GO_TO_STORE, VIEW, OPEN, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, EMPTY_INSTALLED, MANAGE, RETRY, FETCHING, WAITING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, FRONT, ALL, OTHERS, SEE_ALL, SEE, PRIVACY, ABOUT, ALIKE, OPENS_WITH, NETWORK, ONLINE, OFFLINE, IN_BACKGROUND, STAYS_RUNNING, ENDS, SIZE, ALSO, TRY_ANOTHER, SHOW_ALL, GO_TO_STORE, VIEW, OPEN, IS_NEW, NEW_FEATURE, STORY, ALL_NEW, SEE_NEW, TODAY, YESTERDAY, EARLIER, NOTHING_NEW, BEFORE, NOW, CHANGED, HOW, IN_FULL, DETAILS, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, EMPTY_INSTALLED, MANAGE, RETRY, FETCHING, WAITING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         for t in [http(429), category(Category::Files).s().into(), category(Category::Ask).s().into(), category(Category::Media).s().into(), category(Category::System).s().into(), not_found("E"), found(2), updates(2), version_of("1"), listed(5, 0), ask(INSTALL.s(), "E"), try_it("e"), from_to(&v, &v), downloading("E"), waiting("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {

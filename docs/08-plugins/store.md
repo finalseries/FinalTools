@@ -6,8 +6,8 @@ request to that repository, which the owner reviews and merges. This document co
 index and the package formats (fixed with the plug-in repository's tooling, PR 4), fetching and verifying them
 through the update module's adapters, installing into the data folder, `plugins.json`, and the management centre's
 插件 function with its two pages. The model (`design.md`), the process (`native.md`) and the panel (`panel.md`) are other
-documents' matter. The store's new look and its large cards for what is new are planned in `news.md` (2027-01-01);
-the fields they need are read and checked (section 2), and nothing of them is shown yet.
+documents' matter. The store's new look and its large cards for what is new were planned in `news.md` (2027-01-01),
+which has the format of what is new and how each part looks; sections 2, 5 and 6 here say how they work.
 
 ## 1. Shape
 
@@ -62,8 +62,8 @@ What is new (2027-01-01, `news.md` section 1 has each field and its limits): a p
 plug-in, with a picture and, for a feature, what it changed and how to use it), `category` (`files`, `ask`, `media` or `system`) and `online`
 (whether it connects to anything). The index itself may have `news`, a list of up to 5 features of FinalTools, and `collections`, up to 4 lists
 of 2 to 8 plug-ins that go together. Each of these that is off its shape is left out by itself and costs neither its page nor the index
-anything; an `en` that is off leaves only the English out. FinalTools 0.21.0 and earlier ignore them all. `front::cards` picks the large cards:
-at most 10, of the last 30 days, the newest first, without the plug-ins this build cannot install.
+anything; an `en` that is off leaves only the English out. FinalTools 0.21.0 and earlier ignore them all. `front::news` is all there is to
+show: of the last 30 days, the newest first, without the plug-ins this build cannot install. The first 10 are the large cards.
 
 `index.json.sig` is one base64 line (standard alphabet, padded, at most 1 KiB, one line feed after it allowed and no
 other white space anywhere, a carriage return or a second line feed among it): the 64-byte `r‖s` ECDSA P-256
@@ -263,6 +263,13 @@ plug-in's own first, four at a time, each taken only at its announced size and S
 leaving the store, or turning 允许连接扩展商店 off, stops them. They are kept in memory alone (the screenshots until the store is left, the icons
 until the program ends), and one that cannot be had leaves its place empty.
 
+The pictures of what is new (`PluginsAct::New`) are only those the page needs: of the large cards the one that shows, the two beside it and the
+one it came after; on 新鲜事 the small ones in sight or within half a page of it; on a page of its own that card's and those beside its texts.
+When others show, those go before what is still waited for, and nothing under way is begun again. Only these are kept
+decoded, so there are never more than four large ones; of each one fetched the file stays, packed, until the store is left, and it is made again from that
+without a request. One that could not be had is tried again when a page of the store next opens. A picture beside a text is cut
+to its place from the top down.
+
 **安装 and 更新 of one plug-in** (2026-12-29, the owner's; before, one step at a time; `plugins/getting.rs`). Each press stands on its own:
 others can be asked for while the first are on their way, from the store, a plug-in's page, 我的扩展, 服务 and 快速设置. Up to four packages come side by side
 and the others wait in turn, marked 等待中…; each is put in place on the window's thread as it comes, so never two at once. One that
@@ -314,12 +321,26 @@ keywords, 停用 and 在后台运行 stay.
 Three pages of 管理中心 (`PageId::PluginStore`, `PageId::PluginPage`, `PageId::PluginsInstalled`), each beside the column of pages
 (2026-12-29, the owner's wish; the first two had the whole window since 2026-12-24). 管理中心 opens on 商店.
 
-**商店** (laid out anew 2027-01-01 to the owner's plan, `news.md`; the large cards of what is new are still to come). Over the page,
+**商店** (laid out anew 2027-01-01 to the owner's plan, `news.md`). Over the page,
 which scrolls under them, stand the tabs: 发现, one for each category that something in the list is in, and 全部, with the button that
 fetches the list again at their end. They fold onto a second line where the window is too narrow for one. A tab is a place of its own:
 it keeps how far down it was. 发现 shows the first four of each category in the list's order, each part with 查看全部 to its tab, and
-last those of no category (其他; a list from before there were categories is one part without a title). Over them, while an update waits:
-which plug-ins, and 全部更新 (section 5), or 查看, to 我的扩展, where each of them has to be answered for.
+last those of no category (其他; a list from before there were categories is one part without a title). Over them stand the collections, two
+side by side; over those, while an update waits, which plug-ins, and 全部更新 (section 5), or 查看, to 我的扩展, where each of them has to be answered for;
+and first of all what is new.
+
+**What is new** (`Item::Board`, `ft-ui/src/centre/news.rs`). One large card shows at a time, in the two colours the index gives it, the same in the
+light theme and the dark one: whether it is a new plug-in or a feature, when it came and with which version, the title, the line or the three points,
+the plug-in with the button its row would have, and the picture. Under it is the icon of each card, and 全部新鲜事 at the end, which is there without
+a card too while there is something on that page. The next card comes by itself after five seconds, and not while the
+pointer is on the page, the keyboard is on the cards, they are scrolled away, the window is not in front, something lies over the page, or Windows has
+动画效果 off; then a card chosen by hand comes without the slide. The card that shows is known by what it is of, so it stays while the list is fetched anew and when
+the way leads back. A press on a new plug-in's card opens its page, on a feature's the page that tells of it (更新介绍): the card, whose
+it is with its button, how it was and how it is, what changed, each beside its picture, what to do, what has to be there first, the whole
+of what the version changed where that version is still the one listed, and 查看详情. FinalTools' own have its logo, and 更新, which leads to 关于, while
+the program that runs is of an earlier version; otherwise no button. 新鲜事 has all of it under 今天, 昨天 and 更早: small cards, and as rows the plug-ins with a version
+of the last 30 days and no card. A collection opens the rows of its plug-ins. All of these are `PageId::PluginPage` (`Place` says which), so the way
+back leads through them one at a time. Today is this computer's date.
 
 The window's own box searches the store (live, on id, name, author, description, keywords, the page's texts and those of its news, in
 either language). While something is looked for no tab is marked; what is found begins at its top, with how many there are, and each row has the
@@ -335,13 +356,14 @@ store off, nothing found) and offers 重试 or 查看全部扩展 where that hel
 **A plug-in's page.** A press on a row, or Enter in the box for the first one found. The icon, the name, its line, 安装, 更新 or 打开,
 管理 for an installed one, and what to type. Then four facts side by side, two and two where it is narrow: what to type (the
 person's own first keyword once installed), whether it goes online (`Page::online`; left out where the entry does not say), whether it runs
-all the time, and its size and version (an update: the one installed → the one listed). Then the screenshots, each
+all the time, and its size and version (an update: the one installed → the one listed). For 30 days after a feature came, 更新了什么 with its three
+points, and the way to 更新介绍. Then the screenshots, each
 made large by a press, with the arrows to the next; what it does, beside what the listed version changed and when it came out;
 under 隐私与运行 what it connects to and what it does in the background, in its maker's words; under 信息 who made it, what it needs, what it costs, its other keywords, and its source code, which
 opens in the browser; and under 同类扩展 up to four others of its category, as rows of the store. A fact nobody gave is left out.
 A plug-in without a page of its own shows its manifest's words.
 
-Back says where it leads, and leads one step at a time: to the plug-in whose 同类扩展 it was opened from, and in the end to the store as it was left (the
+Back says where it leads, and leads one step at a time: to the page it was opened from (a plug-in's with its 同类扩展, 更新介绍, 新鲜事, a collection), and in the end to the store as it was left (the
 tab or 搜索结果, the place and the row) or to 我的扩展, whichever the first was opened from.
 
 **What asks first.** 安装 and 更新 on either page open a question over the window: the version, the size, who made it,
@@ -427,11 +449,12 @@ install the app cannot start says why (the list changed, 商店列表里没有�
   off); a `disabled.txt` that cannot be read keeping the last one read or showing 状态未知, and a `plugins.json` that
   cannot be read, or cannot be understood (not JSON, an unknown format, a byte that is not UTF-8 in a keyword), kept byte for byte through a start over a
   plug-in it would record and through every save, with the store off; keywords saved bound to the mark, refused
-  with 请稍后再试 while it cannot be read; a picture taken only when it is the file the index names, and which are wanted in what order; the switch turned off while a package comes from a loopback server (no request
+  with 请稍后再试 while it cannot be read; a picture taken only when it is the file the index names, and which are wanted in what order, those of what is new before the rest and each fetched once; the switch turned off while a package comes from a loopback server (no request
   after it, nothing installed, a whole package or index that came before it dropped too); an install of what the
   list does not have saying so; the pages:
   opening 商店 or 我的扩展 fetches unless the list is fresh, search, the categories and 发现, the small screenshots of what is found, others like a plug-in and the way back from them one by one, how much of a package has come, what asks before an install, where each press leads and what is as it was left on the way back, a
-  plug-in's page with its pictures, facts and screenshots, the pages keeping their list while another is fetched,
+  plug-in's page with its pictures, facts and screenshots, what is new (`plugins/tests/news_tests.rs`: the cards, their order and where each leads, the card that shows
+  staying the same one, which pictures are asked for, the page of a feature, 新鲜事 by its days, a collection, the way back through them), the pages keeping their list while another is fetched,
   a step told on its own row once, why the page does not connect and that it offers
   nothing then, a later and an earlier host said, 我的扩展's order, search, enable, update, remove after its confirm, the
   keywords saved on Enter and checked first, a step under way disabling the buttons, an update that starts to run all
@@ -447,6 +470,6 @@ install the app cannot start says why (the list changed, 商店列表里没有�
 plug-in (a program that does not answer) and its package into `<folder>` and serves them on a loopback port; its output
 names the lines for `store-test.txt`. `<folder> <port> <how many> <seconds>` makes several, each of whose packages takes that long: 安装 on one after
 another shows up to four rings that fill and the others 等待中. `<folder> <port> 1 <seconds> <a store>`, where `<a store>` holds an `index.json` and the pictures it names, lists those plug-ins with
-their pages and pictures, each with the empty package: what the pages look like with real texts. A release build with the test feature (the only build whose key can be the
+their pages and pictures, each with the empty package, and its `news` and `collections`: what the pages look like with real texts. A release build with the test feature (the only build whose key can be the
 test's) started with `--data-dir` on a folder holding that file: 管理中心 › 扩展 › 商店 lists the plug-in, 安装 and then 安装 in the question put it
 under `plugins/<id>/`, 我的扩展 shows it, 启用 off and on moves the mark, 移除… asks and removes the folder and the entry.

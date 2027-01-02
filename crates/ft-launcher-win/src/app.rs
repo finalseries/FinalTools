@@ -146,6 +146,7 @@ pub use setup::{setup_files, setup_keys};
 mod setup_texts;
 mod setup_ui;
 pub use setup_ui::setup_ui;
+pub(crate) use setup_ui::large_logo;
 mod shot;
 mod shot_settings;
 pub(crate) mod hosted;

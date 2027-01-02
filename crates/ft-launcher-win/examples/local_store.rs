@@ -41,11 +41,14 @@ fn main() {
     // Each shell plug-in: a manifest and a program that is no plug-in (this one: started without a folder it ends at
     // once), with a licence file, deflated.
     let program = std::env::current_exe().and_then(std::fs::read).expect("this program's own file");
-    let (plugins, packages): (Vec<_>, Vec<_>) = match &like {
+    let (list, packages) = match &like {
         Some(like) => listed(Path::new(like), &program, &releases),
-        None => (1..=many).map(|n| shell(n, &program, &releases)).unzip(),
+        None => {
+            let (plugins, packages) = (1..=many).map(|n| shell(n, &program, &releases)).unzip();
+            (File { plugins, ..File::default() }, packages)
+        }
     };
-    let index_text = index::encode(&File { v: index::FORMAT, generated: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), plugins, ..Default::default() });
+    let index_text = index::encode(&File { v: index::FORMAT, generated: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0), ..list });
     let pair = KeyPair::generate().expect("a key pair");
     let public = pair.public().expect("the public key");
     let signature = pair.sign(&sha256(index_text.as_bytes()).expect("a hash")).expect("a signature");
@@ -101,8 +104,9 @@ fn main() {
 /// How many pieces a package comes in.
 const PIECES: usize = 40;
 
-/// The plug-ins that `index.json` in folder `like` lists and a package for each, and the pictures of theirs that are there.
-fn listed(like: &Path, program: &[u8], releases: &str) -> (Vec<EntryFile>, Vec<(String, Vec<u8>)>) {
+/// The list that `index.json` in folder `like` is, with a package for each of its plug-ins, and the pictures it names that
+/// are there.
+fn listed(like: &Path, program: &[u8], releases: &str) -> (File, Vec<(String, Vec<u8>)>) {
     let text = std::fs::read_to_string(like.join("index.json")).expect("the store's index.json").replace(RELEASES, releases);
     let list: File = serde_json::from_str(&text).expect("an index");
     let mut pictures = HashMap::new();
@@ -120,18 +124,20 @@ fn listed(like: &Path, program: &[u8], releases: &str) -> (Vec<EntryFile>, Vec<(
     }
     let base = releases.strip_suffix("/r").expect("where the releases are");
     let mut files = Vec::new();
+    let mut serve = |url: &str, sha256: &str| files.extend(pictures.get(sha256).map(|bytes| (url.replacen(base, "", 1), bytes.clone())));
+    find(&list.news, &mut serve);
+    list.plugins.iter().for_each(|e| find(&e.page, &mut serve));
     let plugins = list.plugins.into_iter().map(|e| {
-        find(&e.page, &mut |url, sha256| files.extend(pictures.get(sha256).map(|bytes| (url.replacen(base, "", 1), bytes.clone()))));
         let (mut made, package) = shell_of(Manifest { id: e.id.clone(), name: e.name.clone(), version: e.version.clone(), description: e.description.clone(), keywords: e.keywords.clone(), background: e.background, en: e.en.clone(), ..manifest_of(1) }, program, releases);
         (made.page, made.author) = (e.page, e.author);
         files.push(package);
         made
     });
     let plugins = plugins.collect();
-    (plugins, files)
+    (File { plugins, news: list.news, collections: list.collections, ..File::default() }, files)
 }
 
-/// Each picture that `page` names.
+/// Each picture that `page`, or another part of the list, names.
 fn find(page: &serde_json::Value, each: &mut dyn FnMut(&str, &str)) {
     match page {
         serde_json::Value::Object(o) => {

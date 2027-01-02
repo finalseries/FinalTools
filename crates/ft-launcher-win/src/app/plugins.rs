@@ -76,6 +76,7 @@ use ft_common::name::IndexedName;
 use ft_common::text::Query;
 use ft_plugin_core::url;
 use ft_plugin_core::version::Version;
+use ft_plugin_store::front::Front;
 use ft_plugin_store::index::{self, Entry, Index};
 use ft_plugin_store::install::{self, Found, Fs, Removed, StdFs};
 use ft_plugin_store::package::{self, Package};
@@ -92,7 +93,7 @@ use super::hosted::Window as Hosted;
 use crate::account::Lent;
 use crate::centre as settings;
 use crate::centre::general::StoreSwitches;
-use crate::centre::plugins::{BrokenNow, GettingNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
+use crate::centre::plugins::{BrokenNow, Cut, GettingNow, IndexNow, InstalledNow, LastStep, PluginsAct, PluginsNow};
 use crate::composio::Apps;
 use crate::util::log;
 
@@ -8980,31 +8981,60 @@ enum StorePicture {
     Shot,
     /// A screenshot where it is shown small.
     Small,
+    /// A picture of what is new.
+    New(Cut),
 }
 
 impl StorePicture {
     /// What the picture with this SHA-256 is kept under.
     fn key(self, sha256: &str) -> String {
-        if self == StorePicture::Small { crate::centre::plugins::small(sha256) } else { sha256.to_string() }
+        match self {
+            StorePicture::Icon | StorePicture::Shot => sha256.to_string(),
+            StorePicture::Small => crate::centre::plugins::small(sha256),
+            StorePicture::New(cut) => cut.key(sha256),
+        }
     }
 }
 
-/// The picture `image` fetched, its size and SHA-256 the index's, and decoded as `kind`.
-fn fetch_picture(get: Getter<'_>, image: &Image, kind: StorePicture) -> Result<Picture, String> {
+/// The pictures of what is new as they came, by their SHA-256: only those that show are kept decoded. Who fetches one
+/// holds its place, so that another who wants it, cut otherwise, waits for it and does not fetch it too.
+type Packed = Arc<Mutex<HashMap<String, Arc<Mutex<Option<Arc<Vec<u8>>>>>>>>;
+
+/// The picture `image`, decoded as `kind`: fetched, or where it is of what is new and came before, as it was kept.
+fn fetch_picture(get: Getter<'_>, image: &Image, kind: StorePicture, packed: &Packed) -> Result<Picture, String> {
+    let bytes = if matches!(kind, StorePicture::New(_)) {
+        let place = packed.lock().unwrap_or_else(|e| e.into_inner()).entry(image.sha256.clone()).or_default().clone();
+        let mut place = place.lock().unwrap_or_else(|e| e.into_inner());
+        match &*place {
+            Some(bytes) if bytes.len() as u64 != image.size => return Err(NOT_IT.into()),
+            Some(bytes) => bytes.clone(),
+            None => place.insert(Arc::new(fetch_file(get, image)?)).clone(),
+        }
+    } else {
+        Arc::new(fetch_file(get, image)?)
+    };
+    let picture = match kind {
+        StorePicture::Icon => Picture::from_sent(&bytes),
+        StorePicture::Shot | StorePicture::New(Cut::Large) => Picture::from_shot(&bytes),
+        StorePicture::Small | StorePicture::New(Cut::Small) => Picture::from_small_shot(&bytes),
+        StorePicture::New(Cut::Beside) => Picture::from_top(&bytes, ft_ui::centre::TOLD_SHAPE),
+    };
+    picture.ok_or_else(|| "it is no picture".into())
+}
+
+const NOT_IT: &str = "it is not the file the index names";
+
+/// The file of `image`, its size and SHA-256 the index's.
+fn fetch_file(get: Getter<'_>, image: &Image) -> Result<Vec<u8>, String> {
     let bytes = match get(&image.url, image.size as usize) {
         Ok(Response { status: 200, body }) => body,
         Ok(Response { status, .. }) => return Err(format!("GitHub answered {status}")),
         Err(e) => return Err(format!("{e:?}")),
     };
     if bytes.len() as u64 != image.size || ft_update_win::crypto::sha256(&bytes).is_none_or(|h| ft_update_core::hex::encode(&h) != image.sha256) {
-        return Err("it is not the file the index names".into());
+        return Err(NOT_IT.into());
     }
-    let read = match kind {
-        StorePicture::Icon => Picture::from_sent,
-        StorePicture::Shot => Picture::from_shot,
-        StorePicture::Small => Picture::from_small_shot,
-    };
-    read(&bytes).ok_or_else(|| "it is no picture".into())
+    Ok(bytes)
 }
 
 /// The pictures of the store's pages, fetched while one of them shows.
@@ -9014,6 +9044,12 @@ struct StorePictures {
     looking: Option<Option<String>>,
     /// The plug-ins the store shows with a screenshot each, for what is looked for.
     found: Vec<String>,
+    /// The pictures of what is new that show or are about to: no others are kept decoded.
+    new: Vec<(Image, Cut)>,
+    /// Of those, the ones on their way, and the ones that could not be had since a page of the store was last opened.
+    coming: HashSet<String>,
+    failed: HashSet<String>,
+    packed: Packed,
     /// Those that are here, by what they are kept under ([`StorePicture::key`]): icons, and until the store is left the screenshots of the plug-ins looked at.
     have: HashMap<String, Picture>,
     /// Stops the last round.
@@ -9028,6 +9064,8 @@ struct StorePictures {
 struct Round {
     waiting: VecDeque<(Image, StorePicture)>,
     stop: Arc<AtomicBool>,
+    /// The files of this visit to the store.
+    packed: Packed,
     /// The threads that have not been told that nothing is left.
     threads: usize,
 }
@@ -9045,6 +9083,7 @@ impl StorePictures {
         let small = found.filter_map(|e| Some((page(e).shots.into_iter().next()?.image, StorePicture::Small))).filter(|(i, _)| !self.have.contains_key(&i.sha256));
         let mut keys = HashSet::new();
         let all: VecDeque<(Image, StorePicture)> = own
+            .chain(self.new_ones())
             .chain(icons)
             .chain(small)
             .filter(|(image, kind)| {
@@ -9052,7 +9091,7 @@ impl StorePictures {
                 !self.have.contains_key(&key) && keys.insert(key)
             })
             .collect();
-        let mut named = HashSet::new();
+        let mut named: HashSet<String> = self.new.iter().map(|(i, cut)| cut.key(&i.sha256)).collect();
         for p in index.plugins.iter().filter_map(|e| e.page.as_ref()) {
             named.extend(p.icon.as_ref().map(|i| i.sha256.clone()));
             let shots = p.shots.iter().chain(p.en.iter().flat_map(|en| &en.shots));
@@ -9062,11 +9101,60 @@ impl StorePictures {
         all
     }
 
+    /// Those of what is new that are neither here nor given up.
+    fn new_ones(&self) -> Vec<(Image, StorePicture)> {
+        let wanting = self.new.iter().map(|(image, cut)| (image, StorePicture::New(*cut), cut.key(&image.sha256)));
+        wanting.filter(|(_, _, key)| !self.have.contains_key(key) && !self.failed.contains(key)).map(|(image, kind, _)| (image.clone(), kind)).collect()
+    }
+
+    /// What is new shows these from now on. The others are let go, and those that are not here go before all the round
+    /// under way has left: how many threads that adds.
+    fn show_new(&mut self, new: Vec<(Image, Cut)>) -> usize {
+        let keys: HashSet<String> = new.iter().map(|(i, cut)| cut.key(&i.sha256)).collect();
+        let before = std::mem::replace(&mut self.new, new);
+        for key in before.iter().map(|(i, cut)| cut.key(&i.sha256)).filter(|key| !keys.contains(key)) {
+            self.have.remove(&key);
+        }
+        // The round that begins when a page opens has them all.
+        if self.looking.is_none() || self.stop.load(Ordering::SeqCst) {
+            return 0;
+        }
+        let missing = self.new_ones();
+        let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
+        round.waiting.retain(|(image, kind)| {
+            let key = kind.key(&image.sha256);
+            let stays = !matches!(kind, StorePicture::New(_)) || keys.contains(&key);
+            if !stays {
+                self.coming.remove(&key);
+            }
+            stays
+        });
+        let mut added = 0;
+        for (image, kind) in missing.into_iter().rev() {
+            if self.coming.insert(kind.key(&image.sha256)) {
+                round.waiting.push_front((image, kind));
+                added += 1;
+            }
+        }
+        let more = added.min(PICTURE_THREADS.saturating_sub(round.threads));
+        round.threads += more;
+        more
+    }
+
     /// The store was left: its icons stay, for the next time.
     fn leave(&mut self, index: Option<&StoreIndex>) {
         self.stop();
         self.looking = None;
         self.found.clear();
+        self.new.clear();
+        self.coming.clear();
+        self.failed.clear();
+        self.packed = Packed::default();
+        // Its files go with it, though its threads may still be there.
+        let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
+        round.waiting.clear();
+        round.packed = self.packed.clone();
+        drop(round);
         let icons = || index.into_iter().flat_map(|i| i.plugins.iter()).filter_map(|e| e.page.as_ref()?.icon.as_ref());
         self.have.retain(|sha256, _| icons().any(|i| i.sha256 == *sha256));
     }
@@ -9080,31 +9168,45 @@ impl StorePictures {
     /// held up for long, and are not counted on.
     fn begin(&mut self, waiting: VecDeque<(Image, StorePicture)>) -> usize {
         self.stop = Arc::default();
+        self.coming = waiting.iter().filter(|(_, kind)| matches!(kind, StorePicture::New(_))).map(|(image, kind)| kind.key(&image.sha256)).collect();
         let mut round = self.round.lock().unwrap_or_else(|e| e.into_inner());
         let more = waiting.len().min(PICTURE_THREADS.saturating_sub(round.threads));
-        *round = Round { waiting, stop: self.stop.clone(), threads: round.threads + more };
+        *round = Round { waiting, stop: self.stop.clone(), packed: self.packed.clone(), threads: round.threads + more };
         more
     }
 
-    /// A picture the round with this stop brought; one whose round was stopped is dropped. Whether it was kept.
-    fn take(&mut self, round: &AtomicBool, key: String, picture: Picture) -> bool {
-        let kept = !round.load(Ordering::SeqCst);
-        if kept {
-            self.have.insert(key, picture);
+    /// What the round with this stop brought, or could not have; of one whose round was stopped nothing is kept, nor is one
+    /// of what is new that no longer shows. Whether there is a picture more.
+    fn take(&mut self, round: &AtomicBool, key: String, picture: Option<Picture>) -> bool {
+        if round.load(Ordering::SeqCst) {
+            return false;
         }
-        kept
+        let new = self.coming.remove(&key);
+        match picture {
+            Some(_) if new && !self.new.iter().any(|(i, cut)| cut.key(&i.sha256) == key) => false,
+            Some(picture) => {
+                self.have.insert(key, picture);
+                true
+            }
+            None => {
+                if new {
+                    self.failed.insert(key);
+                }
+                false
+            }
+        }
     }
 }
 
-/// The next picture, with the stop of its round; with none the thread that asked is to end. The round is free again once
+/// The next picture, with the stop of its round and the files there are; with none the thread that asked is to end. The round is free again once
 /// this returns: the threads fetch side by side.
-fn next_picture(round: &Mutex<Round>) -> Option<(Image, StorePicture, Arc<AtomicBool>)> {
+fn next_picture(round: &Mutex<Round>) -> Option<(Image, StorePicture, Arc<AtomicBool>, Packed)> {
     let mut round = round.lock().unwrap_or_else(|e| e.into_inner());
     let next = if round.stop.load(Ordering::SeqCst) { None } else { round.waiting.pop_front() };
     if next.is_none() {
         round.threads = round.threads.saturating_sub(1);
     }
-    next.map(|(image, kind)| (image, kind, round.stop.clone()))
+    next.map(|(image, kind)| (image, kind, round.stop.clone(), round.packed.clone()))
 }
 
 /// How many pictures are fetched at once.
@@ -9115,6 +9217,7 @@ fn look(of: Option<String>) {
     with_live(|l| {
         l.pictures.looking = Some(of);
         l.pictures.found.clear();
+        l.pictures.failed.clear();
     });
     fetch_pictures();
 }
@@ -9125,18 +9228,31 @@ fn look_for(found: Vec<String>) {
     fetch_pictures();
 }
 
+/// What is new shows these ([`PluginsAct::New`]).
+fn show_new(new: Vec<(Image, Cut)>) {
+    let threads = with_live(|l| l.pictures.show_new(new)).unwrap_or(0);
+    add_threads(threads);
+}
+
 /// The pictures the page that shows still waits for, a few at once. One that cannot be had is left out, and tried again
 /// when a page of the store is next opened.
 fn fetch_pictures() {
-    let Some((threads, round, releases, agent, mailbox, cancel, hwnd)) = with_live(|l| {
+    let threads = with_live(|l| {
         l.pictures.stop();
-        if !l.record.store_allowed || l.key.is_none() {
+        if !l.record.store_allowed || l.key.is_none() || l.releases.is_none() {
             return None;
         }
-        let releases = l.releases.clone()?;
         let waiting = l.pictures.missing(l.index.as_ref()?);
-        let threads = l.pictures.begin(waiting);
-        Some((threads, l.pictures.round.clone(), releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
+        Some(l.pictures.begin(waiting))
+    });
+    add_threads(threads.flatten().unwrap_or(0));
+}
+
+/// So many more threads for the round under way, which has them in its count.
+fn add_threads(threads: usize) {
+    let Some((round, releases, agent, mailbox, cancel, hwnd)) = with_live(|l| {
+        let releases = l.releases.clone()?;
+        Some((l.pictures.round.clone(), releases, l.user_agent.clone(), l.mailbox.clone(), l.cancel.clone(), l.hwnd))
     })
     .flatten() else {
         return;
@@ -9144,13 +9260,17 @@ fn fetch_pictures() {
     for _ in 0..threads {
         let (of, releases, agent, mailbox, cancel) = (round.clone(), releases.clone(), agent.clone(), mailbox.clone(), cancel.clone());
         let work = move || {
-            while let Some((image, kind, stop)) = next_picture(&of) {
+            while let Some((image, kind, stop, packed)) = next_picture(&of) {
                 let get = |url: &str, limit: usize| guarded_get(url, &agent, limit, &releases, &stop);
-                match fetch_picture(&get, &image, kind) {
-                    Ok(picture) => deliver(&mailbox, &cancel, hwnd, Arrived::Picture(stop.clone(), kind.key(&image.sha256), picture)),
-                    Err(_) if stop.load(Ordering::SeqCst) => {}
-                    Err(why) => log(&format!("plugins: the picture {} was not taken: {why}", image.url)),
-                }
+                let picture = match fetch_picture(&get, &image, kind, &packed) {
+                    Ok(picture) => Some(picture),
+                    Err(_) if stop.load(Ordering::SeqCst) => continue,
+                    Err(why) => {
+                        log(&format!("plugins: the picture {} was not taken: {why}", image.url));
+                        None
+                    }
+                };
+                deliver(&mailbox, &cancel, hwnd, Arrived::Picture(stop.clone(), kind.key(&image.sha256), picture));
             }
         };
         match std::thread::Builder::new().name("ft-plugins-picture".into()).spawn(work) {
@@ -9167,8 +9287,8 @@ fn fetch_pictures() {
 
 /// What a thread brought back.
 enum Arrived {
-    /// The picture kept under this ([`StorePicture::key`]), and the stop of the round that fetched it.
-    Picture(Arc<AtomicBool>, String, Picture),
+    /// The picture kept under this ([`StorePicture::key`]), if it could be had, and the stop of the round that fetched it.
+    Picture(Arc<AtomicBool>, String, Option<Picture>),
     Index(Result<Index, FetchFailure>),
     /// The package of the plug-in with this id, verified, or the line that says why not: what the step under way fetched.
     Package(String, Result<Box<Package>, String>),
@@ -9192,12 +9312,13 @@ enum Job {
 /// can refresh the snapshot without copying every entry.
 struct StoreIndex {
     plugins: Arc<Vec<Entry>>,
+    front: Arc<Front>,
     at: Instant,
 }
 
 impl StoreIndex {
     fn new(index: Index, at: Instant) -> Self {
-        Self { plugins: Arc::new(index.plugins), at }
+        Self { plugins: Arc::new(index.plugins), front: Arc::new(Front { news: index.news, collections: index.collections }), at }
     }
 }
 
@@ -9871,7 +9992,7 @@ fn take_index(index: &mut Option<StoreIndex>, failed: &mut Option<FetchFailure>,
 fn index_now(fetching: bool, index: &Option<StoreIndex>, failed: &Option<FetchFailure>, now: Instant) -> IndexNow {
     match (fetching, index, failed) {
         (true, _, _) => IndexNow::Fetching,
-        (_, Some(i), failed) => IndexNow::Ready { entries: i.plugins.clone(), age_secs: now.saturating_duration_since(i.at).as_secs(), refresh_failed: failed.as_ref().map(FetchFailure::line) },
+        (_, Some(i), failed) => IndexNow::Ready { entries: i.plugins.clone(), front: i.front.clone(), age_secs: now.saturating_duration_since(i.at).as_secs(), refresh_failed: failed.as_ref().map(FetchFailure::line) },
         (_, None, Some(f)) => IndexNow::Failed(f.line()),
         (_, None, None) => IndexNow::NotFetched,
     }
@@ -10392,6 +10513,7 @@ fn now_of(l: &Live) -> PluginsNow {
         own: None,
         icons: HashMap::new(),
         pictures: l.pictures.have.clone(),
+        program: super::update::version(),
     }
 }
 
@@ -10460,6 +10582,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Renew => start_index(),
         PluginsAct::Look(of) => look(of),
         PluginsAct::Found(ids) => look_for(ids),
+        PluginsAct::New(new) => show_new(new),
         PluginsAct::Open(id, input) => {
             #[cfg(not(test))]
             super::gui::open_plugin(&id, &input);
@@ -10541,7 +10664,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), leaving: None, alerts: Vec::new(), outcomes: Vec::new(), own: None, icons: HashMap::new(), pictures: HashMap::new() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), leaving: None, alerts: Vec::new(), outcomes: Vec::new(), own: None, icons: HashMap::new(), pictures: HashMap::new(), program: super::update::version() })
 }
 
 /// The source of the plug-in the index lists under `id`, in the person's browser.
@@ -10731,26 +10854,26 @@ mod tests {
         super::panel_tests::image_png(&mut png);
         let image = image_at("icon", &png);
         let served = |status, body: &[u8]| server(HashMap::from([(image.url.clone(), (status, body.to_vec()))]));
-        for kind in [StorePicture::Icon, StorePicture::Shot, StorePicture::Small] {
-            assert!(fetch_picture(&served(200, &png), &image, kind).is_ok());
+        for kind in [StorePicture::Icon, StorePicture::Shot, StorePicture::Small, StorePicture::New(Cut::Beside)] {
+            assert!(fetch_picture(&served(200, &png), &image, kind, &Packed::default()).is_ok());
             // Another file of the same size; a shorter and a longer one; an answer that is no file; none at all.
             let mut other = png.clone();
             *other.last_mut().unwrap() ^= 1;
             let longer = [png.as_slice(), &[0]].concat();
             for (status, body) in [(200, other.as_slice()), (200, &png[1..]), (200, &longer), (404, &png)] {
-                assert!(fetch_picture(&served(status, body), &image, kind).is_err());
+                assert!(fetch_picture(&served(status, body), &image, kind, &Packed::default()).is_err());
             }
-            assert!(fetch_picture(&server(HashMap::new()), &image, kind).is_err());
+            assert!(fetch_picture(&server(HashMap::new()), &image, kind, &Packed::default()).is_err());
             // The file named, but no picture.
             let text = image_at("text", b"not a picture");
-            assert!(fetch_picture(&server(HashMap::from([(text.url.clone(), (200, b"not a picture".to_vec()))])), &text, kind).is_err());
+            assert!(fetch_picture(&server(HashMap::from([(text.url.clone(), (200, b"not a picture".to_vec()))])), &text, kind, &Packed::default()).is_err());
         }
     }
 
     /// The plug-in looked at comes first, its screenshots only on its own page; leaving keeps the icons.
     #[test]
     fn the_pictures_wanted_are_those_of_the_page_that_shows() {
-        let index = StoreIndex { at: Instant::now(), plugins: vec![shown_entry("a", "ia", &["a1", "a2"]), shown_entry("b", "ib", &["b1"]), shown_entry("c", "ia", &[])].into() };
+        let index = StoreIndex { at: Instant::now(), front: Arc::default(), plugins: vec![shown_entry("a", "ia", &["a1", "a2"]), shown_entry("b", "ib", &["b1"]), shown_entry("c", "ia", &[])].into() };
         let mut p = StorePictures::default();
         let names = |p: &mut StorePictures| p.missing(&index).into_iter().map(|(i, shot)| (i.url.rsplit('/').next().unwrap().trim_end_matches(".png").to_string(), shot)).collect::<Vec<_>>();
         let of = |list: &[(&str, StorePicture)]| list.iter().map(|(n, s)| (n.to_string(), *s)).collect::<Vec<_>>();
@@ -10777,8 +10900,92 @@ mod tests {
         assert!(stop.load(Ordering::SeqCst) && p.looking.is_none() && p.found.is_empty());
         assert_eq!(p.have.keys().collect::<Vec<_>>(), [&image_at("ib", b"ib").sha256]);
         // One that comes in after its round was stopped is dropped; the next round's is kept.
-        assert!(!p.take(&stop, "late".into(), picture.clone()) && !p.have.contains_key("late"));
-        assert!(p.take(&AtomicBool::new(false), "now".into(), picture) && p.have.contains_key("now"));
+        assert!(!p.take(&stop, "late".into(), Some(picture.clone())) && !p.have.contains_key("late"));
+        assert!(p.take(&AtomicBool::new(false), "now".into(), Some(picture)) && p.have.contains_key("now"));
+    }
+
+    /// What is new shows other pictures: they go before the rest of the round, those that show no more are let go, and one
+    /// that could not be had is not asked for again until a page opens.
+    #[test]
+    fn the_pictures_of_what_is_new_are_only_those_that_show() {
+        let index = StoreIndex { at: Instant::now(), front: Arc::default(), plugins: vec![shown_entry("a", "ia", &[]), shown_entry("b", "ib", &[])].into() };
+        let new = |names: &[&str]| names.iter().map(|n| (image_at(n, n.as_bytes()), Cut::Large)).collect::<Vec<_>>();
+        let key = |name: &str| Cut::Large.key(&image_at(name, name.as_bytes()).sha256);
+        let waiting = |p: &StorePictures| p.round.lock().unwrap().waiting.iter().map(|(i, _)| i.url.rsplit('/').next().unwrap().trim_end_matches(".png").to_string()).collect::<Vec<_>>();
+        let picture = || Some(Picture::from_premultiplied_bgra(1, 1, &[255; 4]).unwrap());
+        let mut p = StorePictures::default();
+        assert_eq!(p.show_new(new(&["n1", "n2"])), 0, "no page has opened yet");
+        p.looking = Some(None);
+        let first = p.missing(&index);
+        assert_eq!(p.begin(first), 4);
+        assert_eq!(waiting(&p), ["n1", "n2", "ia", "ib"]);
+        let (_, _, stop, _) = next_picture(&p.round).unwrap();
+        // While the first is fetched another shows: nothing is asked for twice.
+        assert_eq!(p.show_new(new(&["n3", "n1"])), 0, "there are threads enough");
+        assert_eq!(waiting(&p), ["n3", "ia", "ib"]);
+        assert!(p.take(&stop, key("n1"), picture()) && p.have.contains_key(&key("n1")));
+        let (image, ..) = next_picture(&p.round).unwrap();
+        assert!(image.url.ends_with("n3.png") && !p.take(&stop, key("n3"), None));
+        p.show_new(new(&["n3", "n2"]));
+        assert_eq!((waiting(&p), p.have.len()), (vec!["n2".to_string(), "ia".into(), "ib".into()], 0), "the first is let go");
+        // One that shows no more by the time it comes is not kept.
+        let (image, ..) = next_picture(&p.round).unwrap();
+        p.show_new(Vec::new());
+        assert!(image.url.ends_with("n2.png") && !p.take(&stop, key("n2"), picture()) && p.have.is_empty());
+        assert_eq!(waiting(&p), ["ia", "ib"]);
+        p.show_new(new(&["n3"]));
+        assert_eq!(waiting(&p), ["ia", "ib"], "it was given up");
+        let files = Arc::downgrade(&p.packed);
+        p.leave(Some(&index));
+        assert_eq!(files.strong_count(), 0, "the files go");
+        assert!(p.failed.is_empty() && p.new.is_empty() && p.coming.is_empty());
+        // A thread that is still there when the store opens again takes the files of that visit.
+        p.looking = Some(None);
+        p.show_new(new(&["n1"]));
+        let again = p.missing(&index);
+        p.begin(again);
+        let (.., packed) = next_picture(&p.round).unwrap();
+        assert!(Arc::ptr_eq(&packed, &p.packed));
+    }
+
+    /// A picture of what is new that came before is made again from its file, without a request.
+    #[test]
+    fn a_picture_of_what_is_new_is_fetched_once() {
+        let mut png = Vec::new();
+        super::panel_tests::image_png(&mut png);
+        let image = image_at("cover", &png);
+        let packed = Packed::default();
+        let served = server(HashMap::from([(image.url.clone(), (200, png.clone()))]));
+        assert!(fetch_picture(&served, &image, StorePicture::New(Cut::Large), &packed).is_ok());
+        let none = server(HashMap::new());
+        for cut in [Cut::Large, Cut::Small, Cut::Beside] {
+            assert!(fetch_picture(&none, &image, StorePicture::New(cut), &packed).is_ok());
+        }
+        assert!(fetch_picture(&none, &image, StorePicture::Shot, &packed).is_err(), "others are not kept so");
+        let other = Image { size: image.size + 1, ..image };
+        assert!(fetch_picture(&none, &other, StorePicture::New(Cut::Small), &packed).is_err(), "the size the index gives counts then too");
+    }
+
+    /// Wanted in two cuts at once it is asked for once; one that could not be had is asked for again.
+    #[test]
+    fn a_picture_wanted_twice_at_once_is_fetched_once() {
+        let mut png = Vec::new();
+        super::panel_tests::image_png(&mut png);
+        let image = image_at("cover", &png);
+        let (packed, asked) = (Packed::default(), std::sync::atomic::AtomicUsize::new(0));
+        assert!(fetch_picture(&server(HashMap::new()), &image, StorePicture::New(Cut::Large), &packed).is_err());
+        let slow = |_: &str, _: usize| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(Response { status: 200, body: png.clone() })
+        };
+        std::thread::scope(|s| {
+            for cut in [Cut::Large, Cut::Small, Cut::Beside] {
+                let (slow, image, packed) = (&slow, &image, &packed);
+                s.spawn(move || assert!(fetch_picture(slow, image, StorePicture::New(cut), packed).is_ok()));
+            }
+        });
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
     }
 
     /// A thread that has its picture holds nothing the others wait for, and a stopped round hands out no more.
@@ -10786,7 +10993,7 @@ mod tests {
     fn the_threads_take_their_pictures_side_by_side() {
         let mut p = StorePictures::default();
         p.begin(VecDeque::from([(image_at("a", b"a"), StorePicture::Icon), (image_at("b", b"b"), StorePicture::Shot)]));
-        while let Some((_, kind, stop)) = next_picture(&p.round) {
+        while let Some((_, kind, stop, _)) = next_picture(&p.round) {
             assert!(p.round.try_lock().is_ok(), "free while this one is fetched");
             stop.store(kind == StorePicture::Icon, Ordering::SeqCst);
         }
@@ -10800,7 +11007,7 @@ mod tests {
         let some = |of: &str, n: usize| (0..n).map(|i| (image_at(&format!("{of}{i}"), of.as_bytes()), StorePicture::Icon)).collect::<VecDeque<_>>();
         let mut p = StorePictures::default();
         assert_eq!(p.begin(some("a", 1)), 1);
-        let (_, _, first) = next_picture(&p.round).unwrap();
+        let (_, _, first, _) = next_picture(&p.round).unwrap();
         p.stop();
         assert_eq!(p.begin(some("b", 1)), 1, "the one still there may be held up for long");
         p.stop();
@@ -10810,7 +11017,7 @@ mod tests {
             assert_eq!(p.begin(some("c", 9)), 0);
         }
         assert!(first.load(Ordering::SeqCst), "its own round is over");
-        let (image, _, stop) = next_picture(&p.round).unwrap();
+        let (image, _, stop, _) = next_picture(&p.round).unwrap();
         assert!(image.url.ends_with("c0.png") && !stop.load(Ordering::SeqCst), "{}", image.url);
         // Each ends once: with the round stopped, or with nothing left.
         p.stop();
@@ -10925,11 +11132,11 @@ mod tests {
         take_index(&mut index, &mut failed, Ok(got.clone()), at(100));
         let entries = index.as_ref().unwrap().plugins.clone();
         assert_eq!(entries.as_slice(), got.plugins.as_slice());
-        assert!(matches!(index_now(false, &index, &failed, at(130)), IndexNow::Ready { entries: held, age_secs: 30, refresh_failed: None } if Arc::ptr_eq(&held, &entries)));
+        assert!(matches!(index_now(false, &index, &failed, at(130)), IndexNow::Ready { entries: held, age_secs: 30, refresh_failed: None, .. } if Arc::ptr_eq(&held, &entries)));
         // A refresh fails: the list stays, with the failure beside it; it is not a plain Ready.
         take_index(&mut index, &mut failed, Err(FetchFailure::Http(503)), at(200));
         let stale = index_now(false, &index, &failed, at(200));
-        assert_eq!(stale, IndexNow::Ready { entries: entries.clone(), age_secs: 100, refresh_failed: Some(text::http(503)) });
+        assert_eq!(stale, IndexNow::Ready { entries: entries.clone(), front: Arc::default(), age_secs: 100, refresh_failed: Some(text::http(503)) });
         assert!(matches!(&stale, IndexNow::Ready { entries: held, .. } if Arc::ptr_eq(held, &entries)));
         // A stopped fetch changes nothing; a fetch under way shows as such.
         take_index(&mut index, &mut failed, Err(FetchFailure::Cancelled), at(300));
@@ -10938,7 +11145,7 @@ mod tests {
         // The next good fetch clears the failure and replaces even a listing with the same name and version.
         got.plugins[0].description.push_str(" Updated.");
         take_index(&mut index, &mut failed, Ok(got.clone()), at(400));
-        assert_eq!(index_now(false, &index, &failed, at(400)), IndexNow::Ready { entries: got.plugins.into(), age_secs: 0, refresh_failed: None });
+        assert_eq!(index_now(false, &index, &failed, at(400)), IndexNow::Ready { entries: got.plugins.into(), front: Arc::default(), age_secs: 0, refresh_failed: None });
         assert_eq!(entries[0].description, m.description);
     }
 
