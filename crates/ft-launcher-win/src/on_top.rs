@@ -447,21 +447,27 @@ pub fn refresh() {
 
 /// REQ-366: the program ends. Nothing of it stays on any window.
 pub fn release() {
-    let asked = with(|s| {
-        s.borders.clear();
-        s.watches.clear();
-        s.top.release(&mut System)
+    let until = Instant::now() + LET_GO_WITHIN;
+    // From here on only their closing is followed.
+    with(|s| {
+        s.top.release(&mut System);
+        s.follow_all();
     });
     // While many windows change their order at once, the system now and then says yes to one of them and does nothing
     // (measured). Nobody is there to ask again later.
-    let left = || asked.iter().flatten().filter(|t| System.target(t.window) == Some(**t) && System.is_on_top(t.window));
-    let until = Instant::now() + LET_GO_WITHIN;
-    while left().next().is_some() && Instant::now() < until {
+    while with(|s| s.top.followed().next().is_some()) == Some(true) && Instant::now() < until {
         std::thread::sleep(Duration::from_millis(10));
-        for t in left() {
-            let _ = System.ask(t.window, false);
+        let mut msg = MSG::default();
+        // SAFETY: looks at this thread's queue and takes nothing out. Windows tells its events meanwhile.
+        unsafe {
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         }
+        with(|s| s.top.release_again(&mut System));
     }
+    with(|s| {
+        s.top = OnTop::new();
+        s.follow_all();
+    });
 }
 
 /// The system's accent colour, or Windows' own blue where it does not say. A test build has that blue.
@@ -573,8 +579,11 @@ mod tests {
         strips(window).into_iter().map(|s| s.1).reduce(|a, b| RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) })
     }
 
-    /// The border is the window's frame and a little more on each side.
+    /// The border is the window's frame and a little more on each side; where Windows cannot have one there is none.
     fn fits(window: &Shown) -> bool {
+        if !border::possible() {
+            return strips(window.id()).is_empty();
+        }
         let frame = composed::<RECT>(window.0, DWMWA_EXTENDED_FRAME_BOUNDS).unwrap();
         around(window.id()).is_some_and(|r| {
             let out = frame.left - r.left;
@@ -639,7 +648,7 @@ mod tests {
             // SAFETY: a plain query; this thread's windows stay while it looks.
             let above = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok().filter(|w| !w.is_invalid());
             let own: Vec<HWND> = strips(w.id()).into_iter().map(|s| s.0).collect();
-            own.len() == 4 && std::iter::successors(above(&w.0), above).take(4).all(|w| own.contains(&w))
+            own.len() == if border::possible() { 4 } else { 0 } && std::iter::successors(above(&w.0), above).take(own.len()).all(|w| own.contains(&w))
         };
         // The windows of other tests come and go among them.
         until("both have theirs", || order(&lower) && order(&upper));
@@ -740,6 +749,26 @@ mod tests {
         refresh();
         assert!(fits(&window));
         release();
+    }
+
+    /// The end waits a moment for its windows. One that closes in that time is not looked for by its handle again.
+    #[test]
+    fn safe_313_a_closing_is_heard_while_the_program_ends() {
+        let _alone = alone();
+        let window = Shown::new();
+        toggled(1, &window);
+        with(|s| {
+            s.top.release(&mut System);
+            s.follow_all();
+        });
+        assert_eq!((hooks(), strips(window.id()).len(), with(|s| s.top.followed().count())), (1, 0, Some(1)));
+        close_window(window.0);
+        let mut msg = MSG::default();
+        // SAFETY: as the end does.
+        unsafe {
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        }
+        assert_eq!((hooks(), with(|s| s.top.followed().count())), (0, Some(0)));
     }
 
     #[test]

@@ -181,7 +181,9 @@ impl OnTop {
         let what = self.asked.remove(at).what;
         Some(match what {
             What::One(_, _, Since::AskedAgain) => Answer::TakenBack,
-            What::One(target, _, since) if since == Since::Closed || desk.target(target.window) != Some(target) => {
+            // Forgotten when it closed. The same program may have a window with its handle again, which is not to be forgotten.
+            What::One(_, _, Since::Closed) => Answer::Failed(Failure::NoWindow),
+            What::One(target, ..) if desk.target(target.window) != Some(target) => {
                 self.drop_it(target);
                 Answer::Failed(Failure::NoWindow)
             }
@@ -200,11 +202,12 @@ impl OnTop {
                 let (mut done, mut stuck) = (0, 0);
                 let again = all.iter().any(|(_, since)| *since == Since::AskedAgain);
                 for (t, _) in all.into_iter().filter(|(_, since)| *since == Since::Nothing) {
-                    if desk.target(t.window) == Some(t) && desk.is_on_top(t.window) {
+                    let same = desk.target(t.window) == Some(t);
+                    if same && desk.is_on_top(t.window) {
                         stuck += 1;
                         continue;
                     }
-                    done += usize::from(desk.target(t.window) == Some(t));
+                    done += usize::from(same);
                     self.drop_it(t);
                 }
                 if again && done + stuck == 0 { Answer::TakenBack } else { Answer::Unpinned { done, stuck } }
@@ -227,13 +230,23 @@ impl OnTop {
         lost
     }
 
-    /// REQ-366: the program ends, and lets go of every window it keeps on top. Those it asked: nobody answers for them.
-    pub fn release(&mut self, desk: &mut impl Desk) -> Vec<Target> {
+    /// REQ-366: the program ends, and lets go of every window it keeps on top. [`OnTop::release_again`] looks after those.
+    pub fn release(&mut self, desk: &mut impl Desk) {
         let held = self.held(desk);
         for t in &held {
             let _ = desk.ask(t.window, false);
         }
-        *self = OnTop::default();
-        held
+        *self = OnTop { ours: Vec::new(), asked: held.into_iter().map(|t| Asked { ticket: 0, what: What::One(t, false, Since::Nothing) }).collect() };
+    }
+
+    /// Asks those that are still on top after [`OnTop::release`] once more. Whether there was one. A window that came down,
+    /// closed or is another one is left alone from then on: who puts it on top later is somebody else.
+    pub fn release_again(&mut self, desk: &mut impl Desk) -> bool {
+        let left: Vec<Target> = self.live().map(|(t, _)| t).filter(|t| desk.target(t.window) == Some(*t) && desk.is_on_top(t.window)).collect();
+        self.asked.retain(|a| matches!(&a.what, What::One(t, _, Since::Nothing) if left.contains(t)));
+        for t in &left {
+            let _ = desk.ask(t.window, false);
+        }
+        !left.is_empty()
     }
 }

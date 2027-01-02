@@ -159,7 +159,8 @@ fn safe_313_a_window_with_the_handle_of_one_that_closed_is_left_alone() {
     desk.opens(2, 8);
     desk.window(2).on_top = true;
     desk.asked.clear();
-    assert!(top.release(&mut desk).is_empty());
+    top.release(&mut desk);
+    assert!(!top.release_again(&mut desk));
     assert!(desk.asked.is_empty(), "{:?}", desk.asked);
 }
 
@@ -180,7 +181,7 @@ fn req_366_the_end_lets_go_of_every_window_of_its_own() {
     // Asked, and not answered yet.
     desk.window(2).busy = true;
     assert_eq!(press(&mut top, &mut desk, 2, 2), Ok(true));
-    assert_eq!(top.release(&mut desk).iter().map(|t| t.window).collect::<Vec<_>>(), [1, 2]);
+    top.release(&mut desk);
     desk.wakes(2);
     assert_eq!((desk.on_top(), kept(&top)), (vec![3], vec![]));
 }
@@ -322,4 +323,47 @@ fn safe_313_a_window_that_closes_before_its_answer_is_asked_nothing_more() {
     assert!(top.unpin_all(&mut desk, 5));
     top.closed(1);
     assert_eq!(top.answer(&mut desk, 5), Some(Answer::Unpinned { done: 1, stuck: 0 }), "the closed one is not counted");
+}
+
+/// Its program opened another window with the handle, and that one was put on top before the old one was answered for.
+#[test]
+fn safe_313_the_answer_of_a_closed_window_forgets_no_later_one() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    desk.window(1).busy = true;
+    assert_eq!(press(&mut top, &mut desk, 1, 1), Ok(true));
+    desk.closes(1);
+    top.closed(1);
+    desk.opens(1, 1);
+    assert_eq!(toggled(&mut top, &mut desk, 2, 1), Some(Answer::Changed { window: 1, on: true }));
+    assert_eq!(top.answer(&mut desk, 1), Some(Answer::Failed(Failure::NoWindow)));
+    assert_eq!(kept(&top), [1]);
+    assert!(top.unpin_all(&mut desk, 3));
+}
+
+/// The end asks again only for what never came down.
+#[test]
+fn req_366_the_end_asks_again_only_while_a_window_is_still_its_own() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    for n in 1..=3 {
+        toggled(&mut top, &mut desk, n as u64, n);
+    }
+    desk.window(2).busy = true;
+    desk.window(3).busy = true;
+    top.release(&mut desk);
+    assert_eq!((kept(&top), top.followed().map(|t| t.window).collect::<Vec<_>>()), (vec![], vec![1, 2, 3]));
+    desk.asked.clear();
+    assert!(top.release_again(&mut desk));
+    assert_eq!(desk.asked, [(2, false), (3, false)], "the first came down");
+    // Somebody else puts the first on top, and the third closes: its program opens one with its handle, on top.
+    desk.window(1).on_top = true;
+    desk.closes(3);
+    top.closed(3);
+    desk.opens(3, 3);
+    desk.window(3).on_top = true;
+    desk.asked.clear();
+    assert!(top.release_again(&mut desk));
+    assert_eq!(desk.asked, [(2, false)]);
+    desk.wakes(2);
+    assert!(!top.release_again(&mut desk));
+    assert_eq!((desk.on_top(), top.followed().count()), (vec![1, 3], 0));
 }

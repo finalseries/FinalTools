@@ -78,5 +78,6 @@ is looked at once more after it.
 
 Every way out of the program that it takes itself takes its windows down first: 退出, the restart of an update, and the end of the
 session. Windows now and then says yes to a change and does nothing when many windows change their order at once (measured), so the
-end looks whether the windows are down and asks again, for 200 ms at most. A process that is killed or crashes cannot, and its windows then stay on top until they are closed or taken down
+end looks whether the windows are down and asks again, for 200 ms at most. Their closing is followed until then, and a window that came
+down once is left alone. A process that is killed or crashes cannot, and its windows then stay on top until they are closed or taken down
 with 窗口置顶.
