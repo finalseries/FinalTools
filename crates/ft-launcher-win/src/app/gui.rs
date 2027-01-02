@@ -1225,8 +1225,8 @@ fn panel_takes(event: &PanelEvent, shows: bool) -> bool {
     shows || matches!(event, PanelEvent::Component(ft_plugin_core::ui::Event::Changed { .. } | ft_plugin_core::ui::Event::Slid { .. }))
 }
 
-/// What the menu at the bottom left of the window offers: with a plug-in's panel open, what is done with the plug-in
-/// comes first, and its settings and the page for a report are at the bottom, nearest to the press.
+/// What the menu at the bottom left of the window offers: with a plug-in's panel open, the few things asked for most, and the
+/// others behind 更多.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FooterItem {
     /// `named`: with the program's name, where the plug-in's own settings are beside it.
@@ -1235,6 +1235,7 @@ enum FooterItem {
     Window(WindowItem),
     Changelog,
     Feedback,
+    Discord,
     About,
     Quit,
     PluginSettings,
@@ -1244,7 +1245,12 @@ enum FooterItem {
     PluginEnd { again: bool, process: u64 },
     /// `esc`: that key does it too.
     PluginClose { esc: bool },
+    /// The menu of [`plugin_more`] comes in the place of this one.
+    PluginMore,
 }
+
+/// Where people talk about the program, as the README has it.
+const DISCORD: &str = "https://discord.gg/HBupZNBK5g";
 
 fn launcher_items() -> Vec<FooterItem> {
     let window = ft_launcher_core::session::WINDOW_ITEMS.map(FooterItem::Window);
@@ -1252,21 +1258,23 @@ fn launcher_items() -> Vec<FooterItem> {
     [FooterItem::Settings { named: false }, FooterItem::Plugins].into_iter().chain(window).chain(project).chain([FooterItem::Quit]).collect()
 }
 
-/// `app`: it works with a service of the person's. `process`: that it runs in, and whether it goes on once its panel closes: where
+/// What shows first with a panel open.
+fn plugin_items(pinned: bool) -> Vec<FooterItem> {
+    vec![FooterItem::PluginSettings, FooterItem::Feedback, FooterItem::Discord, FooterItem::PluginPin { pinned }, FooterItem::PluginMore]
+}
+
+/// What is behind 更多. `app`: it works with a service of the person's. `process`: that it runs in, and whether it goes on once its panel closes: where
 /// it does not, 关闭扩展 is its end already. `esc`: that key closes it.
-fn plugin_items(app: bool, pinned: bool, process: Option<(u64, bool)>, esc: bool) -> Vec<FooterItem> {
+fn plugin_more(app: bool, process: Option<(u64, bool)>, esc: bool) -> Vec<FooterItem> {
     let app = app.then_some(FooterItem::PluginApp);
     let end = |again, process| FooterItem::PluginEnd { again, process };
     let restart = process.map(|(process, _)| end(true, process));
     let quit = process.filter(|(_, goes_on)| *goes_on).map(|(process, _)| end(false, process));
-    let acts = [FooterItem::PluginPin { pinned }].into_iter().chain(restart).chain(quit).chain([FooterItem::PluginClose { esc }]);
-    acts.chain([FooterItem::Settings { named: true }]).chain(app).chain([FooterItem::PluginSettings, FooterItem::Feedback]).collect()
+    restart.into_iter().chain(quit).chain([FooterItem::PluginClose { esc }]).chain(app).chain([FooterItem::Settings { named: true }]).collect()
 }
 
 fn footer_look(item: &FooterItem) -> (u8, char, String) {
     let (group, glyph, label) = match item {
-        FooterItem::PluginPin { pinned: false } => (0, '\u{E718}', tr!("固定到输入窗", "Pin to Launcher")),
-        FooterItem::PluginPin { pinned: true } => (0, '\u{E77A}', tr!("取消固定", "Unpin")),
         FooterItem::PluginEnd { again, .. } => {
             let (glyph, label) = ending::face(*again);
             (0, glyph, label)
@@ -1284,7 +1292,11 @@ fn footer_look(item: &FooterItem) -> (u8, char, String) {
         FooterItem::PluginSettings => (4, '\u{E713}', tr!("扩展设置", "Extension Settings")),
         FooterItem::Changelog => (4, '\u{E81C}', tr!("更新日志", "Release Notes")),
         FooterItem::Feedback => (4, '\u{ED15}', tr!("发送反馈", "Send Feedback")),
+        FooterItem::Discord => (4, '\u{E8F2}', tr!("加入 Discord", "Join Discord")),
+        FooterItem::PluginPin { pinned: false } => (4, '\u{E718}', tr!("固定到输入窗", "Pin to Launcher")),
+        FooterItem::PluginPin { pinned: true } => (4, '\u{E77A}', tr!("取消固定", "Unpin")),
         FooterItem::About => (4, '\u{E946}', tr!("关于 FinalTools", "About FinalTools")),
+        FooterItem::PluginMore => (5, '\u{E712}', tr!("更多…", "More…")),
         FooterItem::Quit => (5, '\u{E7E8}', tr!("退出 FinalTools", "Quit FinalTools")),
     };
     (group, glyph, label.into())
@@ -1296,20 +1308,26 @@ fn footer_menu() {
     if nested_loop_running(h.hwnd) || crate::dialogs::system_dialog_open() {
         return;
     }
-    let Some((plugin, confirm, esc)) = with(|a| {
+    let now = || with(|a| {
         let open = a.plugins.open_plugin().filter(|_| panel_shows(a));
         let process = |id: &str| a.plugins.ending(id).map(|(process, _)| (process, a.plugins.outlives_panel()));
         let plugin = open.map(|p| (p.id.clone(), p.app.is_some(), a.session.user().pinned.contains(&ft_launcher_core::session::plugin_key(&p.id)), process(&p.id)));
         (plugin, a.session.confirm().is_some(), esc_closes(a.plugins.panel_scene().as_ref()))
-    }) else {
-        return;
-    };
+    });
+    let Some((plugin, confirm, _)) = now() else { return };
     if confirm {
         // As the window's menu: it answers the step with no.
         return dispatch(Event::WindowMenu);
     }
-    let items = plugin.as_ref().map_or_else(launcher_items, |(_, app, pinned, process)| plugin_items(*app, *pinned, *process, esc));
-    let chosen = show_menu(items, footer_look, footer_place(false));
+    let items = plugin.as_ref().map_or_else(launcher_items, |(_, _, pinned, _)| plugin_items(*pinned));
+    let mut chosen = show_menu(items, footer_look, footer_place(false));
+    if chosen == Some(FooterItem::PluginMore) {
+        // Of the plug-in as it is by now: it may have closed or started again under the first menu.
+        chosen = match now() {
+            Some((Some((id, app, _, process)), false, esc)) if plugin.as_ref().is_some_and(|p| p.0 == id) => show_menu(plugin_more(app, process, esc), footer_look, footer_place(false)),
+            _ => None,
+        };
+    }
     after_modal();
     // The plug-in may have closed under the menu.
     let still = |id: &str| with(|a| panel_shows(a) && a.plugins.open_plugin().is_some_and(|p| p.id == id)).unwrap_or(false);
@@ -1321,6 +1339,7 @@ fn footer_menu() {
         (Some(FooterItem::Window(item)), _) => dispatch(Event::WindowMenuChosen(item)),
         (Some(FooterItem::Changelog), _) => open_project_page(ft_update_core::manifest::RELEASES),
         (Some(FooterItem::Feedback), _) => open_project_page(ft_common::crash::NEW_ISSUE),
+        (Some(FooterItem::Discord), _) => open_project_page(DISCORD),
         (Some(FooterItem::About), _) => settings(Some(settings::PageId::About)),
         (Some(FooterItem::Quit), _) => request_quit(),
         (Some(FooterItem::PluginSettings), Some((id, ..))) => {
@@ -1338,7 +1357,7 @@ fn footer_menu() {
     }
 }
 
-/// 更新日志 and 发送反馈: a page of the project opens in the person's browser. The program sends nothing itself, and
+/// 更新日志, 发送反馈 and 加入 Discord: a page of the project opens in the person's browser. The program sends nothing itself, and
 /// nothing of the person's is in the address. The input window goes once the page is open, so that the browser may come
 /// to the front; when it does not open, the window stays and a notice says so.
 fn open_project_page(address: &str) {
@@ -1517,16 +1536,18 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
 mod tests {
     use super::*;
 
-    /// The menu at the bottom left: 设置 is in both, each group is in one piece, and a plug-in's ends with its
-    /// settings and the page for a report (the owner's wish of 2027-01-02).
+    /// The menu at the bottom left: each group is in one piece, and a plug-in's begins with its settings and the
+    /// page for a report and is short, with the others behind 更多 (the owner's wish of 2027-01-02).
     #[test]
     fn the_menu_at_the_bottom_left_has_the_settings() {
         let labels = |items: Vec<FooterItem>| items.iter().map(|i| footer_look(i).2).collect::<Vec<_>>();
         assert_eq!(labels(launcher_items()), ["设置", "管理扩展", "添加文件…", "添加文件夹…", "清空使用历史", "更新日志", "发送反馈", "关于 FinalTools", "退出 FinalTools"]);
-        assert_eq!(labels(plugin_items(true, false, None, true)), ["固定到输入窗", "关闭扩展\tEsc", "FinalTools 设置", "应用连接", "扩展设置", "发送反馈"]);
-        assert_eq!(labels(plugin_items(false, true, Some((1, false)), false)), ["取消固定", "重新启动扩展", "关闭扩展", "FinalTools 设置", "扩展设置", "发送反馈"]);
-        assert_eq!(labels(plugin_items(false, true, Some((1, true)), false)), ["取消固定", "重新启动扩展", "结束扩展", "关闭扩展", "FinalTools 设置", "扩展设置", "发送反馈"]);
-        for items in [launcher_items(), plugin_items(true, true, Some((1, true)), true)] {
+        assert_eq!(labels(plugin_items(false)), ["扩展设置", "发送反馈", "加入 Discord", "固定到输入窗", "更多…"]);
+        assert_eq!(labels(plugin_items(true)), ["扩展设置", "发送反馈", "加入 Discord", "取消固定", "更多…"]);
+        assert_eq!(labels(plugin_more(true, None, true)), ["关闭扩展\tEsc", "应用连接", "FinalTools 设置"]);
+        assert_eq!(labels(plugin_more(false, Some((1, false)), false)), ["重新启动扩展", "关闭扩展", "FinalTools 设置"]);
+        assert_eq!(labels(plugin_more(false, Some((1, true)), false)), ["重新启动扩展", "结束扩展", "关闭扩展", "FinalTools 设置"]);
+        for items in [launcher_items(), plugin_items(true), plugin_more(true, Some((1, true)), true)] {
             assert!(items.iter().map(|i| footer_look(i).0).is_sorted());
         }
     }
