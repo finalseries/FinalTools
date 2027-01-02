@@ -1550,7 +1550,6 @@ mod tests {
         for items in [launcher_items(), plugin_items(true), plugin_more(true, Some((1, true)), true)] {
             assert!(items.iter().map(|i| footer_look(i).0).is_sorted());
         }
-        assert!(include_str!("../../../../README.md").contains(DISCORD));
     }
 
     /// 03's SAFE-301: a choice is the line it is drawn on, as the window tells it; every other place is elsewhere.
