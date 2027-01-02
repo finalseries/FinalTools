@@ -3,7 +3,11 @@ use ft_shot_core::{
     output::{LocalTime, NameSource},
     settings::Format,
 };
-use std::{path::PathBuf, sync::atomic::AtomicBool};
+use std::{
+    path::PathBuf,
+    sync::atomic::AtomicBool,
+    time::{Duration, Instant},
+};
 
 pub(super) struct Sandbox(pub(super) PathBuf);
 
@@ -22,8 +26,24 @@ impl Sandbox {
         }
     }
 
+    /// How many entries stay. A file that goes with its handle is listed for a
+    /// moment longer while another program, such as a virus scanner, has it
+    /// open. Until then it cannot be opened, as a file that was left can.
     pub(super) fn count(&self) -> usize {
-        fs::read_dir(&self.0).unwrap().count()
+        let until = Instant::now() + Duration::from_secs(2);
+        loop {
+            let paths = fs::read_dir(&self.0).unwrap().map(|e| e.unwrap().path());
+            let paths: Vec<_> = paths.collect();
+            let going = paths.iter().any(|p| {
+                let opened = File::open(p).map_err(|e| e.kind());
+                let gone = [io::ErrorKind::PermissionDenied, io::ErrorKind::NotFound];
+                !p.is_dir() && opened.is_err_and(|e| gone.contains(&e))
+            });
+            if !going || Instant::now() >= until {
+                return paths.len();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
