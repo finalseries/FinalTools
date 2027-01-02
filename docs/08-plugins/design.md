@@ -381,7 +381,7 @@ counts, which is what is not clear in the picture: the host gives it its colour,
 first may be set to more than on: then it has `choices` and is large, with a `value` and its `unit`, and `left`, 0 to 100, how much there is still of the time
 it is on, as a ring. Like a toggle a switch changes only with the next tree.
 
-The input box keeps the focus, also after a press. Its arrows, while nothing is typed there, go from one card to the one that is seen that way, which the plug-in is
+The input box keeps the focus, also after a press, and what was typed there goes with one and with the first action, which the plug-in is told as `input`. Its arrows, while nothing is typed there, go from one card to the one that is seen that way, which the plug-in is
 told with `chosen`; it answers with that one as `at`, which the host marks. What Enter does is the panel's first action, so the plug-in
 gives that the name of what would happen to the marked one. One that knows a switch by what is typed marks it as well, and `hint` is what the
 empty box says then, in the placeholder colour: what can be typed. Only to a host whose `hello` said `switches`

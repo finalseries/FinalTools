@@ -432,6 +432,11 @@ pub fn takes(accept: &[String], path: &Path) -> bool {
     }
 }
 
+/// The id of the tree's first switches.
+pub(crate) fn switches_of(tree: &Tree) -> Option<&str> {
+    switches::first(&tree.root).map(|(id, ..)| id)
+}
+
 /// The ids the Tab key stops at, in the tree's order: enabled buttons, sliders, choices, toggles and selects, text fields and
 /// areas, lists with rows, galleries with tiles, rings, switches, and the spots of pictures as `picture/spot`.
 pub fn focusable(tree: &Tree) -> Vec<String> {
