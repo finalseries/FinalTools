@@ -333,17 +333,19 @@ pub struct Person {
     pub selected: bool,
 }
 
-/// Over the page while files are held over the window: what comes of letting them go.
-fn files_held(says: &str, t: &Theme) -> Div {
+/// Over all of the window: takes what is let go anywhere on it, and while files are held there says what comes of that. It
+/// is in front, so a button under the pointer, which keeps what is behind it from the pointer, does not keep files from it.
+fn files_held(says: &str, radius: f32, t: &Theme) -> Div {
     div()
         .absolute()
         .inset_0()
         .p(px(14.0))
-        .invisible()
-        .group_drag_over::<ExternalPaths>(DROPS, |s| s.visible())
+        .rounded(px(radius))
+        .bg(gpui::Hsla::from(t.background).opacity(0.94))
+        .opacity(0.0)
+        .drag_over::<ExternalPaths>(|s, _, _, _| s.opacity(1.0))
         .child(
             div()
-                .debug_selector(|| "ft-files-held".into())
                 .size_full()
                 .flex()
                 .items_center()
@@ -352,7 +354,6 @@ fn files_held(says: &str, t: &Theme) -> Div {
                 .border_2()
                 .border_dashed()
                 .border_color(t.accent.1)
-                .bg(gpui::Hsla::from(t.background).opacity(0.92))
                 .text_size(px(16.0))
                 .line_height(px(22.0))
                 .font_weight(FontWeight::SEMIBOLD)
@@ -407,9 +408,6 @@ pub struct Scene {
     /// what comes of it. Empty, only a page's own place takes them, without a word.
     pub drops: String,
 }
-
-/// The window, as what files are held over.
-const DROPS: &str = "ft-centre-drops";
 
 impl Scene {
     fn fields(&self) -> impl Iterator<Item = &Item> {
@@ -2265,10 +2263,6 @@ impl Render for Centre {
         // Not from under a question, which is about the page it stands over.
         Self::goes_back(div().id("ft-centre"), scene.bar.as_ref().filter(|_| scene.sheet.is_none()), &self.host)
             .key_context("FtCentre")
-            .when(takes, |d| {
-                let host = self.host.clone();
-                d.group(DROPS).on_drop(move |paths: &ExternalPaths, _, _| host.event(roster::dropped_paths(paths)))
-            })
             .relative()
             .size_full()
             .flex()
@@ -2344,7 +2338,10 @@ impl Render for Centre {
                             .children(foot)
                     })),
             ))
-            .when(takes, |d| d.child(files_held(&scene.drops, &t)))
+            .when(takes, |d| {
+                let host = self.host.clone();
+                d.child(files_held(&scene.drops, glass::window_radius(self.rounded && !window.is_maximized()), &t).on_drop(move |paths: &ExternalPaths, _, _| host.event(roster::dropped_paths(paths))))
+            })
             .children(sheet)
             // The window's edge, as the input window's; a maximised window has none.
             .child(glass::rim(&t, glass::window_radius(self.rounded && !window.is_maximized())))
@@ -2479,13 +2476,13 @@ mod tests {
         assert_eq!(host.told(), [Event::Close]);
     }
 
-    /// Files let go anywhere over the window are the page's that takes them so, once; on any other only those let go over the
-    /// page itself. Under a question none are.
+    /// Files let go anywhere over the window are the page's that takes them so, once, over a button too; on any other only
+    /// those let go over the page itself. Under a question none are.
     #[gpui::test]
     fn files_held_over_the_window_are_the_page_s(cx: &mut TestAppContext) {
         use gpui::FileDropEvent;
         let (host, view, mut cx) = shown(cx);
-        let places = [middle(&mut cx, "ft-nav-1"), cx.update(|window, _| window.viewport_size()).center()];
+        let places = [middle(&mut cx, "ft-nav-1"), middle(&mut cx, "ft-close"), cx.update(|window, _| window.viewport_size()).center()];
         let paths = || ExternalPaths([std::path::PathBuf::from(r"C:\mine")].into_iter().collect());
         let held = |cx: &mut VisualTestContext, at: Point<Pixels>| {
             cx.simulate_event(FileDropEvent::Entered { position: at, paths: paths() });
@@ -2502,7 +2499,7 @@ mod tests {
             host.sheet.set(sheet);
             redraw(&view, &mut cx);
             host.told();
-            for (at, page) in places.into_iter().zip([false, true]) {
+            for (at, page) in places.into_iter().zip([false, false, true]) {
                 held(&mut cx, at);
                 let_go(&mut cx, at);
                 let told: Vec<_> = host.told().into_iter().filter(|e| matches!(e, Event::Dropped(_))).collect();
