@@ -316,12 +316,16 @@ pub fn exposed(layout: &Layout, front_to_back: &[TopLevel]) -> Vec<bool> {
             .copied()
             .filter(|r| r.intersection(rect).is_some())
             .collect();
-        above.push(rect);
         let mut parts = layout
             .monitors()
             .iter()
             .filter_map(|m| m.rect.intersection(rect));
-        parts.any(|part| uncovered(part, &covers))
+        let visible = parts.any(|part| uncovered(part, &covers));
+        // One that cannot be seen covers nothing that is not covered already.
+        if visible {
+            above.push(rect);
+        }
+        visible
     });
     seen.collect()
 }
