@@ -653,7 +653,7 @@ mod tests {
         core::{w, HSTRING},
         Win32::{
             System::StationsAndDesktops::{
-                CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS,
+                CreateDesktopW, SetThreadDesktop, DESKTOP_CONTROL_FLAGS, HDESK,
             },
             UI::Input::KeyboardAndMouse::*,
         },
@@ -791,12 +791,15 @@ mod tests {
         if Theme::now().plain {
             return;
         }
-        let shown = std::thread::spawn(|| unsafe {
-            let name = HSTRING::from(format!("ft-menu-{}", std::process::id()));
-            let all = 0x1000_0000; // GENERIC_ALL
-            let desktop =
-                CreateDesktopW(&name, None, None, DESKTOP_CONTROL_FLAGS(0), all, None).unwrap();
-            SetThreadDesktop(desktop).unwrap();
+        let name = HSTRING::from(format!("ft-menu-{}", std::process::id()));
+        let all = 0x1000_0000; // GENERIC_ALL
+        let flags = DESKTOP_CONTROL_FLAGS(0);
+        // Closed once the thread that is on it has ended.
+        let desktop =
+            unsafe { Owned::new(CreateDesktopW(&name, None, None, flags, all, None).unwrap()) };
+        let at = desktop.0.addr();
+        let shown = std::thread::spawn(move || unsafe {
+            SetThreadDesktop(HDESK(at as *mut _)).unwrap();
             let owner = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
@@ -824,7 +827,9 @@ mod tests {
             DestroyWindow(owner).unwrap();
             LATE.take()
         });
-        let late = shown.join().unwrap();
+        let late = shown.join();
+        drop(desktop);
+        let late = late.unwrap();
         assert_eq!(late, [false; 3], "the menu, and what it opens, twice");
     }
 
