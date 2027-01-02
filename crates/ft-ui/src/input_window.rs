@@ -2931,7 +2931,7 @@ mod tests {
         cx.simulate_mouse_up(line, MouseButton::Right, none);
         cx.simulate_mouse_move(line + point(px(DRAG_FROM), px(0.0)), Some(MouseButton::Left), none);
         cx.simulate_mouse_up(line + point(px(DRAG_FROM), px(0.0)), MouseButton::Left, none);
-        assert!(host.0.borrow().iter().any(|e| *e == InputEvent::WindowDrag), "{:?}", *host.0.borrow());
+        assert!(host.0.borrow().contains(&InputEvent::WindowDrag), "{:?}", *host.0.borrow());
     }
 
     use crate::plugin_panel::{PanelEvent, PanelScene, BUTTON_HEIGHT};
