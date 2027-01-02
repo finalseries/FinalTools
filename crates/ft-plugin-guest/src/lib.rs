@@ -289,6 +289,14 @@ impl Remote {
         true
     }
 
+    /// Whether FinalTools draws [`ft_plugin_core::ui::Kind::Switches`]. One that does not would show a line in their place.
+    pub fn takes_switches(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_switches());
+        #[cfg(not(windows))]
+        true
+    }
+
     /// Whether this FinalTools asks the plug-in while the person types ([`Plugin::ask`]). One from before it does not: there only
     /// its panel answers.
     pub fn takes_answers(&self) -> bool {

@@ -371,6 +371,10 @@ struct Shared {
     first: RefCell<Option<(String, String)>>,
     /// The first action was pressed since the text is what it is: it was for the text.
     acted: Cell<bool>,
+    /// The panel's switches: a press on one of them is for the text as well.
+    switches: RefCell<Option<String>>,
+    /// The text was for a switch, and is to go.
+    switched: Cell<bool>,
     /// The system rounds the native window's corners.
     rounded: Cell<bool>,
     pointer: Pointer,
@@ -407,6 +411,15 @@ impl InputHost for Heard {
         if let InputEvent::Panel(PanelEvent::Component(ft_plugin_core::ui::Event::Acted { id, action })) = &event {
             let first = self.shared.first.borrow().as_ref().is_some_and(|(of, first)| of == id && first == action);
             self.shared.acted.set(self.shared.acted.get() || first);
+            if first && self.shared.switches.borrow().is_some() {
+                self.shared.switched.set(true);
+            }
+        }
+        if let InputEvent::Panel(PanelEvent::Component(ft_plugin_core::ui::Event::RowClicked { list, .. } | ft_plugin_core::ui::Event::RowButton { list, .. })) = &event {
+            if self.shared.switches.borrow().as_ref() == Some(list) {
+                self.shared.acted.set(true);
+                self.shared.switched.set(true);
+            }
         }
         self.host.event(event);
     }
@@ -1443,7 +1456,8 @@ impl Render for InputWindow {
         let says = match chat {
             Some(_) if self.cards.is_empty() => tr!("问点什么", "Ask anything"),
             Some(_) => tr!("接着写你的问题", "Continue with your question"),
-            None if scene.chip_close || scene.covered => "",
+            None if scene.covered => "",
+            None if scene.chip_close => scene.panel.as_ref().map_or("", |p| p.tree.box_hint()),
             None => PLACEHOLDER.s(),
         };
         if let Some(chat) = chat.filter(|c| c.begins) {
@@ -1467,6 +1481,7 @@ impl Render for InputWindow {
                     window.focus(&self.field.focus_handle(cx), cx);
                 }
                 *self.shared.first.borrow_mut() = p.tree.listed_actions().map(|(id, all)| (id.to_string(), all[0].id.clone()));
+                *self.shared.switches.borrow_mut() = crate::plugin_panel::switches_of(&p.tree).map(String::from);
                 let before = self.panel_tree.replace(p.tree.clone());
                 if before.is_none_or(|t| first_slider(&t.root).is_none()) {
                     self.select_entered(&p.tree, cx);
@@ -1488,6 +1503,12 @@ impl Render for InputWindow {
             None => false,
         };
         if taken {
+            self.empty_box(cx);
+        }
+        // What was typed for a switch is done with: the arrows are for the next one, and Enter is not for the same again.
+        // While an input method has a part of it, it waits: with that in it the text is another, which stays.
+        if self.shared.switched.get() && !self.field.read(cx).composing() {
+            self.shared.switched.set(false);
             self.empty_box(cx);
         }
         if scene.travel.is_some() {
@@ -3282,6 +3303,85 @@ mod tests {
         assert_eq!(host.told(), [press("t")]);
         gpui::VisualTestContext::from_window(window, cx).simulate_click(a.center(), Modifiers::none());
         assert_eq!(host.told(), [], "a large one is no button");
+    }
+
+    /// A switch is pressed with the pointer and the box keeps the focus. The arrows of the empty box go from one to the next, which
+    /// the plug-in is told, and Tab stops at each and at each of its choices.
+    #[gpui::test]
+    fn switches_are_pressed_and_gone_through(cx: &mut TestAppContext) {
+        let choice = |id: &str| pui::SwitchChoice { id: id.into(), label: "很长的名字".repeat(4), on: id == "60" };
+        let plain = |id: &str| pui::Switch { id: id.into(), title: "很长的名字".repeat(8), note: "x".into(), ..pui::Switch::default() };
+        let large = pui::Switch { value: "42".into(), unit: "分钟".into(), on: true, left: Some(70), choices: vec![choice("30"), choice("60")], ..plain("awake") };
+        let tree = |at: &str| {
+            let all = node("s", Kind::Switches { switches: vec![large.clone(), plain("dark"), pui::Switch { enabled: false, ..plain("mic") }], at: at.into(), hint: "输入 45".into() });
+            let go = pui::Action { id: "go".into(), label: "x".into(), shortcut: String::new(), enabled: true, danger: false };
+            Tree { root: node("root", Kind::Column { children: vec![all, node("do", Kind::Actions { actions: vec![go] })] }) }
+        };
+        let host = PanelHost::open(tree(""));
+        let (shared, view, window) = panel_window(cx, host.clone());
+        assert_eq!(view.read_with(cx, |v, cx| v.field.read(cx).placeholder().to_string()), "输入 45");
+        let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+        let [all, awake, half, hour, dark, mic] = ["s", "s/awake", "s/awake/30", "s/awake/60", "s/dark", "s/mic"].map(|id| drawn(id, cx));
+        assert!(awake.right() < dark.left() && dark.bottom() < mic.top() && dark.size == mic.size && dark.right() <= all.right(), "{awake:?} {dark:?} {mic:?} in {all:?}");
+        assert!(awake.center().y < half.top() && half.bottom() < awake.bottom() && half.right() < hour.left() && hour.right() < awake.right() && (half.size.width - hour.size.width).abs() < px(1.0), "{awake:?} {half:?} {hour:?}");
+        let card = |row: &str| PanelEvent::Component(pui::Event::RowClicked { list: "s".into(), row: row.into() });
+        let set = |button: &str| PanelEvent::Component(pui::Event::RowButton { list: "s".into(), row: "awake".into(), button: button.into() });
+        let between = gpui::point((half.right() + hour.left()) / 2.0, half.center().y);
+        let under = gpui::point(half.center().x, awake.bottom() - px(4.0));
+        for (at, wanted) in [(awake.center(), vec![card("awake")]), (between, vec![card("awake")]), (under, vec![card("awake")]), (half.center(), vec![set("30")]), (dark.center(), vec![card("dark")]), (mic.center(), vec![])] {
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at, Modifiers::none());
+            assert_eq!(host.told(), wanted);
+            assert_eq!(focused_control(cx, &view, window), None, "the box keeps the focus");
+        }
+        let goes = |to: &str| PanelEvent::Component(pui::Event::Chosen { id: "s".into(), option: to.into() });
+        cx.simulate_keystrokes(window, "right");
+        assert_eq!(host.told(), [goes("awake")], "none was marked");
+        *host.tree.borrow_mut() = Some(Rc::new(tree("awake")));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "right left down");
+        assert_eq!(host.told(), [goes("dark")], "nothing is left of it or under it");
+        // What was typed goes once it was for something, by Enter or a press.
+        let enter = PanelEvent::Component(pui::Event::Acted { id: "do".into(), action: "go".into() });
+        for (what, wanted) in [(None, enter), (Some(dark), card("dark"))] {
+            cx.simulate_keystrokes(window, "4 5");
+            redraw(cx, &view, window);
+            assert_eq!(shared.text.borrow().as_str(), "45");
+            match what {
+                None => cx.simulate_keystrokes(window, "enter"),
+                Some(at) => gpui::VisualTestContext::from_window(window, cx).simulate_click(at.center(), Modifiers::none()),
+            }
+            redraw(cx, &view, window);
+            assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![wanted], ""));
+        }
+        // Also where the plug-in shows something else by then. What an input method has begun meanwhile is not lost, and while it
+        // has, the text waits: taken back, the text goes.
+        let field = view.read_with(cx, |v, _| v.field.clone());
+        let compose = |text: &str, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| gpui::EntityInputHandler::replace_and_mark_text_in_range(f, None, text, None, window, cx))).expect("the window");
+        };
+        let press = |cx: &mut TestAppContext| gpui::VisualTestContext::from_window(window, cx).simulate_click(dark.center(), Modifiers::none());
+        cx.simulate_keystrokes(window, "4 5");
+        press(cx);
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("t", Kind::Text { text: "x".into(), style: pui::TextStyle::Body }) }));
+        redraw(cx, &view, window);
+        assert_eq!(shared.text.borrow().as_str(), "");
+        *host.tree.borrow_mut() = Some(Rc::new(tree("awake")));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "4 5");
+        compose("ni", cx);
+        press(cx);
+        redraw(cx, &view, window);
+        assert_eq!((shared.text.borrow().as_str(), field.read_with(cx, |f, _| f.composing())), ("45", true));
+        compose("", cx);
+        redraw(cx, &view, window);
+        assert_eq!((shared.text.borrow().as_str(), field.read_with(cx, |f, _| f.text().to_string())), ("", String::new()));
+        host.told();
+        cx.simulate_keystrokes(window, "tab tab enter tab tab enter");
+        assert_eq!(host.told(), [set("30"), card("dark")]);
+        // The focus was on a card: a press gives it back to the box.
+        assert_eq!(focused_control(cx, &view, window).as_deref(), Some("s/dark"));
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(half.center(), Modifiers::none());
+        assert_eq!((host.told(), focused_control(cx, &view, window)), (vec![set("30")], None));
     }
 
     /// What is too long is cut off: a line's right part, and two buttons side by side on each of two cards.

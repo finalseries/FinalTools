@@ -172,6 +172,7 @@ impl InputWindow {
         if *self.shared.text.borrow() != text {
             self.entered = false;
             self.shared.acted.set(false);
+            self.shared.switched.set(false);
             *self.shared.text.borrow_mut() = text.clone();
             self.host.event(InputEvent::TextChanged(text));
         }
