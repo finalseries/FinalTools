@@ -1,14 +1,14 @@
 //! 窗口置顶 (REQ-361, REQ-363, REQ-366, REQ-367, SAFE-313): which windows are asked what, and what is made of their answers.
 
 use ft_actions_core::action::Failure;
-use ft_actions_core::on_top::{Answer, Desk, OnTop, Target};
+use ft_actions_core::on_top::{Answer, Desk, OnTop, Target, To};
 
 struct Window {
     target: Target,
+    owner: Option<isize>,
     on_top: bool,
-    /// It does what it was asked only when [`Fake::wakes`] says so.
+    /// Its thread does what its windows were asked only when [`Fake::wakes`] says so.
     busy: bool,
-    later: Option<bool>,
     refuses: Option<Failure>,
 }
 
@@ -16,6 +16,8 @@ struct Window {
 struct Fake {
     windows: Vec<Window>,
     asked: Vec<(isize, bool)>,
+    /// What a busy thread has yet to do, in turn.
+    later: Vec<(Target, To)>,
     /// What was looked at and asked, in turn.
     seen: std::cell::RefCell<Vec<(&'static str, isize)>>,
 }
@@ -23,7 +25,7 @@ struct Fake {
 impl Fake {
     fn opens(&mut self, window: isize, process: u32) {
         let target = Target { window, process, thread: process * 10, started: u64::from(process) };
-        self.windows.push(Window { target, on_top: false, busy: false, later: None, refuses: None });
+        self.windows.push(Window { target, owner: None, on_top: false, busy: false, refuses: None });
     }
 
     fn closes(&mut self, window: isize) {
@@ -37,7 +39,43 @@ impl Fake {
     fn wakes(&mut self, window: isize) {
         let w = self.window(window);
         w.busy = false;
-        w.on_top = w.later.take().unwrap_or(w.on_top);
+        let thread = w.target.thread;
+        for (t, to) in std::mem::take(&mut self.later) {
+            if t.thread != thread {
+                self.later.push((t, to));
+            } else if self.target(t.window) == Some(t) {
+                self.goes(t.window, to);
+            }
+        }
+    }
+
+    /// A window of the same program that `owner` owns, over it as the system has it.
+    fn owns(&mut self, owner: isize, window: isize) {
+        let (process, on_top) = (self.window(owner).target.process, self.window(owner).on_top);
+        self.opens(window, process);
+        let w = self.window(window);
+        (w.owner, w.on_top) = (Some(owner), on_top);
+    }
+
+    fn owners(&self, window: isize) -> Vec<isize> {
+        std::iter::successors(self.owner(window), |w| self.owner(*w)).collect()
+    }
+
+    /// What Windows was measured to do.
+    fn goes(&mut self, window: isize, to: To) {
+        let mut all = vec![window];
+        if to != To::Under {
+            all.extend(self.family(window).iter().map(|(t, _)| t.window));
+        }
+        if to == To::UnderWithOwners {
+            for o in self.owners(window) {
+                all.push(o);
+                all.extend(self.family(o).iter().map(|(t, _)| t.window));
+            }
+        }
+        for w in all {
+            self.window(w).on_top = to == To::Over;
+        }
     }
 
     fn on_top(&self) -> Vec<isize> {
@@ -55,17 +93,28 @@ impl Desk for Fake {
         self.windows.iter().any(|w| w.target.window == window && w.on_top)
     }
 
-    fn ask(&mut self, window: isize, on: bool) -> Result<(), Failure> {
-        self.asked.push((window, on));
+    fn owner(&self, window: isize) -> Option<isize> {
+        self.windows.iter().find(|w| w.target.window == window).and_then(|w| w.owner)
+    }
+
+    fn family(&self, window: isize) -> Vec<(Target, isize)> {
+        // One is opened after its owner.
+        let owned = self.windows.iter().filter(|w| self.owners(w.target.window).contains(&window));
+        owned.map(|w| (w.target, w.owner.unwrap())).collect()
+    }
+
+    fn ask(&mut self, window: isize, to: To) -> Result<(), Failure> {
+        self.asked.push((window, to == To::Over));
         self.seen.borrow_mut().push(("ask", window));
         let w = self.window(window);
         if let Some(failure) = w.refuses {
             return Err(failure);
         }
-        if w.busy {
-            w.later = Some(on);
+        let target = w.target;
+        if self.windows.iter().any(|w| w.busy && w.target.thread == target.thread) {
+            self.later.push((target, to));
         } else {
-            w.on_top = on;
+            self.goes(window, to);
         }
         Ok(())
     }
@@ -378,7 +427,10 @@ fn req_366_the_end_asks_again_only_while_a_window_is_still_its_own() {
 /// Looking at one window takes its time, and another's handle can change hands meanwhile.
 #[test]
 fn safe_313_each_window_is_asked_right_after_it_was_looked_at() {
-    let in_turn = [("look", 1), ("ask", 1), ("look", 2), ("ask", 2)];
+    let in_turn = |seen: Vec<(&str, isize)>| {
+        let asked: Vec<usize> = (0..seen.len()).filter(|i| seen[*i].0 == "ask").collect();
+        asked.iter().all(|i| seen[i - 1] == ("look", seen[*i].1)) && asked.iter().map(|i| seen[*i].1).eq([1, 2])
+    };
     let (mut desk, mut top) = (desk(), OnTop::default());
     for end in [false, true] {
         for n in [1, 2] {
@@ -387,14 +439,142 @@ fn safe_313_each_window_is_asked_right_after_it_was_looked_at() {
         }
         desk.seen.take();
         if end { top.release(&mut desk) } else { assert!(top.unpin_all(&mut desk, 3)) }
-        assert_eq!(desk.seen.take(), in_turn);
+        assert!(in_turn(desk.seen.take()));
         if end {
             top.release_again(&mut desk);
-            assert_eq!(desk.seen.take(), in_turn);
+            assert!(in_turn(desk.seen.take()));
         }
         for n in [1, 2] {
             desk.wakes(n);
         }
         top.answer(&mut desk, 3);
     }
+}
+
+/// A window that was put on top by its own program, and is owned by one that this program puts there.
+#[test]
+fn safe_313_what_was_on_top_by_itself_stays_there_when_its_owner_comes_down() {
+    for (way, busy) in [(0, false), (1, false), (2, false), (0, true), (1, true), (2, true)] {
+        let (mut desk, mut top) = (desk(), OnTop::default());
+        desk.owns(1, 11);
+        desk.owns(1, 12);
+        desk.owns(12, 13);
+        desk.goes(12, To::Over);
+        assert_eq!(desk.on_top(), [12, 13]);
+        desk.window(1).busy = busy;
+        assert_eq!(press(&mut top, &mut desk, 1, 1), Ok(true));
+        if !busy {
+            assert_eq!(top.answer(&mut desk, 1), Some(Answer::Changed { window: 1, on: true }));
+            assert_eq!(desk.on_top(), [1, 11, 12, 13]);
+            // One that opens over it is there because of it.
+            desk.owns(11, 14);
+        }
+        match way {
+            0 => assert_eq!(press(&mut top, &mut desk, 2, 1), Ok(false)),
+            1 => assert!(top.unpin_all(&mut desk, 2)),
+            _ => top.release(&mut desk),
+        }
+        desk.wakes(1);
+        assert_eq!(desk.on_top(), [12, 13], "way {way}, busy {busy}");
+        assert!(way != 2 || !top.still_there(&desk));
+    }
+}
+
+#[test]
+fn safe_313_a_window_kept_on_top_stays_there_when_its_owner_comes_down() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    desk.owns(1, 11);
+    for (ticket, n) in [(1, 11), (2, 1)] {
+        assert_eq!(toggled(&mut top, &mut desk, ticket, n), Some(Answer::Changed { window: n, on: true }));
+    }
+    assert_eq!(toggled(&mut top, &mut desk, 3, 1), Some(Answer::Changed { window: 1, on: false }));
+    assert_eq!((desk.on_top(), kept(&top)), (vec![11], vec![11]));
+    toggled(&mut top, &mut desk, 4, 1);
+    assert!(top.unpin_all(&mut desk, 5));
+    assert_eq!(top.answer(&mut desk, 5), Some(Answer::Unpinned { done: 2, stuck: 0 }));
+    assert!(desk.on_top().is_empty());
+}
+
+/// It is always over its owner (REQ-365), so it cannot come down alone.
+#[test]
+fn req_365_a_window_comes_down_together_with_its_owner() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    desk.owns(1, 11);
+    desk.owns(1, 12);
+    desk.goes(12, To::Over);
+    toggled(&mut top, &mut desk, 1, 1);
+    assert_eq!(toggled(&mut top, &mut desk, 2, 11), Some(Answer::Changed { window: 11, on: false }));
+    top.reordered(&desk);
+    assert_eq!((desk.on_top(), kept(&top)), (vec![12], vec![]), "the other was there by itself");
+
+    // Its program put the owner on top: they go together when the person says so, and not when all of ours are let go.
+    for by_hand in [true, false] {
+        toggled(&mut top, &mut desk, 3, 11);
+        desk.goes(1, To::Over);
+        if by_hand {
+            assert_eq!(toggled(&mut top, &mut desk, 4, 11), Some(Answer::Changed { window: 11, on: false }));
+            assert!(desk.on_top().is_empty());
+        } else {
+            desk.asked.clear();
+            assert!(!top.unpin_all(&mut desk, 4) && desk.asked.is_empty());
+            assert_eq!((desk.on_top(), kept(&top)), (vec![1, 11, 12], vec![]));
+        }
+    }
+}
+
+/// Busy at first, and then it takes nothing more: what it was asked before still comes.
+#[test]
+fn req_363_one_that_refuses_to_come_down_is_not_forgotten() {
+    let pending = || {
+        let (mut desk, mut top) = (desk(), OnTop::default());
+        desk.window(1).busy = true;
+        assert_eq!(press(&mut top, &mut desk, 1, 1), Ok(true));
+        desk.window(1).refuses = Some(Failure::Refused);
+        (desk, top)
+    };
+    let (mut desk, mut top) = pending();
+    assert!(top.unpin_all(&mut desk, 2));
+    assert_eq!(top.waits_for(2), Some((vec![], false)), "it will not come down");
+    assert_eq!(top.answer(&mut desk, 2), Some(Answer::Unpinned { done: 0, stuck: 1 }));
+    desk.wakes(1);
+    assert_eq!(top.answer(&mut desk, 1), Some(Answer::Changed { window: 1, on: true }));
+    assert_eq!((desk.on_top(), kept(&top)), (vec![1], vec![1]));
+
+    // The wait for the first press is over before it wakes.
+    let (mut desk, mut top) = pending();
+    assert_eq!(top.answer(&mut desk, 1), Some(Answer::Failed(Failure::Refused)));
+    assert!(!top.reordered(&desk));
+    assert_eq!(kept(&top), [1]);
+    desk.wakes(1);
+    assert!(!top.reordered(&desk), "it is on top, and still this program's");
+    desk.window(1).refuses = None;
+    assert!(top.unpin_all(&mut desk, 2));
+    assert_eq!(top.answer(&mut desk, 2), Some(Answer::Unpinned { done: 1, stuck: 0 }));
+    assert!(desk.on_top().is_empty());
+
+    // At the end it is asked until it takes it.
+    let (mut desk, mut top) = pending();
+    desk.owns(1, 11);
+    top.release(&mut desk);
+    assert!(top.still_there(&desk));
+    top.release_again(&mut desk);
+    assert!(top.still_there(&desk));
+    desk.window(1).refuses = None;
+    top.release_again(&mut desk);
+    desk.wakes(1);
+    assert!(!top.still_there(&desk) && desk.on_top().is_empty(), "{:?}", desk.on_top());
+}
+
+/// The row is drawn while the window has yet to answer.
+#[test]
+fn req_362_what_the_next_press_does_is_known_before_it() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    let target = desk.target(1).unwrap();
+    desk.window(1).busy = true;
+    for (ticket, on) in [(1, true), (2, false), (3, true)] {
+        assert_eq!(top.next(&desk, target), on);
+        assert_eq!(top.toggle(&mut desk, ticket, target), Ok(on));
+    }
+    desk.window(2).on_top = true;
+    assert!(!top.next(&desk, desk.target(2).unwrap()), "whoever put it there");
 }

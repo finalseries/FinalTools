@@ -755,9 +755,9 @@ fn command_press(b: table::Binding, pressed: Hotkey) {
     let Some(key) = with(|a| a.table.command(b).map(|c| c.target.key().clone())).flatten() else { return };
     // The one reading of the window in front a summon makes, classified the same way (D9 included).
     let fg = foreground();
-    let press = press_at(fg);
-    let Press { front: fg, origin, .. } = press;
-    let press = Press { known: origin.and_then(crate::on_top::known), ..press };
+    let Press { front: fg, origin } = press_at(fg);
+    // 03's SAFE-313: what it acts on is followed from here.
+    let _followed = (key.named() == Some(Named::AlwaysOnTop)).then(|| on_top::Pressed::new(origin));
     refresh_monitors();
     let pointer = gui::message_pointer();
     let Some((at, known, visible)) = with(|a| (a.monitors.place_input(pointer), !a.monitors.infos.is_empty(), a.surface.shown() == Some(Mode::Launcher))) else {
@@ -774,7 +774,7 @@ fn command_press(b: table::Binding, pressed: Hotkey) {
     log(&format!("hotkeys: command {} {} pressed, window visible {visible}, foreground {}", b.get(), hotkey_text(pressed), describe(fg)));
     // C1: what this press acts on lives exactly as long as the dispatch of its own event; a confirm step's later
     // effects, a summon and the next command never see it.
-    with(|a| a.press = Some(press));
+    with(|a| a.press = Some(Press { front: fg, origin }));
     dispatch(Event::CommandHotkey { key, hotkey: pressed, at });
     with(|a| a.press = None);
 }
@@ -797,9 +797,9 @@ fn press_dropped(confirm_step: bool, picker_up: bool) -> Option<&'static str> {
 /// window, which D9 counts as another window; none for a window of FinalTools or no window.
 pub(super) fn press_at(fg: Foreground<HWND>) -> Press {
     match fg {
-        Foreground::None => Press { front: HWND::default(), origin: None, known: None },
-        Foreground::Ours(w) => Press { front: w, origin: None, known: None },
-        Foreground::Other(w) => Press { front: w, origin: Some(w), known: None },
+        Foreground::None => Press { front: HWND::default(), origin: None },
+        Foreground::Ours(w) => Press { front: w, origin: None },
+        Foreground::Other(w) => Press { front: w, origin: Some(w) },
     }
 }
 
@@ -811,9 +811,6 @@ pub(super) struct Press {
     pub(super) front: HWND,
     /// The origin a summon from that window would have had; `None` is "no outside window", a value of its own.
     pub(super) origin: Option<HWND>,
-    /// That window as it was at the press, for what must not act on a later one with its handle (03's SAFE-313).
-    /// [`command_press`] fills it in.
-    pub(super) known: Option<Target>,
 }
 
 /// Where a checked WM_HOTKEY goes (N1 a).

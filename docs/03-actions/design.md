@@ -28,6 +28,10 @@ The other actions are described where their parts are: the sessions in `docs/01-
 - **Two presses in a row.** The second one is for what the first one asked, not for what the window is meanwhile, so two quick
   presses are on and off. The first then says nothing, as it is not what came of it. Each wait has a thread of its own and the
   second may be over first, so the first is marked as taken back at the second press, and not when it is answered.
+- **The row goes by the same rule.** It shows what the next Enter does, so it asks the same state, and not the window alone: one
+  that has yet to answer says 取消置顶 already.
+- **One that refuses to come down** while it has yet to answer to an earlier pin stays this program's: the pin may still come. So
+  does one whose wait is over and that did not take the request to stay down.
 - **Run as administrator.** The system refuses, and the window's process is of a higher integrity level than this one. That is
   the reason given. Nothing asks for elevation.
 
@@ -36,9 +40,34 @@ The other actions are described where their parts are: the sessions in `docs/01-
 A window handle is used again once its window is gone. A window is therefore known by its handle, process, thread and the
 time the process started (SAFE-313). That is read when the person chooses it: when the launcher comes up in front of it, or when
 the command hotkey is pressed. It is read again before its order is changed, and one that differs is no window. The same
-program can be given the same handle again, and only the closing tells those apart. So the closing is followed from before
-the window is asked anything until its answer, and for as long as it is kept. A window that is no longer on top, whoever took
-it down, is no longer kept by this program.
+thread can be given the same handle again, and only the closing tells those apart. So the closing is followed:
+
+- from the summon until the launcher hides, for the window in front at the summon, whatever the person does then: what is
+  typed is not known yet;
+- from the press of its command hotkey until it ran;
+- from before the launcher hides until the answer, for the window it runs for;
+- for as long as a window is kept.
+
+What Windows has told and this thread has not heard yet is heard before the window is looked at the last time. A window that is
+no longer on top, whoever took it down, is no longer kept by this program.
+
+### Windows that belong together
+
+A window is always over the one that owns it, so Windows moves them together. Measured on Windows 11 (26300), with a main window
+and a tool window it owns that its own program keeps on top:
+
+| Asked of the main window | The tool window |
+| --- | --- |
+| `HWND_TOPMOST` | Goes on top, or stays there |
+| `HWND_NOTOPMOST` | **Comes down too**, also when the main window was not on top |
+| `HWND_NOTOPMOST` with `SWP_NOOWNERZORDER` | Stays as it is |
+
+So a window is taken down with `SWP_NOOWNERZORDER`, and then, one by one, those it owns that are on top because of it. Those that were
+there before the pin are noted at the pin and stay, with what they own. A tool window that puts itself on top only after the
+pin cannot be told from one that is there because of its owner, and comes down with it.
+
+A window whose owner is on top cannot come down alone. 窗口置顶 takes the owner down as well, as the system does. 取消全部置顶 and
+the end leave such a window alone when somebody else put the owner on top: it goes when the owner goes.
 
 ## 4. Following a window
 
@@ -47,8 +76,9 @@ the window thread. What is told of depends on what is needed:
 
 | While | Told of |
 | --- | --- |
-| No window is kept | Nothing: there is no hook |
-| One is asked, and is not kept | The closing of windows of its process |
+| No window is kept, and the launcher is away | Nothing: there is no hook |
+| The launcher shows | The closing of windows of one thread, that of the window in front at the summon |
+| One is asked, and is not kept | The closing of windows of its thread |
 | One is kept, without borders | Also the order of all windows |
 | One is kept, with borders | Also the moving, showing, hiding and cloaking of windows of its process, and which window is in front |
 
@@ -56,6 +86,10 @@ The order cannot be followed for one process. Measured on Windows 11 (26300): `E
 window, and under the program that changed the order. Only a change made with `SWP_ASYNCWINDOWPOS` comes under the program whose
 window it is. Every other event of that kind, for the parts of a window, is dropped at a comparison. A window that is taken down and put
 back before the first event arrives is still taken for one of ours: nothing tells that apart.
+
+The hook for the launcher is put in and taken out in 0.01 ms (measured), with each summon and hide. A thread of another program closes few
+windows, and for each the handle is compared and nothing else is done. While the launcher is away and nothing is kept there
+is none, so what the spec says of idle (section 3) holds.
 
 There is no timer. An event that comes while the state is in use, inside a wait of the window thread, is not lost: everything
 is looked at once more after it.
@@ -72,6 +106,7 @@ is looked at once more after it.
   is none, for REQ-364 keeps it out of pictures before anything else; the window is kept on top all the same.
 - **At the edge of the screen** a side goes inside the window, where it can be seen and is not on the next display. A window
   that is all over its display has no border, and is looked at again when the displays change.
+- **What fails is not shown.** A side that could not be drawn or placed is hidden, and tried again at the next event.
 - **Its colour** is the system's accent colour, read when the first border is made and when Windows says that the colours changed.
 
 ## 6. The end

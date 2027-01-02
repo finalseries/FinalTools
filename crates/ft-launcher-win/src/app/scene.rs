@@ -153,7 +153,7 @@ pub(super) fn displayed_action(session: &Session, row: &ActionRow) -> (Marked, M
 /// The same in the window: 窗口置顶 says what it would do and to which window (03's REQ-362).
 pub(super) fn action_now(a: &App, row: &ActionRow) -> (Marked, Marked, char) {
     let (name, second, glyph) = displayed_action(&a.session, row);
-    let says = matches!(row.action, Action::Named(Named::AlwaysOnTop)).then(|| on_top::row_says(a.origin_known)).flatten();
+    let says = matches!(row.action, Action::Named(Named::AlwaysOnTop)).then(on_top::row_says).flatten();
     (name, says.map_or(second, |says| on_top::second_line(row, says)), glyph)
 }
 

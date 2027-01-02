@@ -58,7 +58,9 @@ impl Ring {
             return None;
         }
         // Windows gives a window that stands at an edge square corners.
-        let radius = if round && !sides.contains(&true) { px(dpi, CORNER_DIP) + out } else { 0 };
+        let corner = if round && !sides.contains(&true) { px(dpi, CORNER_DIP) + out } else { 0 };
+        // Two corners have a low or narrow window between them.
+        let radius = corner.min((outer.right - outer.left) / 2).min((outer.bottom - outer.top) / 2);
         Some(Ring { outer, thick, radius })
     }
 
@@ -117,14 +119,57 @@ type Drawn = (i32, i32, i32, i32, Rgb);
 
 struct Strip {
     hwnd: HWND,
-    at: RECT,
+    /// Where it shows; `None` while it does not.
+    at: Option<RECT>,
     drawn: Option<Drawn>,
+}
+
+impl Strip {
+    fn hide(&mut self) {
+        if self.at.take().is_some() {
+            // SAFETY: our own window, on its thread.
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    /// Shows it with what `ring` has at `at`, right under `over`, or in the order it has. What did not work is tried again the
+    /// next time; until then it does not show what it had before.
+    fn show(&mut self, ring: &Ring, at: RECT, colour: Rgb, over: Option<HWND>) {
+        let size = (at.right - at.left, at.bottom - at.top);
+        // The corners take all of a low window.
+        if size.0 <= 0 || size.1 <= 0 {
+            return self.hide();
+        }
+        let drawn = (size.0, size.1, ring.radius, ring.thick, colour);
+        let draws = self.drawn != Some(drawn);
+        if draws {
+            self.drawn = upload(self.hwnd, ring, at, colour).then_some(drawn);
+            if self.drawn.is_none() {
+                return self.hide();
+            }
+        }
+        if self.at == Some(at) && !draws && over.is_none() {
+            return;
+        }
+        let order = if over.is_some() { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER };
+        // SAFETY: as above. The window over ours may be gone by now.
+        let placed = unsafe { SetWindowPos(self.hwnd, over, at.left, at.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | order) };
+        match placed {
+            Ok(()) => self.at = Some(at),
+            Err(_) => {
+                // It may show at the place it had.
+                self.at.get_or_insert(at);
+                self.hide();
+            }
+        }
+    }
 }
 
 /// The border of one window. Dropping it takes it off the screen.
 pub struct Border {
     strips: [Strip; 4],
-    shown: bool,
 }
 
 impl Border {
@@ -133,7 +178,7 @@ impl Border {
         let mut made: Vec<Strip> = Vec::with_capacity(4);
         for _ in 0..4 {
             match strip_window() {
-                Some(hwnd) => made.push(Strip { hwnd, at: RECT::default(), drawn: None }),
+                Some(hwnd) => made.push(Strip { hwnd, at: None, drawn: None }),
                 None => {
                     for s in made {
                         close(s.hwnd);
@@ -142,7 +187,7 @@ impl Border {
                 }
             }
         }
-        made.try_into().ok().map(|strips| Border { strips, shown: false })
+        made.try_into().ok().map(|strips| Border { strips })
     }
 
     fn has(&self, hwnd: HWND) -> bool {
@@ -150,47 +195,15 @@ impl Border {
     }
 
     pub fn hide(&mut self) {
-        if std::mem::take(&mut self.shown) {
-            for s in &self.strips {
-                // SAFETY: our own window, on its thread.
-                unsafe {
-                    let _ = ShowWindow(s.hwnd, SW_HIDE);
-                }
-            }
-        }
+        self.strips.iter_mut().for_each(Strip::hide);
     }
 
     /// Shows it as `ring`, right over `window`. What is as it should be is left alone.
     pub fn show(&mut self, ring: &Ring, colour: Rgb, window: HWND) {
         let over = self.over(window);
         for (s, at) in self.strips.iter_mut().zip(ring.strips()) {
-            let size = (at.right - at.left, at.bottom - at.top);
-            if size.1 <= 0 {
-                // The corners take all of a low window.
-                // SAFETY: as above.
-                unsafe {
-                    let _ = ShowWindow(s.hwnd, SW_HIDE);
-                }
-                s.at = at;
-                continue;
-            }
-            let drawn = (size.0, size.1, ring.radius, ring.thick, colour);
-            let draws = s.drawn != Some(drawn);
-            if draws {
-                s.drawn = upload(s.hwnd, ring, at, colour).then_some(drawn);
-            }
-            let moves = s.at != at || draws;
-            s.at = at;
-            if moves || over.is_some() || !self.shown {
-                let order = if over.is_some() { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOZORDER };
-                // SAFETY: as above. A window over ours that is gone by now leaves the order as it was, and what closed it
-                // is told of.
-                unsafe {
-                    let _ = SetWindowPos(s.hwnd, over, at.left, at.top, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW | order);
-                }
-            }
+            s.show(ring, at, colour, over);
         }
-        self.shown = true;
     }
 
     /// The window the strips go under so that they stand right over `window`; `None` when they stand there already.
@@ -210,7 +223,7 @@ impl Border {
     /// Where its strips are, while it shows.
     #[cfg(any(test, feature = "desktop-tests"))]
     pub fn strips(&self) -> Vec<(HWND, RECT)> {
-        self.strips.iter().filter(|_| self.shown).map(|s| (s.hwnd, s.at)).collect()
+        self.strips.iter().filter_map(|s| Some((s.hwnd, s.at?))).collect()
     }
 }
 
@@ -379,6 +392,59 @@ mod tests {
         assert_eq!(Ring::around(rect(10, 10, 12, 500), WORK, 96, true), None);
         let low = Ring::around(rect(10, 10, 200, 18), WORK, 96, true).unwrap();
         assert!(low.strips()[2].bottom <= low.strips()[2].top, "its corners are all of it");
-        whole(&low);
+        for dpi in [96, 120, 144, 192] {
+            for side in 5..60 {
+                for frame in [rect(10, 10, 200, 10 + side), rect(10, 10, 10 + side, 200), rect(10, 10, 10 + side, 11 + side)] {
+                    if let Some(ring) = Ring::around(frame, WORK, dpi, true) {
+                        whole(&ring);
+                    }
+                }
+            }
+        }
+    }
+
+    const BLUE: Rgb = Rgb(0, 0x78, 0xD4);
+
+    fn is_visible(strip: &Strip) -> bool {
+        // SAFETY: a plain query of our own window.
+        unsafe { IsWindowVisible(strip.hwnd) }.as_bool()
+    }
+
+    /// Four windows far off every screen.
+    fn shown(ring: &Ring) -> Border {
+        let mut border = Border::new().unwrap();
+        border.strips.iter_mut().zip(ring.strips()).for_each(|(s, at)| s.show(ring, at, BLUE, None));
+        assert!(border.strips.iter().all(is_visible));
+        border
+    }
+
+    #[test]
+    fn k_57_a_strip_that_cannot_be_drawn_does_not_show_what_it_had() {
+        let ring = Ring::around(rect(-12_000, 100, -11_800, 300), WORK, 96, true).unwrap();
+        let mut border = shown(&ring);
+        // No picture has room for it.
+        let [top, ..] = &mut border.strips;
+        top.show(&ring, rect(-12_000, 100, 1_000_000_000, 200), BLUE, None);
+        assert!(!is_visible(top) && top.at.is_none() && top.drawn.is_none());
+        top.show(&ring, ring.strips()[0], BLUE, None);
+        assert!(is_visible(top) && top.at == Some(ring.strips()[0]));
+    }
+
+    /// The window over it closed between the look and the move.
+    #[test]
+    fn k_57_a_strip_that_could_not_be_placed_is_placed_the_next_time() {
+        let ring = Ring::around(rect(-12_000, 100, -11_800, 300), WORK, 96, true).unwrap();
+        let moved = Ring::around(rect(-11_000, 200, -10_800, 400), WORK, 96, true).unwrap();
+        let mut border = shown(&ring);
+        let gone = HWND(0x7FFF_FFF0 as *mut _);
+        for (s, at) in border.strips.iter_mut().zip(moved.strips()) {
+            s.show(&moved, at, BLUE, Some(gone));
+            assert!(!is_visible(s) && s.at.is_none());
+            s.show(&moved, at, BLUE, None);
+            let mut now = RECT::default();
+            // SAFETY: a plain query of our own window.
+            unsafe { GetWindowRect(s.hwnd, &mut now) }.unwrap();
+            assert!(is_visible(s) && now == at);
+        }
     }
 }

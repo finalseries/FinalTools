@@ -15,7 +15,6 @@ use std::time::{Duration, Instant};
 
 use ft_actions_core::content::{FrontWindow, Unread, WindowKind};
 use ft_actions_core::offer::{ContentAction, StartAt};
-use ft_actions_core::on_top::Target;
 use ft_actions_core::registry::Named;
 use ft_actions_win::System;
 use ft_clip_core::session as clip;
@@ -378,8 +377,6 @@ struct App {
     brought_age: Option<u32>,
     /// The window the focus went back to before the launcher's last hide, as the surface had it then.
     hidden_origin: Option<HWND>,
-    /// The surface's origin as it was when it became that (03's SAFE-313).
-    origin_known: Option<Target>,
     /// A plug-in had a strip when the launcher was summoned: a centred window leaves room for it until the next summon, so the
     /// input row stays where it is when the strip comes or goes.
     strip_at_summon: Option<u32>,
@@ -831,7 +828,6 @@ pub fn run(opts: Options) -> i32 {
         #[cfg(feature = "desktop-tests")]
         brought_age: None,
         hidden_origin: None,
-        origin_known: None,
         strip_at_summon: None,
         strip_at_place: None,
         press: None,
@@ -1818,7 +1814,7 @@ fn surface_step_for(event: surface::Event<HWND>, at: Option<PlaceInput>, extensi
             SHOWINGS.store(a.showings, std::sync::atomic::Ordering::SeqCst);
         }
         let effects = a.surface.handle(event);
-        a.origin_known = on_top::known_after(&event, a.surface.origin(), a.origin_known);
+        on_top::follow_origin(&event, a.surface.origin());
         effects
     })
     .unwrap_or_default();
@@ -2259,7 +2255,7 @@ fn run_tool(ticket: u64, tool: Tool) {
     // A command hotkey run with the launcher hidden: the window in front at its press (04's REQ-418).
     // C1: a command hotkey's tool acts on what was in front at its press; only an ordinary Enter uses the surface's
     // origin.
-    let (press, surface_origin, known, showing) = with(|a| (a.press.take(), a.surface.origin(), a.origin_known, a.showings)).unwrap_or((None, None, None, 0));
+    let (press, surface_origin, showing) = with(|a| (a.press.take(), a.surface.origin(), a.showings)).unwrap_or((None, None, 0));
     let ToolTarget { origin, front } = tool_target(press, surface_origin, h.input);
     match tool {
         // REQ-335: the history hotkey's switch. A refusal by the summon gate is silent (02's CW-14).
@@ -2301,10 +2297,7 @@ fn run_tool(ticket: u64, tool: Tool) {
             action_finished(ticket, outcome);
         }
         // REQ-361 and REQ-363, as 加入不呼出名单: the input window goes first. What they ask of a window is answered later.
-        Tool::AlwaysOnTop => {
-            dispatch(Event::ToolOpened { hand_back: true });
-            on_top::toggle(ticket, on_top::chosen(press, known));
-        }
+        Tool::AlwaysOnTop => on_top::toggle(ticket, press.is_some()),
         Tool::UnpinAll => {
             dispatch(Event::ToolOpened { hand_back: true });
             on_top::unpin_all(ticket);
@@ -3566,12 +3559,12 @@ mod tests {
     fn a_command_hotkey_tool_acts_on_its_press_and_enter_on_the_surface_origin() {
         let (a, launcher, settings) = (HWND(0x10 as _), HWND(0x20 as _), HWND(0x30 as _));
         // Summoned from A, then the hotkey with the input window in front: no outside window, never A.
-        let t = tool_target(Some(Press { front: launcher, origin: None, known: None }), Some(a), launcher);
+        let t = tool_target(Some(Press { front: launcher, origin: None }), Some(a), launcher);
         assert_eq!(t, ToolTarget { origin: None, front: launcher });
         // Hidden, B in front: B, and B must still be in front for the tool to start.
         let b = HWND(0x40 as _);
-        assert_eq!(tool_target(Some(Press { front: b, origin: Some(b), known: None }), None, launcher), ToolTarget { origin: Some(b), front: b });
-        assert_eq!(tool_target(Some(Press { front: b, origin: Some(b), known: None }), Some(a), launcher), ToolTarget { origin: Some(b), front: b });
+        assert_eq!(tool_target(Some(Press { front: b, origin: Some(b) }), None, launcher), ToolTarget { origin: Some(b), front: b });
+        assert_eq!(tool_target(Some(Press { front: b, origin: Some(b) }), Some(a), launcher), ToolTarget { origin: Some(b), front: b });
         // Our own settings window in front, built as the press builds it: D9 counts it as another window, so the tool
         // acts on it, as an ordinary Enter after a summon from it does.
         let press = press_at(Foreground::Other(settings));

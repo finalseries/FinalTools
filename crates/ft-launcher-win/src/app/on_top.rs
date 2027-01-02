@@ -3,25 +3,40 @@
 
 use super::*;
 use crate::on_top;
+use crate::on_top::Chosen;
 use ft_actions_core::on_top::{Answer, Target};
 
-/// What 窗口置顶 acts on: for a command hotkey the window in front at its press, and otherwise the one at the summon (C1).
-pub(super) fn chosen(press: Option<Press>, at_summon: Option<Target>) -> Option<Target> {
-    press.map_or(at_summon, |p| p.known)
+/// The surface goes back to `origin` after `event`. That window is followed from the event that made it so (SAFE-313), and no
+/// longer when the launcher hides.
+pub(super) fn follow_origin(event: &surface::Event<HWND>, origin: Option<HWND>) {
+    match (event, origin) {
+        (_, None) => on_top::choose(Chosen::AtSummon, None),
+        (surface::Event::Shown { foreground: Foreground::Other(front), .. }, Some(w)) if *front == w => on_top::choose(Chosen::AtSummon, Some(w)),
+        // It is the same one as before.
+        _ => {}
+    }
 }
 
-/// The window the surface goes back to, after `event`: as it was when that made it so, and not as it is later.
-pub(super) fn known_after(event: &surface::Event<HWND>, origin: Option<HWND>, before: Option<Target>) -> Option<Target> {
-    match (event, origin?) {
-        (surface::Event::Shown { foreground: Foreground::Other(front), .. }, w) if *front == w => on_top::known(w),
-        (_, w) => before.filter(|t| hwnd(t.window) == w),
+/// The window in front at a command hotkey's press, followed for as long as this lives.
+pub(super) struct Pressed;
+
+impl Pressed {
+    pub(super) fn new(origin: Option<HWND>) -> Pressed {
+        on_top::choose(Chosen::AtPress, origin);
+        Pressed
+    }
+}
+
+impl Drop for Pressed {
+    fn drop(&mut self) {
+        on_top::choose(Chosen::AtPress, None);
     }
 }
 
 /// The window 窗口置顶 is for, or why there is none (REQ-367). One that closed since is none, whatever has its handle now
 /// (SAFE-313).
-fn target(chosen: Option<Target>) -> Result<Target, Failure> {
-    let target = chosen.filter(|t| on_top::known(hwnd(t.window)) == Some(*t) && !counts_as_ours(hwnd(t.window))).ok_or(Failure::NoWindow)?;
+fn target(from: Chosen) -> Result<Target, Failure> {
+    let target = on_top::chosen(from).filter(|t| !counts_as_ours(hwnd(t.window))).ok_or(Failure::NoWindow)?;
     // The desktop or a taskbar.
     if crate::guard::shell(hwnd(target.window)) == Some(true) {
         return Err(Failure::Unsupported);
@@ -29,9 +44,15 @@ fn target(chosen: Option<Target>) -> Result<Target, Failure> {
     Ok(target)
 }
 
-/// REQ-361. The input window is gone by now, and the focus is where it was.
-pub(super) fn toggle(ticket: u64, chosen: Option<Target>) {
-    match target(chosen).and_then(|t| on_top::toggle(ticket, t)) {
+/// REQ-361. For a command hotkey it is for the window in front at its press, and otherwise for the one at the summon (C1).
+/// The input window goes first, and the focus is where it was.
+pub(super) fn toggle(ticket: u64, by_hotkey: bool) {
+    on_top::run_for(if by_hotkey { Chosen::AtPress } else { Chosen::AtSummon });
+    dispatch(Event::ToolOpened { hand_back: true });
+    on_top::hear();
+    let asked = target(Chosen::ToRun).and_then(|t| on_top::toggle(ticket, t));
+    on_top::choose(Chosen::ToRun, None);
+    match asked {
         Ok(asked) => answers(ticket, asked),
         Err(failure) => action_finished(ticket, ActionOutcome::Failed(failure)),
     }
@@ -111,14 +132,14 @@ fn unpinned_text(done: usize, stuck: usize) -> String {
 }
 
 /// REQ-362: what 窗口置顶 would do now, and to which window; `None` where there is no window it could be for.
-pub(super) fn row_says(chosen: Option<Target>) -> Option<String> {
-    let window = hwnd(target(chosen).ok()?.window);
-    Some(row_text(&on_top::title_of(window), on_top::is_on_top(window)))
+pub(super) fn row_says() -> Option<String> {
+    let target = target(Chosen::AtSummon).ok()?;
+    Some(row_text(&on_top::title_of(hwnd(target.window)), !on_top::next(target)))
 }
 
-fn row_text(title: &str, on_top: bool) -> String {
+fn row_text(title: &str, lets_go: bool) -> String {
     let title = named(title);
-    if on_top {
+    if lets_go {
         trf!("取消置顶「{title}」", "Unpin “{title}”")
     } else {
         trf!("置顶「{title}」", "Pin “{title}”")
@@ -148,28 +169,44 @@ mod tests {
         assert_eq!(says(Lang::En, " \r\n", false), "Pin “Untitled window”");
         let long = says(Lang::En, &"a title\nof two lines ".repeat(40), false);
         assert!(long.ends_with("…”") && !long.contains('\n'), "{long}");
-        assert_eq!(row_says(None), None, "no window, no title");
+        assert_eq!(row_says(), None, "no window, no title");
     }
 
-    /// The foreground is known once, when it is chosen. What has its handle later is not it.
+    /// What has its handle later is not it, though nothing else tells them apart.
     #[test]
-    fn safe_313_the_window_is_known_from_when_it_was_chosen() {
-        let was = Target { window: 0x10, process: 1, thread: 2, started: 3 };
-        let w = hwnd(was.window);
+    fn safe_313_the_window_is_followed_from_when_it_was_chosen() {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_NOACTIVATE, WS_POPUP};
+        // SAFETY: windows of this thread that never show, and are destroyed here.
+        let window = || unsafe { CreateWindowExW(WS_EX_NOACTIVATE, w!("STATIC"), None, WS_POPUP, 0, 0, 9, 9, None, None, None, None) }.unwrap();
+        let close = |w| unsafe { DestroyWindow(w) }.unwrap();
         let shown = |foreground| surface::Event::Shown { mode: Mode::Launcher, foreground };
+        let is = |from| on_top::chosen(from).map(|t| hwnd(t.window));
+
+        let first = window();
+        follow_origin(&shown(Foreground::Other(first)), Some(first));
         // A switch of modes, or a summon from a window of FinalTools, keeps it.
         for event in [shown(Foreground::Ours(HWND(0x20 as _))), surface::Event::StepEnded] {
-            assert_eq!(known_after(&event, Some(w), Some(was)), Some(was));
-            assert_eq!(known_after(&event, None, Some(was)), None, "hidden");
-            assert_eq!(known_after(&event, Some(HWND(0x30 as _)), Some(was)), None, "another window");
+            follow_origin(&event, Some(first));
+            assert_eq!(is(Chosen::AtSummon), Some(first));
         }
-        assert_eq!(known_after(&shown(Foreground::Other(w)), Some(w), Some(was)), None, "no window has that handle now");
+        // It runs for it, and the launcher hides before it does.
+        on_top::run_for(Chosen::AtSummon);
+        follow_origin(&surface::Event::Hidden { mode: Mode::Launcher, restore: true }, None);
+        assert_eq!((is(Chosen::AtSummon), is(Chosen::ToRun)), (None, Some(first)));
+        close(first);
+        on_top::hear();
+        assert_eq!(is(Chosen::ToRun), None);
+        assert_eq!(target(Chosen::ToRun), Err(Failure::NoWindow));
 
-        let press = Press { front: w, origin: Some(w), known: Some(was) };
-        assert_eq!(chosen(Some(press), None), Some(was));
-        assert_eq!(chosen(Some(Press { known: None, ..press }), Some(was)), None, "no window in front at the press");
-        assert_eq!(chosen(None, Some(was)), Some(was));
-        assert_eq!(target(Some(was)), Err(Failure::NoWindow));
+        let second = window();
+        let press = Pressed::new(Some(second));
+        on_top::run_for(Chosen::AtPress);
+        drop(press);
+        assert_eq!((is(Chosen::AtPress), is(Chosen::ToRun)), (None, Some(second)));
+        on_top::run_for(Chosen::AtPress);
+        assert_eq!(is(Chosen::ToRun), None, "no window in front at the press");
+        close(second);
     }
 
     #[test]
