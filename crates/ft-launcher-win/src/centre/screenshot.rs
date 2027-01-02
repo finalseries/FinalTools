@@ -115,7 +115,7 @@ const ASKED: Text = Text::new("每次选择位置时，文件夹和格式只是�
 /// The settings under their names, what is said under each card, and each [`Key`] once.
 const GROUPS: [(Text, Option<Text>, &[Key]); 6] = [
     (Text::new("快捷键", "Shortcuts"), Some(DEFAULT_KEY), &[Key::CaptureKey, Key::OcrKey, Key::ClipboardKey, Key::FileKey, Key::ToggleKey, Key::CloseKey]),
-    (Text::new("框选", "Selecting an area"), None, &[Key::Selection, Key::DetectWindows, Key::Loupe, Key::ColorFormat, Key::HidePins]),
+    (Text::new("框选", "Selecting an area"), None, &[Key::Selection, Key::DetectWindows, Key::DetectControls, Key::Loupe, Key::ColorFormat, Key::HidePins]),
     (Text::new("保存", "Saving"), Some(ASKED), &[Key::SaveMode, Key::Folder, Key::Format, Key::Quality]),
     (Text::new("贴图", "Pins"), None, &[Key::Topmost]),
     (Text::new("文字识别", "Text recognition"), None, &[Key::Language, Key::OcrLayout, Key::OcrSize, Key::OcrCopy, Key::OcrPicture, Key::OcrMarks]),
@@ -400,6 +400,7 @@ pub fn event(event: &Event) {
                 Key::Topmost => &mut next.topmost,
                 Key::Loupe => &mut next.loupe,
                 Key::DetectWindows => &mut next.detect_windows,
+                Key::DetectControls => &mut next.detect_controls,
                 Key::OcrCopy => &mut next.ocr_copy,
                 Key::OcrPicture => &mut next.ocr_picture,
                 Key::OcrMarks => &mut next.ocr_marks,
@@ -528,6 +529,14 @@ fn setting(k: Key, view: &View, defaults: Option<&Settings>) -> Setting {
         Key::DetectWindows => {
             detail = tr!("框出指针所在的窗口，点一下就选中。", "Outlines the window at the pointer. Click to select it.").into();
             Set::Switch(s.detect_windows)
+        }
+        Key::DetectControls => {
+            detail = if s.detect_windows {
+                tr!("也框出按钮、列表这类控件。只读取它们的位置，不读取文字。", "Outlines buttons, lists and the like too. Only reads where they are, never their text.").into()
+            } else {
+                tr!("要先打开“窗口自动检测”。", "Turn on “Detect windows automatically” first.").into()
+            };
+            Set::Switch(s.detect_controls)
         }
         Key::Language => {
             // Always a menu: how many there are is known only once they are read.

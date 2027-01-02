@@ -103,6 +103,7 @@ settings! {
     Loupe loupe: bool = true, "放大镜", "Magnifier";
     ColorFormat color_format: ColorFormat = ColorFormat::Hex, "色码格式", "Color format";
     DetectWindows detect_windows: bool = true, "窗口自动检测", "Detect windows automatically";
+    DetectControls detect_controls: bool = true, "识别窗口里的控件", "Find controls in windows";
     Language language: Option<String> = None, "文字识别语言", "Text recognition language";
     OcrLayout ocr_layout: Layout = Layout::Lines, "识别结果的版面", "Recognized text layout";
     OcrCopy ocr_copy: bool = false, "识别后自动复制文字", "Automatically copy recognized text";
@@ -121,7 +122,7 @@ settings! {
 impl Key {
     /// Newer than the first backups, which cannot name it.
     fn newer(self) -> bool {
-        matches!(self, Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize | Self::RecordSystem | Self::RecordMicrophone | Self::RecordKeys | Self::RecordShown | Self::RecordPointer | Self::RecordRate | Self::RecordFolder)
+        matches!(self, Self::DetectControls | Self::OcrLayout | Self::OcrCopy | Self::OcrPicture | Self::OcrMarks | Self::OcrSize | Self::RecordSystem | Self::RecordMicrophone | Self::RecordKeys | Self::RecordShown | Self::RecordPointer | Self::RecordRate | Self::RecordFolder)
     }
 
     fn in_range(self, value: &Value, ctx: &Context<'_>) -> bool {

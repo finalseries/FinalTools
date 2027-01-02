@@ -2,11 +2,18 @@
 //! only: no handle, title or program ever reaches this module. Nothing here
 //! implements Debug, so a window list cannot end up in a log.
 use super::{DesktopRect, Layout, Monitor, Point};
-use std::{collections::TryReserveError, iter::once};
+use std::{
+    collections::{BTreeSet, TryReserveError},
+    iter::once,
+};
 
 const CLICK: i64 = 3;
 const SNAP: i32 = 5;
 const SMALLEST: i32 = 3;
+/// The smallest control, and how far apart two areas may be that count as one
+/// level, in logical pixels.
+const CONTROL: (i32, i32) = (28, 18);
+const SAME: i32 = 3;
 
 /// What the platform reports about one window. Read once, never stored.
 #[derive(Clone, Copy)]
@@ -59,11 +66,23 @@ pub struct TopLevel {
 pub(super) struct Windows {
     // Front to back.
     list: Vec<(DesktopRect, Kind)>,
+    // One for each of them.
+    controls: Vec<Controls>,
     // What can be seen inside them, the smallest first.
     boxes: Vec<DesktopRect>,
     // Grid lines, sorted and unique.
     xs: Vec<i32>,
     ys: Vec<i32>,
+}
+
+/// Where the program of a window says that its controls are.
+struct Controls {
+    /// The place of the window in the list that `Windows::new` was given.
+    window: usize,
+    /// Inside the window and large enough, each level once, the smallest first.
+    told: Vec<DesktopRect>,
+    /// Those without a box that is the same level.
+    shown: Vec<DesktopRect>,
 }
 
 impl Windows {
@@ -73,12 +92,19 @@ impl Windows {
     ) -> Result<Self, TryReserveError> {
         let mut list: Vec<(DesktopRect, Kind)> = Vec::new();
         list.try_reserve_exact(front_to_back.len())?;
-        for window in front_to_back {
+        let mut controls = Vec::new();
+        controls.try_reserve_exact(front_to_back.len())?;
+        for (i, window) in front_to_back.iter().enumerate() {
             let Some(rect) = clip(layout, window) else {
                 continue;
             };
             if !under_backdrops(layout, &list, rect) {
                 list.push((rect, window.kind));
+                controls.push(Controls {
+                    window: i,
+                    told: Vec::new(),
+                    shown: Vec::new(),
+                });
             }
         }
         let edges = || {
@@ -99,6 +125,7 @@ impl Windows {
         let ys = lines(|r| [r.top, r.bottom])?;
         Ok(Self {
             list,
+            controls,
             boxes: Vec::new(),
             xs,
             ys,
@@ -106,20 +133,72 @@ impl Windows {
     }
 
     /// Found later than the windows, which are there from the first frame on.
-    pub(super) fn set_boxes(&mut self, smallest_first: Vec<DesktopRect>) {
+    pub(super) fn set_boxes(&mut self, layout: &Layout, smallest_first: Vec<DesktopRect>) {
         self.boxes = smallest_first;
+        for i in 0..self.list.len() {
+            self.compare(layout, i);
+        }
     }
 
-    /// Everything a click here can mean, from the smallest box in the front
-    /// window to the window itself and the whole monitor.
+    /// What the program of one window told about its controls, in place of
+    /// what it told before.
+    pub(super) fn set_controls(&mut self, layout: &Layout, window: usize, told: &[DesktopRect]) {
+        let Some(i) = self.controls.iter().position(|c| c.window == window) else {
+            return;
+        };
+        let (range, Kind::Window { .. }) = self.list[i] else {
+            return;
+        };
+        let large = |r: &DesktopRect| {
+            let dpi = dpi(layout, *r);
+            r.width() * 96 >= CONTROL.0 * dpi && r.height() * 96 >= CONTROL.1 * dpi
+        };
+        let mut told: Vec<_> = told
+            .iter()
+            .filter_map(|r| r.intersection(range))
+            .filter(large)
+            .collect();
+        told.sort_unstable_by_key(|&r| size(r));
+        let mut kept = Near::default();
+        told.retain(|&r| !kept.has(layout, r) && kept.add(r));
+        self.controls[i].told = told;
+        self.compare(layout, i);
+    }
+
+    /// A box is exact to the pixel, so it takes the place of a control.
+    fn compare(&mut self, layout: &Layout, i: usize) {
+        let range = self.list[i].0;
+        let Controls { told, shown, .. } = &mut self.controls[i];
+        shown.clear();
+        if told.is_empty() {
+            return;
+        }
+        let mut boxes = Near::default();
+        for &r in self
+            .boxes
+            .iter()
+            .filter(|r| r.intersection(range) == Some(**r))
+        {
+            boxes.add(r);
+        }
+        shown.extend(told.iter().filter(|r| !boxes.has(layout, **r)));
+    }
+
+    /// The window a click here would meet.
+    pub(super) fn front(&self, p: Point) -> Option<usize> {
+        self.list.iter().position(|(r, _)| r.contains(p))
+    }
+
+    /// Everything a click here can mean, from the smallest box or control in
+    /// the front window to the window itself and the whole monitor.
     pub(super) fn levels(&self, layout: &Layout, p: Point) -> Vec<DesktopRect> {
         let Some(monitor) = layout.at(p) else {
             return Vec::new();
         };
-        let front = self.list.iter().find(|(r, _)| r.contains(p));
+        let front = self.front(p).map(|i| (self.list[i], &self.controls[i]));
         let mut levels = Vec::new();
         // The wallpaper is a picture, not an interface.
-        if let Some(&(window, Kind::Window { .. })) = front {
+        if let Some(((window, Kind::Window { .. }), controls)) = front {
             // The frame of a window is not one more level.
             let edge = reach(layout, p);
             let same = |r: DesktopRect| {
@@ -133,9 +212,14 @@ impl Windows {
                 .all(|(a, b)| (a - b).abs() <= edge)
             };
             let boxes = self.boxes.iter().copied();
+            let controls = controls.shown.iter().copied();
             levels.extend(
-                boxes.filter(|r| r.contains(p) && r.intersection(window) == Some(*r) && !same(*r)),
+                boxes
+                    .filter(|r| r.intersection(window) == Some(*r))
+                    .chain(controls)
+                    .filter(|r| r.contains(p) && !same(*r)),
             );
+            levels.sort_by_key(|&r| size(r));
             levels.push(window);
         }
         if levels.last() != Some(&monitor.rect) {
@@ -186,6 +270,74 @@ impl Windows {
     }
 }
 
+pub(super) fn size(r: DesktopRect) -> (i64, DesktopRect) {
+    (i64::from(r.width()) * i64::from(r.height()), r)
+}
+
+/// That of the monitor where the middle of the area is.
+fn dpi(layout: &Layout, r: DesktopRect) -> i32 {
+    let (x, y) = (r.left.midpoint(r.right), r.top.midpoint(r.bottom));
+    nearest(layout, Point { x, y }).dpi as i32
+}
+
+/// Areas in the order of their left edges, where only close neighbours can be
+/// the same level. A program can tell of thousands.
+#[derive(Default)]
+struct Near(BTreeSet<DesktopRect>);
+
+impl Near {
+    fn add(&mut self, r: DesktopRect) -> bool {
+        self.0.insert(r)
+    }
+
+    fn has(&self, layout: &Layout, r: DesktopRect) -> bool {
+        let by = SAME * dpi(layout, r) / 96;
+        let from = |left| DesktopRect {
+            left,
+            top: i32::MIN,
+            right: i32::MIN,
+            bottom: i32::MIN,
+        };
+        let close = |a: i32, b: i32| a.abs_diff(b) <= by as u32;
+        let mut near = self.0.range(from(r.left - by)..from(r.left + by + 1));
+        near.any(|o| close(o.top, r.top) && close(o.right, r.right) && close(o.bottom, r.bottom))
+    }
+}
+
+/// Which of the windows can be seen at least in part. Each counts as opaque.
+pub fn exposed(layout: &Layout, front_to_back: &[TopLevel]) -> Vec<bool> {
+    let mut above: Vec<DesktopRect> = Vec::new();
+    let seen = front_to_back.iter().map(|window| {
+        let Some(rect) = clip(layout, window) else {
+            return false;
+        };
+        let covers: Vec<_> = above
+            .iter()
+            .copied()
+            .filter(|r| r.intersection(rect).is_some())
+            .collect();
+        above.push(rect);
+        let mut parts = layout
+            .monitors()
+            .iter()
+            .filter_map(|m| m.rect.intersection(rect));
+        parts.any(|part| uncovered(part, &covers))
+    });
+    seen.collect()
+}
+
+/// From any uncovered point, going left and up ends at one of these.
+fn uncovered(part: DesktopRect, covers: &[DesktopRect]) -> bool {
+    let mut xs = once(part.left).chain(covers.iter().map(|r| r.right));
+    xs.any(|x| {
+        let mut ys = once(part.top).chain(covers.iter().map(|r| r.bottom));
+        ys.any(|y| {
+            let p = Point { x, y };
+            part.contains(p) && !covers.iter().any(|r| r.contains(p))
+        })
+    })
+}
+
 /// The edge that follows the cursor on each axis.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Edge {
@@ -220,27 +372,15 @@ fn clip(layout: &Layout, window: &TopLevel) -> Option<DesktopRect> {
 /// What they cover together is not on screen. A window behind other windows
 /// is not on screen either, but still counts.
 fn under_backdrops(layout: &Layout, above: &[(DesktopRect, Kind)], rect: DesktopRect) -> bool {
-    let backdrops = || {
-        let all = above.iter().filter(|(_, kind)| *kind == Kind::Backdrop);
-        all.map(|(r, _)| *r)
-    };
-    // From any uncovered point, going left and up ends at one of these.
-    let uncovered = |part: DesktopRect| {
-        let mut xs = once(part.left).chain(backdrops().map(|r| r.right));
-        xs.any(|x| {
-            let mut ys = once(part.top).chain(backdrops().map(|r| r.bottom));
-            ys.any(|y| {
-                let p = Point { x, y };
-                part.contains(p) && !backdrops().any(|r| r.contains(p))
-            })
-        })
-    };
+    let backdrops = above.iter().filter(|(_, kind)| *kind == Kind::Backdrop);
+    let backdrops: Vec<_> = backdrops.map(|(r, _)| *r).collect();
     // Gaps between monitors show nothing, so only the parts on them matter.
     let mut parts = layout
         .monitors()
         .iter()
         .filter_map(|m| m.rect.intersection(rect));
-    backdrops().any(|r| r.intersection(rect).is_some()) && !parts.any(uncovered)
+    backdrops.iter().any(|r| r.intersection(rect).is_some())
+        && !parts.any(|part| uncovered(part, &backdrops))
 }
 
 /// Whether the pointer has left the click tolerance of a press, in logical

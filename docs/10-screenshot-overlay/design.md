@@ -40,20 +40,33 @@ the last mark drawn stays selected, so it can be corrected at once.
 
 The border and the handles are never part of a copied, pinned, saved or recognised picture.
 
-## 4. Finding boxes
+## 4. Finding boxes and controls
 
-A click takes the smallest box under the cursor. Turning the wheel away goes out from there: the box around it, the
+A click takes the smallest box or control under the cursor. Turning the wheel away goes out from there: the box around it, the
 window, the monitor. Turning it back goes in again.
 
-The boxes come from the frozen picture alone (`ft_shot_core::region::boxes`): areas of one colour or a slow gradient,
+They come from two places.
+
+**Boxes** come from the frozen picture alone (`ft_shot_core::region::boxes`): areas of one colour or a slow gradient,
 and whatever lies between those. An area is a box if it reaches most of the way along all four sides of the rectangle
 around it. The search runs once for each monitor, after the first frame is up.
 
-- **Nothing is asked of other programs.** Their accessibility trees would name controls more exactly, but reading them
-  is outside what this plug-in may do.
-- **Limits.** A control without a visible edge or ground of its own is not found, and a decoration that looks like a
-  panel is. The window and the monitor are always there as the next levels.
-- The wallpaper has no boxes: a click on it takes the monitor. The setting that turns detection off turns off both.
+**Controls** come from the programs themselves, through UI Automation (`capture/controls.rs`): a button without an
+edge, a row of a list, a link. Only rectangles are read, and only of what is on screen: no names, texts, values or types.
+
+- **Both are needed.** Programs do not tell of a card or a coloured area, and the pixels do not show where a row ends.
+  Where both find the same area within 3 logical pixels, the box stays, because it is exact.
+- **Nothing waits for it.** The reading starts right after the picture is taken, on its own thread: the window under the
+  cursor first, then every other one of which a part can be seen. What is not there one second after the trigger is not used.
+- **A slow program is asked once.** Windows cannot break off the call: with its own time limit at half a second, one window with
+  5,711 controls still took eight. The thread is left behind, and that program is not asked again while it runs.
+- **New programs are asked twice.** Browsers and what is built like them prepare the tree only when first asked; the
+  second time, 300 ms later, has the rest. That can cost them some memory, which is why there is a setting.
+- **Limits.** The picture is frozen and the answer is not, so a page that scrolls in between has its controls a little off.
+  Games, programs that draw everything themselves and those run as administrator tell nothing. The window and the
+  monitor are always there as the next levels.
+- The wallpaper has no boxes: a click on it takes the monitor. The setting that turns detection
+  off turns off everything here; the one for controls leaves the boxes.
 
 ## 5. The loupe
 

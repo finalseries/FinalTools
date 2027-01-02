@@ -30,6 +30,7 @@ fn every_setting_has_an_independent_default_validation_and_reset() {
         (Key::Loupe, json!(true), json!(false), json!(0)),
         (Key::ColorFormat, json!("hex"), json!("numbers"), json!("hsl")),
         (Key::DetectWindows, json!(true), json!(false), json!(null)),
+        (Key::DetectControls, json!(true), json!(false), json!("yes")),
         (Key::Language, json!(null), json!("zh-Hans"), json!("removed")),
         (Key::OcrLayout, json!("lines"), json!("table"), json!("columns")),
         (Key::OcrCopy, json!(false), json!(true), json!(null)),
@@ -222,6 +223,8 @@ fn a_backup_from_before_the_result_settings_still_imports() {
     for key in Settings::SWITCHES.into_iter().chain([Key::RecordShown, Key::RecordRate, Key::RecordFolder]) {
         data.as_object_mut().unwrap().remove(key.name());
     }
+    assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));
+    data.as_object_mut().unwrap().remove(Key::DetectControls.name());
     assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Ok(Settings::defaults(&ctx)));
     data.as_object_mut().unwrap().remove("language");
     assert_eq!(Settings::from_backup(&data.to_string(), &ctx), Err(Error::Invalid(Key::Language)));

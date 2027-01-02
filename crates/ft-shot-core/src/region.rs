@@ -4,7 +4,7 @@ mod boxes;
 mod detect;
 mod selection;
 pub use boxes::boxes;
-pub use detect::{detectable, Kind, TopLevel, Traits};
+pub use detect::{detectable, exposed, Kind, TopLevel, Traits};
 pub use selection::{Direction, Effect, Hit, Input, Marks, Purpose, Region};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
