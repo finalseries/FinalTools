@@ -334,9 +334,13 @@ impl<C: Child> Supervisor<C> {
         // Text in pictures is not read meanwhile (15's REQ-1528).
         match &event {
             Event::Message(Ok(FromHelper::State(s))) => {
-                crate::shots::capturing(s.overlay, s.recording)
+                crate::shots::capturing(s.overlay, s.recording);
+                super::health::shot_works(s.overlay || s.recording || s.recognizing || s.gif);
             }
-            Event::Exited => crate::shots::capturing(false, false),
+            Event::Exited => {
+                crate::shots::capturing(false, false);
+                super::health::shot_works(false);
+            }
             _ => {}
         }
         let effects = self.monitor.handle(now, event);
@@ -475,6 +479,11 @@ impl<C: Child> Supervisor<C> {
 
 // The UI guard needs only the PID. The monitor owns the sole live process slot.
 static SHOT_PID: AtomicU32 = AtomicU32::new(0);
+
+/// The process of the screenshot program, 0 while there is none.
+pub(crate) fn pid() -> u32 {
+    SHOT_PID.load(Ordering::SeqCst)
+}
 
 pub(crate) fn is_shot_process(pid: u32) -> bool {
     pid != 0 && SHOT_PID.load(Ordering::SeqCst) == pid

@@ -73,6 +73,11 @@ pub fn folder_of(data_dir: &Path, id: &str) -> PathBuf {
 }
 
 impl Keeper {
+    /// The folder its program works in.
+    pub fn works_in(&self) -> PathBuf {
+        self.file.with_file_name(&self.id)
+    }
+
     pub fn new(data_dir: &Path, id: &str) -> Keeper {
         let folder = install::plugin_dir(&install::folder(data_dir), id);
         Keeper { file: file_of(data_dir, id), id: id.to_string(), folder, opened: None }

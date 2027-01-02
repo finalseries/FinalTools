@@ -184,6 +184,7 @@ fn manifest_of(n: usize) -> Manifest {
         app: None,
         account: None,
         close_first: false,
+        memory: None,
         removal: None,
         en: Some(English { name: format!("Shell {of}").trim_end().into(), description: "An empty plug-in for walks: a manifest, and a program that doesn’t answer.".into(), removal: None }),
     }

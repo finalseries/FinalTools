@@ -34,6 +34,7 @@ mod setting;
 mod shop;
 pub(crate) mod sign;
 mod sketch;
+mod usage;
 
 pub use goods::{Banner, Cell, Shelf, Tabs};
 pub use news::{Board, Cover, Tale, Together, Told, TOLD_SHAPE};
@@ -42,6 +43,7 @@ pub use roster::{Entering, Member, PickRow, Roster, RosterLine, Token};
 pub use setting::{Bar, Comes, Group, Set, Setting, Sketch, Sought, Stage, View};
 pub use shop::{Act, Block, Fact, Hero, Sheet, Shot, Ware, SHEET};
 pub use sign::Sign;
+pub use usage::{Share, Usage, Verdict, Zones, COLOURS};
 
 /// The column of pages: its width, a row's height (a row with a second line is higher) and a group's name's.
 pub const NAV: f32 = 196.0;
@@ -218,6 +220,10 @@ pub enum Item {
     /// A few facts side by side.
     Cells(Vec<Cell>),
     Hero(Hero),
+    /// Whether all is well, what is used, and where something stands between normal and unhealthy.
+    Verdict(Verdict),
+    Usage(Box<Usage>),
+    Zones(Zones),
     /// Screenshots side by side: a press on one is [`Event::Choose`].
     Shots { id: Id, shots: Vec<Shot> },
     /// What a thing does and the like, two side by side where there is room.
@@ -240,6 +246,7 @@ impl Item {
         match self {
             Item::Buttons(buttons) => buttons.iter().collect(),
             Item::Hero(hero) => hero.buttons.iter().collect(),
+            Item::Usage(usage) => usage.back.iter().collect(),
             Item::Tokens { button, .. } => button.iter().collect(),
             Item::Group(group) => group.all_buttons(),
             Item::Banner(banner) => banner.button.iter().collect(),
@@ -953,7 +960,7 @@ fn parts(items: &[Item]) -> Vec<(bool, Part)> {
                 let after = std::mem::take(&mut apart) || !out.is_empty();
                 out.push((after, Part::Own(at)));
             }
-            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Goods { .. } | Item::Banner(_) | Item::Board(_) | Item::Tales { .. } | Item::Opening(_) | Item::Sets { .. } | Item::Name { .. } | Item::Change(_) | Item::Told { .. } | Item::Steps { .. } | Item::Cells(_) | Item::Hero(_) | Item::Shots { .. } | Item::About { .. } | Item::Facts { .. } => {
+            Item::List { .. } | Item::Box { .. } | Item::Shelf { .. } | Item::Goods { .. } | Item::Banner(_) | Item::Board(_) | Item::Tales { .. } | Item::Opening(_) | Item::Sets { .. } | Item::Name { .. } | Item::Change(_) | Item::Told { .. } | Item::Steps { .. } | Item::Cells(_) | Item::Hero(_) | Item::Verdict(_) | Item::Usage(_) | Item::Zones(_) | Item::Shots { .. } | Item::About { .. } | Item::Facts { .. } => {
                 flush(&mut run, &mut apart, items, &mut out);
                 out.push((std::mem::take(&mut apart), Part::Own(at)));
             }
@@ -2011,6 +2018,9 @@ impl Centre {
                 Item::Cells(cells) => Some(self.cells(cells, look, window)),
                 Item::Group(group) => Some(self.group(group, scene, look, window, cx)),
                 Item::Hero(hero) => Some(self.hero(hero, look, window, cx)),
+                Item::Verdict(v) => Some(self.verdict(v, look)),
+                Item::Usage(u) => Some(self.usage(u, look, window, cx)),
+                Item::Zones(z) => Some(self.zones(z, look)),
                 Item::Shots { id, shots } => Some(self.shots(*id, shots, look, window.scale_factor())),
                 Item::About { title, blocks } => Some(self.about(title, blocks, look, window, cx)),
                 Item::Facts { title, facts } => Some(self.facts(title, facts, look, cx)),

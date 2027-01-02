@@ -535,6 +535,7 @@ pub fn launch() -> Launch {
         let (child::Started { process, incoming, outgoing }, job) = begin(&program()?, "")?;
         let mut from = io::BufReader::new(incoming);
         std::thread::Builder::new().name("files-reader".into()).spawn(move || while receive(&mut from).is_ok_and(|m| hear.say(m)) {})?;
+        crate::app::health::files_run(process.id());
         Ok(Box::new(Held { process, outgoing: Some(outgoing), _job: job }) as Box<dyn Program>)
     })
 }
@@ -543,6 +544,12 @@ struct Held {
     process: child::Process,
     outgoing: Option<child::Writer>,
     _job: child::Job,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::app::health::files_over(self.process.id());
+    }
 }
 
 impl Program for Held {

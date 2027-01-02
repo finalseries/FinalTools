@@ -135,9 +135,14 @@ mod native;
 mod own;
 mod preview;
 mod together;
+pub(super) mod watch;
+
+use ft_common::health::{self, Did};
+use watch::News;
 
 pub(super) use background::Asked;
 pub(super) use preview::{Previewer, Shows};
+pub(super) use kept::folder_of;
 use kept::Keeper;
 use native::Native;
 pub use native::{Fault, Stop};
@@ -283,6 +288,10 @@ pub trait Runtime: Send {
     fn mark(&self, _id: &str) -> Option<String> {
         None
     }
+    /// Whether the store put the installation that the plug-in with this id is there.
+    fn listed(&self, _id: &str) -> bool {
+        false
+    }
 }
 
 /// The longest the list of the plug-ins switched off may be: as long as a `plugin.json` may be (design.md, section 2).
@@ -306,6 +315,8 @@ pub struct Installed {
     plugins: Vec<Plugin>,
     /// The folder of each, as it was when it was let through.
     found: Vec<Found>,
+    /// The ids of those the store put there.
+    listed: BTreeSet<String>,
     data_dir: PathBuf,
 }
 
@@ -375,7 +386,8 @@ impl Installed {
             }
         }
         found.sort_by(|a, b| a.0.id.cmp(&b.0.id));
-        let mut installed = Installed { limits, plugins: Vec::new(), found: Vec::new(), data_dir: data_dir.to_path_buf() };
+        let listed = found.iter().filter(|(_, f)| record.as_ref().is_some_and(|r| f.from_store(r))).map(|(_, f)| f.id.clone()).collect();
+        let mut installed = Installed { limits, plugins: Vec::new(), found: Vec::new(), listed, data_dir: data_dir.to_path_buf() };
         (installed.plugins, installed.found) = found.into_iter().unzip();
         installed
     }
@@ -389,6 +401,11 @@ impl Installed {
     fn folder(&self, id: &str) -> PathBuf {
         install::plugin_dir(&install::folder(&self.data_dir), id)
     }
+}
+
+/// What the program of plug-in `id` is called, as its folder says it.
+pub fn program_of(data_dir: &Path, id: &str) -> Option<String> {
+    Some(install::look(&StdFs, &install::folder(data_dir), id)?.plugin.ok()?.entry)
 }
 
 /// The keywords the person chose for plug-in `id` on the 我的扩展 page, when its settings belong to the installation
@@ -474,6 +491,10 @@ impl Runtime for Installed {
 
     fn mark(&self, id: &str) -> Option<String> {
         self.of(id)?.1.mark.clone()
+    }
+
+    fn listed(&self, id: &str) -> bool {
+        self.listed.contains(id)
     }
 
     fn opener(&self, id: &str) -> Option<Opener> {
@@ -565,6 +586,9 @@ impl Runtime for Chain {
     }
     fn mark(&self, id: &str) -> Option<String> {
         self.part(id)?.mark(id)
+    }
+    fn listed(&self, id: &str) -> bool {
+        self.part(id).is_some_and(|part| part.listed(id))
     }
 }
 
@@ -1607,6 +1631,8 @@ enum Back {
     Stay { run: u64, on: bool, asked: u64 },
     /// The wait before process `run`'s plug-in is started again is over.
     Due { run: u64 },
+    /// A plug-in used more than it should while it rested.
+    Troubles(Vec<watch::Facts>),
     /// Something about the preview is to be looked at.
     Preview(preview::Moment),
     /// The plug-ins read again by rescan number `scan`, with their rows' icons decoded.
@@ -1643,6 +1669,8 @@ struct Status {
     own: own::Sent,
     /// The preview beside the results.
     preview: preview::Shared,
+    /// What it does and uses, for 运行状态.
+    watch: watch::Watch,
     /// How many calls it was sent.
     sent: AtomicU64,
     /// How many of them it was done with when it last had nothing to do, and one; 0 while it is at work.
@@ -1718,6 +1746,9 @@ enum Runner {
     Threads,
     #[cfg(test)]
     Steps(Rc<RefCell<Vec<Task>>>),
+    /// No thread can be started.
+    #[cfg(test)]
+    Fails,
 }
 
 /// One of the property test's loops, given turns by the test.
@@ -1753,6 +1784,8 @@ impl Runner {
                 tasks.borrow_mut().push(Box::new(move || turn(false)));
                 true
             }
+            #[cfg(test)]
+            Runner::Fails => false,
         }
     }
 }
@@ -1792,6 +1825,9 @@ struct PluginLoop {
     /// How many of them came.
     came: u64,
     back: mpsc::Sender<Back>,
+    /// What the window is to hear of it as soon as it asks, whatever it took of `back` by then.
+    news: Arc<Mutex<Vec<News>>>,
+    under_way: Arc<watch::Looks>,
     wake: Wake,
     live: Arc<AtomicU64>,
     /// The newest generation of this plug-in ([`Plugins::newest`]).
@@ -1834,6 +1870,11 @@ struct PluginLoop {
 }
 
 impl PluginLoop {
+    /// One with windows of its own has no panel, though it was opened as one.
+    fn has_panel(&self) -> bool {
+        self.gen != 0 && !self.status.alone
+    }
+
     fn turn(&mut self, block: bool) -> Turn {
         if self.ended {
             self.let_go();
@@ -1849,9 +1890,14 @@ impl PluginLoop {
                 let _ = looks.as_ref().map(|l| l.send(Call::Look));
             });
             let app = self.service();
+            self.status.watch.starts(&self.stop, self.keeper.as_ref().map(Keeper::works_in));
             let start = Start { stop: self.stop.clone(), open: self.gen != 0, keeper: self.keeper.as_mut(), wake, dark: self.dark, app, account: self.account, stays: self.status.may_stay.then(|| self.status.stays.load(Ordering::Acquire)), before: std::mem::take(&mut self.before) };
             let started = opener(start).map(|(running, actions)| {
                 self.running = Some(running);
+                // Held until it is in there: whoever takes what came after finds it too.
+                let mut news = self.news.lock().unwrap_or_else(PoisonError::into_inner);
+                news.extend(self.status.watch.began());
+                drop(news);
                 actions
             });
             self.opening = self.gen != 0;
@@ -1861,6 +1907,13 @@ impl PluginLoop {
             use mpsc::{RecvTimeoutError, TryRecvError};
             let due = self.running.as_ref().filter(|_| self.may_take()).and_then(|r| r.due());
             let idle = self.running.is_some() && !self.closing && !self.at_work() && self.waiting.is_empty();
+            if idle {
+                let window = self.status.windows.load(Ordering::Acquire);
+                let panel = self.has_panel();
+                let rests = !panel && !window && !self.status.is_edited() && !self.status.is_previewing() && self.question.is_none();
+                let found = self.status.watch.idles(panel, window, rests, &self.under_way);
+                self.troubled(found);
+            }
             self.status.done.store(if idle { self.came + 1 } else { 0 }, Ordering::Release);
             let got = match due {
                 _ if !block => self.calls.try_recv(),
@@ -1921,6 +1974,16 @@ impl PluginLoop {
             return Turn::Did;
         }
         let app = matches!(call, Call::Services | Call::Open { .. }).then(|| self.service()).flatten();
+        // What no longer fits is not handed on, and is nothing it does.
+        let fits = match &call {
+            Call::Event { event, .. } => fits_latest(&self.latest, event),
+            Call::Drop { zone, .. } => fits_latest(&self.latest, &pui::Event::Dropped { id: zone.clone(), files: Vec::new() }),
+            Call::Services => app.is_some(),
+            _ => true,
+        };
+        let (panel, window) = (self.has_panel(), self.status.windows.load(Ordering::Acquire));
+        let found = fits.then(|| self.status.watch.takes(&call, panel, window, &self.under_way)).flatten();
+        self.troubled(found);
         let Some(running) = self.running.as_mut() else { return self.finish() };
         // One that is still starting is handed nothing.
         self.status.preview.ready.store(true, Ordering::Release);
@@ -1939,7 +2002,7 @@ impl PluginLoop {
                 asked.map(|(_, actions)| actions)
             }
             Call::Event { event, tree, typed } => {
-                if fits_latest(&self.latest, &event) {
+                if fits {
                     self.latest.typed = typed;
                     running.event(event)
                 } else {
@@ -1948,7 +2011,7 @@ impl PluginLoop {
                 }
             }
             Call::Drop { zone, files, tree, typed } => {
-                if fits_latest(&self.latest, &pui::Event::Dropped { id: zone.clone(), files: Vec::new() }) {
+                if fits {
                     self.latest.typed = typed;
                     running.drop_files(&zone, files)
                 } else {
@@ -2123,6 +2186,7 @@ impl PluginLoop {
         let mut actions = match result {
             Ok(actions) => actions,
             Err(fault) => {
+                self.status.watch.fails();
                 if self.closing {
                     log(&format!("plugin {}: stopped as it closed; {fault:?}", self.id));
                 } else {
@@ -2189,6 +2253,8 @@ impl PluginLoop {
         }
         // It is back at work in a window: what it had closed before that no longer counts.
         if let Some(at) = actions.iter().rposition(|a| matches!(a, Action::Opened)).filter(|_| self.status.may_stay && !self.closing) {
+            let found = self.status.watch.rested(true, &self.under_way);
+            self.troubled(found);
             self.status.windows.store(true, Ordering::Release);
             self.undecided = false;
             let mut n = 0;
@@ -2301,6 +2367,15 @@ impl PluginLoop {
             self.untaken = true;
             (self.wake)();
         }
+    }
+
+    /// What came of a rest that is over, for the window. Its look is over once that is told.
+    fn troubled(&self, found: Option<(Vec<watch::Facts>, mpsc::Sender<()>)>) {
+        let Some((troubles, look)) = found else { return };
+        if self.back.send(Back::Troubles(troubles)).is_ok() {
+            (self.wake)();
+        }
+        drop(look);
     }
 
     /// The plug-in is over, or goes now: the loop ends with nothing more to tell.
@@ -2839,6 +2914,13 @@ pub struct Plugins {
     pasting: Option<String>,
     /// Those that opened since [`Plugins::take_opened`].
     opened: Vec<String>,
+    /// What their processes did and came to since [`Plugins::take_news`].
+    news: Vec<News>,
+    /// The same, from the plug-ins' own threads.
+    told: Arc<Mutex<Vec<News>>>,
+    looks: Arc<watch::Looks>,
+    /// What the processes that are over did, by plug-in, with its version then.
+    courses: HashMap<String, (String, health::Course)>,
     /// The settings of a plug-in's own that 我的扩展 shows.
     own: Option<own::Own>,
     /// They are over, or started again: the pages do not know yet.
@@ -2927,6 +3009,10 @@ impl Plugins {
             answers: answers::Desk::default(),
             pasting: None,
             opened: Vec::new(),
+            news: Vec::new(),
+            told: Arc::default(),
+            looks: Arc::default(),
+            courses: HashMap::new(),
             own: None,
             own_news: false,
             wide: ft_common::placement::LAUNCHER_SURFACE.width_dip as f32,
@@ -3309,7 +3395,16 @@ impl Plugins {
             // The generation is live before the loop can end it.
             self.live.store(gen, Ordering::Release);
         }
-        let started = if goes_on { self.open_background(index, gen, &books, from.said) } else { self.start_loop(index, gen, &books, Arc::default()).map(|(calls, stop)| (0, calls, stop)) };
+        let started = if goes_on {
+            self.open_background(index, gen, &books, from.said)
+        } else {
+            let status = Arc::new(Status { watch: self.watch_for(plugin), ..Status::default() });
+            let started = self.start_loop(index, gen, &books, status.clone()).map(|(calls, stop)| (0, calls, stop));
+            if started.is_none() {
+                self.could_not_start(&status, 1);
+            }
+            started
+        };
         let Some((run, calls, stop)) = started else {
             log(&format!("plugin {id}: could not be opened"));
             self.live.store(0, Ordering::Release);
@@ -3323,6 +3418,9 @@ impl Plugins {
             }
             return true;
         }
+        // One that has no panel came back above, and is no open one that closes either.
+        debug_assert!(!calls.status.alone);
+        self.news.push(News::did(&calls.status.watch, Did::PanelOpened));
         self.open = Some(Open {
             gen,
             index,
@@ -3384,6 +3482,8 @@ impl Plugins {
             calls: rx,
             came: 0,
             back: self.results_to.clone(),
+            news: self.told.clone(),
+            under_way: self.looks.clone(),
             wake: self.wake.clone(),
             live: self.live.clone(),
             newest,
@@ -3409,7 +3509,11 @@ impl Plugins {
             around: Made::default(),
             _alive: Alive(self.alive.clone()),
         };
-        self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block)).then_some((calls, stop))
+        let started = self.runner.run(format!("plugin {id}"), move |block| plugin_loop.turn(block));
+        if started {
+            self.courses.remove(&id);
+        }
+        started.then_some((calls, stop))
     }
 
     /// Asks for a pass for the plug-in whose panel is `gen`, or whose process is `run`. Where the person has not allowed it yet,
@@ -3664,10 +3768,13 @@ impl Plugins {
         let Some(open) = self.open.take() else { return };
         self.live.store(0, Ordering::Release);
         if let Some(calls) = &open.calls {
-            if stays && !grace.is_zero() {
+            let leaves = stays && !grace.is_zero();
+            if leaves {
+                self.news.push(News::did(&calls.status.watch, Did::PanelClosed));
                 let _ = calls.send(Call::Leave);
                 return;
             }
+            self.let_go_of(&calls.status, Did::Ended);
             self.background.forget(open.run);
             if open.run != 0 {
                 self.reset_preview(&id);
@@ -3902,6 +4009,10 @@ impl Plugins {
                 self.lent(gen, run, request, outcome, pass, Some(leave));
                 Outcome::default()
             }
+            Back::Troubles(troubles) => {
+                self.tell(troubles);
+                Outcome::default()
+            }
             Back::Due { run } => {
                 self.start_again(run);
                 Outcome::default()
@@ -3925,7 +4036,10 @@ impl Plugins {
                         self.want_pictures();
                         outcome
                     }
-                    Err(fault) => self.fault(fault),
+                    Err(fault) => {
+                        self.panel_ended(&fault);
+                        self.fault(fault)
+                    }
                 }
             }
         }
@@ -4347,6 +4461,7 @@ mod panel_tests {
             app: None,
             account: None,
             close_first: false,
+            memory: None,
             removal: None,
             en: None,
         }
@@ -5701,7 +5816,7 @@ mod panel_tests {
                 (p, f)
             })
             .unzip();
-        let installed = Installed { limits: Limits::default(), plugins, found, data_dir: PathBuf::new() };
+        let installed = Installed { limits: Limits::default(), plugins, found, listed: BTreeSet::new(), data_dir: PathBuf::new() };
         for id in ["", "A", "a", "aa", "b", "c", "d"] {
             let expected = installed.plugins.iter().zip(&installed.found).find(|(p, _)| p.id == id);
             assert_eq!(installed.of(id), expected, "{id}");
@@ -5745,6 +5860,7 @@ mod panel_tests {
         assert_eq!(installed.plugins().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), ["ok"]);
         assert_eq!(installed.icon("ok"), Some(icon));
         assert!(installed.opener("ok").is_some() && installed.opener("off").is_none());
+        assert!(installed.listed("ok") && !installed.listed("copied"));
         assert_eq!(read_switched_off(&root), Ok(BTreeSet::from(["off".to_string()])));
         assert!(Installed::scan(&data.join("none"), Limits::default()).plugins().is_empty(), "no plug-ins folder");
         let _ = std::fs::remove_dir_all(&data);
@@ -6388,6 +6504,25 @@ mod panel_tests {
         assert!(tasks.borrow().is_empty(), "a panel that closed waits for nothing");
     }
 
+    /// What no longer fits what the plug-in shows is not handed on, and is nothing it did.
+    #[test]
+    fn an_event_that_no_longer_fits_is_nothing_the_plugin_did() {
+        let (seen, files, pictures): (Seen, FileMap, Pictures) = Default::default();
+        let script: Script = Box::new(|_, _| Ok(vec![ui(node("r", Kind::Divider))]));
+        let runtime = Box::new(Once(vec![plugin("p", &["p"])], RefCell::new(Some(script)), seen.clone(), files, pictures));
+        let (mut p, tasks) = Plugins::stepped(runtime, System::real(), None);
+        assert!(p.open_row(0, "p").is_some());
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        let send = |p: &Plugins, call| p.open.as_ref().unwrap().calls.as_ref().unwrap().send(call).unwrap();
+        send(&p, Call::Event { event: pui::Event::Clicked { id: "gone".into() }, tree: 1, typed: 0 });
+        send(&p, Call::Drop { zone: "gone".into(), files: Vec::new(), tree: 1, typed: 0 });
+        send(&p, Call::Input("a".into()));
+        run_dry(&mut p, &tasks, &mut |_, _| {});
+        assert_eq!(*seen.lock().unwrap(), [Got::Open, Got::Input("a".into())]);
+        let jobs = p.open.as_ref().unwrap().calls.as_ref().unwrap().status.watch.jobs();
+        assert_eq!(jobs, [(health::Job::Input, 1)]);
+    }
+
     /// A plug-in that does something all the time is told what the window has for it all the same.
     #[test]
     fn a_plugin_with_something_new_all_the_time_still_gets_the_windows_calls() {
@@ -6528,6 +6663,7 @@ mod panel_tests {
         assert_eq!((shown(), listed()), (vec![(true, false)], 0));
         allow_shown("hand");
         assert_eq!((shown(), listed()), (vec![(true, true)], 1));
+        assert!(!Installed::scan(&data, Limits::default()).listed("hand"), "no record about another calls it by its name");
         LIVE.with(|l| *l.borrow_mut() = None);
         gone(&data);
     }
@@ -10100,6 +10236,16 @@ fn start_install(id: &str, version: Version) {
     });
 }
 
+/// Plug-in `id`, if it is installed and can run.
+pub(super) fn installed_as(id: &str) -> Option<watch::Of> {
+    with_live(|l| l.found.iter().find_map(|f| f.plugin.as_ref().ok().filter(|p| p.id == id).map(watch::Of::plugin))).flatten()
+}
+
+/// Every installed plug-in that can run.
+pub(super) fn installed_ids() -> Vec<String> {
+    with_live(|l| l.found.iter().filter_map(|f| f.plugin.as_ref().ok()).map(|p| p.id.clone()).collect()).unwrap_or_default()
+}
+
 /// The plug-in taken out: its folder renamed away first (the commit: a rename that fails changes nothing and says
 /// so), then its settings, then the renamed folder removed, or left for the next start if a file of it is held
 /// ([`install::remove_recorded`]); and what was kept for it ([`kept`]).
@@ -10144,6 +10290,7 @@ fn remove(id: &str) {
                 }
             ));
             settings::forbid_account(id);
+            super::health::removed(id);
             // One that will not move now has to before another installation of it runs ([`kept::settle`]).
             discard(kept::set_aside(&data_dir, id).ok().flatten().into_iter().collect());
             with_live(|l| {
@@ -10653,6 +10800,7 @@ mod tests {
             app: None,
             account: None,
             close_first: false,
+            memory: None,
             removal: None,
             en: None,
         }

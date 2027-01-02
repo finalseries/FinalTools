@@ -16,6 +16,7 @@ use ft_plugin_core::settings::Value;
 use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::Event;
 use ft_plugin_host::{Action, Dropped, End, Ender, Host, Launch, Limits, Record, Step};
+use ft_win_common::usage::Member;
 use windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
 use super::{preview, Hosted, Running, Wake};
@@ -100,9 +101,29 @@ impl Stop {
         self.started(Ender::exit_code)
     }
 
-    /// The bytes of memory that are its process's alone, while that runs.
+    /// The number of its process, also once that ended.
+    pub fn pid(&self) -> Option<u32> {
+        self.started(|ender| Some(ender.pid()))
+    }
+
+    /// What its processes have in memory for themselves, while it runs.
     pub fn memory(&self) -> Option<u64> {
         self.started(Ender::memory)
+    }
+
+    /// What they have for themselves at all.
+    pub fn claimed(&self) -> Option<u64> {
+        self.started(Ender::claimed)
+    }
+
+    /// The processor time of every process it has or had.
+    pub fn cpu(&self) -> Option<Duration> {
+        self.started(Ender::cpu)
+    }
+
+    /// Its processes, its own first.
+    pub fn members(&self) -> Vec<Member> {
+        self.started(|e| Some(e.members())).unwrap_or_default()
     }
 
     /// One whose process never comes as far as to be ended, for the tests.

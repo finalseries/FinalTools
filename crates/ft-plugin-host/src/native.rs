@@ -31,6 +31,7 @@ use ft_plugin_core::strip::Act;
 use ft_plugin_core::ui::{Event, Tree};
 use ft_plugin_core::{wire, API};
 use ft_win_common::child::{self, Job, Process, Writer};
+use ft_win_common::usage::{self, Member};
 
 use crate::{Action, Dropped, Limits, Record};
 pub use session::{MAX_PICTURES, MAX_WRITTEN};
@@ -154,9 +155,35 @@ impl Ender {
         self.process.exit_code()
     }
 
-    /// The bytes of memory that are the process's alone, while it runs.
+    /// The number of its own process, also once that ended.
+    pub fn pid(&self) -> u32 {
+        self.process.id()
+    }
+
+    /// The processes it runs in now, its own and those it started; none once it ended.
+    pub fn members(&self) -> Vec<Member> {
+        if self.process.exited() {
+            return Vec::new();
+        }
+        let mut all = self.job.members();
+        // Its own first.
+        all.sort_by_key(|m| m.pid() != self.process.id());
+        all
+    }
+
+    /// The bytes of memory all of them have for themselves, in memory or not, while it runs; none when one of them cannot be read.
+    pub fn claimed(&self) -> Option<u64> {
+        usage::total(&self.members(), Member::claimed)
+    }
+
+    /// Those of them that are in memory, as the Task Manager shows it.
     pub fn memory(&self) -> Option<u64> {
-        self.process.memory()
+        usage::total(&self.members(), |m| Some(m.read()?.used))
+    }
+
+    /// The processor time of every process it has or had.
+    pub fn cpu(&self) -> Option<Duration> {
+        self.job.cpu()
     }
 
     /// Whether the process is gone, waiting for that up to `limit`.

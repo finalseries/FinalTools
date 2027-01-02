@@ -51,9 +51,10 @@ section 4 reuses.
 | `account` | | Absent by default. `send`: the plug-in sends files with the person's FinalTools account (section 3, 2026-12-29). A host that does not know the value lends nothing |
 
 | `close_first` | | `false` by default. `true`: an update never ends it. While it runs, the person is asked to close it first (2026-12-30) |
+| `memory` | | Absent by default. A whole number from 1 to 1,024: the most memory in MB that the plug-in has for itself while it has nothing to do, every process it started counted (04-preferences' REQ-462, 2027-01-01). Past it 运行状态 says 偏高, past twice that 不健康. Without one, or with anything else there, the limit is 10 MB. A host from before it passes it over |
 | `removal` | | Absent by default. A text of 1 to 512 characters: the plug-in's own program is asked before it is removed (`removing` below), and this is what the person is told where it cannot be. While it runs, the person closes it first (2026-12-30) |
 
-A host from before the last two passes them over: it ends the plug-in for an update and removes it without a word.
+A host from before `close_first` and `removal` passes them over: it ends the plug-in for an update and removes it without a word.
 
 The other fields and their rules are unchanged.
 
@@ -319,6 +320,11 @@ event being handled is passed over, since a thread may be late with one; it no l
 place of the WebAssembly exports. `Plugin` gains `started` (once, right after `ready`), `shown`, `theme`, `language` and `quit`, which do nothing unless written. A thread reads the input,
 so a busy plug-in can ask `Host::quitting()`. `Host::remote()` gives a handle other threads may send through. What the plug-in
 prints goes nowhere instead of into the frames. A panic is written to `data_dir/crash.txt`, since standard error goes nowhere.
+One that comes out of the plug-in's own functions ends the process, with 101 as its number, whatever is around `run`.
+Its words come with the only place where a panic with the same words was seen so far, said as that, caught or not: one may be thrown on
+later, or with no panic of its own. Where they were seen at several places none is told, nor for new words after very many different ones.
+Where the process ends with it, the last line says so, with the number of the process: the host offers the text with the record of that end and of no other. A panic the plug-in
+goes on after, on another thread or caught, leaves another last line, and nothing is written over the text the process ends with, nor does another number take the place of its own.
 A message longer than a frame may be ends the process the same way, on any thread: nobody would answer it.
 
 ## 4. The process

@@ -1,6 +1,7 @@
 //! What the plug-ins' pages are made of besides the settings' cards and the store's own parts ([`goods`]): rows one under
 //! another, the head of a page, screenshots, and what lies over the whole window: a question, or a screenshot made large.
 
+use ft_plugin_core::protocol::Level;
 use gpui::{img, ImageSource, ObjectFit};
 
 use super::*;
@@ -30,9 +31,15 @@ pub struct Ware {
     /// What tells it from the others: the keyboard stays with it while rows come and go around it.
     pub key: String,
     pub picture: Option<Picture>,
+    /// In the picture's place, the icon a list's row has.
+    pub icon: Option<RowIcon>,
     pub name: String,
     pub line: String,
     pub tone: Tone,
+    /// How it stands: a mark before the line, empty where that cannot be said.
+    pub level: Option<Option<Level>>,
+    /// What it comes to, before the end, and smaller under that.
+    pub value: (String, String),
     pub end: Option<Act>,
     /// Under it, in an [`Item::Goods`].
     pub shot: Option<Shot>,
@@ -222,6 +229,12 @@ impl Centre {
         let made = rows.iter().enumerate().map(|(r, row)| {
             let (for_press, for_keys, view) = (self.host.clone(), heads.clone(), cx.entity());
             let line = cut(&row.line).text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(if row.tone == Tone::Warning { t.warning } else { t.secondary });
+            let line = div().w_full().flex().flex_row().items_center().gap(px(6.0)).children(row.level.map(|l| usage::mark(l, &t))).child(div().flex_1().min_w_0().child(line));
+            let value = (!row.value.0.is_empty()).then(|| {
+                let under = (!row.value.1.is_empty()).then(|| div().text_size(px(NOTE)).line_height(px(NOTE_LINE)).text_color(t.secondary).child(shared(&row.value.1)));
+                div().flex_none().text_right().child(div().line_height(px(19.0)).text_color(t.text).child(shared(&row.value.0))).children(under)
+            });
+            let face = self.face(row.picture.as_ref(), row.icon.as_ref(), WARE_ICON, look, scale);
             let head = pressable(("ft-ware", r), look, move |_| for_press.event(Event::Select(id, r)))
                 .debug_selector(move || format!("ft-ware-{id}-{r}"))
                 .track_focus(&heads[r].1)
@@ -262,8 +275,9 @@ impl Centre {
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .hover(|s| glass::lit(s, &t, look.hover))
-                .child(tile(row.picture.as_ref(), WARE_ICON, look, scale))
+                .child(face)
                 .child(div().flex_1().min_w_0().child(cut(&row.name).text_size(px(14.0)).line_height(px(19.0)).font_weight(FontWeight::SEMIBOLD).text_color(t.text)).child(line))
+                .children(value)
                 .children(row.end.as_ref().map(|act| self.act(id, r, act, t.text, look)))
                 // ChevronRight.
                 .child(Self::glyph("\u{E76C}", 10.0).text_color(t.secondary));

@@ -1950,7 +1950,7 @@ fn ware(l: &Live, e: &Entry) -> Ware {
         Standing::Broken => (broken_of(now, &e.id).map(why).unwrap_or_default(), Tone::Warning),
         _ => (summary(e), Tone::Secondary),
     });
-    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end: act_of(l, e), shot: None }
+    Ware { key: e.id.clone(), picture: icon(&l.now, &l.entries, &e.id), name: e.shown_name().to_string(), line, tone, end: act_of(l, e), ..Ware::default() }
 }
 
 /// The button of a plug-in's row, or card.

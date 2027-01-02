@@ -85,7 +85,7 @@ pub(super) mod text {
     pub const USAGE_TITLE: Text = Text::new("清空使用历史", "Clear Usage History");
     pub const USAGE: Text = Text::new("将清空最近区和学习记录。自添条目、别名、固定的条目和各项设置都会保留。", "This clears Recent and everything FinalTools has learned from how you use it. Items you added, aliases, pinned items, and settings are kept.");
     pub const LOG_TITLE: Text = Text::new("清空日志", "Clear Logs");
-    pub const LOG: Text = Text::new("将清空日志文件 launcher.log，并删除较早的 launcher.log.1 和全部崩溃记录。设置和数据都不受影响。", "This clears the log file launcher.log and deletes the older launcher.log.1 and all crash records. Your settings and data aren’t affected.");
+    pub const LOG: Text = Text::new("将清空日志文件 launcher.log，并删除较早的 launcher.log.1、全部崩溃记录和异常记录。设置和数据都不受影响。", "This clears the log file launcher.log and deletes the older launcher.log.1 and all crash records and problem reports. Your settings and data aren’t affected.");
     pub const CLEAR_OK: Text = Text::new("清空", "Clear");
     pub const USAGE_DONE: Text = Text::new("已清空使用历史。", "Usage history cleared.");
     pub fn clipboard_done(n: usize) -> String {
@@ -646,7 +646,8 @@ fn data_current() -> DataNow {
         + size_of(&dir.join(ft_launcher_core::persist::USER_DATA_FILE)).saturating_sub(usage);
     let logs: Vec<PathBuf> = [LOG, LOG_KEPT].iter().map(|n| dir.join(n)).filter(|p| p.is_file()).collect();
     let (crashes, crash_bytes) = super::crashes::count();
-    let log_bytes: u64 = logs.iter().map(|p| size_of(p)).sum::<u64>() + crash_bytes;
+    let (troubles, trouble_bytes) = super::health::count();
+    let log_bytes: u64 = logs.iter().map(|p| size_of(p)).sum::<u64>() + crash_bytes + trouble_bytes;
     let notes = super::notes::facts();
     super::notes::count_size();
     DataNow {
@@ -658,7 +659,7 @@ fn data_current() -> DataNow {
         notes: readout::notes(c.notes, notes.and_then(|n| n.size)),
         exporting_notes: notes.map(|n| n.exporting),
         shots: crate::centre::shots_now().map(|_| readout::shots(c.shots, folder_bytes(&dir.join(SHOTS)))),
-        log: readout::log(logs.len(), log_bytes, crashes),
+        log: readout::log(logs.len(), log_bytes, crashes, troubles),
         verbose: super::with(|a| a.prefs.verbose_log).unwrap_or(false),
     }
 }
@@ -724,9 +725,11 @@ fn clear(what: Clearing) -> Went {
                 return cancelled;
             }
             let Some(dir) = data_dir() else { return Err(text::LOG_FAILED.to_string()) };
+            // What happens from here on is not of what was to be cleared.
+            let then = ft_common::health::Moment::border();
             // What was waiting reaches the file first, so the clear takes it too.
             crate::util::flush_log(std::time::Duration::from_secs(1));
-            let crashes = super::crashes::clear();
+            let crashes = super::crashes::clear() & super::health::clear(then);
             match clear_log(&dir) {
                 Ok(()) if !crashes => Err(text::LOG_FAILED.to_string()),
                 Ok(()) => {

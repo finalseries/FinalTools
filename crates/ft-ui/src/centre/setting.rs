@@ -631,7 +631,7 @@ impl Centre {
 
     /// Options side by side in one trough, with a mark under the one chosen that goes to the next. All are as wide as the widest
     /// needs, or share the card's width where that is less.
-    fn segments(&mut self, id: Id, options: &[String], chosen: Option<usize>, off: bool, look: &Look) -> AnyElement {
+    pub(super) fn segments(&mut self, id: Id, options: &[String], chosen: Option<usize>, off: bool, look: &Look) -> AnyElement {
         let t = look.t;
         let (part, wide) = (1.0 / options.len().max(1) as f32, options.len() as f32 * segment_wide(options));
         let mark = chosen.map(|at| {
