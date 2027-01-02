@@ -65,10 +65,11 @@ recorded as the frame is laid out (the headless tests click components by id thr
 
 **The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
 plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
-not of the plug-in's. What is done with the plug-in comes first: 固定到输入窗 or 取消固定, 重新启动扩展, 结束扩展 where the plug-in goes on
-once its panel closes, and 关闭扩展. Under a line follow FinalTools 设置, 应用连接 (its row in 服务, for one that works with a service),
-扩展设置 (its page in 我的扩展) and, at the bottom, 发送反馈, the same page as in the program's own menu (`docs/01-launcher/design.md`,
-section 4; the owner's order of 2027-01-02). At its right end stand the panel's `actions`, the one that has the key `esc` last;
+not of the plug-in's. It is short, with what is asked for most at the top (the owner's wish of 2027-01-02): 扩展设置 (its page in 我的扩展),
+发送反馈, the same page as in the program's own menu (`docs/01-launcher/design.md`, section 4), 加入 Discord (the invitation in the
+README, opened in the default browser), 固定到输入窗 or 取消固定, and 更多…, which brings a second menu in the place of the first:
+重新启动扩展, 结束扩展 where the plug-in goes on once its panel closes, 关闭扩展, 应用连接 (its row in 服务, for one that works with a
+service) and FinalTools 设置. At its right end stand the panel's `actions`, the one that has the key `esc` last;
 where it has none, 返回 `Esc`, but not where the plug-in's own window has
 that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
 
@@ -310,7 +311,7 @@ after keystrokes.
   `Event::PluginOpened`, which keeps it under the pin's key and learns nothing. Pinned, it shows among the pins alone; switched
   off or not installed it does not show, and keeps its place. Its menu there has 从最近区移除 too.
 - **A plug-in that runs can be ended from its menu** (the owner's wish of 2027-01-02): 重新启动扩展 and 结束扩展 stand after the other
-  items of its row, its pin and its place in 最近, and in the menu at the bottom left of its panel. They do what the two buttons of
+  items of its row, its pin and its place in 最近, and behind 更多… in the menu at the bottom left of its panel. They do what the two buttons of
   运行状态 do, by the same rule (04's REQ-463): with a window or its panel open, at work, or with `close_first`, the person is asked first,
   in the window's own confirm step with 取消 chosen (`Event::EndPluginAsked`), and so they are about a process that came in the place of
   the one the menu was shown for. The host adds the items as it shows the menu and ends the plug-in itself (`app/ending.rs`); the

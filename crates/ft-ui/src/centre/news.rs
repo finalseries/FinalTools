@@ -44,9 +44,11 @@ const SPOT_ICON: f32 = 30.0;
 /// The picture of a small card, and the icon beside it.
 const SMALL_HIGH: f32 = 172.0;
 const SMALL_ICON: f32 = 60.0;
-/// What goes together: the card, and the largest its icons are.
-const SET: f32 = 164.0;
-const SET_ICON: f32 = 60.0;
+/// What goes together: the least height of the card and how round it is, the icons after its words, and the most of them.
+const SET: f32 = 64.0;
+const SET_ROUND: f32 = 14.0;
+const SET_ICON: f32 = 28.0;
+const SET_ICONS: usize = 5;
 /// The picture beside what is told.
 const SHOWN: (f32, f32) = (TOLD_SHAPE.0 as f32, TOLD_SHAPE.1 as f32);
 /// The shape of the picture of a [`Told`].
@@ -590,21 +592,21 @@ impl Centre {
             .into_any_element()
     }
 
-    /// What goes together, each a card that leads to it.
+    /// What goes together, each a low card that leads to it: the words, and the icons after them. Where there are more
+    /// than fit, the last place says how many.
     pub(super) fn sets(&mut self, id: Id, sets: &[Together], look: &Look, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         const BETWEEN: f32 = 14.0;
         let all = self.page_wide(window);
         let (columns, scale) = (columns(all), window.scale_factor());
-        let room = (all - BETWEEN * (columns - 1) as f32) / columns as f32 - 40.0;
         let heads = self.heads_of(id, sets.iter().map(|s| s.key.as_str()), cx);
         let many = Rc::new(vec![sets.len()]);
         let mut made = sets.iter().enumerate().map(|(i, set)| {
             let on_card = on(look, set.ground, set.ink);
             let t = on_card.t;
             let host = self.host.clone();
-            let gaps = 10.0 * set.pictures.len().saturating_sub(1) as f32;
-            let side = ((room - gaps) / set.pictures.len().max(1) as f32).min(SET_ICON);
-            let icons = set.pictures.iter().map(|p| shop::tile(p.as_ref(), side, &on_card, scale));
+            let (drawn, rest) = icons_drawn(set.pictures.len());
+            let icons = set.pictures.iter().take(drawn).map(|p| shop::tile(p.as_ref(), SET_ICON, &on_card, scale));
+            let rest = (rest > 0).then(|| div().w(px(SET_ICON)).flex_none().text_center().text_size(px(12.0)).text_color(t.secondary).child(format!("+{rest}")));
             let followed = self.follow.as_ref().is_some_and(|(of, key)| *of == id && *key == set.key);
             pressable(("ft-set", i), &on_card, move |_| host.event(Event::Select(id, i)))
                 .debug_selector(move || format!("ft-set-{id}-{i}"))
@@ -614,19 +616,26 @@ impl Centre {
                 .flex_1()
                 .min_w_0()
                 .min_h(px(SET))
-                .px(px(18.0))
-                .py(px(16.0))
+                .px(px(16.0))
+                .py(px(10.0))
                 .flex()
-                .flex_col()
-                .rounded(px(ROUND))
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .rounded(px(SET_ROUND))
                 .bg(t.background)
                 .text_color(t.text)
                 .border_2()
                 .border_color(if t.high_contrast { t.edge } else { gpui::transparent_black() })
                 .children(followed.then(|| into_sight(&self.scroll)))
-                .child(div().w_full().text_size(px(19.0)).line_height(px(26.0)).font_weight(FontWeight::BOLD).child(shared(&set.title)))
-                .child(div().w_full().text_color(t.secondary).child(shared(&set.line)))
-                .child(div().w_full().mt_auto().pt(px(12.0)).flex().flex_row().gap(px(10.0)).children(icons))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().w_full().text_size(px(15.0)).line_height(px(21.0)).font_weight(FontWeight::BOLD).child(shared(&set.title)))
+                        .child(div().w_full().text_size(px(12.0)).line_height(px(17.0)).text_color(t.secondary).child(shared(&set.line))),
+                )
+                .child(div().debug_selector(move || format!("ft-set-icons-{id}-{i}")).flex_none().flex().flex_row().items_center().gap(px(4.0)).children(icons).children(rest))
                 .into_any_element()
         });
         let mut lines = Vec::new();
@@ -636,7 +645,7 @@ impl Centre {
             lines.push(div().id(("ft-set-line", k)).w_full().flex().flex_row().gap(px(BETWEEN)).children(line).children(rest));
         }
         drop(made);
-        div().debug_selector(move || format!("ft-item-{id}")).w_full().flex().flex_col().gap(px(BETWEEN)).children(lines).into_any_element()
+        div().debug_selector(move || format!("ft-item-{id}")).w_full().flex().flex_col().gap(px(10.0)).children(lines).into_any_element()
     }
 
     /// The name of a page, and a few words beside it.
@@ -713,6 +722,12 @@ impl Centre {
         });
         div().w_full().flex().flex_col().gap(px(8.0)).children(title).child(div().w_full().flex().map(|d| if beside { d.flex_row() } else { d.flex_col() }).gap(px(12.0)).children(made)).into_any_element()
     }
+}
+
+/// Of so many icons on a card of what goes together, those drawn, and how many are only counted.
+fn icons_drawn(of: usize) -> (usize, usize) {
+    let drawn = if of > SET_ICONS { SET_ICONS - 1 } else { of };
+    (drawn, of - drawn)
 }
 
 #[cfg(test)]
