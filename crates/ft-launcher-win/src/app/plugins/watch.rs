@@ -693,6 +693,11 @@ pub(in crate::app) enum Standing {
     Failed { trouble: Trouble, at: u64, waits: bool },
 }
 
+/// It is done with what it was asked, and has no window of its own.
+fn rests(status: &Status) -> bool {
+    status.is_idle() && !status.windows.load(Ordering::Acquire)
+}
+
 impl Plugins {
     /// The process of every plug-in that has one.
     fn watches(&self) -> impl Iterator<Item = (&Watch, &Plugin)> {
@@ -810,13 +815,12 @@ impl Plugins {
 
     /// Those that run, and those kept in the background that stopped over something and do not run again yet.
     pub(in crate::app) fn standing(&self) -> Vec<Stand> {
-        let open = self.open_plugin().map(|p| &p.id);
         let runs = |watch: &Watch, stop: &Stop, plugin: &Plugin, rests: bool| {
-            let asks = plugin.close_first || open == Some(&plugin.id) || !rests;
+            let asks = self.asks(plugin, rests);
             Stand { of: watch.of.clone(), stage: Standing::Runs { number: watch.number, seen: watch.seen(), members: stop.members(), cpu: stop.cpu().map(|cpu| (cpu, Instant::now())) }, asks }
         };
         let kept = self.background.list.iter().filter_map(|r| match &r.state {
-            Stage::Runs { status, stop, .. } => Some(runs(&status.watch, stop, &r.plugin, status.is_idle() && !status.windows.load(Ordering::Acquire))),
+            Stage::Runs { status, stop, .. } => Some(runs(&status.watch, stop, &r.plugin, rests(status))),
             state => {
                 let (trouble, at) = r.trouble?;
                 Some(Stand { of: Arc::new(Of::plugin(&r.plugin)), stage: Standing::Failed { trouble, at, waits: matches!(state, Stage::Waits) }, asks: false })
@@ -824,6 +828,26 @@ impl Plugins {
         });
         let panel = self.panels_own().zip(self.open.as_ref()).map(|((watch, plugin), o)| runs(watch, &o.stop, plugin, false));
         kept.chain(panel).collect()
+    }
+
+    /// Whether the person is asked before `plugin` is ended or started again (REQ-463). `rests`: as [`rests`] says.
+    fn asks(&self, plugin: &Plugin, rests: bool) -> bool {
+        plugin.close_first || !rests || self.open_plugin().is_some_and(|p| p.id == plugin.id)
+    }
+
+    /// The process plug-in `id` runs in, by the number [`Standing::Runs`] has, and whether the person is asked before that is ended
+    /// or started again; none where it does not run.
+    pub(in crate::app) fn ending(&self, id: &str) -> Option<(u64, bool)> {
+        let kept = self.background.list.iter().filter(|r| r.plugin.id == id).find_map(|r| match &r.state {
+            Stage::Runs { status, .. } => Some((status.watch.number, self.asks(&r.plugin, rests(status)))),
+            _ => None,
+        });
+        kept.or_else(|| self.panels_own().filter(|(_, p)| p.id == id).map(|(watch, p)| (watch.number, self.asks(p, false))))
+    }
+
+    /// Whether the open panel's plug-in goes on once the panel closes, or is started again then to stay.
+    pub(in crate::app) fn outlives_panel(&self) -> bool {
+        self.stays_open() || self.open_plugin().is_some_and(|p| p.background)
     }
 
     /// Plug-in `id` is about to be ended by the person: what is wrong with it is written down as it is now.
@@ -985,6 +1009,52 @@ mod tests {
             drop(p);
             gone(&data);
         }
+    }
+
+    /// REQ-463 from the menus of the input window: asked with its panel open and not at rest without, of another process each time it is
+    /// started again, and nothing to end where none runs.
+    #[test]
+    fn the_menus_know_what_there_is_to_end() {
+        let (data, mut p) = begun("watch-ending", "");
+        // It says that it is done a moment before its thread has counted the call.
+        let at_rest = |p: &mut Plugins| {
+            let began = Instant::now();
+            loop {
+                match p.ending("echo") {
+                    Some((number, false)) => return number,
+                    other => assert!(began.elapsed() < Duration::from_secs(20), "{other:?}"),
+                }
+                p.poll();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let first = at_rest(&mut p);
+        assert!(p.ending("other").is_none() && !p.outlives_panel(), "no panel is open");
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert_eq!((p.ending("echo"), p.outlives_panel()), (Some((first, true)), true));
+        p.close();
+        assert_eq!(at_rest(&mut p), first);
+        let _ = p.end_plugin("echo");
+        assert_eq!(p.ending("echo"), None);
+        assert!(p.start_kept("echo"));
+        assert_ne!(at_rest(&mut p), first);
+        drop(p);
+        gone(&data);
+        // One the person closes themselves is asked about always; one that is its panel's alone ends with that.
+        let (data, p) = begun("watch-ending-held", r#","close_first":true"#);
+        assert!(p.ending("echo").is_some_and(|(_, asks)| asks));
+        drop(p);
+        gone(&data);
+        let data = temp_dir("watch-ending-panel");
+        install_kind(&data, "echo", &std::fs::read(echo_program()).unwrap(), "");
+        let mut p = native(&data, Limits::default());
+        assert_eq!(p.ending("echo"), None);
+        assert!(p.open_row(0, "echo").is_some());
+        p.settle();
+        assert!(p.ending("echo").is_some_and(|(_, asks)| asks) && !p.outlives_panel());
+        drop(p);
+        gone(&data);
     }
 
     /// K-492: what stays each time its panel was open is written down once, with how much, and one started again is well.

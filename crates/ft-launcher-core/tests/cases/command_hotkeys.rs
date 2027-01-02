@@ -9,7 +9,7 @@ use ft_actions_core::settings::BringIn;
 use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, RawItem, RawTarget, ScanOutcome, SourceId, SOURCES};
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
 use ft_launcher_core::session::{
-    Action, ActionOutcome, ActionSettings, Attachment, Choice, Command, Copied, Effect, Event, Key, LaunchOutcome, Notice, PastedPaths,
+    Action, ActionOutcome, ActionSettings, Asked, Attachment, Choice, Command, Copied, Effect, Event, Key, LaunchOutcome, Notice, PastedPaths,
     Pick, Session, TargetKind, TargetState,
 };
 use ft_launcher_core::settings::{Hotkey, InputRetention, Settings};
@@ -159,7 +159,7 @@ fn d8_a_confirm_step_shows_alone_on_the_pointers_monitor_and_keeps_the_query() {
         _ => None,
     });
     assert_eq!(shown, Some((1, String::new())), "on the pointer's monitor, with an empty box: {fx:?}");
-    assert_eq!(h.s.confirm().map(|c| (c.action, c.choice)), Some((Named::ShutDown, Choice::Cancel)), "取消 selected (K-410)");
+    assert_eq!(h.s.confirm().map(|c| (c.action, c.choice)), Some((Asked::Named(Named::ShutDown), Choice::Cancel)), "取消 selected (K-410)");
     assert!(h.s.confirm_only());
     assert_eq!(h.s.text(), "alp", "the retained query is left alone");
     assert!(!fx.iter().any(|e| matches!(e, Effect::Run { .. })));
@@ -222,7 +222,7 @@ fn d8_every_end_of_the_confirm_only_step() {
     for other in [Named::Lock, Named::Settings, Named::ColorPicker, Named::NoSummonAdd, Named::ShutDown] {
         let fx = h.press(&EntryKey::for_named(other));
         assert!(fx.is_empty(), "{other:?}: {fx:?}");
-        assert_eq!(h.s.confirm().map(|c| (c.action, c.choice)), Some((Named::ShutDown, Choice::Cancel)), "{other:?}");
+        assert_eq!(h.s.confirm().map(|c| (c.action, c.choice)), Some((Asked::Named(Named::ShutDown), Choice::Cancel)), "{other:?}");
         assert!(h.s.visible() && h.s.confirm_only(), "{other:?}");
     }
     let fx = h.ev(Event::KeyMade { key: Key::Escape, composing: false, held: false, made: 990 });
@@ -280,7 +280,7 @@ fn d8_a_confirm_step_over_a_shown_window_is_confirm_only_and_a_cancel_puts_every
         let move_at = fx.iter().position(|e| matches!(e, Effect::Move(_)));
         assert!(emptied.is_some() && emptied < move_at, "the box is emptied before the window moves: {fx:?}");
         assert!(h.s.attachment().is_none(), "no chip in a confirm-only step");
-        assert_eq!(h.s.confirm().map(|c| (c.action, c.choice)), Some((Named::Restart, Choice::Cancel)));
+        assert_eq!(h.s.confirm().map(|c| (c.action, c.choice)), Some((Asked::Named(Named::Restart), Choice::Cancel)));
         assert!(h.s.confirm_only());
         assert_eq!(h.s.text(), "alp", "the query stays the session's");
         assert_eq!(h.s.placement().map(|p| p.monitor), Some(1));
@@ -343,7 +343,7 @@ fn d8_a_confirm_step_over_a_shown_window_is_confirm_only_and_a_cancel_puts_every
     let mut h = H::plain(&[]);
     h.ev(Event::MonitorsChanged(small));
     let fx = h.press(&EntryKey::for_named(Named::Restart));
-    assert!(fx.contains(&Effect::Notify(Notice::NoRoomToConfirm(Named::Restart))), "{fx:?}");
+    assert!(fx.contains(&Effect::Notify(Notice::NoRoomToConfirm(Asked::Named(Named::Restart)))), "{fx:?}");
     assert!(!h.s.visible());
 }
 

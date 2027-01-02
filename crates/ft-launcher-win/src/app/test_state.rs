@@ -284,7 +284,12 @@ pub(super) fn write_test_state() {
                 Choice::Proceed => "proceed",
             };
             let shown = if a.session.confirm_unshown().is_some() { "unshown" } else { "shown" };
-            out.push_str(&format!("confirm\t{}\t{choice}\t{shown}\n", c.action.row().id));
+            let id = match &c.action {
+                Asked::Named(n) => n.row().id,
+                Asked::EndPlugin(what) if what.again => "restart_plugin",
+                Asked::EndPlugin(_) => "end_plugin",
+            };
+            out.push_str(&format!("confirm\t{id}\t{choice}\t{shown}\n"));
         }
         if let Some(m) = &a.menu_open {
             out.push_str(&format!("menu\t{}\n", m.join("\t")));

@@ -193,12 +193,30 @@ pub struct ActionRow {
     pub matched: Option<Box<str>>,
 }
 
-/// The confirm step of a named action that asks first (03's REQ-311), as it shows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The confirm step of what asks first, as it shows: a named action (03's REQ-311), or ending a plug-in (04-preferences' REQ-463).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Confirm {
-    pub action: Named,
+    pub action: Asked,
     /// The choice Enter takes: Cancel when the step opens.
     pub choice: Choice,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asked {
+    Named(Named),
+    EndPlugin(EndPlugin),
+}
+
+/// The end of a running plug-in. The host runs the plug-ins: the session only asks for it ([`Event::EndPluginAsked`]) and hands
+/// back what was agreed to ([`Effect::EndPlugin`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EndPlugin {
+    pub key: EntryKey,
+    pub name: String,
+    /// It is started again after.
+    pub again: bool,
+    /// The host's number of the process that is asked about.
+    pub process: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -874,9 +892,9 @@ pub enum Notice {
     ShotFailed { item: ShotItem, failure: Failure },
     /// 03's REQ-307.
     ActionFailed { action: Action, failure: Failure },
-    /// The window has no room for the whole confirm step of this action, so it neither asked nor ran (03's REQ-311;
+    /// The window has no room for the whole confirm step of this, so it neither asked nor ran (03's REQ-311;
     /// the operator's decision on PR 3's review).
-    NoRoomToConfirm(Named),
+    NoRoomToConfirm(Asked),
     /// 03's REQ-307 for save as note and an action run on what was attached: its kind and engine, never the content.
     AttachedFailed { kind: ContentKind, engine: Option<Box<str>>, failure: Failure },
     /// 03's REQ-337: the colour picked is on the clipboard.
@@ -1023,6 +1041,9 @@ pub enum Event {
     RowMenuMade { n: Option<usize>, made: u32 },
     /// The item menu of a plug-in's row, which the host shows ([`Session::replace_plugins`]).
     PluginMenu(EntryKey),
+    /// The host asks before it ends this plug-in, or starts it again. `over_panel`: a plug-in's panel stands in the window, and is
+    /// there again once the step goes.
+    EndPluginAsked { what: EndPlugin, over_panel: bool },
     /// The wheel asked for the result lines to move this many lines, down when above 0. It does nothing in a confirm
     /// step, whose lines all show.
     Scrolled(i32),
@@ -1093,6 +1114,8 @@ pub enum Effect {
     RunExtension { ticket: u64, key: EntryKey },
     /// Open the panel or the window of this plug-in, as its row does. The input window stays for a panel.
     OpenPlugin(EntryKey),
+    /// The person agreed to this.
+    EndPlugin(EndPlugin),
     /// Open a tool while the launcher still shows; its outcome comes back as `ActionFinished` with this ticket.
     Tool { ticket: u64, tool: Tool },
     /// Open the notes' window on this note, where `text` stands in it (11's REQ-1131), in the way of a tool: the launcher
@@ -1193,6 +1216,9 @@ struct Asking {
     /// Opened by the window menu's 清空使用历史 (04-preferences' SAFE-404): proceeding clears as that menu choice
     /// does, the window staying.
     from_menu: bool,
+    /// Over a plug-in's panel ([`Event::EndPluginAsked`]): what cancels it does nothing else, for the session's text and its place
+    /// are not what shows then.
+    over_panel: bool,
 }
 
 pub struct Session {
@@ -1696,7 +1722,7 @@ impl Session {
 
     /// The confirm step while it shows (03's REQ-311).
     pub fn confirm(&self) -> Option<Confirm> {
-        self.asking.as_ref().map(|a| a.shown)
+        self.asking.as_ref().map(|a| a.shown.clone())
     }
 
     /// Whether the window shows a command hotkey's confirm step alone (04-preferences' D8).
@@ -2216,11 +2242,7 @@ impl Session {
                 // event acts on that window, except an edit of the box, so the query comes back exactly.
                 ToConfirm::Cancels { swallowed } if self.confirm_only.as_ref().is_some_and(|c| c.was_shown.is_some()) => {
                     self.close_step(&mut out);
-                    let edits = matches!(
-                        event,
-                        Event::TextChanged(_) | Event::Pasted(_) | Event::Key { key: Key::Backspace, .. } | Event::KeyMade { key: Key::Backspace, .. }
-                    );
-                    if swallowed || edits {
+                    if swallowed || edits(&event) {
                         return out;
                     }
                 }
@@ -2240,8 +2262,9 @@ impl Session {
                     }
                 },
                 ToConfirm::Cancels { swallowed } => {
+                    let over_panel = self.asking.as_ref().is_some_and(|a| a.over_panel);
                     self.close_step(&mut out);
-                    if swallowed {
+                    if swallowed || over_panel && edits(&event) {
                         return out;
                     }
                 }
@@ -2464,6 +2487,11 @@ impl Session {
                     out.push(Effect::ShowMenu { key, items });
                 }
             }
+            Event::EndPluginAsked { what, over_panel } => {
+                if self.visible && self.is_plugin(&what.key) && self.ask(Asked::EndPlugin(what), &mut out) {
+                    self.asking.iter_mut().for_each(|a| a.over_panel = over_panel);
+                }
+            }
             Event::PluginPinToggled(key) => {
                 if self.visible && self.is_plugin(&key) {
                     let on = !self.user.pinned.contains(&key);
@@ -2521,15 +2549,8 @@ impl Session {
                         WindowItem::AddFolder => out.push(Effect::PickPath { folder: true }),
                         // 04-preferences' SAFE-404: the confirm step of the named action first, Cancel chosen.
                         WindowItem::ClearHistory => {
-                            let n = Named::ClearUsageHistory;
-                            if self.placement.is_some_and(|p| confirm::fits(&p)) {
-                                self.steps += 1;
-                                let shown = Confirm { action: n, choice: Choice::Cancel };
-                                self.asking =
-                                    Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None, from_menu: true });
-                                out.push(Effect::Redraw);
-                            } else {
-                                out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
+                            if self.ask(Asked::Named(Named::ClearUsageHistory), &mut out) {
+                                self.asking.iter_mut().for_each(|a| a.from_menu = true);
                             }
                         }
                     }
@@ -2642,7 +2663,7 @@ impl Session {
                 // 设置 stays on (04-preferences' SAFE-401).
                 self.actions = actions.with_settings_on();
                 // A step for an action switched off goes with it (spec 2.8).
-                if self.asking.as_ref().is_some_and(|a| !self.actions.enabled(a.shown.action)) {
+                if self.asking.as_ref().is_some_and(|a| matches!(a.shown.action, Asked::Named(n) if !self.actions.enabled(n))) {
                     self.close_step(&mut out);
                 }
                 self.refresh(&mut out);
@@ -2708,7 +2729,7 @@ impl Session {
                         self.placement = Some(p);
                         self.lay_pins_again();
                         out.push(Effect::Move(p));
-                        if let Some(n) = self.asking.as_ref().map(|a| a.shown.action).filter(|_| !confirm::fits(&p)) {
+                        if let Some(n) = self.asking.as_ref().map(|a| a.shown.action.clone()).filter(|_| !confirm::fits(&p)) {
                             self.close_step(&mut out);
                             out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
                         }
@@ -2740,7 +2761,7 @@ impl Session {
                 if n.row().confirm {
                     // D8 has no exception: confirm-only and on the pointer's monitor, the window hidden or shown.
                     let Some(p) = Some(here()).filter(confirm::fits) else {
-                        out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
+                        out.push(Effect::Notify(Notice::NoRoomToConfirm(Asked::Named(n))));
                         return;
                     };
                     let was_shown = if self.visible { self.placement } else { None };
@@ -2757,10 +2778,8 @@ impl Session {
                         self.visible = true;
                         out.push(Effect::Show { placement: p, text: String::new() });
                     }
-                    self.steps += 1;
-                    let shown = Confirm { action: n, choice: Choice::Cancel };
-                    self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None, from_menu: false });
-                    out.push(Effect::Redraw);
+                    // There is room: `p` was asked above.
+                    self.ask(Asked::Named(n), out);
                 } else {
                     // A tool opened while hidden takes its place from the press, as a summon there would.
                     if !self.visible && matches!(route(n), Some(Route::Tool(_))) {
@@ -3051,13 +3070,8 @@ impl Session {
                     // From every place a row can be run, pinned and recent included (03's REQ-305, SAFE-301).
                     // Only a window with room for the whole step asks; otherwise nothing runs (the operator's decision).
                     Action::Named(n) if n.row().confirm => {
-                        if self.placement.is_some_and(|p| confirm::fits(&p)) {
-                            self.steps += 1;
-                            let shown = Confirm { action: n, choice: Choice::Cancel };
-                            self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query, from_menu: false });
-                            out.push(Effect::Redraw);
-                        } else {
-                            out.push(Effect::Notify(Notice::NoRoomToConfirm(n)));
+                        if self.ask(Asked::Named(n), out) {
+                            self.asking.iter_mut().for_each(|a| a.query = query.clone());
                         }
                     }
                     Action::Named(n) => self.run_named(now, n, query, out),
@@ -3126,6 +3140,20 @@ impl Session {
         }
     }
 
+    /// Opens the confirm step of `action` with Cancel chosen, where the window has room for the whole of it; whether it did. Where
+    /// it has none nothing runs either, and the person is told (the operator's decision).
+    fn ask(&mut self, action: Asked, out: &mut Vec<Effect>) -> bool {
+        if !self.placement.is_some_and(|p| confirm::fits(&p)) {
+            out.push(Effect::Notify(Notice::NoRoomToConfirm(action)));
+            return false;
+        }
+        self.steps += 1;
+        let shown = Confirm { action, choice: Choice::Cancel };
+        self.asking = Some(Asking { shown, step: self.steps, shown_at: None, armed: None, held: false, query: None, from_menu: false, over_panel: false });
+        out.push(Effect::Redraw);
+        true
+    }
+
     /// An event the confirm step acts on (03's REQ-311). Only input made strictly after the step was on the screen
     /// moves the choice or chooses: a fresh Enter on the proceed choice, or a plain press and release on it whose
     /// press was made at least the double-click time after the step showed. Times compare on the message clock,
@@ -3138,8 +3166,8 @@ impl Session {
         match event {
             // 01's REQ-04 unchanged (03's 1.3 ④): the text is cleared, or the window hides.
             Event::Key { key: Key::Escape, composing: false } | Event::KeyMade { key: Key::Escape, composing: false, .. } => {
-                // A confirm-only showing hides with its step (D8); the retained query is not cleared.
-                let only = self.confirm_only.is_some();
+                // A confirm-only showing hides with its step (D8); the retained query is not cleared, nor is that under a panel.
+                let only = self.confirm_only.is_some() || ask.over_panel;
                 self.close_step(out);
                 if !only {
                     self.key(now, Key::Escape, out);
@@ -3192,13 +3220,21 @@ impl Session {
     /// Closes the step on the screen. A confirm-only showing hides with it, the focus going back, or shows the window as
     /// it was when it opened over a shown one (D8).
     fn close_step(&mut self, out: &mut Vec<Effect>) {
-        if self.end_step().is_some() {
+        if let Some(ask) = self.end_step() {
             match self.confirm_only.as_ref().map(|c| c.was_shown) {
                 Some(Some(p)) => self.back_to_shown(p, out),
                 Some(None) => self.hide(0, true, out),
-                None => out.push(Effect::Redraw),
+                None => self.back_from(&ask, out),
             }
         }
+    }
+
+    /// What was under `ask` shows again. A panel may have closed under it, and the box then has the session's text again.
+    fn back_from(&self, ask: &Asking, out: &mut Vec<Effect>) {
+        if ask.over_panel {
+            out.push(Effect::SetText(self.text.clone()));
+        }
+        out.push(Effect::Redraw);
     }
 
     /// Ends the step, the one way every path ends it: cancelled, hidden, summoned again, out of room, or chosen. A
@@ -3217,7 +3253,13 @@ impl Session {
                 out.push(Effect::Redraw);
                 self.command(Command::ClearHistory, out);
             }
-            Some(ask) => self.run_named(now, ask.shown.action, ask.query, out),
+            Some(ask) => match &ask.shown.action {
+                Asked::Named(n) => self.run_named(now, *n, ask.query, out),
+                Asked::EndPlugin(what) => {
+                    self.back_from(&ask, out);
+                    out.push(Effect::EndPlugin(what.clone()));
+                }
+            },
             None => {}
         }
     }
@@ -3923,6 +3965,11 @@ enum ToConfirm {
     Cancels { swallowed: bool },
 }
 
+/// It changes what is in the box or attached to it.
+fn edits(e: &Event) -> bool {
+    matches!(e, Event::TextChanged(_) | Event::Pasted(_) | Event::Key { key: Key::Backspace, .. } | Event::KeyMade { key: Key::Backspace, .. })
+}
+
 fn to_confirm(e: &Event) -> ToConfirm {
     match e {
         // A Backspace that removes the attachment changes what shows, as typing does.
@@ -3977,6 +4024,7 @@ fn to_confirm(e: &Event) -> ToConfirm {
         | Event::RowMenu(_)
         | Event::RowMenuMade { .. }
         | Event::PluginMenu(_)
+        | Event::EndPluginAsked { .. }
         | Event::MenuChosen { .. }
         | Event::NoteMenuChosen(_)
         | Event::FileMenuChosen { .. }

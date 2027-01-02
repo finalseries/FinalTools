@@ -221,7 +221,7 @@ mod text {
     }
 
     pub fn end() -> &'static str {
-        tr!("结束", "End")
+        tr!("结束", "Quit")
     }
 
     pub fn cancel() -> &'static str {
@@ -325,18 +325,18 @@ mod text {
     }
 
     pub fn stays() -> &'static str {
-        tr!("这是 FinalTools 自己的一部分，不能在这里结束。", "This is a part of FinalTools and can’t be ended here.")
+        tr!("这是 FinalTools 自己的一部分，不能在这里结束。", "This is a part of FinalTools and can’t be quit here.")
     }
 
     pub fn ends_note() -> &'static str {
-        tr!("结束后不会自己再启动，直到你再次打开它。在后台运行的，下次打开 FinalTools 时也会启动。", "Once ended, it does not start by itself until you open it again. One that runs in the background also starts the next time FinalTools does.")
+        tr!("结束后不会自己再启动，直到你再次打开它。在后台运行的，下次打开 FinalTools 时也会启动。", "Once you quit it, it doesn’t start automatically until you open it again. One that runs in the background also starts the next time FinalTools does.")
     }
 
     pub fn ask(act: &Ask, name: &str) -> String {
         if act.again {
             trf!("重新启动「{name}」？", "Restart “{name}”?")
         } else {
-            trf!("结束「{name}」？", "End “{name}”?")
+            trf!("结束「{name}」？", "Quit “{name}”?")
         }
     }
 
@@ -394,7 +394,7 @@ mod text {
     }
 
     pub fn not_ended() -> &'static str {
-        tr!("没有结束成功。", "It could not be ended.")
+        tr!("没有结束成功。", "It couldn’t be quit.")
     }
 }
 
