@@ -56,12 +56,13 @@ impl Desk for System {
         owner_of(hwnd(window))
     }
 
-    fn family(&self, window: isize) -> Vec<(Target, isize)> {
+    fn family(&self, window: isize) -> Result<Vec<(Target, isize)>, Failure> {
         let mut owned: Vec<(isize, isize)> = Vec::new();
         // SAFETY: the callback runs inside the call alone, with this list.
-        unsafe {
-            let _ = EnumWindows(Some(add_owned), LPARAM(&raw mut owned as isize));
-        }
+        unsafe { EnumWindows(Some(add_owned), LPARAM(&raw mut owned as isize)) }.map_err(|e| {
+            log(&format!("on top: the windows could not be listed, {:#010x}", e.code().0));
+            Failure::Refused
+        })?;
         // The lowest first: each that comes down goes over those that did before.
         owned.reverse();
         let mut family: Vec<(isize, isize)> = Vec::new();
@@ -72,18 +73,19 @@ impl Desk for System {
             of = family.get(next).map(|(w, _)| *w);
             next += 1;
         }
-        family.into_iter().filter_map(|(w, owner)| Some((self.target(w)?, owner))).collect()
+        Ok(family.into_iter().filter_map(|(w, owner)| Some((self.target(w)?, owner))).collect())
     }
 
     fn ask(&mut self, window: isize, to: To) -> Result<(), Failure> {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
         // SAFETY: only the order of the windows is asked for (SAFE-312).
         let place = |at, more| unsafe { SetWindowPos(hwnd(window), Some(at), 0, 0, 0, 0, flags | more) };
-        // Without this the owners and all they own would come down too, those that are on top by themselves among them.
+        // With its owners and what those own, a window takes down those that are on top by themselves. And where one that it owns
+        // is on top already, it does not go there: the call succeeds and nothing happens (measured on Windows 11).
         let alone = if to == To::UnderWithOwners { SET_WINDOW_POS_FLAGS(0) } else { SWP_NOOWNERZORDER };
-        // A window whose program may not take the foreground, and whose place was never asked for, does not go over the
-        // others: the call succeeds and nothing happens, each time (measured on Windows 11). After this it goes there.
-        let asked = place(HWND_NOTOPMOST, alone).and_then(|()| if to == To::Over { place(HWND_TOPMOST, SET_WINDOW_POS_FLAGS(0)) } else { Ok(()) });
+        // Nor does one whose program may not take the foreground, and whose place was never asked for. After this it does.
+        let first = if to == To::Over && self.is_on_top(window) { Ok(()) } else { place(HWND_NOTOPMOST, alone) };
+        let asked = first.and_then(|()| if to == To::Over { place(HWND_TOPMOST, alone) } else { Ok(()) });
         asked.map_err(|e| {
             log(&format!("on top: refused with {:#010x}", e.code().0));
             if e.code() == E_ACCESSDENIED || outranks(hwnd(window)) { Failure::Elevated } else { Failure::Refused }
@@ -225,22 +227,35 @@ struct Watch {
     hooks: Vec<HWINEVENTHOOK>,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Windows gives this thread no hook.
+    static NO_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
 impl Watch {
-    fn new(told: Told) -> Watch {
+    /// `None` where Windows does not tell all of it.
+    fn new(told: Told) -> Option<Watch> {
         let (process, thread) = match told {
             Told::Front | Told::Order => (0, 0),
             Told::Closed(process, thread) => (process, thread),
             Told::Changes(process) => (process, 0),
         };
-        let hook = |&(first, last): &(u32, u32)| {
+        #[cfg(test)]
+        if NO_HOOK.get() {
+            return None;
+        }
+        let mut watch = Watch { told, hooks: Vec::new() };
+        for &(first, last) in told.events() {
             // SAFETY: out of context, on this thread, which has a message loop and takes it out again.
             let hook = unsafe { SetWinEventHook(first, last, None, Some(on_event), process, thread, WINEVENT_OUTOFCONTEXT) };
             if hook.is_invalid() {
                 log("on top: a window cannot be followed");
+                return None;
             }
-            (!hook.is_invalid()).then_some(hook)
-        };
-        Watch { told, hooks: told.events().iter().filter_map(hook).collect() }
+            watch.hooks.push(hook);
+        }
+        Some(watch)
     }
 }
 
@@ -348,10 +363,17 @@ impl State {
         self.chosen.retain(|(_, t)| t.window != window);
     }
 
-    fn watch(&mut self, told: Told) {
+    /// Whether that is told. Where it is not, the next change of anything tries again.
+    fn watch(&mut self, told: Told) -> bool {
         if !self.watches.iter().any(|w| w.told == told) {
-            self.watches.push(Watch::new(told));
+            self.watches.extend(Watch::new(told));
         }
+        self.watches.iter().any(|w| w.told == told)
+    }
+
+    /// Whether the closing of `target` is told (SAFE-313).
+    fn hears_of(&mut self, target: Target) -> bool {
+        self.watch(Told::Closed(target.process, target.thread))
     }
 
     /// The border of `window`, if it is kept, is around it as it is now.
@@ -461,8 +483,8 @@ pub fn choose(as_what: Chosen, window: Option<HWND>) {
     with(|s| {
         let target = window.and_then(|w| System.target(w.0 as isize));
         s.choose(as_what, target);
-        // It is followed from here. One that closed before this was not.
-        if target.is_some_and(|t| System.target(t.window) != Some(t)) {
+        // It is followed from here. One that closed before this was not, and one that cannot be followed is none.
+        if target.is_some_and(|t| !s.hears_of(t) || System.target(t.window) != Some(t)) {
             s.choose(as_what, None);
         }
     });
@@ -496,8 +518,7 @@ pub fn next(target: Target) -> bool {
 pub fn toggle(ticket: u64, target: Target) -> Result<(Vec<isize>, bool), Failure> {
     with(|s| {
         // Before it is looked at, so that there is no moment at which it can close and nothing tells.
-        s.watch(Told::Closed(target.process, target.thread));
-        let asked = s.top.toggle(&mut System, ticket, target);
+        let asked = if s.hears_of(target) { s.top.toggle(&mut System, ticket, target) } else { Err(Failure::Refused) };
         s.follow_all();
         asked?;
         s.top.waits_for(ticket).ok_or(Failure::Refused)
@@ -611,6 +632,7 @@ mod tests {
     use super::*;
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use windows::core::w;
+    use windows::Win32::Foundation::WPARAM;
     use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
     /// A window far off every screen, never in front.
@@ -789,7 +811,8 @@ mod tests {
         until("it closed", || with(|s| s.top.windows().count()) == Some(1));
         assert!(strips(window.id()).is_empty() && fits(&other));
         let (windows, on) = unpin_all(3).unwrap();
-        assert_eq!((windows.as_slice(), on), (&[other.id()][..], false));
+        // After it come Windows' own, for typing, that it owns.
+        assert_eq!((windows[0], on), (other.id(), false));
         wait(&windows, on);
         assert_eq!(answer(3), Some(Answer::Unpinned { done: 1, stuck: 0 }));
         assert_eq!(unpin_all(4), None);
@@ -820,6 +843,23 @@ mod tests {
         assert_eq!((chosen(Chosen::ToRun), hooks()), (None, 0));
     }
 
+    /// The next one with its handle could not be told from it.
+    #[test]
+    fn safe_313_a_window_that_cannot_be_followed_is_not_chosen_or_asked() {
+        let _alone = alone();
+        let window = Shown::new();
+        let target = System.target(window.id()).unwrap();
+        NO_HOOK.set(true);
+        choose(Chosen::AtSummon, Some(window.0));
+        assert_eq!((chosen(Chosen::AtSummon), toggle(1, target)), (None, Err(Failure::Refused)));
+        NO_HOOK.set(false);
+        assert!(!is_on_top(window.0) && hooks() == 0);
+        // What failed is not kept as if it told something.
+        choose(Chosen::AtSummon, Some(window.0));
+        assert_eq!((chosen(Chosen::AtSummon), hooks()), (Some(target), 1));
+        choose(Chosen::AtSummon, None);
+    }
+
     /// A tool window that its own program keeps on top, and one that is there only because of its owner.
     #[test]
     fn safe_313_a_tool_window_on_top_by_itself_stays_there() {
@@ -847,6 +887,50 @@ mod tests {
             }
             assert_eq!((tops(), is_on_top(late.0)), ([false, true, true, false], false), "way {way}");
             assert_eq!(hooks(), 0);
+        }
+    }
+
+    /// The windows of another program do what they are asked on their own thread. One of them is on top by itself, and with that
+    /// Windows was measured to leave its owner where it was. None may be behind the one that owns it.
+    #[test]
+    fn req_361_a_window_of_another_thread_goes_on_top_under_its_tool_windows() {
+        let _alone = alone();
+        for by_itself in [false, true] {
+            let (tell, told) = std::sync::mpsc::channel();
+            let there = std::thread::spawn(move || {
+                let main = Shown::new();
+                let (plain, tool) = (Shown::owned_by(&main), Shown::owned_by(&main));
+                if by_itself {
+                    // SAFETY: a window of this thread.
+                    unsafe { SetWindowPos(tool.0, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+                }
+                tell.send([main.id(), plain.id(), tool.id()]).unwrap();
+                let mut msg = MSG::default();
+                // SAFETY: this thread's own queue, until it is told to end.
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+                    unsafe { DispatchMessageW(&msg) };
+                }
+            });
+            let [main, plain, tool] = told.recv().unwrap();
+            let target = System.target(main).unwrap();
+            let press = |ticket| {
+                let (windows, on) = toggle(ticket, target).unwrap();
+                wait(&windows, on);
+                answer(ticket)
+            };
+            let tops = || [main, plain, tool].map(|w| System.is_on_top(w));
+            assert_eq!(press(1), Some(Answer::Changed { window: main, on: true }), "{by_itself}");
+            until("those it owns are over it", || {
+                // SAFETY: a plain query.
+                let above = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok().filter(|w| !w.is_invalid());
+                let over: Vec<isize> = std::iter::successors(above(&hwnd(main)), above).map(|w| w.0 as isize).collect();
+                tops() == [true; 3] && over.contains(&plain) && over.contains(&tool)
+            });
+            assert_eq!(press(2), Some(Answer::Changed { window: main, on: false }));
+            until("only what was there by itself is", || tops() == [false, false, by_itself]);
+            // SAFETY: it ends that loop.
+            unsafe { PostThreadMessageW(target.thread, WM_QUIT, WPARAM(0), LPARAM(0)) }.unwrap();
+            there.join().unwrap();
         }
     }
 

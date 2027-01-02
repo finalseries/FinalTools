@@ -24,7 +24,7 @@ The other actions are described where their parts are: the sessions in `docs/01-
 - **First off, then on.** "To use SetWindowPos to bring a window to the top, the process that owns the window must have
   SetForegroundWindow permission" (the page of `SetWindowPos`). The window in front has it. One that is not in front, as when
   the focus could not be handed back, was measured on Windows 11 (26300): the call succeeds and the window stays where it
-  is, however often it is asked, until it has been asked once not to be on top. So that is asked first, every time.
+  is, however often it is asked, until it has been asked once not to be on top. So one that is not on top is asked that first.
 - **Two presses in a row.** The second one is for what the first one asked, not for what the window is meanwhile, so two quick
   presses are on and off. The first then says nothing, as it is not what came of it. Each wait has a thread of its own and the
   second may be over first, so the first is marked as taken back at the second press, and not when it is answered.
@@ -48,23 +48,33 @@ thread can be given the same handle again, and only the closing tells those apar
 - from before the launcher hides until the answer, for the window it runs for;
 - for as long as a window is kept.
 
+Where Windows does not give the hook for that, the window is not chosen and not asked.
+
 What Windows has told and this thread has not heard yet is heard before the window is looked at the last time. A window that is
 no longer on top, whoever took it down, is no longer kept by this program.
 
 ### Windows that belong together
 
-A window is always over the one that owns it, so Windows moves them together. Measured on Windows 11 (26300), with a main window
+Windows moves a window together with those it owns, but not always well. Measured on Windows 11 (26300), with a main window
 and a tool window it owns that its own program keeps on top:
 
-| Asked of the main window | The tool window |
+| Asked of the main window | What happens |
 | --- | --- |
-| `HWND_TOPMOST` | Goes on top, or stays there |
-| `HWND_NOTOPMOST` | **Comes down too**, also when the main window was not on top |
-| `HWND_NOTOPMOST` with `SWP_NOOWNERZORDER` | Stays as it is |
+| `HWND_TOPMOST`, its tool windows not on top | All go on top, and **the main window over its tool windows** |
+| `HWND_TOPMOST`, one tool window on top | **Nothing**: the call succeeds and the main window stays where it was |
+| `HWND_NOTOPMOST` | **The tool window comes down too**, also when the main window was not on top |
+| Either with `SWP_NOOWNERZORDER` | The main window goes there, and the tool windows stay as they are |
 
-So a window is taken down with `SWP_NOOWNERZORDER`, and then, one by one, those it owns that are on top because of it. Those that were
-there before the pin are noted at the pin and stay, with what they own. A tool window that puts itself on top only after the
-pin cannot be told from one that is there because of its owner, and comes down with it.
+So each window is asked by itself, with `SWP_NOOWNERZORDER`:
+
+- **On top:** the window, and then those it owns, the lowest first. Each goes over those before it, so the tool windows end up
+  over their owner and in the order they had.
+- **Down:** the window, and then those it owns, except those that were on top before the pin. They are noted at the pin and stay,
+  with what they own. To one that is not on top it is nothing, so none has to be looked at first.
+
+Without a list of all windows nothing is asked, because what is to stay would not be known. One that stays on top when its owner
+came down is this program's from then on: it is counted as 仍然置顶, and asked again the next time and at the end. A tool window that
+puts itself on top only after the pin cannot be told from one that is there because of its owner, and comes down with it.
 
 A window whose owner is on top cannot come down alone. 窗口置顶 takes the owner down as well, as the system does. 取消全部置顶 and
 the end leave such a window alone when somebody else put the owner on top: it goes when the owner goes.

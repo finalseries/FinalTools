@@ -20,6 +20,11 @@ struct Fake {
     later: Vec<(Target, To)>,
     /// What was looked at and asked, in turn.
     seen: std::cell::RefCell<Vec<(&'static str, isize)>>,
+    /// What a window owns is not told.
+    blind: bool,
+    /// The one that has the handle from when its owner is looked for.
+    next_one: Option<Target>,
+    changed_hands: std::cell::Cell<bool>,
 }
 
 impl Fake {
@@ -64,17 +69,28 @@ impl Fake {
     /// What Windows was measured to do.
     fn goes(&mut self, window: isize, to: To) {
         let mut all = vec![window];
-        if to != To::Under {
-            all.extend(self.family(window).iter().map(|(t, _)| t.window));
-        }
         if to == To::UnderWithOwners {
-            for o in self.owners(window) {
-                all.push(o);
-                all.extend(self.family(o).iter().map(|(t, _)| t.window));
+            all.extend(self.owners(window));
+            for o in all.clone() {
+                all.extend(self.owned(o).iter().map(|(t, _)| t.window));
             }
         }
         for w in all {
             self.window(w).on_top = to == To::Over;
+        }
+    }
+
+    fn owned(&self, window: isize) -> Vec<(Target, isize)> {
+        // One is opened after its owner.
+        let owned = self.windows.iter().filter(|w| self.owners(w.target.window).contains(&window));
+        owned.map(|w| (w.target, w.owner.unwrap())).collect()
+    }
+
+    /// Its own program puts it on top, and with it what it owns.
+    fn puts_on_top(&mut self, window: isize) {
+        self.goes(window, To::Over);
+        for (t, _) in self.owned(window) {
+            self.goes(t.window, To::Over);
         }
     }
 
@@ -86,7 +102,7 @@ impl Fake {
 impl Desk for Fake {
     fn target(&self, window: isize) -> Option<Target> {
         self.seen.borrow_mut().push(("look", window));
-        self.windows.iter().find(|w| w.target.window == window).map(|w| w.target)
+        self.windows.iter().find(|w| w.target.window == window).map(|w| self.next_one.filter(|t| self.changed_hands.get() && t.window == window).unwrap_or(w.target))
     }
 
     fn is_on_top(&self, window: isize) -> bool {
@@ -94,13 +110,12 @@ impl Desk for Fake {
     }
 
     fn owner(&self, window: isize) -> Option<isize> {
+        self.changed_hands.set(true);
         self.windows.iter().find(|w| w.target.window == window).and_then(|w| w.owner)
     }
 
-    fn family(&self, window: isize) -> Vec<(Target, isize)> {
-        // One is opened after its owner.
-        let owned = self.windows.iter().filter(|w| self.owners(w.target.window).contains(&window));
-        owned.map(|w| (w.target, w.owner.unwrap())).collect()
+    fn family(&self, window: isize) -> Result<Vec<(Target, isize)>, Failure> {
+        if self.blind { Err(Failure::Refused) } else { Ok(self.owned(window)) }
     }
 
     fn ask(&mut self, window: isize, to: To) -> Result<(), Failure> {
@@ -459,7 +474,7 @@ fn safe_313_what_was_on_top_by_itself_stays_there_when_its_owner_comes_down() {
         desk.owns(1, 11);
         desk.owns(1, 12);
         desk.owns(12, 13);
-        desk.goes(12, To::Over);
+        desk.puts_on_top(12);
         assert_eq!(desk.on_top(), [12, 13]);
         desk.window(1).busy = busy;
         assert_eq!(press(&mut top, &mut desk, 1, 1), Ok(true));
@@ -501,7 +516,7 @@ fn req_365_a_window_comes_down_together_with_its_owner() {
     let (mut desk, mut top) = (desk(), OnTop::default());
     desk.owns(1, 11);
     desk.owns(1, 12);
-    desk.goes(12, To::Over);
+    desk.puts_on_top(12);
     toggled(&mut top, &mut desk, 1, 1);
     assert_eq!(toggled(&mut top, &mut desk, 2, 11), Some(Answer::Changed { window: 11, on: false }));
     top.reordered(&desk);
@@ -510,7 +525,7 @@ fn req_365_a_window_comes_down_together_with_its_owner() {
     // Its program put the owner on top: they go together when the person says so, and not when all of ours are let go.
     for by_hand in [true, false] {
         toggled(&mut top, &mut desk, 3, 11);
-        desk.goes(1, To::Over);
+        desk.puts_on_top(1);
         if by_hand {
             assert_eq!(toggled(&mut top, &mut desk, 4, 11), Some(Answer::Changed { window: 11, on: false }));
             assert!(desk.on_top().is_empty());
@@ -577,4 +592,103 @@ fn req_362_what_the_next_press_does_is_known_before_it() {
     }
     desk.window(2).on_top = true;
     assert!(!top.next(&desk, desk.target(2).unwrap()), "whoever put it there");
+}
+
+/// The system puts a window under one that goes on top, unless it is asked to go there after it.
+#[test]
+fn req_361_what_a_window_owns_goes_on_top_after_it() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    desk.owns(1, 11);
+    desk.owns(11, 12);
+    toggled(&mut top, &mut desk, 1, 1);
+    assert_eq!(desk.asked, [(1, true), (11, true), (12, true)]);
+    // It stays as it was when it does not come down.
+    desk.window(1).busy = true;
+    assert_eq!(press(&mut top, &mut desk, 2, 1), Ok(false));
+    assert_eq!(top.waits_for(2), Some((vec![1, 11, 12], false)));
+    desk.asked.clear();
+    assert_eq!(top.answer(&mut desk, 2), Some(Answer::Failed(Failure::Refused)));
+    assert_eq!(desk.asked, [(1, true), (11, true), (12, true)]);
+    desk.wakes(1);
+    assert_eq!((desk.on_top(), kept(&top)), (vec![1, 11, 12], vec![1]));
+}
+
+/// This program put it there with its owner, so it is not forgotten when it alone stays.
+#[test]
+fn req_363_a_tool_window_that_refuses_to_come_down_is_still_this_programs() {
+    let pinned = || {
+        let (mut desk, mut top) = (desk(), OnTop::default());
+        desk.owns(1, 11);
+        desk.owns(11, 12);
+        desk.owns(1, 13);
+        toggled(&mut top, &mut desk, 1, 1);
+        desk.window(11).refuses = Some(Failure::Refused);
+        (desk, top)
+    };
+    for all in [true, false] {
+        let (mut desk, mut top) = pinned();
+        let says = if all {
+            assert!(top.unpin_all(&mut desk, 2));
+            top.answer(&mut desk, 2)
+        } else {
+            toggled(&mut top, &mut desk, 2, 1)
+        };
+        assert_eq!(says, Some(if all { Answer::Unpinned { done: 1, stuck: 1 } } else { Answer::Changed { window: 1, on: false } }));
+        assert_eq!((desk.on_top(), kept(&top)), (vec![11, 12], vec![11]), "what it owns is over it");
+        desk.window(11).refuses = None;
+        assert!(top.unpin_all(&mut desk, 3));
+        assert_eq!(top.answer(&mut desk, 3), Some(Answer::Unpinned { done: 1, stuck: 0 }));
+        assert!(desk.on_top().is_empty() && kept(&top).is_empty());
+    }
+    let (mut desk, mut top) = pinned();
+    top.release(&mut desk);
+    assert!(top.still_there(&desk));
+    desk.window(11).refuses = None;
+    top.release_again(&mut desk);
+    assert!(!top.still_there(&desk) && desk.on_top().is_empty(), "{:?}", desk.on_top());
+}
+
+/// What is there by itself is known from the pin of the window over all of them.
+#[test]
+fn safe_313_a_window_between_two_comes_down_without_the_one_that_was_there() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    desk.owns(1, 11);
+    desk.owns(11, 12);
+    desk.puts_on_top(12);
+    toggled(&mut top, &mut desk, 1, 1);
+    assert_eq!(toggled(&mut top, &mut desk, 2, 11), Some(Answer::Changed { window: 11, on: false }));
+    assert_eq!(desk.on_top(), [12]);
+}
+
+#[test]
+fn safe_313_a_window_is_looked_at_again_before_it_goes_with_its_owner() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    desk.owns(1, 11);
+    desk.puts_on_top(1);
+    let was = desk.target(11).unwrap();
+    // Its handle is another window's from the moment its owner is looked at.
+    desk.changed_hands.set(false);
+    desk.next_one = Some(Target { process: 9, ..was });
+    assert_eq!(top.toggle(&mut desk, 1, was), Err(Failure::NoWindow));
+    assert!(desk.asked.is_empty());
+}
+
+/// It would not be known what is to stay when the window comes down.
+#[test]
+fn safe_313_nothing_is_asked_while_it_is_not_told_what_a_window_owns() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    desk.owns(1, 11);
+    desk.blind = true;
+    assert_eq!(press(&mut top, &mut desk, 1, 1), Err(Failure::Refused));
+    assert!(desk.asked.is_empty() && kept(&top).is_empty());
+    desk.blind = false;
+    toggled(&mut top, &mut desk, 2, 1);
+    (desk.blind, desk.asked) = (true, vec![]);
+    assert!(top.unpin_all(&mut desk, 3));
+    assert_eq!(top.answer(&mut desk, 3), Some(Answer::Unpinned { done: 0, stuck: 1 }));
+    assert_eq!((desk.asked.len(), kept(&top)), (0, vec![1]));
+    top.release(&mut desk);
+    desk.blind = false;
+    top.release_again(&mut desk);
+    assert!(!top.still_there(&desk) && desk.on_top().is_empty());
 }
