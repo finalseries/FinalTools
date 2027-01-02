@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use ft_common::health::{self, Course, Did, Event, Job, Kept, Moment, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
+use ft_common::health::{self, Climb, Climbed, Course, Did, Event, Has, Job, Kept, Moment, Name, Part, Process, Record, Search, State, Step, Trouble, Who, MB};
 use ft_common::lang::{self, Lang};
 use ft_files_core::wire::State as Index;
 use ft_plugin_core::manifest::is_id;
@@ -32,13 +32,13 @@ const FILE: &str = "records.json";
 const FORMAT: u32 = 1;
 /// More than this in the file is not read.
 const READS: u64 = 4 * 1024 * 1024;
-/// The most the main program and the screenshot program may have for themselves together, with every window away (01's PERF-07).
+/// The most the main program and the screenshot program may have in memory together, with every window away (01's PERF-07).
 const MAIN: u64 = 50 * MB;
 /// What a look into a program's memory found waits in [`FOUND`].
 pub(super) const WM_HEALTH: u32 = WM_APP + 0x44;
 
 mod text {
-    use ft_common::health::{bytes, Job};
+    use ft_common::health::{bytes, Climbed, Job};
     use ft_common::{tr, trf};
 
     pub fn main() -> &'static str {
@@ -73,13 +73,22 @@ mod text {
         trf!("正在处理{}", "Working on {}", job.name())
     }
 
-    pub fn too_much(claimed: u64, limit: u64, twice: bool) -> String {
-        let (claimed, limit) = (bytes(claimed), bytes(limit));
+    pub fn too_much(used: u64, limit: u64, twice: bool) -> String {
+        let (used, limit) = (bytes(used), bytes(limit));
         if twice {
-            trf!("申请了 {claimed} 内存，超过上限 {limit} 的两倍", "It reserved {claimed} of memory, more than twice the limit of {limit}")
+            trf!("实际占用 {used} 内存，超过上限 {limit} 的两倍", "{used} of memory in use, more than twice the limit of {limit}")
         } else {
-            trf!("申请了 {claimed} 内存，超过上限 {limit}", "It reserved {claimed} of memory, more than the limit of {limit}")
+            trf!("实际占用 {used} 内存，超过上限 {limit}", "{used} of memory in use, more than the limit of {limit}")
         }
+    }
+
+    pub fn climbs(c: &Climbed) -> String {
+        trf!("申请的内存一直在涨，从 {} 涨到 {}，涨了 {} 次", "Its reserved memory keeps rising, from {} to {} in {} steps", bytes(c.from), bytes(c.to), c.times)
+    }
+
+    /// The same of the screenshot program, on the main program's row.
+    pub fn screenshot_climbs(c: &Climbed) -> String {
+        trf!("截图程序申请的内存一直在涨，从 {} 涨到 {}，涨了 {} 次", "The screenshot program’s reserved memory keeps rising, from {} to {} in {} steps", bytes(c.from), bytes(c.to), c.times)
     }
 
     pub fn busy(share: &str) -> String {
@@ -100,6 +109,10 @@ mod text {
 
     pub fn main_was(ago: &str) -> String {
         trf!("{ago}，窗口都收起时读到的，和截图程序合在一起算", "Read {ago} with all windows closed, together with the screenshot program")
+    }
+
+    pub fn main_was_well(ago: &str, used: u64) -> String {
+        trf!("{ago}，窗口都收起时实际占用 {}，和截图程序合在一起算", "{} in use with all windows closed, together with the screenshot program, read {ago}", bytes(used))
     }
 
     pub fn with_main() -> &'static str {
@@ -158,6 +171,33 @@ struct Ended {
     when: u64,
 }
 
+/// How what a process has goes from one reading to the next. Another process is another.
+#[derive(Clone, Copy, Debug, Default)]
+struct Climbs {
+    /// Which process that is: its number, and when it began.
+    of: (u32, u64),
+    climb: Climb,
+}
+
+impl Climbs {
+    /// It is read so, when that says something: how it rose, where that is too much for one that may have `limit`.
+    fn read(&mut self, r: &Reading, at: Instant, limit: u64) -> Option<Climbed> {
+        if self.of != (r.pid, r.began) {
+            *self = Climbs { of: (r.pid, r.began), ..Climbs::default() };
+        }
+        self.climb.read(r.claimed, at);
+        self.climb.is_over(limit)
+    }
+}
+
+/// What this program had as it was judged last, and why that is too much if it is.
+#[derive(Clone, Debug)]
+struct Quiet {
+    used: u64,
+    at: u64,
+    climbs: Vec<String>,
+}
+
 struct Hub {
     file: PathBuf,
     data_dir: PathBuf,
@@ -176,7 +216,11 @@ struct Hub {
     /// Since when no window of this program shows.
     away: Option<Instant>,
     /// What this program had then, and when that was read.
-    quiet: Option<(u64, u64)>,
+    quiet: Option<Quiet>,
+    /// How what it, the screenshot program and the file search have goes on.
+    main_climbs: Climbs,
+    shot_climbs: Climbs,
+    files_climbs: Climbs,
     /// Since when it and the file search have more than twice what they should.
     main_since: Option<u64>,
     files_since: Option<u64>,
@@ -302,6 +346,9 @@ impl Hub {
             ended: Vec::new(),
             away: Some(Instant::now()),
             quiet: None,
+            main_climbs: Climbs::default(),
+            shot_climbs: Climbs::default(),
+            files_climbs: Climbs::default(),
             main_since: None,
             files_since: None,
             stood: (None, None),
@@ -340,15 +387,19 @@ impl Hub {
 
     /// The file search stands so, with this wrong; whether that is newly so. It may fail for one reason after another, and is no more
     /// wrong as it stops for the same one.
-    fn search_stands(&mut self, stood: Option<Search>, bad: Option<Trouble>, claimed: Option<u64>) -> bool {
+    fn search_stands(&mut self, stood: Option<Search>, bad: Option<Trouble>, has: Option<Has>) -> bool {
         let before = std::mem::replace(&mut self.stood, (stood, bad));
         if let Some(s) = stood.filter(|_| before.0 != stood) {
-            let step = Step::new(now(), None, Did::Files(s), claimed);
-            self.main.push(Step { claimed: None, ..step.clone() });
+            let step = Step::new(now(), None, Did::Files(s), has);
+            self.main.push(Step { has: None, ..step.clone() });
             self.search.push(step);
         }
         if stood != Some(Search::Current) {
             self.files_since = None;
+        }
+        if stood == Some(Search::Building) {
+            // It has more for another index than it had for the one before.
+            self.files_climbs = Climbs::default();
         }
         bad.is_some() && before.1 != bad
     }
@@ -519,18 +570,18 @@ fn processes(all: Vec<(Option<String>, Reading)>, own: Option<&str>) -> Vec<Proc
 // ---- what happened
 
 /// What this program and the screenshot program have for themselves.
-pub(super) fn main_claimed() -> Option<u64> {
-    usage::total(&[std::process::id(), shot::pid()].map(Member::of), Member::claimed)
+pub(super) fn main_has() -> Option<Has> {
+    usage::total(&[std::process::id(), shot::pid()].map(Member::of), Member::has)
 }
 
 /// This program did this.
 pub(super) fn did(did: Did) {
-    let claimed = main_claimed();
+    let has = main_has();
     on(|h| {
         let is_around = matches!(did, Did::Summoned | Did::CentreOpened | Did::CentreLeft | Did::Woke);
-        let step = Step { at: now(), who: None, did, claimed, moment: if is_around { Moment::around() } else { Moment::now() } };
+        let step = Step { at: now(), who: None, did, has, moment: if is_around { Moment::around() } else { Moment::now() } };
         if is_around {
-            h.around.push(Step { claimed: None, ..step.clone() });
+            h.around.push(Step { has: None, ..step.clone() });
         }
         h.main.push(step);
     });
@@ -596,18 +647,25 @@ pub(crate) fn windows(up: bool) {
     if long && !SHOT_WORKS.load(Ordering::Acquire) {
         // The screenshot program may not run: then it is as one that ended.
         if let Some((each, all)) = sample(&[std::process::id(), shot::pid()].map(Member::of)) {
-            main_read(each, all.claimed);
+            main_read(each, all.used);
         }
     }
 }
 
-fn main_read(each: Each, claimed: u64) {
+/// This program and the screenshot program, `each` as it was read, have `used` in memory with every window away.
+fn main_read(each: Each, used: u64) {
     let new = on(|h| {
-        h.quiet = Some((claimed, now()));
-        newly(&mut h.main_since, health::of_memory(claimed, MAIN) == State::Unwell)
+        let (own, at) = (std::process::id(), Instant::now());
+        let climbs = each.iter().filter_map(|(_, r)| {
+            let (of, says): (_, fn(&Climbed) -> String) = if r.pid == own { (&mut h.main_climbs, text::climbs) } else { (&mut h.shot_climbs, text::screenshot_climbs) };
+            of.read(r, at, MAIN).map(|c| says(&c))
+        });
+        let climbs = climbs.collect();
+        h.quiet = Some(Quiet { used, at: now(), climbs });
+        newly(&mut h.main_since, health::of_memory(used, MAIN) == State::Unwell)
     });
     if let Some(since) = new.flatten() {
-        look_into(Part::Main, Trouble::Memory { claimed, limit: MAIN, since }, each);
+        look_into(Part::Main, Trouble::Memory { used, limit: MAIN, since }, each);
     }
 }
 
@@ -676,8 +734,8 @@ pub(super) fn files_stand() {
         Health::Stopped(Why::NoFolder) => (Some(Search::Stopped), Some(Trouble::NoFolder)),
         Health::Stopped(_) => (Some(Search::Stopped), Some(Trouble::NotStarted { code: None, row: 1 })),
     };
-    let claimed = Member::of(FILES_PID.load(Ordering::Acquire)).claimed();
-    let new = on(|h| h.search_stands(stood, bad, claimed));
+    let has = Member::of(FILES_PID.load(Ordering::Acquire)).has();
+    let new = on(|h| h.search_stands(stood, bad, has));
     if let Some(trouble) = bad.filter(|_| new == Some(true)) {
         // It may run all the same.
         look_into(Part::Files, trouble, each_of(&[Member::of(FILES_PID.load(Ordering::Acquire))]));
@@ -696,17 +754,18 @@ fn files_read(now_is: &settings::FilesNow) {
     let Health::Running(s) = &now_is.health else { return };
     let Some(limit) = files_limit(now_is, s.names).filter(|_| s.state == Index::Current) else { return };
     let Some((each, all)) = sample(&[Member::of(pid)]) else { return };
-    files_judge(each, all.claimed, limit);
+    files_judge(each, all, limit);
 }
 
-/// The file search has `claimed`: a record is made where that is newly too much.
-fn files_judge(each: Each, claimed: u64, limit: u64) -> State {
-    let state = health::of_memory(claimed, limit);
-    let new = on(|h| newly(&mut h.files_since, state == State::Unwell)).flatten();
+/// The file search is up to date and was read so: how that is, and why. A record is made where it has newly too much in memory.
+fn files_judge(each: Each, r: Reading, limit: u64) -> (State, Vec<String>) {
+    let state = health::of_memory(r.used, limit);
+    let found = on(|h| (newly(&mut h.files_since, state == State::Unwell), h.files_climbs.read(&r, Instant::now(), limit)));
+    let (new, climbed) = found.unwrap_or_default();
     if let Some(since) = new {
-        look_into(Part::Files, Trouble::Memory { claimed, limit, since }, each);
+        look_into(Part::Files, Trouble::Memory { used: r.used, limit, since }, each);
     }
-    state
+    memory_why(state, r.used, limit, climbed.as_ref().map(text::climbs))
 }
 
 // ---- the page
@@ -720,12 +779,16 @@ fn rows(all: &[(Option<String>, Reading)]) -> Vec<(String, u64)> {
     all.iter().map(|(name, r)| (name.clone().unwrap_or_else(|| tr!("读不到名称", "Name not available").into()), r.used)).collect()
 }
 
-fn memory_why(state: State, claimed: u64, limit: u64) -> Option<String> {
-    (state > State::Well).then(|| text::too_much(claimed, limit, state == State::Unwell))
+/// How one is that has `used` in memory, which is `state`, and has more and more for itself as `climbs` say; and why.
+fn memory_why(state: State, used: u64, limit: u64, climbs: impl IntoIterator<Item = String>) -> (State, Vec<String>) {
+    let mut why: Vec<String> = (state > State::Well).then(|| text::too_much(used, limit, state == State::Unwell)).into_iter().collect();
+    let before = why.len();
+    why.extend(climbs);
+    (if why.len() > before { state.max(State::High) } else { state }, why)
 }
 
 fn main_now() -> Vec<PartNow> {
-    let quiet = on(|h| h.quiet).flatten();
+    let quiet = on(|h| h.quiet.clone()).flatten();
     let mut all = Vec::new();
     let one = |part, name: fn() -> &'static str, pid: u32| {
         let all = each_of(&[Member::of(pid)]);
@@ -735,12 +798,15 @@ fn main_now() -> Vec<PartNow> {
     let main = one(Part::Main, text::main, std::process::id());
     let (state, why, place) = match quiet {
         None => (State::Unjudged, vec![text::main_waits().to_string()], None),
-        Some((claimed, at)) => {
-            let state = health::of_memory(claimed, MAIN);
-            (state, memory_why(state, claimed, MAIN).into_iter().chain([text::main_was(&health::ago(now(), at))]).collect(), Some(claimed))
+        Some(Quiet { used, at, climbs }) => {
+            let memory = health::of_memory(used, MAIN);
+            let (state, mut why) = memory_why(memory, used, MAIN, climbs);
+            let ago = health::ago(now(), at);
+            why.push(if memory > State::Well { text::main_was(&ago) } else { text::main_was_well(&ago, used) });
+            (state, why, Some(used))
         }
     };
-    all.push(PartNow { state, why, place: Some(Place { claimed: place, limit: MAIN, from: text::of_main().into() }), ..main });
+    all.push(PartNow { state, why, place: Some(Place { used: place, limit: MAIN, from: text::of_main().into() }), ..main });
     let pid = shot::pid();
     if pid != 0 {
         all.push(PartNow { why: vec![text::with_main().into()], ..one(Part::Screenshot, text::screenshot, pid) });
@@ -761,15 +827,15 @@ fn files_now() -> Option<PartNow> {
         Health::Stopped(Why::NoFolder) => none(State::Unwell, text::no_folder()),
         Health::Stopped(Why::NotStarted | Why::Version) => none(State::Unwell, text::not_started()),
         Health::Running(s) => {
-            let place = |claimed| files_limit(&now_is, s.names).map(|limit| Place { claimed, limit, from: text::of_files(s.names) });
-            match (s.state, r, place(r.map(|r| r.claimed))) {
+            let place = |used| files_limit(&now_is, s.names).map(|limit| Place { used, limit, from: text::of_files(s.names) });
+            match (s.state, r, place(r.map(|r| r.used))) {
                 (Index::NoFolder, ..) => none(State::Unwell, text::no_folder()),
                 (Index::Building, ..) => (State::Unjudged, vec![text::building().into()], place(None)),
                 (Index::CatchingUp, ..) => (State::Unjudged, vec![text::catching_up().into()], place(None)),
                 (Index::Current, Some(r), Some(place)) => {
                     // What the page says of it is what is written down.
-                    let state = files_judge(all.clone(), r.claimed, place.limit);
-                    (state, memory_why(state, r.claimed, place.limit).into_iter().collect(), Some(place))
+                    let (state, why) = files_judge(all.clone(), r, place.limit);
+                    (state, why, Some(place))
                 }
                 (Index::Current, _, place) => (State::Unjudged, vec![text::unread().to_string()], place),
             }
@@ -793,17 +859,18 @@ fn plugin_state(seen: &Seen, limit: u64) -> (State, Vec<String>) {
     };
     let busy = (j.processor.0 > State::Well).then(|| text::busy(&health::percent(j.processor.1)));
     let unread = seen.unread.then(|| text::unread().into());
-    (j.state(), memory_why(j.memory, j.claimed, limit).into_iter().chain(busy).chain(unread).collect())
+    let (_, why) = memory_why(j.memory, j.has.used, limit, j.climbed.as_ref().map(text::climbs));
+    (j.state(), why.into_iter().chain(busy).chain(unread).collect())
 }
 
 fn plugin_part(of: &Of, icons: &HashMap<String, Picture>) -> PartNow {
     PartNow { part: Part::Plugin(of.id.clone()), name: of.name.here().to_string(), names: Some(of.name.clone()), version: of.version.clone(), picture: icons.get(&of.id).cloned(), compared: on(|h| h.kept.both(&of.id, &of.version, Moment::now())).and_then(|h| if let [a, b] = &h[..] { Some(health::compared(a, b)) } else { None }), ..PartNow::default() }
 }
 
-/// Where a plug-in stands that had `claimed` as it was judged.
-fn place_of(of: &Of, claimed: Option<u64>) -> Option<Place> {
+/// Where a plug-in stands that had `used` in memory as it was judged.
+fn place_of(of: &Of, used: Option<u64>) -> Option<Place> {
     let from = if of.memory.is_some() { text::by_author() } else { text::common() };
-    Some(Place { claimed, limit: of.limit(), from: from.into() })
+    Some(Place { used, limit: of.limit(), from: from.into() })
 }
 
 fn plugins_now() -> Vec<PartNow> {
@@ -822,7 +889,7 @@ fn plugins_now() -> Vec<PartNow> {
                 let (state, mut why) = plugin_state(&seen, s.of.limit());
                 why.extend(of_id.get(s.of.id.as_str()).filter(|e| e.version == s.of.version).map(|e| text::went(&e.trouble.short(), &health::ago(at, e.when))));
                 let claimed = r.map(|r| r.claimed);
-                PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: place_of(&s.of, seen.judged.filter(|_| !seen.unread).map(|j| j.claimed)), processes: rows(&each), ..base }
+                PartNow { state, why, runs: true, process: Some(number), used: r.map(|r| Used { cpu: cpu.map(|c| c.0), at: cpu.map(|c| c.1), ..used(r) }), claimed, place: place_of(&s.of, seen.judged.filter(|_| !seen.unread).map(|j| j.has.used)), processes: rows(&each), ..base }
             }
             Standing::Failed { trouble, at: when, waits } => {
                 let why = format!("{}{}", text::went(&trouble.short(), &health::ago(at, when)), if waits { text::again() } else { "" });
@@ -1173,7 +1240,7 @@ mod tests {
         // That is not heard of yet as the trouble is found.
         PENDING.set(vec![News::Did(facts("echo", QUIT).of, Step::new(now(), None, Did::PanelClosed, None))]);
         std::thread::sleep(Duration::from_millis(2));
-        let trouble = Trouble::Memory { claimed: 110 * MB, limit: MAIN, since: now() };
+        let trouble = Trouble::Memory { used: 110 * MB, limit: MAIN, since: now() };
         look_into(Part::Main, trouble, each_of(&[Member::of(std::process::id())]));
         did(Did::Summoned);
         ends(Duration::from_secs(20));
@@ -1223,7 +1290,7 @@ mod tests {
         let folder = Folder::new("did");
         HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
         let of = facts("echo", QUIT).of;
-        let step = |did| Step::new(now() - 9, None, did, Some(7 * MB));
+        let step = |did| Step::new(now() - 9, None, did, Some(Has { claimed: 7 * MB, used: 3 * MB }));
         let (early, opened) = (step(Did::Started), step(Did::PanelOpened));
         std::thread::sleep(Duration::from_millis(2));
         did(Did::Woke);
@@ -1231,7 +1298,7 @@ mod tests {
         let steps = || on(|h| h.main.with(&Course::default())).unwrap();
         let all = steps();
         assert!(all.iter().map(|s| s.did).eq([Did::Started, Did::PanelOpened, Did::Woke]), "{all:?}");
-        assert!(all[..2].iter().all(|s| s.claimed == Some(7 * MB) && s.at <= now() - 9 && s.who == Some(Who::Other)), "{all:?}");
+        assert!(all[..2].iter().all(|s| s.has == Some(Has { claimed: 7 * MB, used: 3 * MB }) && s.at <= now() - 9 && s.who == Some(Who::Other)), "{all:?}");
         // Its name is told where its own installation was from the store, whatever is there under its id by now.
         let listed = Arc::new(Of { listed: true, ..(*of).clone() });
         take_all(vec![News::Did(listed, step(Did::PanelClosed))]);
@@ -1255,11 +1322,11 @@ mod tests {
         hub.take(early);
         assert!(hub.kept.records.len() == 2 && matches!(ended(&mut hub, "echo"), Some(Trouble::Hung { .. })));
         hub.kept.rested("echo", "0.9.0", 5 * MB, Moment::now());
-        hub.take(Facts { highest: most(30 * MB), ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) });
+        hub.take(Facts { highest: most(30 * MB), ..facts("echo", Trouble::Memory { used: 30 * MB, limit: 10 * MB, since: now() }) });
         let highs: Vec<u64> = hub.kept.records[0].highs.iter().map(|h| h.claimed / MB).collect();
         assert_eq!(highs, [5, 30]);
         // What it came to only after that is no part of it.
-        let before = Facts { highest: most(30 * MB), ..facts("echo", Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: now() }) };
+        let before = Facts { highest: most(30 * MB), ..facts("echo", Trouble::Memory { used: 30 * MB, limit: 10 * MB, since: now() }) };
         std::thread::sleep(Duration::from_millis(2));
         hub.rested(&before.of, 80 * MB, Instant::now());
         hub.take(before);
@@ -1362,6 +1429,49 @@ mod tests {
             std::fs::write(folder.0.join(SAID), &text).unwrap();
             assert_eq!(words.wrote(9).is_some(), its, "{text}");
         }
+        HUB.with(|h| h.borrow_mut().take());
+    }
+
+    /// K-500 and K-501 of the program itself: by what it has in memory, whatever it reserved; the screenshot program rises for itself, and
+    /// begins anew as another process. The file search does as it builds another index.
+    #[test]
+    fn the_program_is_judged_by_what_it_has_in_memory() {
+        let folder = Folder::new("used");
+        HUB.with(|h| *h.borrow_mut() = Some(folder.hub()));
+        let main = || main_now().remove(0);
+        assert_eq!((main().state, main().place.unwrap().used), (State::Unjudged, None));
+        let own = std::process::id();
+        let of = |pid: u32, began: u64, claimed: u64| (None, Reading { claimed: claimed * MB, used: 20 * MB, pid, began, ..Reading::default() });
+        main_read(vec![of(own, 1, 165), of(own + 1, 1, 30)], 40 * MB);
+        let well = main();
+        assert_eq!((well.state, well.place.unwrap().used), (State::Well, Some(40 * MB)));
+        assert!(matches!(&well.why[..], [why] if why.contains("实际占用 40 MB")), "{:?}", well.why);
+        main_read(vec![of(own, 1, 165)], 60 * MB);
+        assert!(matches!((main().state, &main().why[..]), (State::High, [why, _]) if why == "实际占用 60 MB 内存，超过上限 50 MB"), "{:?}", main().why);
+        // What rises is each for itself, however much both have together.
+        let rises = |h: &mut Climbs, began: u64| (0..6).filter_map(|n| h.read(&of(7, began, 100 + 11 * n).1, Instant::now() + n as u32 * health::RESTS, MAIN)).last();
+        let climbed = rises(&mut Climbs::default(), 1).expect("by more than its limit");
+        assert_eq!((climbed.from, climbed.to, climbed.times), (100 * MB, 155 * MB, 5));
+        let mut climbs = Climbs::default();
+        rises(&mut climbs, 1);
+        assert_eq!(climbs.read(&of(7, 2, 400).1, Instant::now() + 9 * health::RESTS, MAIN), None, "another process");
+        on(|h| {
+            rises(&mut h.shot_climbs, 1);
+            h.shot_climbs.of = (own + 1, 1);
+            rises(&mut h.files_climbs, 1);
+        });
+        main_read(vec![of(own, 1, 165), of(own + 1, 1, 155)], 40 * MB);
+        assert!(matches!((main().state, &main().why[..]), (State::High, [why, _]) if why == "截图程序申请的内存一直在涨，从 100 MB 涨到 155 MB，涨了 5 次"), "{:?}", main().why);
+        // It is not there any more.
+        main_read(vec![of(own, 1, 165)], 40 * MB);
+        assert_eq!(main().state, State::Well);
+        on(|h| {
+            h.search_stands(Some(Search::CatchingUp), None, None);
+            assert!(h.files_climbs.climb.is_over(MAIN).is_some());
+            h.search_stands(Some(Search::Building), None, None);
+            assert!(h.files_climbs.climb.is_over(MAIN).is_none());
+        });
+        assert_eq!(count().0, 0, "nothing of this is for a record");
         HUB.with(|h| h.borrow_mut().take());
     }
 

@@ -122,7 +122,7 @@ pub struct Manifest {
     /// Whether its program is never ended for an update: while it runs, the person is asked to close it first.
     #[serde(default, skip_serializing_if = "is_no")]
     pub close_first: bool,
-    /// The most memory it has for itself while it has nothing to do, in MB ([`MEMORY`]): past it FinalTools says so, and past
+    /// The most memory it has in use while it has nothing to do, in MB ([`MEMORY`]): past it FinalTools says so, and past
     /// twice that, that something is wrong. One that is no such number says nothing, and the rest of the manifest counts all the
     /// same; a host from before this passes it over.
     #[serde(default, deserialize_with = "memory", skip_serializing_if = "Option::is_none")]

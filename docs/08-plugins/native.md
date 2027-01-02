@@ -51,7 +51,7 @@ section 4 reuses.
 | `account` | | Absent by default. `send`: the plug-in sends files with the person's FinalTools account (section 3, 2026-12-29). A host that does not know the value lends nothing |
 
 | `close_first` | | `false` by default. `true`: an update never ends it. While it runs, the person is asked to close it first (2026-12-30) |
-| `memory` | | Absent by default. A whole number from 1 to 1,024: the most memory in MB that the plug-in has for itself while it has nothing to do, every process it started counted (04-preferences' REQ-462, 2027-01-01). Past it 运行状态 says 偏高, past twice that 不健康. Without one, or with anything else there, the limit is 10 MB. A host from before it passes it over |
+| `memory` | | Absent by default. A whole number from 1 to 1,024: the most memory in MB that the plug-in has in use while it has nothing to do, as the Task Manager shows it, every process it started counted (04-preferences' REQ-462, revised 2027-01-02). Past it 运行状态 says 偏高, past twice that 不健康. Without one, or with anything else there, the limit is 10 MB. A host from before it passes it over |
 | `removal` | | Absent by default. A text of 1 to 512 characters: the plug-in's own program is asked before it is removed (`removing` below), and this is what the person is told where it cannot be. While it runs, the person closes it first (2026-12-30) |
 
 A host from before `close_first` and `removal` passes them over: it ends the plug-in for an update and removes it without a word.

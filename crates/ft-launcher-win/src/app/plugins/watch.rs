@@ -9,7 +9,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use ft_common::health::{self, Course, Did, Event, Growth, Job, Judged, Made, Moment, Most, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
+use ft_common::health::{self, Climb, Course, Did, Event, Growth, Has, Job, Judged, Made, Moment, Most, Name, Over, Rest, State, Step, Trouble, Wrote, MB};
 use ft_plugin_core::manifest::Plugin;
 use ft_plugin_core::process::last_word;
 use ft_win_common::usage::{self, Anatomy, Member, Reading};
@@ -68,7 +68,7 @@ struct Inner {
     ran: bool,
     over: bool,
     /// When it failed, if it did, also by the clock, and what this program had then: the window may hear of it much later.
-    failed: Option<(Instant, u64, Option<u64>)>,
+    failed: Option<(Instant, u64, Option<Has>)>,
     /// When what it did was forgotten last ([`Watch::forget`]), or this was made: a failure of before is none of its steps, however late it is heard of.
     forgotten: Option<Instant>,
     /// So much later it is for how long it rested.
@@ -106,6 +106,8 @@ struct Inner {
     first: Option<Made>,
     /// The most it had at rest, until somebody took it, and when it was read last.
     highest: Most,
+    /// How what it has goes from one rest to the next.
+    climb: Climb,
 }
 
 impl std::fmt::Debug for Inner {
@@ -292,8 +294,8 @@ impl Watch {
             return None;
         }
         i.ran = true;
-        let claimed = i.stop.claimed();
-        i.course.push(Step::new(now(), None, Did::Started, claimed));
+        let has = i.stop.has();
+        i.course.push(Step::new(now(), None, Did::Started, has));
         Some(News::did(self, Did::Started))
     }
 
@@ -305,14 +307,14 @@ impl Watch {
         }
         let step = i.step_over(did);
         if !i.course.ends_with(Did::Quit) && !i.failed_before() {
-            i.course.push(Step { claimed: None, ..step.clone() });
+            i.course.push(Step { has: None, ..step.clone() });
         }
         Some(News::Did(self.of(), step))
     }
 
     /// It failed just now.
     pub(super) fn fails(&self) {
-        let when = (Instant::now(), now(), crate::app::health::main_claimed());
+        let when = (Instant::now(), now(), crate::app::health::main_has());
         self.inner().failed.get_or_insert(when);
     }
 
@@ -430,13 +432,20 @@ impl Watch {
         i.unread = read.is_none();
         let memory = memory && read.is_some();
         let (each, all) = read.unwrap_or_default();
-        let judged = cpu.and_then(|cpu| rest.judge(clock, all.claimed, cpu, self.of.limit()));
+        let has = Has { claimed: all.claimed, used: all.used };
+        let mut judged = cpu.and_then(|cpu| rest.judge(clock, has, cpu, self.of.limit()));
+        if memory {
+            i.climb.read(has.claimed, clock);
+        }
+        if let Some(judged) = &mut judged {
+            judged.climbed = i.climb.is_over(self.of.limit());
+        }
         (i.judged, i.each) = (judged, each);
         i.unread |= judged.is_none();
         let Some(judged) = judged else { return (false, false) };
         let then = now();
         if memory {
-            i.highest.read(judged.claimed, at);
+            i.highest.read(judged.has.claimed, at);
             i.memory = (judged.memory == State::Unwell).then(|| i.memory.unwrap_or(then));
         }
         i.processor = (judged.processor.0 == State::Unwell).then(|| i.processor.unwrap_or(then.saturating_sub(judged.over.as_secs())));
@@ -491,7 +500,7 @@ impl Watch {
         };
         if i.ran && !i.failed_before() {
             let step = i.step_over(Did::Quit);
-            i.course.push(Step { claimed: None, ..step });
+            i.course.push(Step { has: None, ..step });
         }
         // One that was ended by the host wrote nothing about that.
         let itself = matches!(trouble, Trouble::Quit { sent: false, .. } | Trouble::NotStarted { code: Some(_), .. });
@@ -544,9 +553,9 @@ impl Inner {
         if over.is_none() && panel == self.panel && window == self.window {
             return false;
         }
-        let (claimed, moment) = Moment::of(|| self.stop.claimed());
+        let (has, moment) = Moment::of(|| self.stop.has());
         let at = now();
-        let mut add = |did| self.course.push(Step { at, who: None, did, claimed, moment });
+        let mut add = |did| self.course.push(Step { at, who: None, did, has, moment });
         match (self.panel, panel) {
             (false, true) => add(Did::PanelOpened),
             (true, false) => add(Did::PanelClosed),
@@ -562,16 +571,16 @@ impl Inner {
             add(Did::Done { job, times: 1, ms: took.as_millis() as u64 });
         }
         if let Some((job, _)) = done.filter(|(job, _)| *job != Job::News) {
-            self.growth.did(Over::Job(job), claimed, moment);
+            self.growth.did(Over::Job(job), has.map(|has| has.claimed), moment);
         }
         if self.panel && !panel {
-            self.growth.did(Over::Panel, claimed, moment);
+            self.growth.did(Over::Panel, has.map(|has| has.claimed), moment);
         }
         if self.window && !window {
-            self.growth.did(Over::Window, claimed, moment);
+            self.growth.did(Over::Window, has.map(|has| has.claimed), moment);
         }
-        if let Some(claimed) = claimed {
-            self.memory = (claimed > 2 * limit).then(|| self.memory.unwrap_or(at));
+        if let Some(has) = has {
+            self.memory = (health::of_memory(has.used, limit) == State::Unwell).then(|| self.memory.unwrap_or(at));
         }
         (self.panel, self.window) = (panel, window);
         true
@@ -608,8 +617,8 @@ impl Inner {
     /// That it is over, which was as it failed if it did, with what this program had then.
     fn step_over(&self, did: Did) -> Step {
         match self.failed {
-            Some((at, when, claimed)) => Step { moment: at.into(), ..Step::new(when, None, did, claimed) },
-            None => Step::new(now(), None, did, crate::app::health::main_claimed()),
+            Some((at, when, has)) => Step { moment: at.into(), ..Step::new(when, None, did, has) },
+            None => Step::new(now(), None, did, crate::app::health::main_has()),
         }
     }
 
@@ -629,7 +638,7 @@ impl Inner {
         let Some(judged) = self.judged else { return Vec::new() };
         let mut all = Vec::new();
         if let Some(since) = self.memory.filter(|_| memory && judged.memory == State::Unwell) {
-            all.push(Trouble::Memory { claimed: judged.claimed, limit, since });
+            all.push(Trouble::Memory { used: judged.has.used, limit, since });
         }
         if let Some(since) = self.processor.filter(|_| processor) {
             all.push(Trouble::Processor { share: judged.processor.1, over: judged.over.as_secs(), since });
@@ -672,7 +681,7 @@ pub(in crate::app) enum News {
 impl News {
     /// The plug-in of `watch` did this just now.
     pub(super) fn did(watch: &Watch, did: Did) -> News {
-        News::Did(watch.of(), Step::new(now(), None, did, crate::app::health::main_claimed()))
+        News::Did(watch.of(), Step::new(now(), None, did, crate::app::health::main_has()))
     }
 }
 
@@ -1011,6 +1020,39 @@ mod tests {
         }
     }
 
+    /// K-500, K-501: what it only reserved is no trouble, until that goes on rising; another process begins anew.
+    #[test]
+    fn what_is_only_reserved_is_told_of_as_it_goes_on_rising() {
+        let (data, mut p) = begun("watch-climbs", "");
+        visit(&mut p, "!reserve 200");
+        assert_eq!(later(&mut p), State::Well);
+        let judged = |p: &Plugins| watch(p).seen().judged.unwrap();
+        assert!(judged(&p).has.claimed > 200 * MB && judged(&p).has.used < 10 * MB, "{:?}", judged(&p));
+        for n in 1..=5 {
+            assert_eq!((judged(&p).state(), judged(&p).climbed), (State::Well, None), "{n}");
+            visit(&mut p, "!reserve 3");
+            later(&mut p);
+        }
+        let climbed = judged(&p).climbed.expect("five times");
+        assert!(judged(&p).state() == State::High && climbed.times == 5 && (14 * MB..18 * MB).contains(&(climbed.to - climbed.from)), "{climbed:?}");
+        // Nothing of that is for a record, and it is over once it stopped.
+        for n in 1..=5 {
+            assert_eq!(later(&mut p), if n < 5 { State::High } else { State::Well }, "{n}");
+        }
+        assert!(troubles(&mut p).is_empty());
+        for _ in 0..5 {
+            visit(&mut p, "!reserve 3");
+            later(&mut p);
+        }
+        assert!(judged(&p).climbed.is_some());
+        let _ = p.end_plugin("echo");
+        assert!(p.start_kept("echo"));
+        rests(&mut p);
+        assert_eq!(later(&mut p), State::Well);
+        drop(p);
+        gone(&data);
+    }
+
     /// REQ-463 from the menus of the input window: asked with its panel open and not at rest without, of another process each time it is
     /// started again, and nothing to end where none runs.
     #[test]
@@ -1068,14 +1110,14 @@ mod tests {
         // As the program would end now: it is waited for.
         let told: Vec<Facts> = p.last_news(Duration::from_secs(20)).into_iter().filter_map(|n| if let News::Trouble(f) = n { Some(*f) } else { None }).collect();
         let [f] = &told[..] else { panic!("{told:?}") };
-        assert!(matches!(f.trouble, Trouble::Memory { claimed, limit, .. } if limit == 10 * MB && claimed > 25 * MB), "{f:?}");
+        assert!(matches!(f.trouble, Trouble::Memory { used, limit, .. } if limit == 10 * MB && used > 25 * MB), "{f:?}");
         let Some(Clue::Grows { what: Over::Panel, times, each }) = f.growth.clue() else { panic!("{:?}", f.growth) };
         assert!(times >= 4 && each > 9 * MB / 2 && each < 6 * MB, "{times} {each}");
         let made = f.made.as_ref().expect("looked into");
         assert!(made.large > 25 * MB && made.threads > 0 && f.first.as_ref().is_some_and(|first| first.large < made.large), "{made:?}");
         assert!(matches!(&f.processes[..], [(Some(name), r)] if name == "p.exe" && r.claimed > 25 * MB), "{:?}", f.processes);
         let steps = f.course.with(&Course::default());
-        let closed: Vec<u64> = steps.iter().filter(|s| s.did == Did::PanelClosed).filter_map(|s| s.claimed).collect();
+        let closed: Vec<u64> = steps.iter().filter(|s| s.did == Did::PanelClosed).filter_map(|s| s.has.map(|has| has.claimed)).collect();
         assert!(closed.len() == 5 && closed.is_sorted(), "{steps:?}");
         // Seen again, it is no other.
         assert_eq!(later(&mut p), State::Unwell);
@@ -1170,7 +1212,7 @@ mod tests {
         assert!(p.news.iter().all(|n| !matches!(n, News::Did(..))) && p.told.lock().unwrap().len() == 1);
         assert_eq!(did(&mut p), [Did::Started]);
         let first = watch(&p).inner().course.with(&Course::default());
-        assert!(matches!(&first[..], [s] if s.did == Did::Started && s.claimed.is_some()), "{first:?}");
+        assert!(matches!(&first[..], [s] if s.did == Did::Started && s.has.is_some()), "{first:?}");
         let _ = p.end_plugin("echo");
         assert_eq!(did(&mut p), [Did::Ended]);
         assert!(p.courses["echo"].1.with(&Course::default()).iter().map(|s| s.did).eq([Did::Started, Did::Ended]));
@@ -1211,7 +1253,7 @@ mod tests {
         assert_eq!(w.jobs(), [(Job::Input, 2), (Job::News, 1), (Job::Input, 1)]);
         let steps = w.inner().course.with(&Course::default());
         assert!(steps.iter().filter(|s| matches!(s.did, Did::PanelOpened | Did::PanelClosed)).map(|s| s.did).eq([Did::PanelOpened, Did::PanelClosed]), "{steps:?}");
-        assert!(steps.iter().all(|s| s.claimed.is_some()), "{steps:?}");
+        assert!(steps.iter().all(|s| s.has.is_some()), "{steps:?}");
         drop(p);
         gone(&data);
     }
@@ -1361,7 +1403,7 @@ mod tests {
         let (new, seen) = judged(true, Duration::ZERO);
         assert!(new == 0 && seen.unread && seen.judged.is_none(), "{seen:?}");
         let (new, seen) = judged(false, Duration::ZERO);
-        assert!(new == 0 && !seen.unread && seen.judged.is_some_and(|j| j.state() == State::Well && j.claimed > 0), "{seen:?}");
+        assert!(new == 0 && !seen.unread && seen.judged.is_some_and(|j| j.state() == State::Well && j.has.used > 0), "{seen:?}");
         assert!(troubles(&mut p).is_empty() && watch(&p).inner().highest.get().is_some());
         drop(p);
         gone(&data);
@@ -1409,7 +1451,7 @@ mod tests {
         let f = w.ended(&Fault::Time, 1).unwrap();
         assert!(f.at <= heard && matches!(f.trouble, Trouble::Hung { job: Some(Job::Input), ms } if ms < 50), "{f:?}");
         assert!(f.course.until(f.at).ends_with(Did::Quit));
-        assert!(matches!(w.is_over(Did::Quit), Some(News::Did(_, step)) if step.moment.is_until(f.at) && step.claimed.is_some()));
+        assert!(matches!(w.is_over(Did::Quit), Some(News::Did(_, step)) if step.moment.is_until(f.at) && step.has.is_some()));
         assert!(w.is_over(Did::Ended).is_none());
         let at = f.at;
         // The page says the same of it as its record.

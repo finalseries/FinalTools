@@ -1538,9 +1538,16 @@ made two days before, was the look to follow. Every settings page is now cards o
 | The main program, the file search, the file | `crates/ft-launcher-win/src/app/health.rs` | `health/records.json` in the data folder, and what the page is told |
 | The page | `crates/ft-launcher-win/src/centre/running.rs`, drawn in `crates/ft-ui/src/centre/usage.rs` | The list, a page for each, the records |
 
-- **Two numbers, each for its own question.** What is shown as in use is the private working set, the Task Manager's number,
-  so that the two agree. Health goes by `PrivateUsage`, which does not fall because Windows took memory away for somebody else.
-  The page of each part shows both and says why they differ.
+- **Two numbers, each for its own question** (revised 2027-01-02). What is shown as in use is the private working set, the Task
+  Manager's number, and the limit is compared with that. What a program only reserved (`PrivateUsage`) takes no physical memory
+  from anybody: the main program had 165 MB of it with 40 MB in use. It is looked at for one
+  thing, whether it keeps rising from one rest to the next, which Windows taking memory away for somebody else would hide from
+  the other number. The page of each part shows both and says why they differ.
+- **What keeps rising** is counted for one process (`Climb`): at most one reading a minute, a step is more than half a megabyte,
+  at least five of them and more than the limit in all. Five readings in a row without a step begin it again, and so does a
+  fall. A cache that fills up once is none. It is 偏高 alone, and makes no record.
+- **With every window put away** the main program's use falls within a second, from about 80 to 35 MB (release build, 2027-01-02),
+  so the minute it is waited for is long enough.
 - **No clock runs for it.** A plug-in is judged on its own thread when its rest has lasted a minute, when the input window is
   called, and while the page shows. The main program is read as one of its windows comes up after all of them were away for a
   minute, before that window has taken memory. The file search is read when it says how it stands. Only the page has a timer, of

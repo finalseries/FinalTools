@@ -23,6 +23,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+use ft_common::health::Has;
 use ft_common::lang::Text;
 use ft_plugin_core::process::{self, AskFrom, FromProcess, ToProcess, MAX_FRAME};
 use ft_plugin_core::protocol::{self, AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
@@ -171,14 +172,14 @@ impl Ender {
         all
     }
 
-    /// The bytes of memory all of them have for themselves, in memory or not, while it runs; none when one of them cannot be read.
-    pub fn claimed(&self) -> Option<u64> {
-        usage::total(&self.members(), Member::claimed)
+    /// What all of them have for themselves, while it runs; none when one of them cannot be read.
+    pub fn has(&self) -> Option<Has> {
+        usage::total(&self.members(), Member::has)
     }
 
-    /// Those of them that are in memory, as the Task Manager shows it.
+    /// What of that is in memory, as the Task Manager shows it.
     pub fn memory(&self) -> Option<u64> {
-        usage::total(&self.members(), |m| Some(m.read()?.used))
+        self.has().map(|has| has.used)
     }
 
     /// The processor time of every process it has or had.
