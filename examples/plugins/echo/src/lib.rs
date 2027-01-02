@@ -4,7 +4,7 @@
 //! a plug-in for the document.
 //!
 //! Text typed after the keyword that starts with `!` is a test command, for the host crate's tests:
-//! `!grow <MiB>` keeps that much more memory, `!spin` never returns, `!busy <n>` works through `n` million rounds of
+//! `!grow <MiB>` keeps that much more memory, `!reserve <MiB>` that much it never writes to, `!spin` never returns, `!busy <n>` works through `n` million rounds of
 //! a hash and says so (long, but it ends), `!trap` panics (`!trap late`: and on its way out has a thread panic too; `!trap first`: with the first of two it caught), `!slip` has a thread panic and goes on (`!slip mark`: over what looks like the end of an error text), `!huge` has a thread send more than a frame holds, `!flood` sends a hundred trees, `!bad` sends a tree the
 //! host refuses, `!dup <n>` reads file 1 twice under request `n`, `!read <file>`, `!http <url>`, `!write <name>`
 //! (five bytes), `!picture` and `!reveal <file> [n]` (`n` times) make those requests, `!arm <file> [n]` makes each
@@ -92,6 +92,8 @@ pub struct Echo {
     answered: bool,
     /// `!grow` keeps its memory here.
     grown: Vec<Vec<u8>>,
+    /// And `!reserve`.
+    reserved: Vec<Vec<u8>>,
     /// Whether a `!picture` was sent, so the tree shows it.
     picture: bool,
     /// `!arm`: the file a click on `reveal` reveals, and how many times.
@@ -436,6 +438,11 @@ impl Echo {
                 let mib: usize = arg.parse().unwrap_or(1);
                 self.grown.push(vec![1u8; mib << 20]);
                 self.typed = format!("grown to {} MiB", self.grown.iter().map(Vec::len).sum::<usize>() >> 20);
+            }
+            "reserve" => {
+                let mib: usize = arg.parse().unwrap_or(1);
+                self.reserved.push(Vec::with_capacity(mib << 20));
+                self.typed = format!("reserved {mib} MiB more");
             }
             "busy" => {
                 let rounds: u64 = arg.parse::<u64>().unwrap_or(1) * 1_000_000;

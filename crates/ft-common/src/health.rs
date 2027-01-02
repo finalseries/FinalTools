@@ -30,6 +30,8 @@ pub const STEPS: usize = 50;
 const HELD: usize = 8 * STEPS;
 /// What is left after something was done is more than this, or it is none.
 const LEFT: u64 = MB / 2;
+/// So often what one has for itself rose before it is 一直在涨, and so often it did not before it is none any more (REQ-462 ⑦).
+const RISES: u32 = 5;
 /// The most processes a record lists.
 const PROCESSES: usize = 20;
 /// Of so many plug-ins at most it is kept what they had at rest.
@@ -60,11 +62,28 @@ impl State {
     }
 }
 
-/// What `claimed` bytes are where `limit` is the most there should be.
-pub fn of_memory(claimed: u64, limit: u64) -> State {
-    match claimed {
-        c if c <= limit => State::Well,
-        c if c <= limit.saturating_mul(2) => State::High,
+/// What one has for itself, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Has {
+    /// 申请的内存: all of it, in memory or not.
+    pub claimed: u64,
+    /// 实际占用: what of it is in memory.
+    pub used: u64,
+}
+
+impl std::ops::Add for Has {
+    type Output = Has;
+
+    fn add(self, other: Has) -> Has {
+        Has { claimed: self.claimed + other.claimed, used: self.used + other.used }
+    }
+}
+
+/// What `used` bytes in memory are where `limit` is the most there should be.
+pub fn of_memory(used: u64, limit: u64) -> State {
+    match used {
+        u if u <= limit => State::Well,
+        u if u <= limit.saturating_mul(2) => State::High,
         _ => State::Unwell,
     }
 }
@@ -81,6 +100,57 @@ pub fn of_processor(spent: Duration, over: Duration) -> (State, u32) {
     (state, (spent * 1000 / over).min(u32::MAX.into()) as u32)
 }
 
+/// How 申请的内存 goes from one rest to the next, for one process: whether it is 一直在涨 (REQ-462 ⑦).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Climb {
+    /// When it was read last.
+    at: Option<Instant>,
+    from: u64,
+    /// What it is counted from: what is not [`LEFT`] more or less is the same.
+    last: u64,
+    rises: u32,
+    /// How often in a row it did not rise.
+    still: u32,
+}
+
+/// So it rose: from this to that, in so many steps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Climbed {
+    pub from: u64,
+    pub to: u64,
+    pub times: u32,
+}
+
+impl Climb {
+    /// It has `claimed` `now`, when that says something. What is read again within a minute says nothing new.
+    pub fn read(&mut self, claimed: u64, now: Instant) {
+        let first = match self.at {
+            Some(at) if now.saturating_duration_since(at) < RESTS => return,
+            at => at.is_none(),
+        };
+        self.at = Some(now);
+        if first || claimed.saturating_add(LEFT) < self.last {
+            self.again(claimed);
+        } else if claimed > self.last.saturating_add(LEFT) {
+            (self.last, self.rises, self.still) = (claimed, self.rises.saturating_add(1), 0);
+        } else {
+            self.still += 1;
+            if self.still >= RISES {
+                self.again(self.last);
+            }
+        }
+    }
+
+    fn again(&mut self, from: u64) {
+        (self.from, self.last, self.rises, self.still) = (from, from, 0, 0);
+    }
+
+    /// How it rose, where that is more than it may for one that has `limit`.
+    pub fn is_over(&self, limit: u64) -> Option<Climbed> {
+        (self.rises >= RISES && self.last - self.from > limit).then_some(Climbed { from: self.from, to: self.last, times: self.rises })
+    }
+}
+
 /// One that has nothing to do, since a moment.
 #[derive(Clone, Copy, Debug)]
 pub struct Rest {
@@ -93,8 +163,10 @@ pub struct Rest {
 /// What one that rests comes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Judged {
-    pub claimed: u64,
+    pub has: Has,
     pub memory: State,
+    /// What it has for itself is 一直在涨.
+    pub climbed: Option<Climbed>,
     /// With the share of one processor, in thousandths.
     pub processor: (State, u32),
     /// What that is the average over.
@@ -103,7 +175,7 @@ pub struct Judged {
 
 impl Judged {
     pub fn state(&self) -> State {
-        self.memory.max(self.processor.0)
+        self.memory.max(self.processor.0).max(if self.climbed.is_some() { State::High } else { State::Unjudged })
     }
 }
 
@@ -119,8 +191,8 @@ impl Rest {
     }
 
     /// Judges it by what it has now, if it rests long enough. Its share of the processor is the one since it was taken last, and
-    /// stays as it was while that is not long enough ago.
-    pub fn judge(&mut self, now: Instant, claimed: u64, cpu: Duration, limit: u64) -> Option<Judged> {
+    /// stays as it was while that is not long enough ago. How its memory goes from one rest to the next is not its to say ([`Climb`]).
+    pub fn judge(&mut self, now: Instant, has: Has, cpu: Duration, limit: u64) -> Option<Judged> {
         if !self.is_long(now) {
             return None;
         }
@@ -131,7 +203,7 @@ impl Rest {
             self.from = (now, cpu);
         }
         let (state, share, over) = self.share?;
-        Some(Judged { claimed, memory: of_memory(claimed, limit), processor: (state, share), over })
+        Some(Judged { has, memory: of_memory(has.used, limit), climbed: None, processor: (state, share), over })
     }
 }
 
@@ -380,17 +452,17 @@ pub struct Step {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub who: Option<Who>,
     pub did: Did,
-    /// 申请的内存 after it, where that was read.
+    /// What it had after it, where that was read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claimed: Option<u64>,
+    pub has: Option<Has>,
     #[serde(skip)]
     pub moment: Moment,
 }
 
 impl Step {
     /// What happens now, which is `at` by the clock.
-    pub fn new(at: u64, who: Option<Who>, did: Did, claimed: Option<u64>) -> Step {
-        Step { at, who, did, claimed, moment: Moment::now() }
+    pub fn new(at: u64, who: Option<Who>, did: Did, has: Option<Has>) -> Step {
+        Step { at, who, did, has, moment: Moment::now() }
     }
 
     fn order(&self) -> (Option<Instant>, u64) {
@@ -599,8 +671,8 @@ impl Clue {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Trouble {
-    /// More than twice the limit, since then. In bytes.
-    Memory { claimed: u64, limit: u64, since: u64 },
+    /// More than twice the limit is in memory, since then. In bytes.
+    Memory { used: u64, limit: u64, since: u64 },
     /// So many thousandths of one processor while it rested, over so many seconds.
     Processor { share: u32, over: u64, since: u64 },
     /// It quit on its own: with this, after so many seconds, so often in a row. Or it was ended for what it `sent`, which was no
@@ -637,7 +709,7 @@ impl Trouble {
     /// In one line, for a page.
     pub fn short(&self) -> String {
         match *self {
-            Trouble::Memory { claimed, limit, .. } => trf!("申请了 {}，正常在 {} 以内", "It reserved {}; up to {} is normal", bytes(claimed), bytes(limit)),
+            Trouble::Memory { used, limit, .. } => trf!("实际占用 {}，正常在 {} 以内", "{} in use; up to {} is normal", bytes(used), bytes(limit)),
             Trouble::Processor { share, .. } => trf!("休息时用了一个处理器核心的 {}", "It used {} of one processor core at rest", percent(share)),
             Trouble::Quit { .. } => tr!("意外退出", "Quit unexpectedly").into(),
             Trouble::Hung { .. } => tr!("没有反应，已经结束", "Stopped responding and was ended").into(),
@@ -655,7 +727,7 @@ impl Trouble {
             None => tr!("没有退出代码", "no exit code").into(),
         };
         match *self {
-            Trouble::Memory { claimed, limit, since } => trf!("申请了 {}，上限 {}\n{}开始超过上限的两倍", "It reserved {}; the limit is {}\nMore than twice the limit since {}", bytes(claimed), bytes(limit), ago(now, since)),
+            Trouble::Memory { used, limit, since } => trf!("实际占用 {}，上限 {}\n{}开始超过上限的两倍", "{} in use; the limit is {}\nMore than twice the limit since {}", bytes(used), bytes(limit), ago(now, since)),
             Trouble::Processor { share, over, since } => trf!("休息时用了一个处理器核心的 {}，是 {} 的平均\n{}开始", "It used {} of one processor core at rest, averaged over {}\nSince {}", percent(share), span(over.saturating_mul(1000)), ago(now, since)),
             Trouble::Quit { ran, row: n, sent: true, .. } => trf!("发来的内容不合规定，被本程序结束\n这次运行了 {}{}", "FinalTools ended it for a message it could not take\nIt had run for {}{}", span(ran.saturating_mul(1000)), row(n)),
             Trouble::Quit { code: c, ran, row: n, .. } => trf!("意外退出，{}\n这次运行了 {}{}", "Quit unexpectedly, {}\nIt had run for {}{}", code(c), span(ran.saturating_mul(1000)), row(n)),
@@ -940,7 +1012,7 @@ impl Record {
             let all: Vec<String> = largest.iter().map(|b| bytes(*b)).collect();
             text.push_str(&trf!("最大的几块：{}\n", "The largest: {}\n", all.join(tr!("、", ", "))));
         }
-        block(&format!("{}{times}", tr!("内存由什么组成", "What the memory is made of")), &text);
+        block(&format!("{}{times}", tr!("申请的内存由什么组成", "What the reserved memory is made of")), &text);
         let text = [
             row(tr!("线程", "Threads"), &|m| m.threads.to_string()),
             row(tr!("句柄", "Handles"), &|m| m.handles.to_string()),
@@ -977,7 +1049,7 @@ impl Record {
 
 /// Both versions' most, as a page and a record say it.
 pub fn compared(before: &High, now: &High) -> String {
-    trf!("{} 休息时最高 {}，{} 最高 {}", "At rest {} had {} at most, {} has {}", before.version, bytes(before.claimed), now.version, bytes(now.claimed))
+    trf!("休息时申请的内存：{} 最高 {}，{} 最高 {}", "Reserved memory at rest: {} at most {}, {} at most {}", before.version, bytes(before.claimed), now.version, bytes(now.claimed))
 }
 
 fn told(s: &Step, now: u64) -> String {
@@ -986,7 +1058,7 @@ fn told(s: &Step, now: u64) -> String {
         Some(Who::Listed(name)) => trf!("「{}」", "“{}”: ", name.here()),
         Some(Who::Other) => tr!("一个扩展：", "An extension: ").into(),
     };
-    let after = s.claimed.map_or(String::new(), |c| trf!("，之后 {}", ", then {}", bytes(c)));
+    let after = s.has.map_or(String::new(), |has| trf!("，之后实际占用 {}，申请 {}", ", then {} in use, {} reserved", bytes(has.used), bytes(has.claimed)));
     trf!("{}：{who}{}{after}", "{}: {who}{}{after}", ago(now, s.at), s.did.says())
 }
 
@@ -1209,8 +1281,13 @@ mod tests {
 
     const SECOND: Duration = Duration::from_secs(1);
 
+    /// All of it in memory.
+    fn has(mb: u64) -> Has {
+        Has { claimed: mb * MB, used: mb * MB }
+    }
+
     fn step(at: u64, did: Did, mb: u64) -> Step {
-        Step { at, who: None, did, claimed: Some(mb * MB), moment: Moment::default() }
+        Step { at, who: None, did, has: Some(has(mb)), moment: Moment::default() }
     }
 
     /// So many seconds after a first moment.
@@ -1260,20 +1337,68 @@ mod tests {
         assert!(State::Unwell > State::High && State::High > State::Well && State::Well > State::Unjudged);
     }
 
+    /// K-501, K-502 (REQ-462 ⑦): it rises at least five times and by more than the limit in all, and five times not ends it.
+    #[test]
+    fn what_goes_on_rising_is_told_until_it_stops() {
+        let t = Instant::now();
+        let run = |all: &[u64]| {
+            let mut climb = Climb::default();
+            all.iter().enumerate().for_each(|(i, tenths)| climb.read(tenths * MB / 10, t + i as u32 * RESTS));
+            climb.is_over(10 * MB).map(|c| (c.from * 10 / MB, c.to * 10 / MB, c.times))
+        };
+        assert_eq!((run(&[]), run(&[50]), run(&[50, 80, 110, 140, 170])), (None, None, None), "four times");
+        assert_eq!(run(&[50, 80, 110, 140, 170, 200]), Some((50, 200, 5)));
+        assert_eq!(run(&[50, 80, 110, 140, 170, 200, 200, 200, 203, 197]), Some((50, 200, 5)), "four times not");
+        assert_eq!(run(&[50, 80, 110, 140, 170, 200, 200, 200, 200, 200, 200]), None);
+        // From then on it is as if that was all there ever was.
+        let over = [50, 80, 110, 140, 170, 200, 200, 200, 200, 200, 200, 230, 260, 290, 320];
+        assert_eq!(run(&over), None);
+        assert_eq!(run(&[&over[..], &[350]].concat()), Some((200, 350, 5)));
+        // Once by much is none, nor is often by little: what it may have is the measure of both.
+        assert_eq!(run(&[50, 550, 550, 550, 550, 550, 550]), None);
+        assert_eq!(run(&[50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150]), None, "by its limit, not by more");
+        assert_eq!(run(&[50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160]), Some((50, 160, 11)));
+        // Half a megabyte is no step, and many of them are some.
+        assert_eq!(run(&[50, 55, 60, 65, 70, 75, 80]), None);
+        // It may pause in between, and begins again where it falls.
+        assert_eq!(run(&[50, 80, 80, 80, 110, 140, 138, 170, 200]), Some((50, 200, 5)));
+        assert_eq!(run(&[50, 80, 110, 140, 170, 200, 190]), None);
+        assert_eq!(run(&[50, 80, 110, 140, 20, 170, 200, 230]), None);
+        // However often it is read within a minute, that is once.
+        let mut climb = Climb::default();
+        for s in 0..120 {
+            climb.read(s * 3 * MB, t + s as u32 * SECOND);
+        }
+        assert_eq!(climb, Climb { at: Some(t + RESTS), from: 0, last: 180 * MB, rises: 1, still: 0 });
+        // It is 偏高 by that alone.
+        let judged = Judged { has: has(1), memory: State::Well, climbed: None, processor: (State::Well, 0), over: RESTS };
+        assert_eq!(judged.state(), State::Well);
+        assert_eq!(Judged { climbed: Some(Climbed { from: 0, to: 11 * MB, times: 5 }), ..judged }.state(), State::High);
+    }
+
+    /// K-500: what is only reserved is no trouble.
+    #[test]
+    fn what_is_not_in_memory_is_not_held_against_it() {
+        let t = Instant::now();
+        let mut rest = Rest::new(t, SECOND);
+        let now = rest.judge(t + RESTS, Has { claimed: 200 * MB, used: 5 * MB }, SECOND, 10 * MB).unwrap();
+        assert_eq!((now.state(), now.has.claimed), (State::Well, 200 * MB));
+    }
+
     /// K-494, with the page read every two seconds: the average goes back to the last time it was taken, not to the last look.
     #[test]
     fn one_that_rests_is_judged_after_a_minute_and_then_by_each_minute() {
         let t = Instant::now();
         let mut rest = Rest::new(t, SECOND);
-        assert_eq!(rest.judge(t + 59 * SECOND, 5 * MB, 60 * SECOND, 10 * MB), None);
-        let mut now = rest.judge(t + 60 * SECOND, 5 * MB, 49 * SECOND, 10 * MB).unwrap();
+        assert_eq!(rest.judge(t + 59 * SECOND, has(5), 60 * SECOND, 10 * MB), None);
+        let mut now = rest.judge(t + 60 * SECOND, has(5), 49 * SECOND, 10 * MB).unwrap();
         assert_eq!((now.state(), now.memory, now.processor), (State::Unwell, State::Well, (State::Unwell, 800)));
         // It does nothing from here on.
         for s in (62..120).step_by(2) {
-            now = rest.judge(t + s * SECOND, 30 * MB, 49 * SECOND, 10 * MB).unwrap();
+            now = rest.judge(t + s * SECOND, has(30), 49 * SECOND, 10 * MB).unwrap();
             assert_eq!((now.memory, now.processor.1), (State::Unwell, 800), "{s}");
         }
-        now = rest.judge(t + 120 * SECOND, 5 * MB, 49 * SECOND, 10 * MB).unwrap();
+        now = rest.judge(t + 120 * SECOND, has(5), 49 * SECOND, 10 * MB).unwrap();
         assert_eq!((now.state(), now.processor.1), (State::Well, 0));
     }
 
@@ -1286,15 +1411,15 @@ mod tests {
         let all = |course: &Course| course.with(&Course::default());
         // What it had after the last one is not what it had after the one before.
         let mut unread = course.clone();
-        unread.push(Step { claimed: None, ..step(4, Did::Done { job: Job::Input, times: 1, ms: 1 }, 0) });
-        assert_eq!(all(&unread), [Step { claimed: None, ..step(4, Did::Done { job: Job::Input, times: 4, ms: 30 }, 0) }]);
+        unread.push(Step { has: None, ..step(4, Did::Done { job: Job::Input, times: 1, ms: 1 }, 0) });
+        assert_eq!(all(&unread), [Step { has: None, ..step(4, Did::Done { job: Job::Input, times: 4, ms: 30 }, 0) }]);
         course.push(step(4, Did::PanelClosed, 9));
         assert_eq!(all(&course), [step(3, Did::Done { job: Job::Input, times: 3, ms: 30 }, 3), step(4, Did::PanelClosed, 9)]);
         for at in 0..60 {
             course.push(step(10 + at, if at % 2 == 0 { Did::PanelOpened } else { Did::PanelClosed }, at));
         }
         let full = all(&course);
-        assert_eq!((full.len(), full[0].at, full[STEPS - 1].claimed), (STEPS, 20, Some(59 * MB)));
+        assert_eq!((full.len(), full[0].at, full[STEPS - 1].has), (STEPS, 20, Some(has(59))));
         // One heard of late takes the place of none that happened after it.
         let mut late = course.clone();
         late.push(step(5, Did::Summoned, 0));
@@ -1326,7 +1451,7 @@ mod tests {
         let mut other = Course::default();
         other.push(step(last - 50, Did::Summoned, 0));
         let both = often.with(&other);
-        assert!(matches!(both[2..], [Step { did: Did::Done { .. }, claimed: Some(_), at: before, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times: 50, .. }, .. }] if before == last - 50), "{both:?}");
+        assert!(matches!(both[2..], [Step { did: Did::Done { .. }, has: Some(_), at: before, .. }, Step { did: Did::Summoned, .. }, Step { did: Did::Done { times: 50, .. }, .. }] if before == last - 50), "{both:?}");
         // Also where it is between two that were long ago.
         let mut often = Course::default();
         for at in 1..=HELD as u64 + 9 {
@@ -1374,8 +1499,8 @@ mod tests {
         let turns = [Moment::now(), Moment::around(), Moment::now()].map(|m| m.1);
         assert!(turns[0].around < turns[1].around && turns[1].around <= turns[2].around, "{turns:?}");
         let mut other = Course::default();
-        other.push(Step { claimed: None, ..step(65, Did::Woke, 0) });
-        other.push(Step { claimed: None, ..step(1, Did::Summoned, 0) });
+        other.push(Step { has: None, ..step(65, Did::Woke, 0) });
+        other.push(Step { has: None, ..step(1, Did::Summoned, 0) });
         let both = course.with(&other);
         assert_eq!((both.len(), both.iter().filter(|s| s.did == Did::Woke).count()), (STEPS, 1));
         assert!(both.is_sorted_by_key(|s| s.at) && both.iter().all(|s| s.did != Did::Summoned));
@@ -1561,7 +1686,7 @@ mod tests {
         assert_eq!(kept.records.len(), KEPT - 1);
         // What is told of one that is still looked into comes before that, and it is one all the same.
         let mut kept = Kept::default();
-        let first = record(Trouble::Memory { claimed: 30 * MB, limit: 10 * MB, since: 5 }, 10);
+        let first = record(Trouble::Memory { used: 30 * MB, limit: 10 * MB, since: 5 }, 10);
         kept.take(Record { at: 11, moment: moment(11), ..first.clone() }, 11);
         kept.take(first.clone(), 12);
         assert_eq!((kept.records.len(), kept.records[0].times, kept.records[0].at), (1, 1, 11));
@@ -1676,7 +1801,7 @@ mod tests {
         assert_eq!(kept.both("echo", "2.0.0", moment(2_000)), [high("1.0.0", 9), high("2.0.0", 180)]);
         assert_eq!(kept.both("echo", "2.0.0", moment(1_500)), [high("1.0.0", 9), high("2.0.0", 155)]);
         assert!(kept.highs["echo"].iter().all(|h| h.seen.all.len() <= 31));
-        assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "0.6.0 休息时最高 12 MB，0.7.0 最高 86 MB");
+        assert_eq!(compared(&high("0.6.0", 12), &high("0.7.0", 86)), "休息时申请的内存：0.6.0 最高 12 MB，0.7.0 最高 86 MB");
     }
 
     /// A record says what there was until then, whatever is heard of first.
@@ -1739,22 +1864,22 @@ mod tests {
             processes: vec![Process::new("ECHO.exe", Some("echo.exe"), 86 * MB, 71 * MB), Process::new("secret-文件.exe", Some("echo.exe"), MB, MB)],
             course: vec![
                 Step { who: Some(Who::Other), ..step(900, Did::Started, 1) },
-                Step { who: Some(Who::Listed(Name { zh: "音乐".into(), en: "Music".into() })), claimed: None, ..step(930, Did::Quit, 1) },
-                step(990, Did::PanelClosed, 86),
+                Step { who: Some(Who::Listed(Name { zh: "音乐".into(), en: "Music".into() })), has: None, ..step(930, Did::Quit, 1) },
+                Step { has: Some(Has { claimed: 86 * MB, used: 71 * MB }), ..step(990, Did::PanelClosed, 0) },
             ],
-            ..record(Trouble::Memory { claimed: 86 * MB, limit: 10 * MB, since: 400 }, 1000)
+            ..record(Trouble::Memory { used: 71 * MB, limit: 10 * MB, since: 400 }, 1000)
         };
         let text = r.text(1000);
         assert_eq!(
             text,
             "FinalTools 异常记录\n扩展「回声」1.0.0\nFinalTools 0.22.0 · Windows 10.0.26300.1 · 内存 32 GB\n一共 1 次，最近一次：刚刚\n\n\
-【问题】\n申请了 86 MB，上限 10 MB\n10 分钟前开始超过上限的两倍\n\n\
+【问题】\n实际占用 71 MB，上限 10 MB\n10 分钟前开始超过上限的两倍\n\n\
 【线索】\n每次打开再关闭面板，多留约 4.7 MB，16 次都这样\n\n\
-【和上一版比较】\n0.9.0 休息时最高 5 MB，1.0.0 最高 86 MB\n\n\
-【内存由什么组成，刚启动 → 出问题时】\n1 MB 以上的大块：5 MB → 80 MB\n小块：4 MB → 4 MB\n程序文件：1 MB → 1 MB\n其他：1 MB → 1 MB\n最大的几块：5 MB、4 MB\n\n\
+【和上一版比较】\n休息时申请的内存：0.9.0 最高 5 MB，1.0.0 最高 86 MB\n\n\
+【申请的内存由什么组成，刚启动 → 出问题时】\n1 MB 以上的大块：5 MB → 80 MB\n小块：4 MB → 4 MB\n程序文件：1 MB → 1 MB\n其他：1 MB → 1 MB\n最大的几块：5 MB、4 MB\n\n\
 【资源，刚启动 → 出问题时】\n线程：3 → 4\n句柄：308 → 308\n窗口与图形对象：2 → 2\n\n\
 【进程】\necho.exe：申请 86 MB，实际占用 71 MB\n其他程序：申请 1 MB，实际占用 1 MB\n\n\
-【经过，最近的在前】\n10 秒前：关闭面板，之后 86 MB\n1 分钟前：「音乐」意外退出\n1 分钟前：一个扩展：启动，之后 1 MB\n"
+【经过，最近的在前】\n10 秒前：关闭面板，之后实际占用 71 MB，申请 86 MB\n1 分钟前：「音乐」意外退出\n1 分钟前：一个扩展：启动，之后实际占用 1 MB，申请 1 MB\n"
         );
         with(Lang::En, || {
             let text = r.text(1000 + 3600);
@@ -1762,12 +1887,12 @@ mod tests {
             assert!(text.chars().all(|c| c.is_ascii() || "“”→·".contains(c)), "{text}");
         });
         let bare = record(Trouble::Quit { code: Some(0xC000_0005), ran: 7_300, row: 1, sent: false }, 1000).text(1000);
-        assert!(bare.contains("意外退出，退出代码 0xC0000005\n这次运行了 2 小时 1 分钟\n") && bare.contains("【进程】\n没有\n") && bare.contains("【内存由什么组成】\n没有\n"), "{bare}");
+        assert!(bare.contains("意外退出，退出代码 0xC0000005\n这次运行了 2 小时 1 分钟\n") && bare.contains("【进程】\n没有\n") && bare.contains("【申请的内存由什么组成】\n没有\n"), "{bare}");
         assert!(bare.contains("【出错处与调用经过】\n没有，这个扩展没有给出\n"), "{bare}");
         // It ended, and was looked into as it started only.
         let ended = Record { first: r.first.clone(), ..record(quit(7), 1000) };
         let text = ended.text(1000);
-        assert!(text.contains("【内存由什么组成，只有刚启动时的】\n1 MB 以上的大块：5 MB\n") && text.contains("最大的几块：5 MB、4 MB\n"), "{text}");
+        assert!(text.contains("【申请的内存由什么组成，只有刚启动时的】\n1 MB 以上的大块：5 MB\n") && text.contains("最大的几块：5 MB、4 MB\n"), "{text}");
         assert!(text.contains("【资源，只有刚启动时的】\n线程：3\n句柄：308\n"), "{text}");
         assert!(with(Lang::En, || ended.text(1000)).contains("[Resources, only as it had just started]\nThreads: 3\n"));
         let files = Record { part: Part::Files, ..record(Trouble::NotStarted { code: None, row: 1 }, 1000) }.text(1000);

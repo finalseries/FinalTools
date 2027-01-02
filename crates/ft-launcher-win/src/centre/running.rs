@@ -37,11 +37,11 @@ pub struct Used {
     pub began: u64,
 }
 
-/// What it has for itself against what it may have, in bytes, and where the limit comes from.
+/// What it has in memory against what it may have, in bytes, and where the limit comes from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Place {
-    /// None while it is not judged.
-    pub claimed: Option<u64>,
+    /// As it was judged; none while it is not.
+    pub used: Option<u64>,
     pub limit: u64,
     pub from: String,
 }
@@ -309,7 +309,7 @@ mod text {
     }
 
     pub fn claimed_note() -> &'static str {
-        tr!("健康按这个数字判断。它包括暂时没有放进内存的部分，所以比实际占用多", "Health goes by this. It includes what is not in memory just now, so it is more than what is in use")
+        tr!("包括没有放进内存条的部分，别的程序照样可以用那里。多不算问题，一直在涨才算", "It includes what is not in physical memory, which other programs can still use. A high number is fine, unless it keeps rising")
     }
 
     pub fn limit() -> &'static str {
@@ -952,7 +952,7 @@ impl Live {
         let Some(View::Part(kept)) = self.views.last() else { return };
         let here = self.find(&kept.part);
         let is_plugin = matches!(kept.part, Part::Plugin(_));
-        let p = here.cloned().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, claimed: None, place: kept.place.clone().map(|p| Place { claimed: None, ..p }), processes: Vec::new(), runs: false, ends: false, asks: false, ..PartNow::clone(kept) });
+        let p = here.cloned().unwrap_or_else(|| PartNow { state: State::Unjudged, why: vec![text::none_runs().into()], used: None, claimed: None, place: kept.place.clone().map(|p| Place { used: None, ..p }), processes: Vec::new(), runs: false, ends: false, asks: false, ..PartNow::clone(kept) });
         let mut buttons: Vec<Button> = Vec::new();
         if is_plugin && here.is_some() {
             buttons.push(kit::button(ids::RESTART, text::restart()));
@@ -966,7 +966,7 @@ impl Live {
         if let Some(place) = &p.place {
             items.push(Item::Zones(Zones {
                 // Three times the limit is the end of it.
-                at: place.claimed.filter(|_| place.limit > 0).map(|c| {
+                at: place.used.filter(|_| place.limit > 0).map(|c| {
                     let zone = match health::of_memory(c, place.limit) {
                         State::Unwell => 2,
                         State::High => 1,
@@ -980,10 +980,10 @@ impl Live {
         }
         let mut rows = Vec::new();
         if let Some(place) = &p.place {
-            if !p.is_stopped() {
-                rows.push(kit::row(ids::PLAIN, text::claimed(), kit::info(&text::has(place.claimed.or(p.claimed)))).detail(text::claimed_note()));
-            }
             rows.push(kit::row(ids::PLAIN, text::limit(), kit::info(&bytes(place.limit))).detail(&place.from));
+        }
+        if !p.is_stopped() {
+            rows.push(kit::row(ids::PLAIN, text::claimed(), kit::info(&text::has(p.claimed))).detail(text::claimed_note()));
         }
         if let Some(compared) = &p.compared {
             rows.push(kit::row(ids::PLAIN, tr!("和上一版比较", "Compared with the version before"), kit::info("")).detail(compared));
@@ -1525,11 +1525,25 @@ mod tests {
     /// The colour of the place goes by the limit itself: twice the limit is not past it.
     #[test]
     fn the_zone_is_the_one_it_is_judged_by() {
-        for (claimed, zone) in [(10 * MB, 0), (10 * MB + 1, 1), (20 * MB, 1), (20 * MB + 1, 2)] {
-            begun(RunningNow { parts: vec![PartNow { place: Some(Place { claimed: Some(claimed), limit: 10 * MB, from: String::new() }), ..part(plugin("echo"), 20, 0, State::High) }], ..RunningNow::default() });
+        for (used, zone) in [(10 * MB, 0), (10 * MB + 1, 1), (20 * MB, 1), (20 * MB + 1, 2)] {
+            begun(RunningNow { parts: vec![PartNow { place: Some(Place { used: Some(used), limit: 10 * MB, from: String::new() }), ..part(plugin("echo"), 20, 0, State::High) }], ..RunningNow::default() });
             drawn();
             event(&Event::Select(ids::LIST, 0));
             assert_eq!(of(|i| if let Item::Zones(z) = i { z.at.map(|at| at.1) } else { None }), zone);
+            leave();
+        }
+    }
+
+    /// REQ-463: what is only reserved is told on the page of each, also of one that is judged with another, as no trouble.
+    #[test]
+    fn what_is_reserved_is_told_beside_what_is_in_use() {
+        let now = |place| RunningNow { parts: vec![PartNow { claimed: Some(200 * MB), place, runs: true, ..part(Part::Screenshot, 5, 0, State::Unjudged) }], ..RunningNow::default() };
+        for place in [None, Some(Place { used: Some(5 * MB), limit: 10 * MB, from: String::new() })] {
+            begun(now(place));
+            drawn();
+            event(&Event::Select(ids::LIST, 0));
+            let told = drawn().items.iter().any(|i| matches!(i, Item::Group(g) if g.rows.iter().any(|r| r.title == "申请的内存" && r.detail.contains("多不算问题") && matches!(&r.set, Set::Info(t, _) if t == "200 MB"))));
+            assert!(told);
             leave();
         }
     }
@@ -1701,7 +1715,7 @@ mod tests {
     /// Its own page stays when it ends, and says so; only its own records are on it.
     #[test]
     fn the_page_of_one_that_ended_says_so() {
-        let mut now = RunningNow { parts: vec![PartNow { place: Some(Place { claimed: Some(45 * MB), limit: 10 * MB, from: "通用".into() }), ..part(plugin("echo"), 20, 0, State::Unwell) }], records: vec![record("other", secs()), record("echo", secs())], ..RunningNow::default() };
+        let mut now = RunningNow { parts: vec![PartNow { place: Some(Place { used: Some(45 * MB), limit: 10 * MB, from: "通用".into() }), ..part(plugin("echo"), 20, 0, State::Unwell) }], records: vec![record("other", secs()), record("echo", secs())], ..RunningNow::default() };
         begun(now.clone());
         drawn();
         event(&Event::Select(ids::LIST, 0));

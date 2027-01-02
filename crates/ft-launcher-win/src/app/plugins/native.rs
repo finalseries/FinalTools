@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use ft_common::health::Has;
 use ft_common::lang::{self, Lang};
 use ft_plugin_core::protocol::{AccountState, AppState, FileId, FileOutcome, HttpOutcome, PassOutcome, PictureId, RequestId, SaveOutcome, ToolOutcome, WriteOutcome};
 use ft_plugin_core::process::AskFrom;
@@ -112,8 +113,8 @@ impl Stop {
     }
 
     /// What they have for themselves at all.
-    pub fn claimed(&self) -> Option<u64> {
-        self.started(Ender::claimed)
+    pub fn has(&self) -> Option<Has> {
+        self.started(Ender::has)
     }
 
     /// The processor time of every process it has or had.

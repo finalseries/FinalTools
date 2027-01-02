@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use ft_common::health::Has;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{SetLastError, ERROR_INVALID_PARAMETER, ERROR_SUCCESS, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{GetGuiResources, OpenProcess, GET_GUI_RESOURCES_FLAGS, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_VM_READ, WaitForSingleObject};
@@ -169,11 +170,20 @@ impl Member {
         self.process.as_ref().map_or_else(|| is_gone(self.pid), |p| p.is_over())
     }
 
-    /// 申请的内存 alone, which takes less than [`Member::read`].
-    pub fn claimed(&self) -> Option<u64> {
+    /// What it has for itself, which takes less than [`Member::read`].
+    pub fn has(&self) -> Option<Has> {
         let process = self.process.as_ref()?;
-        let claimed = process.memory()?.0;
-        (!process.is_over()).then_some(claimed)
+        let has = self.memory(process)?;
+        (!process.is_over()).then_some(has)
+    }
+
+    fn memory(&self, process: &Open) -> Option<Has> {
+        let (claimed, used) = process.memory()?;
+        let used = match used {
+            Some(used) => used,
+            None => Open::new(self.pid, COUNTS)?.in_memory()?,
+        };
+        Some(Has { claimed, used })
     }
 
     /// The program it runs and its folder, where that is told.
@@ -184,11 +194,7 @@ impl Member {
     /// What it uses; none when it is gone or may not be asked.
     pub fn read(&self) -> Option<Reading> {
         let (pid, process) = (self.pid, self.process.as_ref()?);
-        let (claimed, used) = process.memory()?;
-        let used = match used {
-            Some(used) => used,
-            None => Open::new(pid, COUNTS)?.in_memory()?,
-        };
+        let Has { claimed, used } = self.memory(process)?;
         let ((began, cpu), at) = (process.times()?, Some(Instant::now()));
         (!process.is_over()).then_some(Reading { claimed, used, cpu, began, pid, at })
     }
@@ -208,11 +214,11 @@ fn is_gone(pid: u32) -> bool {
 
 /// What `read` says of all these processes together. One that ended meanwhile counts for nothing; one that runs and cannot be read
 /// leaves the sum unknown, and so does there being none.
-pub fn total(all: &[Member], read: impl Fn(&Member) -> Option<u64>) -> Option<u64> {
+pub fn total<T: Copy + std::ops::Add<Output = T>>(all: &[Member], read: impl Fn(&Member) -> Option<T>) -> Option<T> {
     let mut sum = None;
     for one in all {
         match read(one) {
-            Some(bytes) => sum = Some(sum.unwrap_or(0) + bytes),
+            Some(more) => sum = Some(sum.map_or(more, |sum| sum + more)),
             None if one.is_gone() => {}
             None => return None,
         }
@@ -427,7 +433,7 @@ mod tests {
     }
 
     fn claimed(pid: u32) -> Option<u64> {
-        Member::of(pid).claimed()
+        Member::of(pid).has().map(|has| has.claimed)
     }
 
     #[test]
