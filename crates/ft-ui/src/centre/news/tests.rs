@@ -173,6 +173,12 @@ fn the_large_card_tells_its_parts_and_stays_on_the_page(cx: &mut TestAppContext)
             assert!(bounds.left() >= px(NAV) && bounds.right() <= px(wide), "{wide}: {name} {bounds:?}");
         }
         assert_eq!(at(&mut cx, "ft-set-52-0").top() == at(&mut cx, "ft-set-52-1").top(), wide > 900.0, "{wide}");
+        // The icons stand on the card, and it is low, with the longest words there may be and with more icons than fit.
+        for (card, icons) in [("ft-set-52-0", "ft-set-icons-52-0"), ("ft-set-52-1", "ft-set-icons-52-1"), ("ft-set-52-2", "ft-set-icons-52-2")] {
+            let (card, icons) = (at(&mut cx, card), at(&mut cx, icons));
+            assert!(icons.right() < card.right() && icons.top() > card.top() && icons.bottom() < card.bottom(), "{wide}: {icons:?} in {card:?}");
+            assert!(icons.size.width <= px(5.0 * SET_ICON + 16.0) && card.size.height < px(110.0), "{wide}: {icons:?} in {card:?}");
+        }
         assert_eq!(at(&mut cx, "ft-tale-53-0").top() == at(&mut cx, "ft-tale-53-1").top(), wide > 900.0, "{wide}");
     }
 }
@@ -382,6 +388,11 @@ fn the_next_card_comes_from_the_right_round_the_end_too() {
     for (from, to, many, comes) in [(0, 1, 5, true), (3, 1, 5, false), (4, 0, 5, true), (0, 4, 5, false), (1, 4, 5, true), (0, 1, 2, true), (1, 0, 2, true), (0, 2, 3, false)] {
         assert_eq!(forward(from, to, many), comes, "{from} to {to} of {many}");
     }
+}
+
+#[test]
+fn a_card_counts_the_icons_it_has_no_room_for() {
+    assert_eq!([2, 5, 6, 8].map(icons_drawn), [(2, 0), (5, 0), (4, 2), (4, 4)]);
 }
 
 #[test]
