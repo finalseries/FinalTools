@@ -1,5 +1,5 @@
 use super::{
-    detect::{beyond_click, Edge, Edges, TopLevel, Windows},
+    detect::{beyond_click, size, Edge, Edges, TopLevel, Windows},
     DesktopRect, Layout, Point,
 };
 use crate::settings::Selection;
@@ -131,8 +131,9 @@ pub struct Region {
     layout: Layout,
     purpose: Purpose,
     windows: Option<Windows>,
-    /// Chosen with the wheel instead of the smallest level under the cursor.
-    level: Option<DesktopRect>,
+    /// Chosen with the wheel instead of the smallest level under the cursor,
+    /// and the window it was chosen in.
+    level: Option<(Option<usize>, DesktopRect)>,
     phase: Phase,
     rect: Option<DesktopRect>,
     locked: bool,
@@ -189,9 +190,13 @@ impl Region {
     }
 
     fn under(&self, p: Point) -> Option<DesktopRect> {
-        let levels = self.windows.as_ref()?.levels(&self.layout, p);
-        let chosen = levels.iter().find(|r| Some(**r) == self.level);
-        chosen.or(levels.first()).copied()
+        let windows = self.windows.as_ref()?;
+        let levels = windows.levels(&self.layout, p);
+        // It stays when something better was found in its place since.
+        let chosen = self.level.filter(|(window, r)| {
+            levels.contains(r) || r.contains(p) && *window == windows.front(p)
+        });
+        chosen.map(|(_, r)| r).or(levels.first().copied())
     }
 
     /// Whether windows, and what is in them, can be picked.
@@ -202,7 +207,15 @@ impl Region {
     /// The boxes that were found in the picture, the smallest first.
     pub fn set_boxes(&mut self, smallest_first: Vec<DesktopRect>) {
         if let Some(windows) = &mut self.windows {
-            windows.set_boxes(smallest_first);
+            windows.set_boxes(&self.layout, smallest_first);
+        }
+    }
+
+    /// Where the controls of a window are, as its program tells. `window` is
+    /// its place in the list that `with_windows` was given.
+    pub fn set_controls(&mut self, window: usize, told: &[DesktopRect]) {
+        if let Some(windows) = &mut self.windows {
+            windows.set_controls(&self.layout, window, told);
         }
     }
 
@@ -215,14 +228,20 @@ impl Region {
             return;
         };
         let levels = windows.levels(&self.layout, cursor);
-        let at = levels.iter().position(|r| *r == now).unwrap_or(0);
-        let next = if out { at + 1 } else { at.saturating_sub(1) };
-        self.level = levels.get(next).copied().or(Some(now));
+        let next = match levels.iter().position(|r| *r == now) {
+            Some(at) if out => levels.get(at + 1),
+            Some(at) => levels.get(at.saturating_sub(1)),
+            // Chosen before something took its place.
+            None if out => levels.iter().find(|r| size(**r) > size(now)),
+            None => levels.iter().rev().find(|r| size(**r) < size(now)),
+        };
+        let next = next.copied().unwrap_or(now);
+        self.level = Some((windows.front(cursor), next));
     }
 
     /// The cursor is here now. A chosen level ends where its box does.
     pub fn hover(&mut self, cursor: Point) {
-        if self.level.is_some_and(|r| !r.contains(cursor)) {
+        if self.level.is_some_and(|(_, r)| !r.contains(cursor)) {
             self.level = None;
         }
     }

@@ -2398,3 +2398,46 @@ fn a_copy_is_told_with_the_program_of_its_own_capture() {
     };
     assert_eq!(program, o.program());
 }
+
+#[test]
+fn controls_become_candidates_when_their_program_answers() {
+    let _guard = crate::pin_window::NATIVE_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let button = DesktopRect {
+        left: 220,
+        top: 120,
+        right: 300,
+        bottom: 150,
+    };
+    let (program, reading) = crate::capture::controls::Reading::given();
+    let mut o = detecting(Purpose::Capture(Selection::Toolbar), &[WINDOW]);
+    o.detect.controls = Some(reading);
+    let stopped = |o: &Overlay<Solid>| {
+        o.take_controls();
+        o.update_candidate();
+        o.detect.controls.as_ref().unwrap().stopped()
+    };
+    mouse(&o, None, 230, 130);
+    assert!(!stopped(&o));
+    assert_eq!(o.detect.shown.get(), Some(WINDOW));
+    program.send((0, vec![button])).unwrap();
+    assert!(!stopped(&o));
+    assert_eq!(o.detect.shown.get(), Some(button));
+
+    // A selection on its way can still come to nothing.
+    mouse(&o, Some(Input::Down), 320, 200);
+    mouse(&o, Some(Input::Move), 360, 240);
+    assert!(o.region.borrow().rect().is_some() && !stopped(&o));
+    mouse(&o, Some(Input::Move), 320, 200);
+    mouse(&o, Some(Input::Up), 320, 200);
+    mouse(&o, None, 230, 130);
+    assert!(!stopped(&o));
+    mouse(&o, Some(Input::Down), 230, 130);
+    mouse(&o, Some(Input::Up), 230, 130);
+    assert_eq!(o.region.borrow().rect(), Some(button));
+    assert!(stopped(&o));
+    program.send((0, Vec::new())).unwrap();
+    stopped(&o);
+    assert_eq!(o.region.borrow().rect(), Some(button));
+}

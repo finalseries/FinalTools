@@ -175,6 +175,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
     let mut custom_colors = [0u32; 16];
     let mut hidden = None;
     let mut output = overlay::Output::default();
+    let mut controls = capture::controls::Reader::default();
     #[cfg(not(feature = "shot-test-actions"))]
     let clipboard = source::system();
     #[cfg(feature = "shot-test-actions")]
@@ -353,6 +354,7 @@ fn event_loop(control: HWND, rx: mpsc::Receiver<ToHelper>) {
                         annotate_prefs,
                         &shown,
                         program,
+                        &mut controls,
                     );
                     #[cfg(feature = "shot-test-actions")]
                     let opened = screen.opened(opened);

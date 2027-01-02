@@ -1,7 +1,7 @@
 //! Box detection on pictures drawn here, and the levels a click can mean.
 use ft_shot_core::{
     region::{
-        boxes, DesktopRect,
+        boxes, exposed, DesktopRect,
         Input::{Down, Up},
         Kind, Layout, Marks, Monitor, Point, Purpose, Region, TopLevel,
     },
@@ -247,4 +247,187 @@ fn the_wallpaper_has_no_boxes() {
     let mut region = region(Kind::Backdrop);
     let whole = Some(r(0, 0, 1920, 1080));
     assert_eq!(click(&mut region, Point { x: 300, y: 260 }), whole);
+}
+
+/// Two windows, the first one in front of the right half of the other.
+const FRONT: DesktopRect = DesktopRect {
+    left: 500,
+    top: 50,
+    right: 1000,
+    bottom: 800,
+};
+
+fn told(dpi: u32, told: &[DesktopRect]) -> Region {
+    let rect = r(0, 0, 1920, 1080);
+    let layout = Layout::new(vec![Monitor { rect, dpi }]).unwrap();
+    let kind = Kind::Window { maximized: false };
+    let windows = [FRONT, WINDOW].map(|frame| TopLevel { frame, kind });
+    let mut region =
+        Region::with_windows(layout, Purpose::Capture(Selection::Toolbar), &windows).unwrap();
+    region.set_controls(1, told);
+    region
+}
+
+/// Every level here, from the smallest on.
+fn levels(region: &mut Region, at: Point) -> Vec<DesktopRect> {
+    region.reset();
+    let mut all = vec![region.candidate(at).unwrap()];
+    loop {
+        region.change_level(at, true);
+        let next = region.candidate(at).unwrap();
+        if all.contains(&next) {
+            return all;
+        }
+        all.push(next);
+    }
+}
+
+#[test]
+fn controls_are_levels_of_their_own_window_only() {
+    let screen = r(0, 0, 1920, 1080);
+    let (button, list) = (r(150, 150, 270, 190), r(120, 120, 800, 600));
+    let mut region = told(96, &[list, button]);
+    let at = Point { x: 200, y: 170 };
+    assert_eq!(levels(&mut region, at), [button, list, WINDOW, screen]);
+    // The list goes on behind the other window, whose levels it is not.
+    let covered = Point { x: 700, y: 300 };
+    assert_eq!(levels(&mut region, covered), [FRONT, screen]);
+    // A later answer takes the place of the first. Other windows are unknown.
+    region.set_controls(1, &[list]);
+    region.set_controls(7, &[button]);
+    assert_eq!(levels(&mut region, at), [list, WINDOW, screen]);
+}
+
+#[test]
+fn controls_are_cut_to_the_window_and_small_ones_left_out() {
+    let screen = r(0, 0, 1920, 1080);
+    let at = Point { x: 110, y: 110 };
+    let odd = [
+        r(i32::MIN, i32::MIN, i32::MAX, i32::MAX),
+        r(0, 0, 0, 0),
+        r(300, 300, 200, 200),
+        r(1200, 900, 1500, 1000),
+    ];
+    assert_eq!(levels(&mut told(96, &odd), at), [WINDOW, screen]);
+    let cut = told(96, &[r(-50, -50, 200, 200)]).candidate(at);
+    assert_eq!(cut, Some(r(100, 100, 200, 200)));
+    for (dpi, width, height, found) in [
+        (96, 28, 18, true),
+        (96, 27, 18, false),
+        (96, 28, 17, false),
+        (192, 56, 36, true),
+        (192, 55, 36, false),
+    ] {
+        let small = r(105, 105, 105 + width, 105 + height);
+        let first = told(dpi, &[small]).candidate(at);
+        assert_eq!(
+            first,
+            Some(if found { small } else { WINDOW }),
+            "{dpi} {width}x{height}"
+        );
+    }
+}
+
+#[test]
+fn areas_that_are_almost_the_same_are_one_level() {
+    let screen = r(0, 0, 1920, 1080);
+    let at = Point { x: 200, y: 170 };
+    let (inner, outer) = (r(152, 152, 272, 192), r(150, 150, 274, 194));
+    assert_eq!(
+        levels(&mut told(96, &[outer, inner]), at),
+        [inner, WINDOW, screen]
+    );
+    let far = r(148, 152, 272, 192);
+    assert_eq!(
+        levels(&mut told(96, &[far, inner]), at),
+        [inner, far, WINDOW, screen]
+    );
+    // 4 pixels are less than 3 logical ones on the larger scale.
+    assert_eq!(
+        levels(&mut told(192, &[far, inner]), at),
+        [inner, WINDOW, screen]
+    );
+
+    // The box is the exact one, whichever is found first.
+    let panel = r(151, 153, 273, 191);
+    let mut region = told(96, &[inner]);
+    region.set_boxes(vec![panel]);
+    assert_eq!(levels(&mut region, at), [panel, WINDOW, screen]);
+    region.set_controls(1, &[outer, inner]);
+    assert_eq!(levels(&mut region, at), [panel, WINDOW, screen]);
+}
+
+#[test]
+fn what_is_found_later_changes_no_choice() {
+    let screen = r(0, 0, 1920, 1080);
+    let at = Point { x: 200, y: 170 };
+    let (button, list) = (r(150, 150, 270, 190), r(120, 120, 480, 600));
+    // Nothing chosen: the smallest, as soon as it is there.
+    let mut region = told(96, &[]);
+    assert_eq!(region.candidate(at), Some(WINDOW));
+    region.set_controls(1, &[button]);
+    assert_eq!(region.candidate(at), Some(button));
+    // Chosen with the wheel.
+    region.reset();
+    region.set_controls(1, &[]);
+    region.change_level(at, true);
+    region.set_controls(1, &[button, list]);
+    assert_eq!(region.candidate(at), Some(screen));
+    for wanted in [WINDOW, list, button, button] {
+        region.change_level(at, false);
+        assert_eq!(region.candidate(at), Some(wanted));
+    }
+    // Chosen, and then a box is found in its place.
+    region.change_level(at, true);
+    let twin = r(121, 121, 481, 601);
+    region.set_boxes(vec![twin]);
+    assert_eq!(region.candidate(at), Some(list));
+    region.change_level(at, false);
+    assert_eq!(region.candidate(at), Some(button));
+    region.change_level(at, true);
+    assert_eq!(region.candidate(at), Some(twin));
+    // Pressed already.
+    region.reset();
+    region.set_controls(1, &[]);
+    region.set_boxes(Vec::new());
+    region.input(Down(at), MARKS);
+    region.set_controls(1, &[button]);
+    region.input(Up(at), MARKS);
+    assert_eq!(region.rect(), Some(WINDOW));
+    region.set_controls(1, &[list]);
+    assert_eq!(region.rect(), Some(WINDOW));
+}
+
+#[test]
+fn only_windows_with_a_part_on_screen_are_exposed() {
+    let monitor = |rect| Monitor { rect, dpi: 96 };
+    // The second one is lower, so there is a gap above it.
+    let layout = Layout::new(vec![
+        monitor(r(0, 0, 1000, 800)),
+        monitor(r(1000, 200, 2000, 800)),
+    ])
+    .unwrap();
+    let window = |frame| TopLevel {
+        frame,
+        kind: Kind::Window { maximized: false },
+    };
+    let seen = |frames: &[DesktopRect]| {
+        exposed(
+            &layout,
+            &frames.iter().map(|f| window(*f)).collect::<Vec<_>>(),
+        )
+    };
+    let (left, right) = (r(0, 0, 500, 800), r(500, 0, 1000, 800));
+    assert!(seen(&[]).is_empty());
+    assert_eq!(seen(&[left, r(100, 100, 400, 400)]), [true, false]);
+    assert_eq!(
+        seen(&[left, right, r(100, 100, 900, 700)]),
+        [true, true, false]
+    );
+    assert_eq!(seen(&[left, right, r(100, 100, 1001, 700)]), [true; 3]);
+    assert_eq!(
+        seen(&[left, r(501, 0, 1000, 800), r(100, 100, 900, 700)]),
+        [true; 3]
+    );
+    assert_eq!(seen(&[r(1100, 0, 1500, 150), r(-90, 0, 0, 90)]), [false; 2]);
 }

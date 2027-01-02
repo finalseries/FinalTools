@@ -1,7 +1,8 @@
-//! Marks what a click would select: the smallest box under the cursor, the
+//! Marks what a click would select: the smallest box or control under the cursor, the
 //! window, or the whole monitor. Drawn into the frames like a selection, never
 //! a window.
 use super::*;
+use crate::capture::controls::Reading;
 use ft_shot_core::region::TopLevel;
 
 #[derive(Default)]
@@ -14,6 +15,8 @@ pub(super) struct Detect {
     /// Monitors that have not been searched for boxes yet.
     pub unread: Cell<usize>,
     boxes: RefCell<Vec<DesktopRect>>,
+    /// None if the controls of other programs are not wanted.
+    pub controls: Option<Reading>,
 }
 
 impl<F: Background> Overlay<F> {
@@ -50,6 +53,20 @@ impl<F: Background> Overlay<F> {
             self.region.borrow_mut().set_boxes(boxes.clone());
         }
         self.wake();
+    }
+
+    /// What other programs have told about their controls since the last look.
+    pub(super) fn take_controls(&self) {
+        let Some(reading) = &self.detect.controls else {
+            return;
+        };
+        let mut region = self.region.borrow_mut();
+        for (window, told) in reading.take() {
+            region.set_controls(window, &told);
+        }
+        if region.rect().is_some() && !region.dragging() {
+            reading.stop();
+        }
     }
 
     pub(super) fn candidate(&self) -> Option<DesktopRect> {

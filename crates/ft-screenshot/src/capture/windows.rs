@@ -1,6 +1,6 @@
 //! One read-only look at the top-level windows, right before the pixels are
-//! read. Handles and raw facts stay in this file. Only rectangles leave it.
-//! No titles, class names, programs or child windows, and no messages.
+//! read. Raw facts stay in this file. Only rectangles leave it, and handles for
+//! `controls`. No titles, class names or child windows, and no messages.
 use super::{DesktopRect, Notice};
 use ft_shot_core::region::{detectable, Kind, Layout, TopLevel, Traits};
 use std::{ffi::c_void, mem::size_of};
@@ -17,22 +17,29 @@ mod tests;
 const LIMIT: usize = 65_536;
 const TRIES: usize = 4;
 
+pub struct Snapshot {
+    pub list: Vec<TopLevel>,
+    /// One for each of them.
+    pub handles: Vec<HWND>,
+}
+
 /// Front to back. None if the order could not be read, for example because
 /// windows kept coming and going: this capture then works without detection.
 /// `pins` holds the picture area of each visible pin.
-pub fn snapshot(
-    layout: &Layout,
-    pins: &[(HWND, DesktopRect)],
-) -> Result<Option<Vec<TopLevel>>, Notice> {
-    let Some(handles) = settle(|| walk(|above| below(None, above)))? else {
+pub fn snapshot(layout: &Layout, pins: &[(HWND, DesktopRect)]) -> Result<Option<Snapshot>, Notice> {
+    let Some(mut handles) = settle(|| walk(|above| below(None, above)))? else {
         return Ok(None);
     };
     let desktop = Desktop::new(layout, pins);
     let mut list = Vec::new();
     list.try_reserve_exact(handles.len())
         .map_err(|_| Notice::OutOfMemory)?;
-    list.extend(handles.into_iter().filter_map(|h| desktop.look(h)));
-    Ok(Some(list))
+    handles.retain(|&h| {
+        let found = desktop.look(h);
+        list.extend(found);
+        found.is_some()
+    });
+    Ok(Some(Snapshot { list, handles }))
 }
 
 /// The next window behind `above`, or the front window of `parent`.
@@ -108,7 +115,7 @@ fn dwm(h: HWND, attribute: DWMWINDOWATTRIBUTE, value: *mut c_void, size: usize) 
 }
 
 /// The visible frame in physical pixels, without the shadow.
-fn frame(h: HWND) -> Option<DesktopRect> {
+pub(super) fn frame(h: HWND) -> Option<DesktopRect> {
     let mut r = RECT::default();
     let value = std::ptr::addr_of_mut!(r).cast();
     dwm(h, DWMWA_EXTENDED_FRAME_BOUNDS, value, size_of::<RECT>())?;

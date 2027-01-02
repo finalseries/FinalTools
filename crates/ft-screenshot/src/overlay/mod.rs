@@ -24,7 +24,7 @@ use crate::{
         color_picker::ColorPickerJob, discard_confirm::DiscardConfirm, gdi_text,
         text_edit::TextEdit,
     },
-    capture::{self, Frozen},
+    capture::{self, controls::Reader, Frozen},
     made::Number,
     pin_window::{enumerate_displays, PinBoard},
 };
@@ -43,6 +43,7 @@ use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
     sync::OnceLock,
+    time::Instant,
 };
 use windows::{
     core::{w, PCWSTR},
@@ -208,7 +209,9 @@ impl Overlay {
         prefs: AnnotatePrefs,
         pins: &[(HWND, DesktopRect)],
         program: Option<ProgramName>,
+        controls: &mut Reader,
     ) -> Result<Option<Rc<Self>>, Notice> {
+        let began = Instant::now();
         if !capture::input_desktop() {
             return Ok(None);
         }
@@ -225,6 +228,11 @@ impl Overlay {
         };
         #[cfg(feature = "shot-test-actions")]
         let frozen_at = crate::platform::now();
+        // As close to the pixels as possible. Nothing below waits for it.
+        let reading = windows
+            .as_ref()
+            .filter(|_| settings.detect_controls)
+            .and_then(|w| controls.start(&layout, w, cursor(), began, crate::platform::is_host));
         if !frozen
             .screens()
             .map(|(r, _)| r)
@@ -279,8 +287,12 @@ impl Overlay {
         overlay.loupe = loupe;
         overlay.program = program;
         if let Some(windows) = windows {
-            overlay.detect_windows(&windows)?;
+            overlay.detect_windows(&windows.list)?;
         }
+        if let Some(reading) = &reading {
+            reading.wake(primary);
+        }
+        overlay.detect.controls = reading;
         overlay.pick.get_mut().commit = Some(pick::adapter(primary));
         #[cfg(not(feature = "shot-test-actions"))]
         {
@@ -505,6 +517,7 @@ impl<F: Background> Overlay<F> {
             }
         }
         self.read_boxes();
+        self.take_controls();
         self.update_candidate();
         if let Some(n) = self.render_error.take() {
             crate::report(crate::FromHelper::Notice(n));

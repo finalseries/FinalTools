@@ -67,6 +67,10 @@ pub fn install() -> Option<(File, &'static File)> {
 pub fn host_in_front() -> bool {
     let mut process = 0;
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
+    is_host(process)
+}
+
+pub fn is_host(process: u32) -> bool {
     process != 0 && process == HOST.load(Ordering::Relaxed)
 }
 

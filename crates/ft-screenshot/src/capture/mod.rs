@@ -1,5 +1,6 @@
 //! Physical pixels stay in the helper. Neither the frozen desktop nor a
 //! selection implements Debug or serialization.
+pub mod controls;
 mod native;
 #[cfg(test)]
 mod tests;

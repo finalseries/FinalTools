@@ -89,6 +89,8 @@ impl Stage {
         });
         settings.selection = selection;
         settings.detect_windows = detect;
+        // Only windows made here are looked at.
+        settings.detect_controls = false;
         settings.hide_pins = hide;
         self.lower_pattern();
         unsafe {
