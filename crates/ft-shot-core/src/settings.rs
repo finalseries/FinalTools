@@ -289,15 +289,22 @@ impl Settings {
     }
 
     /// The keys that [`Switches`] hold.
-    pub const SWITCHES: [Key; 4] = [Key::RecordSystem, Key::RecordMicrophone, Key::RecordKeys, Key::RecordPointer];
+    pub const SWITCHES: [Key; 5] =
+        [Key::RecordSystem, Key::RecordMicrophone, Key::RecordKeys, Key::RecordShown, Key::RecordPointer];
 
     pub fn set_switches(&mut self, to: Switches) {
         (self.record_system, self.record_microphone) = (to.system, to.microphone);
-        (self.record_keys, self.record_pointer) = (to.keys, to.pointer);
+        (self.record_keys, self.record_shown, self.record_pointer) = (to.keys, to.shown, to.pointer);
     }
 
     pub fn switches(&self) -> Switches {
-        Switches { system: self.record_system, microphone: self.record_microphone, keys: self.record_keys, pointer: self.record_pointer }
+        Switches {
+            system: self.record_system,
+            microphone: self.record_microphone,
+            keys: self.record_keys,
+            shown: self.record_shown,
+            pointer: self.record_pointer,
+        }
     }
 
     pub fn recognition(&self) -> Recognition {

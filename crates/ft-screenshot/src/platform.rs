@@ -174,6 +174,11 @@ pub fn draw_pixels(dc: HDC, width: i32, height: i32, bgra: &[u8]) {
 }
 
 pub fn report(message: FromHelper) {
+    // There is no host in a test.
+    #[cfg(test)]
+    if OUTPUT.get().is_none() {
+        return;
+    }
     let _guard = WRITE.lock().unwrap();
     if protocol::send(&mut OUTPUT.get().unwrap(), message).is_err() {
         unsafe { ExitProcess(0) }

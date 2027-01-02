@@ -56,13 +56,15 @@ impl Rate {
     }
 }
 
-/// The switches on the bar, each of them a setting (SC-REQ-1102).
+/// The switches on the bar and which keys are shown, each of them a setting
+/// (SC-REQ-1102, 1154).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Switches {
     pub system: bool,
     pub microphone: bool,
     pub keys: bool,
+    pub shown: Shown,
     pub pointer: bool,
 }
 
