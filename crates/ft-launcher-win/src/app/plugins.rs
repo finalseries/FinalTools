@@ -3273,6 +3273,11 @@ impl Plugins {
         }
     }
 
+    /// The name of plug-in `id`, if it is here.
+    pub fn name_of(&self, id: &str) -> Option<String> {
+        self.runtime.plugins().iter().find(|p| p.id == id).map(|p| name_of(p).to_string())
+    }
+
     /// The icon of plug-in `id`.
     pub fn icon(&self, id: &str) -> Option<Picture> {
         self.icons.get(id).cloned().flatten()

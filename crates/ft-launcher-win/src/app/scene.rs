@@ -129,10 +129,15 @@ pub(super) use ft_launcher_core::session::confirm::{CANCEL_LINE, LINES as CONFIR
 
 fn confirm_scene(c: Confirm) -> Vec<SceneLine> {
     let line = |text: &str, glyph: char, selected: bool| SceneLine::Action { selected, name: Marked::plain(text), second: None, glyph, pinned: false };
+    let prompt = match &c.action {
+        Asked::Named(n) => confirm_prompt(*n).to_string(),
+        Asked::EndPlugin(what) => ending::prompt(what),
+    };
+    let (proceed, glyph) = asked_face(&c.action);
     vec![
-        SceneLine::Status(confirm_prompt(c.action).to_string()),
+        SceneLine::Status(prompt),
         line(tr!("取消", "Cancel"), '\u{E711}', c.choice == Choice::Cancel),
-        line(c.action.row().display.s(), named_glyph(c.action), c.choice == Choice::Proceed),
+        line(&proceed, glyph, c.choice == Choice::Proceed),
     ]
 }
 
@@ -491,7 +496,7 @@ mod tests {
             let prompt = confirm_prompt(r.action);
             assert!(prompt.starts_with(r.display.s()), "{prompt}");
             for (choice, selected) in [(Choice::Cancel, [true, false]), (Choice::Proceed, [false, true])] {
-                let lines = confirm_scene(Confirm { action: r.action, choice });
+                let lines = confirm_scene(Confirm { action: Asked::Named(r.action), choice });
                 assert_eq!(lines.len(), CONFIRM_LINES);
                 assert_eq!(lines[0], SceneLine::Status(prompt.to_string()));
                 let SceneLine::Action { selected: cancel, name, .. } = &lines[CANCEL_LINE] else { panic!("{lines:?}") };

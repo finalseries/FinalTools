@@ -33,7 +33,7 @@ use ft_launcher_core::placement::{pins_left, slot_rect, window_height, PlaceInpu
 use ft_launcher_core::surface::{self, Foreground, Input, Mode, Surface};
 use ft_launcher_core::session::PIN_PLACE;
 use ft_launcher_core::session::{
-    Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
+    Action, ActionOutcome, ActionRow, ActionSettings, AllowAll, Asked, Attachment, Choice, Command, Confirm, Copied, Effect, Event, Failure, Key,
     LaunchOutcome, Line, MenuItem, Notice, PastedPaths, Pick, Power, Rgb, Section, Session, Spot, Status, SummonGate, TargetState, Tool, WindowItem,
 };
 use ft_actions_core::registry::ContentKind;
@@ -88,6 +88,7 @@ use crate::sources::SourceDirs;
 /// The input window drawn by GPUI, and the two message loops of the thread.
 mod gui;
 mod crashes;
+mod ending;
 pub(crate) mod health;
 mod hgui;
 mod files;
@@ -2099,6 +2100,7 @@ fn apply(effect: Effect) {
                 }
             }
         }
+        Effect::EndPlugin(what) => ending::agreed(&what),
         Effect::Run { ticket, action } => {
             keep_summoner(ticket);
             // 11-notes' REQ-1104: the notes are this thread's. They answer when the note is on the disk.
@@ -2117,8 +2119,17 @@ fn apply(effect: Effect) {
         }
         Effect::ShowMenu { key, items } => {
             let at = menu_point();
-            if let Some(item) = show_menu(items, item_look, at) {
-                dispatch(Event::MenuChosen { key, item });
+            let items = ending::row_items(items, ending::process_of(&key));
+            match show_menu(items, ending::row_look, at) {
+                Some(ending::RowItem::End { again, process }) => {
+                    after_modal();
+                    if let Some(id) = plugins::id_of(&key) {
+                        ending::chosen(id, again, process);
+                    }
+                    return;
+                }
+                Some(ending::RowItem::Session(item)) => dispatch(Event::MenuChosen { key, item }),
+                None => {}
             }
             after_modal();
         }

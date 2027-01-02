@@ -65,7 +65,7 @@ recorded as the frame is laid out (the headless tests click components by id thr
 **The bar at the bottom** is the input window's own (`ft_ui::footer`, 40 units high, `docs/01-launcher/design.md`, section 4), so every
 plug-in has it and none can take it away. At its left end stand the plug-in's icon and name; a click opens a menu of the program's,
 not of the plug-in's: 扩展设置 (its page in 我的扩展), 应用连接 (its row in 服务, for one that works with a service), 固定到输入窗 or 取消固定,
-设置, and 关闭扩展. At its right end stand the panel's `actions`, the one that has the key `esc` last; where it has none, 返回 `Esc`, but not where the plug-in's own window has
+设置, 重新启动扩展, 结束扩展 where the plug-in goes on once its panel closes, and 关闭扩展. At its right end stand the panel's `actions`, the one that has the key `esc` last; where it has none, 返回 `Esc`, but not where the plug-in's own window has
 that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
@@ -305,6 +305,13 @@ after keystrokes.
   background; one with windows of its own that was done at once, and ended with 0, is. The window hands it to the session as
   `Event::PluginOpened`, which keeps it under the pin's key and learns nothing. Pinned, it shows among the pins alone; switched
   off or not installed it does not show, and keeps its place. Its menu there has 从最近区移除 too.
+- **A plug-in that runs can be ended from its menu** (the owner's wish of 2027-01-02): 重新启动扩展 and 结束扩展 stand after the other
+  items of its row, its pin and its place in 最近, and in the menu at the bottom left of its panel. They do what the two buttons of
+  运行状态 do, by the same rule (04's REQ-463): with a window or its panel open, at work, or with `close_first`, the person is asked first,
+  in the window's own confirm step with 取消 chosen (`Event::EndPluginAsked`), and so they are about a process that came in the place of
+  the one the menu was shown for. The host adds the items as it shows the menu and ends the plug-in itself (`app/ending.rs`); the
+  session only asks. Over a panel the step covers it, and what cancels the step leaves the panel as it was. One kept in the
+  background starts again there; any other, and one that had its panel open, is opened again. What has no other sign is told in a notice.
 - **What a first install pins keeps its place until it is there.** 音量, 显示器亮度 and LocalSend 互传 (`guide::PINNED`)
   are pinned as `plugin|+<id>`, and show their icon faintly with the mark of a download (`Plugins::pins`; the icons are in `assets/plugins`); a press
   installs it through the store as the installer's choices are, with a notice at the start and at the end. 取消固定 takes
