@@ -3,21 +3,35 @@
 
 use super::*;
 use crate::on_top;
-use ft_actions_core::on_top::Answer;
+use ft_actions_core::on_top::{Answer, Target};
 
-/// The window 窗口置顶 is for, or why there is none (REQ-367).
-fn target(origin: Option<HWND>) -> Result<HWND, Failure> {
-    let window = origin.filter(|w| crate::guard::alive(*w) && !counts_as_ours(*w)).ok_or(Failure::NoWindow)?;
+/// What 窗口置顶 acts on: for a command hotkey the window in front at its press, and otherwise the one at the summon (C1).
+pub(super) fn chosen(press: Option<Press>, at_summon: Option<Target>) -> Option<Target> {
+    press.map_or(at_summon, |p| p.known)
+}
+
+/// The window the surface goes back to, after `event`: as it was when that made it so, and not as it is later.
+pub(super) fn known_after(event: &surface::Event<HWND>, origin: Option<HWND>, before: Option<Target>) -> Option<Target> {
+    match (event, origin?) {
+        (surface::Event::Shown { foreground: Foreground::Other(front), .. }, w) if *front == w => on_top::known(w),
+        (_, w) => before.filter(|t| hwnd(t.window) == w),
+    }
+}
+
+/// The window 窗口置顶 is for, or why there is none (REQ-367). One that closed since is none, whatever has its handle now
+/// (SAFE-313).
+fn target(chosen: Option<Target>) -> Result<Target, Failure> {
+    let target = chosen.filter(|t| on_top::known(hwnd(t.window)) == Some(*t) && !counts_as_ours(hwnd(t.window))).ok_or(Failure::NoWindow)?;
     // The desktop or a taskbar.
-    if crate::guard::shell(window) == Some(true) {
+    if crate::guard::shell(hwnd(target.window)) == Some(true) {
         return Err(Failure::Unsupported);
     }
-    Ok(window)
+    Ok(target)
 }
 
 /// REQ-361. The input window is gone by now, and the focus is where it was.
-pub(super) fn toggle(ticket: u64, origin: Option<HWND>) {
-    match target(origin).and_then(|w| on_top::toggle(ticket, w)) {
+pub(super) fn toggle(ticket: u64, chosen: Option<Target>) {
+    match target(chosen).and_then(|t| on_top::toggle(ticket, t)) {
         Ok(asked) => answers(ticket, asked),
         Err(failure) => action_finished(ticket, ActionOutcome::Failed(failure)),
     }
@@ -97,8 +111,8 @@ fn unpinned_text(done: usize, stuck: usize) -> String {
 }
 
 /// REQ-362: what 窗口置顶 would do now, and to which window; `None` where there is no window it could be for.
-pub(super) fn row_says(origin: Option<HWND>) -> Option<String> {
-    let window = target(origin).ok()?;
+pub(super) fn row_says(chosen: Option<Target>) -> Option<String> {
+    let window = hwnd(target(chosen).ok()?.window);
     Some(row_text(&on_top::title_of(window), on_top::is_on_top(window)))
 }
 
@@ -135,6 +149,27 @@ mod tests {
         let long = says(Lang::En, &"a title\nof two lines ".repeat(40), false);
         assert!(long.ends_with("…”") && !long.contains('\n'), "{long}");
         assert_eq!(row_says(None), None, "no window, no title");
+    }
+
+    /// The foreground is known once, when it is chosen. What has its handle later is not it.
+    #[test]
+    fn safe_313_the_window_is_known_from_when_it_was_chosen() {
+        let was = Target { window: 0x10, process: 1, thread: 2, started: 3 };
+        let w = hwnd(was.window);
+        let shown = |foreground| surface::Event::Shown { mode: Mode::Launcher, foreground };
+        // A switch of modes, or a summon from a window of FinalTools, keeps it.
+        for event in [shown(Foreground::Ours(HWND(0x20 as _))), surface::Event::StepEnded] {
+            assert_eq!(known_after(&event, Some(w), Some(was)), Some(was));
+            assert_eq!(known_after(&event, None, Some(was)), None, "hidden");
+            assert_eq!(known_after(&event, Some(HWND(0x30 as _)), Some(was)), None, "another window");
+        }
+        assert_eq!(known_after(&shown(Foreground::Other(w)), Some(w), Some(was)), None, "no window has that handle now");
+
+        let press = Press { front: w, origin: Some(w), known: Some(was) };
+        assert_eq!(chosen(Some(press), None), Some(was));
+        assert_eq!(chosen(Some(Press { known: None, ..press }), Some(was)), None, "no window in front at the press");
+        assert_eq!(chosen(None, Some(was)), Some(was));
+        assert_eq!(target(Some(was)), Err(Failure::NoWindow));
     }
 
     #[test]

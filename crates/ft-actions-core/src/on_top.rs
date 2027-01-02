@@ -44,8 +44,18 @@ struct Asked {
 }
 
 enum What {
-    One(Target, bool),
-    All(Vec<Target>),
+    One(Target, bool, Since),
+    All(Vec<(Target, Since)>),
+}
+
+/// What happened to a window between what was asked of it and the answer.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Since {
+    Nothing,
+    /// It was asked for something else, and only that counts, whichever wait ends first.
+    AskedAgain,
+    /// It closed. Whatever has its handle now was asked nothing.
+    Closed,
 }
 
 /// The windows this program put on top and has not let go, oldest first, and what is being waited for.
@@ -65,12 +75,42 @@ impl OnTop {
         self.ours.iter().copied()
     }
 
-    /// What the last thing still waited for will make of `target`.
-    fn awaited(&self, target: Target) -> Option<bool> {
-        self.asked.iter().rev().find_map(|a| match &a.what {
-            What::One(t, on) => (*t == target).then_some(*on),
-            What::All(all) => all.contains(&target).then_some(false),
+    /// Every window that an answer is still to come from, with what it is to be.
+    fn live(&self) -> impl Iterator<Item = (Target, bool)> + '_ {
+        self.asked.iter().flat_map(|a| {
+            let (one, all) = match &a.what {
+                What::One(t, on, since) => (Some((*t, *on, *since)), &[][..]),
+                What::All(all) => (None, &all[..]),
+            };
+            one.into_iter().chain(all.iter().map(|(t, since)| (*t, false, *since)))
         })
+        .filter(|(_, _, since)| *since == Since::Nothing)
+        .map(|(t, on, _)| (t, on))
+    }
+
+    /// The windows whose closing matters: those kept on top, and those that have yet to answer.
+    pub fn followed(&self) -> impl Iterator<Item = Target> + '_ {
+        self.windows().chain(self.live().map(|(t, _)| t))
+    }
+
+    /// What `target` is to be, while its answer is waited for.
+    fn awaited(&self, target: Target) -> Option<bool> {
+        self.live().find(|(t, _)| *t == target).map(|(_, on)| on)
+    }
+
+    /// What is still waited for from each window that `is` becomes `since`.
+    fn mark(&mut self, is: impl Fn(&Target) -> bool, since: Since) {
+        let mark = |t: &Target, was: &mut Since| {
+            if *was == Since::Nothing && is(t) {
+                *was = since;
+            }
+        };
+        for a in &mut self.asked {
+            match &mut a.what {
+                What::One(t, _, was) => mark(t, was),
+                What::All(all) => all.iter_mut().for_each(|(t, was)| mark(t, was)),
+            }
+        }
     }
 
     fn keep(&mut self, target: Target) {
@@ -83,18 +123,23 @@ impl OnTop {
         self.ours.retain(|t| *t != target);
     }
 
-    /// REQ-361: asks for `window` to be over the others, or not when it is already, whoever put it there. What was
-    /// asked; `answer` with this ticket says what became of it.
-    pub fn toggle(&mut self, desk: &mut impl Desk, ticket: u64, window: isize) -> Result<bool, Failure> {
-        let target = desk.target(window).ok_or(Failure::NoWindow)?;
+    /// REQ-361: asks for `target` to be over the others, or not when it is already, whoever put it there. What was
+    /// asked; `answer` with this ticket says what became of it. `target` is the window as it was when the person chose it:
+    /// nothing is asked of another one that has its handle by now.
+    pub fn toggle(&mut self, desk: &mut impl Desk, ticket: u64, target: Target) -> Result<bool, Failure> {
+        let window = target.window;
+        if desk.target(window) != Some(target) {
+            return Err(Failure::NoWindow);
+        }
         // A second press before the first was answered takes that back.
         let on = !self.awaited(target).unwrap_or_else(|| desk.is_on_top(window));
         desk.ask(window, on)?;
+        self.mark(|t| *t == target, Since::AskedAgain);
         if on {
             // From here, so that a program that ends before the answer lets it go as well.
             self.keep(target);
         }
-        self.asked.push(Asked { ticket, what: What::One(target, on) });
+        self.asked.push(Asked { ticket, what: What::One(target, on, Since::Nothing) });
         Ok(on)
     }
 
@@ -108,7 +153,9 @@ impl OnTop {
         self.ours.clone_from(&held);
         let any = !held.is_empty();
         if any {
-            self.asked.push(Asked { ticket, what: What::All(held) });
+            self.mark(|t| held.contains(t), Since::AskedAgain);
+            let what = What::All(held.into_iter().map(|t| (t, Since::Nothing)).collect());
+            self.asked.push(Asked { ticket, what });
         }
         any
     }
@@ -122,8 +169,8 @@ impl OnTop {
     /// The windows that `ticket` waits for, and what they are to be.
     pub fn waits_for(&self, ticket: u64) -> Option<(Vec<isize>, bool)> {
         self.asked.iter().find(|a| a.ticket == ticket).map(|a| match &a.what {
-            What::One(t, on) => (vec![t.window], *on),
-            What::All(all) => (all.iter().map(|t| t.window).collect(), false),
+            What::One(t, on, _) => (vec![t.window], *on),
+            What::All(all) => (all.iter().map(|(t, _)| t.window).collect(), false),
         })
     }
 
@@ -133,15 +180,13 @@ impl OnTop {
         let at = self.asked.iter().position(|a| a.ticket == ticket)?;
         let what = self.asked.remove(at).what;
         Some(match what {
-            What::One(target, on) => {
+            What::One(_, _, Since::AskedAgain) => Answer::TakenBack,
+            What::One(target, _, since) if since == Since::Closed || desk.target(target.window) != Some(target) => {
+                self.drop_it(target);
+                Answer::Failed(Failure::NoWindow)
+            }
+            What::One(target, on, _) => {
                 let window = target.window;
-                if desk.target(window) != Some(target) {
-                    self.drop_it(target);
-                    return Some(Answer::Failed(Failure::NoWindow));
-                }
-                if self.awaited(target).is_some() {
-                    return Some(Answer::TakenBack);
-                }
                 let now = desk.is_on_top(window);
                 if now != on {
                     let _ = desk.ask(window, now);
@@ -153,19 +198,16 @@ impl OnTop {
             }
             What::All(all) => {
                 let (mut done, mut stuck) = (0, 0);
-                for t in all {
-                    if desk.target(t.window) != Some(t) {
-                        self.drop_it(t);
-                    } else if desk.is_on_top(t.window) {
+                let again = all.iter().any(|(_, since)| *since == Since::AskedAgain);
+                for (t, _) in all.into_iter().filter(|(_, since)| *since == Since::Nothing) {
+                    if desk.target(t.window) == Some(t) && desk.is_on_top(t.window) {
                         stuck += 1;
-                    } else {
-                        done += 1;
-                        if self.awaited(t).is_none() {
-                            self.drop_it(t);
-                        }
+                        continue;
                     }
+                    done += usize::from(desk.target(t.window) == Some(t));
+                    self.drop_it(t);
                 }
-                Answer::Unpinned { done, stuck }
+                if again && done + stuck == 0 { Answer::TakenBack } else { Answer::Unpinned { done, stuck } }
             }
         })
     }
@@ -173,6 +215,7 @@ impl OnTop {
     /// The system says that `window` was closed: whatever has its handle next is another one.
     pub fn closed(&mut self, window: isize) {
         self.ours.retain(|t| t.window != window);
+        self.mark(|t| t.window == window, Since::Closed);
     }
 
     /// The order of the windows changed: one that is not on top any more, with nothing waited for, was let go by
@@ -184,11 +227,13 @@ impl OnTop {
         lost
     }
 
-    /// REQ-366: the program ends, and lets go of every window it keeps on top.
-    pub fn release(&mut self, desk: &mut impl Desk) {
-        for t in self.held(desk) {
+    /// REQ-366: the program ends, and lets go of every window it keeps on top. Those it asked: nobody answers for them.
+    pub fn release(&mut self, desk: &mut impl Desk) -> Vec<Target> {
+        let held = self.held(desk);
+        for t in &held {
             let _ = desk.ask(t.window, false);
         }
         *self = OnTop::default();
+        held
     }
 }

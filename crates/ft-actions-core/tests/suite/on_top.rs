@@ -76,12 +76,18 @@ fn desk() -> Fake {
     desk
 }
 
+/// 窗口置顶, for the window as it is now.
+fn press(top: &mut OnTop, desk: &mut Fake, ticket: u64, window: isize) -> Result<bool, Failure> {
+    let target = desk.target(window).ok_or(Failure::NoWindow)?;
+    top.toggle(desk, ticket, target)
+}
+
 fn kept(top: &OnTop) -> Vec<isize> {
     top.windows().map(|t| t.window).collect()
 }
 
 fn toggled(top: &mut OnTop, desk: &mut Fake, ticket: u64, window: isize) -> Option<Answer> {
-    top.toggle(desk, ticket, window).unwrap();
+    press(top, desk, ticket, window).unwrap();
     top.answer(desk, ticket)
 }
 
@@ -153,7 +159,7 @@ fn safe_313_a_window_with_the_handle_of_one_that_closed_is_left_alone() {
     desk.opens(2, 8);
     desk.window(2).on_top = true;
     desk.asked.clear();
-    top.release(&mut desk);
+    assert!(top.release(&mut desk).is_empty());
     assert!(desk.asked.is_empty(), "{:?}", desk.asked);
 }
 
@@ -173,8 +179,8 @@ fn req_366_the_end_lets_go_of_every_window_of_its_own() {
     toggled(&mut top, &mut desk, 1, 1);
     // Asked, and not answered yet.
     desk.window(2).busy = true;
-    assert_eq!(top.toggle(&mut desk, 2, 2), Ok(true));
-    top.release(&mut desk);
+    assert_eq!(press(&mut top, &mut desk, 2, 2), Ok(true));
+    assert_eq!(top.release(&mut desk).iter().map(|t| t.window).collect::<Vec<_>>(), [1, 2]);
     desk.wakes(2);
     assert_eq!((desk.on_top(), kept(&top)), (vec![3], vec![]));
 }
@@ -182,13 +188,13 @@ fn req_366_the_end_lets_go_of_every_window_of_its_own() {
 #[test]
 fn req_367_what_cannot_be_put_on_top_says_why_and_is_not_kept() {
     let (mut desk, mut top) = (desk(), OnTop::default());
-    assert_eq!(top.toggle(&mut desk, 1, 7), Err(Failure::NoWindow));
+    assert_eq!(press(&mut top, &mut desk, 1, 7), Err(Failure::NoWindow));
     desk.window(1).refuses = Some(Failure::Elevated);
-    assert_eq!(top.toggle(&mut desk, 2, 1), Err(Failure::Elevated));
+    assert_eq!(press(&mut top, &mut desk, 2, 1), Err(Failure::Elevated));
     desk.closes(2);
     desk.opens(2, 2);
     desk.window(2).busy = true;
-    assert_eq!(top.toggle(&mut desk, 3, 2), Ok(true));
+    assert_eq!(press(&mut top, &mut desk, 3, 2), Ok(true));
     desk.closes(2);
     assert_eq!(top.answer(&mut desk, 3), Some(Answer::Failed(Failure::NoWindow)), "closed meanwhile");
     assert!(kept(&top).is_empty() && desk.on_top().is_empty());
@@ -199,14 +205,14 @@ fn req_367_what_cannot_be_put_on_top_says_why_and_is_not_kept() {
 fn req_367_a_window_that_does_not_do_it_stays_as_it_was() {
     let (mut desk, mut top) = (desk(), OnTop::default());
     desk.window(1).busy = true;
-    assert_eq!(top.toggle(&mut desk, 1, 1), Ok(true));
+    assert_eq!(press(&mut top, &mut desk, 1, 1), Ok(true));
     assert_eq!(top.answer(&mut desk, 1), Some(Answer::Failed(Failure::Refused)));
     desk.wakes(1);
     assert_eq!((desk.on_top(), kept(&top)), (vec![], vec![]));
 
     toggled(&mut top, &mut desk, 2, 1);
     desk.window(1).busy = true;
-    assert_eq!(top.toggle(&mut desk, 3, 1), Ok(false));
+    assert_eq!(press(&mut top, &mut desk, 3, 1), Ok(false));
     assert_eq!(top.answer(&mut desk, 3), Some(Answer::Failed(Failure::Refused)));
     desk.wakes(1);
     assert_eq!((desk.on_top(), kept(&top)), (vec![1], vec![1]), "it is still this program's to let go");
@@ -217,8 +223,8 @@ fn req_367_a_window_that_does_not_do_it_stays_as_it_was() {
 fn k_54_a_second_press_before_the_answer_takes_the_first_back() {
     let (mut desk, mut top) = (desk(), OnTop::default());
     desk.window(1).busy = true;
-    assert_eq!(top.toggle(&mut desk, 1, 1), Ok(true));
-    assert_eq!(top.toggle(&mut desk, 2, 1), Ok(false));
+    assert_eq!(press(&mut top, &mut desk, 1, 1), Ok(true));
+    assert_eq!(press(&mut top, &mut desk, 2, 1), Ok(false));
     desk.wakes(1);
     assert_eq!(top.answer(&mut desk, 1), Some(Answer::TakenBack), "nothing is said of it");
     assert_eq!(top.answer(&mut desk, 2), Some(Answer::Changed { window: 1, on: false }));
@@ -245,11 +251,75 @@ fn a_window_let_go_by_somebody_else_is_not_this_programs_any_more() {
     let (mut desk, mut top) = (desk(), OnTop::default());
     toggled(&mut top, &mut desk, 1, 1);
     desk.window(2).busy = true;
-    assert_eq!(top.toggle(&mut desk, 2, 2), Ok(true));
+    assert_eq!(press(&mut top, &mut desk, 2, 2), Ok(true));
     assert!(!top.reordered(&desk), "one is on top, the other has yet to answer");
     desk.window(1).on_top = false;
     assert!(top.reordered(&desk));
     assert_eq!(kept(&top), [2]);
     desk.window(1).on_top = true;
     assert_eq!(kept(&top), [2], "nor when its program puts it there again");
+}
+
+/// Each wait has a thread of its own, so the later one can be over first: it is still the one that counts.
+#[test]
+fn k_54_the_later_press_counts_when_it_is_answered_first() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    assert_eq!(press(&mut top, &mut desk, 1, 1), Ok(true));
+    assert_eq!(press(&mut top, &mut desk, 2, 1), Ok(false));
+    assert_eq!(top.answer(&mut desk, 2), Some(Answer::Changed { window: 1, on: false }));
+    desk.asked.clear();
+    assert_eq!(top.answer(&mut desk, 1), Some(Answer::TakenBack));
+    assert_eq!((desk.on_top(), kept(&top), desk.asked.len()), (vec![], vec![], 0));
+
+    // On, all off, and on again.
+    assert_eq!(press(&mut top, &mut desk, 3, 1), Ok(true));
+    assert!(top.unpin_all(&mut desk, 4));
+    assert_eq!(press(&mut top, &mut desk, 5, 1), Ok(true));
+    assert_eq!(top.answer(&mut desk, 5), Some(Answer::Changed { window: 1, on: true }));
+    assert_eq!(top.answer(&mut desk, 4), Some(Answer::TakenBack), "it is not told of as one that stayed");
+    assert_eq!(top.answer(&mut desk, 3), Some(Answer::TakenBack));
+    assert_eq!((desk.on_top(), kept(&top)), (vec![1], vec![1]));
+}
+
+/// The window was chosen when the launcher came up, and another one has its handle when Enter is pressed.
+#[test]
+fn safe_313_only_the_window_that_was_chosen_is_asked() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    let chosen = desk.target(1).unwrap();
+    desk.closes(1);
+    desk.opens(1, 9);
+    assert_eq!(top.toggle(&mut desk, 1, chosen), Err(Failure::NoWindow));
+    assert!(desk.asked.is_empty() && kept(&top).is_empty());
+}
+
+/// The same program can be given the handle again before the answer, and then only the closing tells.
+#[test]
+fn safe_313_a_window_that_closes_before_its_answer_is_asked_nothing_more() {
+    let (mut desk, mut top) = (desk(), OnTop::default());
+    desk.window(1).busy = true;
+    assert_eq!(press(&mut top, &mut desk, 1, 1), Ok(true));
+    // One that is not this program's to let go is followed for as long as it is waited for.
+    desk.window(2).on_top = true;
+    desk.window(2).busy = true;
+    assert_eq!(press(&mut top, &mut desk, 2, 2), Ok(false));
+    assert_eq!(top.followed().map(|t| t.window).collect::<Vec<_>>(), [1, 1, 2]);
+    for n in [1, 2] {
+        desk.closes(n);
+        desk.opens(n, n as u32);
+        top.closed(n);
+    }
+    desk.window(2).on_top = true;
+    desk.asked.clear();
+    assert_eq!(top.followed().count(), 0);
+    for ticket in [1, 2] {
+        assert_eq!(top.answer(&mut desk, ticket), Some(Answer::Failed(Failure::NoWindow)));
+    }
+    assert_eq!((desk.asked.len(), desk.on_top()), (0, vec![2]));
+
+    for (ticket, n) in [(3, 1), (4, 3)] {
+        toggled(&mut top, &mut desk, ticket, n);
+    }
+    assert!(top.unpin_all(&mut desk, 5));
+    top.closed(1);
+    assert_eq!(top.answer(&mut desk, 5), Some(Answer::Unpinned { done: 1, stuck: 0 }), "the closed one is not counted");
 }

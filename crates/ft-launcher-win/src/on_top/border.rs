@@ -4,6 +4,7 @@
 //! covers its border too.
 
 use std::cell::Cell;
+use std::sync::OnceLock;
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
@@ -14,7 +15,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::theme::Rgb;
+use crate::theme::{windows_build, Rgb};
+use crate::util::log;
 
 /// The class of the strips.
 pub const CLASS: PCWSTR = w!("FinalTools.PinnedBorder");
@@ -88,6 +90,26 @@ impl Ring {
         let part = within(0, self.radius) - within(self.thick, self.radius - self.thick);
         (part.clamp(0.0, 1.0) * 255.0).round() as u8
     }
+}
+
+/// The first Windows that leaves a window out of a picture (Windows 10 2004). An earlier one takes the same call, and puts a
+/// black patch in its place.
+const LEAVES_OUT: u32 = 19_041;
+
+fn leaves_out(build: Option<u32>) -> bool {
+    build.is_some_and(|b| b >= LEAVES_OUT)
+}
+
+/// Whether this Windows can keep a border out of everybody's pictures (REQ-364); where it cannot there is none.
+pub fn possible() -> bool {
+    static POSSIBLE: OnceLock<bool> = OnceLock::new();
+    *POSSIBLE.get_or_init(|| {
+        let is = leaves_out(windows_build());
+        if !is {
+            log("on top: no borders, this Windows would have them in pictures");
+        }
+        is
+    })
 }
 
 /// What a strip has on it: it is drawn again only when this changes, not when it moves.
@@ -344,6 +366,12 @@ mod tests {
         let off = Ring::around(rect(-300, 100, 300, 400), WORK, 96, true).unwrap();
         assert_eq!(off.outer, rect(-301, 99, 301, 401));
         assert!(off.radius > 0);
+    }
+
+    #[test]
+    fn req_364_there_is_no_border_where_it_would_be_in_pictures() {
+        assert_eq!([None, Some(18_363), Some(19_041), Some(26_300)].map(leaves_out), [false, false, true, true]);
+        assert_eq!(possible(), leaves_out(windows_build()));
     }
 
     #[test]

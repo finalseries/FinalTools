@@ -8,7 +8,7 @@ The other actions are described where their parts are: the sessions in `docs/01-
 
 | Where | What |
 | --- | --- |
-| `ft_actions_core::on_top` | Which windows this program keeps on top, which of them were used last, and what an answer of the system means. Pure, and tested with a desk that is none |
+| `ft_actions_core::on_top` | Which windows this program keeps on top, what was asked of each, and what an answer of the system means. Pure, and tested with a desk that is none |
 | `ft-launcher-win/src/on_top.rs` | The system's side: the order of a window is asked for and read, and the windows kept are followed by the events Windows tells |
 | `ft-launcher-win/src/on_top/border.rs` | The border: its shape, and the four windows it is made of |
 | `ft-launcher-win/src/app/on_top.rs` | The two actions, and what the row and the notices say |
@@ -26,15 +26,19 @@ The other actions are described where their parts are: the sessions in `docs/01-
   the focus could not be handed back, was measured on Windows 11 (26300): the call succeeds and the window stays where it
   is, however often it is asked, until it has been asked once not to be on top. So that is asked first, every time.
 - **Two presses in a row.** The second one is for what the first one asked, not for what the window is meanwhile, so two quick
-  presses are on and off. The first then says nothing, as it is not what came of it.
+  presses are on and off. The first then says nothing, as it is not what came of it. Each wait has a thread of its own and the
+  second may be over first, so the first is marked as taken back at the second press, and not when it is answered.
 - **Run as administrator.** The system refuses, and the window's process is of a higher integrity level than this one. That is
   the reason given. Nothing asks for elevation.
 
 ## 3. Which window it is
 
 A window handle is used again once its window is gone. A window is therefore known by its handle, process, thread and the
-time the process started, all read again before its order is changed (SAFE-313), and it is forgotten when Windows tells that
-it closed. A window that is no longer on top, whoever took it down, is no longer kept by this program.
+time the process started (SAFE-313). That is read when the person chooses it: when the launcher comes up in front of it, or when
+the command hotkey is pressed. It is read again before its order is changed, and one that differs is no window. The same
+program can be given the same handle again, and only the closing tells those apart. So the closing is followed from before
+the window is asked anything until its answer, and for as long as it is kept. A window that is no longer on top, whoever took
+it down, is no longer kept by this program.
 
 ## 4. Following a window
 
@@ -44,8 +48,14 @@ the window thread. What is told of depends on what is needed:
 | While | Told of |
 | --- | --- |
 | No window is kept | Nothing: there is no hook |
-| One is kept, without borders | The closing of windows of its process |
-| One is kept, with borders | Also the moving, showing, hiding, cloaking and reordering of windows of its process, and which window is in front |
+| One is asked, and is not kept | The closing of windows of its process |
+| One is kept, without borders | Also the order of all windows |
+| One is kept, with borders | Also the moving, showing, hiding and cloaking of windows of its process, and which window is in front |
+
+The order cannot be followed for one process. Measured on Windows 11 (26300): `EVENT_OBJECT_REORDER` comes for the desktop
+window, and under the program that changed the order. Only a change made with `SWP_ASYNCWINDOWPOS` comes under the program whose
+window it is. Every other event of that kind, for the parts of a window, is dropped at a comparison. A window that is taken down and put
+back before the first event arrives is still taken for one of ours: nothing tells that apart.
 
 There is no timer. An event that comes while the state is in use, inside a wait of the window thread, is not lost: everything
 is looked at once more after it.
@@ -57,14 +67,16 @@ is looked at once more after it.
 - **It takes nothing.** `WS_EX_TRANSPARENT` with `WS_EX_LAYERED` lets a click through to what is under it, and
   `WS_EX_NOACTIVATE` and `WS_EX_TOOLWINDOW` keep it out of the focus, Alt+Tab and the taskbar.
 - **Right over its window** in the order of windows, not over all: whatever covers the window covers its border.
-- **Not in a picture.** `WDA_EXCLUDEFROMCAPTURE`, for every program's pictures. It needs Windows 10 2004. Where it is refused there
-  is no border, for REQ-364 keeps it out of pictures before anything else; the window is kept on top all the same.
+- **Not in a picture.** `WDA_EXCLUDEFROMCAPTURE`, for every program's pictures. It needs Windows 10 2004. An earlier one takes
+  the call and shows a black patch instead, so the system's build is looked at first. Where a border cannot be left out there
+  is none, for REQ-364 keeps it out of pictures before anything else; the window is kept on top all the same.
 - **At the edge of the screen** a side goes inside the window, where it can be seen and is not on the next display. A window
-  that is all over its display has no border.
+  that is all over its display has no border, and is looked at again when the displays change.
 - **Its colour** is the system's accent colour, read when the first border is made and when Windows says that the colours changed.
 
 ## 6. The end
 
 Every way out of the program that it takes itself takes its windows down first: 退出, the restart of an update, and the end of the
-session. A process that is killed or crashes cannot, and its windows then stay on top until they are closed or taken down
+session. Windows now and then says yes to a change and does nothing when many windows change their order at once (measured), so the
+end looks whether the windows are down and asks again, for 200 ms at most. A process that is killed or crashes cannot, and its windows then stay on top until they are closed or taken down
 with 窗口置顶.

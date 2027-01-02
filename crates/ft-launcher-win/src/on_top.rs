@@ -2,8 +2,9 @@
 //! kept on top are followed so that their borders stay around them.
 //!
 //! Nothing is looked at on a timer. Windows tells of what happens to a window (`SetWinEventHook`, out of context, so on
-//! this thread's message loop), and only for the programs whose windows are kept on top, and of which window is in front.
-//! With no window kept there is no hook. With the border switched off only the closing of a window is told.
+//! this thread's message loop): of the windows of the programs in question, and of the order of all windows, which is told
+//! under the program that changed it and not under the one whose window it is. With no window kept there is no hook. With
+//! the border switched off only the closing of a window and the order are told.
 //!
 //! A change is asked for with `SWP_ASYNCWINDOWPOS`: a program that hangs holds up neither this thread nor the end of ours.
 
@@ -29,6 +30,9 @@ use border::{Border, Ring};
 
 /// How long a window has to do what it was asked. Its program may be busy, and nobody waits longer for a notice.
 pub const ANSWERS_WITHIN: Duration = Duration::from_secs(1);
+
+/// How long the end of the program waits for the windows it lets go.
+const LET_GO_WITHIN: Duration = Duration::from_millis(200);
 
 /// The system's side of [`OnTop`].
 struct System;
@@ -146,14 +150,21 @@ pub fn title_of(window: HWND) -> String {
     String::from_utf16_lossy(&buf[..n])
 }
 
+/// `window` as it is now, to be told later from another one that has its handle by then.
+pub fn known(window: HWND) -> Option<Target> {
+    System.target(window.0 as isize)
+}
+
 /// What Windows is asked to tell of.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Told {
     /// Which window is in front, of every program.
     Front,
+    /// The order of the windows, whichever program changed it.
+    Order,
     /// A window of this process closed.
     Closed(u32),
-    /// All that moves, shows or hides one, its order among the others included.
+    /// All that moves, shows or hides one of it.
     Changes(u32),
 }
 
@@ -161,9 +172,10 @@ impl Told {
     fn events(self) -> &'static [(u32, u32)] {
         match self {
             Told::Front => &[(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND)],
+            Told::Order => &[(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER)],
             Told::Closed(_) => &[(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY)],
             Told::Changes(_) => &[
-                (EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER),
+                (EVENT_OBJECT_SHOW, EVENT_OBJECT_HIDE),
                 (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
                 (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
             ],
@@ -180,7 +192,7 @@ struct Watch {
 impl Watch {
     fn new(told: Told) -> Watch {
         let process = match told {
-            Told::Front => 0,
+            Told::Front | Told::Order => 0,
             Told::Closed(id) | Told::Changes(id) => id,
         };
         let hook = |&(first, last): &(u32, u32)| {
@@ -223,6 +235,8 @@ thread_local! {
     };
     /// Something happened while the state was in use: everything is looked at once more.
     static MISSED: Cell<bool> = const { Cell::new(false) };
+    /// The windows that closed in that time. Looking again does not tell it (SAFE-313).
+    static CLOSED: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
 }
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
@@ -233,6 +247,7 @@ fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
         };
         let r = f(&mut s);
         if MISSED.take() {
+            CLOSED.take().into_iter().for_each(|w| s.top.closed(w));
             s.top.reordered(&System);
             s.follow_all();
         }
@@ -244,31 +259,34 @@ impl State {
     /// The windows kept have changed, or whether they have borders has: the hooks and the borders do as well.
     fn follow_all(&mut self) {
         let kept: Vec<Target> = self.top.windows().collect();
-        let mut wanted: Vec<Told> = Vec::new();
-        for t in &kept {
-            let closed = Told::Closed(t.process);
-            if !wanted.contains(&closed) {
-                wanted.push(closed);
-                wanted.extend(self.bordered.then_some(Told::Changes(t.process)));
-            }
+        let bordered = self.bordered && border::possible();
+        let mut wanted: Vec<Told> = self.top.followed().map(|t| Told::Closed(t.process)).collect();
+        if !kept.is_empty() {
+            wanted.push(Told::Order);
         }
-        wanted.extend((self.bordered && !kept.is_empty()).then_some(Told::Front));
+        if bordered && !kept.is_empty() {
+            wanted.push(Told::Front);
+            wanted.extend(kept.iter().map(|t| Told::Changes(t.process)));
+        }
         self.watches.retain(|w| wanted.contains(&w.told));
         for told in wanted {
-            if !self.watches.iter().any(|w| w.told == told) {
-                self.watches.push(Watch::new(told));
-            }
+            self.watch(told);
         }
-        let bordered = self.bordered;
         self.borders.retain(|(w, _)| bordered && kept.iter().any(|t| t.window == *w));
         for t in kept {
             self.follow(t.window);
         }
     }
 
+    fn watch(&mut self, told: Told) {
+        if !self.watches.iter().any(|w| w.told == told) {
+            self.watches.push(Watch::new(told));
+        }
+    }
+
     /// The border of `window`, if it is kept, is around it as it is now.
     fn follow(&mut self, window: isize) {
-        if !self.bordered || !self.top.windows().any(|t| t.window == window) {
+        if !self.bordered || !border::possible() || !self.top.windows().any(|t| t.window == window) {
             return;
         }
         let ring = ring_of(hwnd(window));
@@ -310,7 +328,7 @@ impl State {
                     }
                 }
             }
-            _ if !whole || !self.top.windows().any(|t| t.window == window) => {}
+            _ if !whole || !self.top.followed().any(|t| t.window == window) => {}
             EVENT_OBJECT_DESTROY => {
                 self.top.closed(window);
                 self.follow_all();
@@ -323,7 +341,10 @@ impl State {
 unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
     guarded("a window event", || {
         let whole = object == OBJID_WINDOW.0 && child == CHILDID_SELF as i32;
-        with(|s| s.happened(event, window.0 as isize, whole))
+        let heard = with(|s| s.happened(event, window.0 as isize, whole));
+        if heard.is_none() && whole && event == EVENT_OBJECT_DESTROY {
+            CLOSED.with_borrow_mut(|c| c.push(window.0 as isize));
+        }
     });
 }
 
@@ -365,10 +386,15 @@ fn ring_of(window: HWND) -> Option<Ring> {
     Ring::around(frame, info.rcWork, dpi, round)
 }
 
-/// REQ-361, with `ticket`: [`answer`] says what became of it. What [`wait`] is to wait for.
-pub fn toggle(ticket: u64, window: HWND) -> Result<(Vec<isize>, bool), Failure> {
+/// REQ-361, with `ticket`: [`answer`] says what became of it. What [`wait`] is to wait for. `target` is what [`known`] said
+/// of the window when it was chosen.
+pub fn toggle(ticket: u64, target: Target) -> Result<(Vec<isize>, bool), Failure> {
     with(|s| {
-        s.top.toggle(&mut System, ticket, window.0 as isize)?;
+        // Before it is looked at, so that there is no moment at which it can close and nothing tells.
+        s.watch(Told::Closed(target.process));
+        let asked = s.top.toggle(&mut System, ticket, target);
+        s.follow_all();
+        asked?;
         s.top.waits_for(ticket).ok_or(Failure::Refused)
     })
     .unwrap_or(Err(Failure::Refused))
@@ -411,7 +437,8 @@ pub fn set_bordered(on: bool) {
 /// The displays, or the system's colours, may have changed.
 pub fn refresh() {
     with(|s| {
-        if !s.borders.is_empty() {
+        // A window that had none, all over its display, may have one on a larger display.
+        if s.bordered && s.top.windows().next().is_some() {
             s.colour = accent();
             s.follow_all();
         }
@@ -420,11 +447,21 @@ pub fn refresh() {
 
 /// REQ-366: the program ends. Nothing of it stays on any window.
 pub fn release() {
-    with(|s| {
+    let asked = with(|s| {
         s.borders.clear();
         s.watches.clear();
-        s.top.release(&mut System);
+        s.top.release(&mut System)
     });
+    // While many windows change their order at once, the system now and then says yes to one of them and does nothing
+    // (measured). Nobody is there to ask again later.
+    let left = || asked.iter().flatten().filter(|t| System.target(t.window) == Some(**t) && System.is_on_top(t.window));
+    let until = Instant::now() + LET_GO_WITHIN;
+    while left().next().is_some() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+        for t in left() {
+            let _ = System.ask(t.window, false);
+        }
+    }
 }
 
 /// The system's accent colour, or Windows' own blue where it does not say. A test build has that blue.
@@ -434,7 +471,16 @@ fn accent() -> Rgb {
     return BLUE;
     #[cfg(not(feature = "desktop-tests"))]
     {
+        use std::sync::OnceLock;
+        use windows::Win32::System::Com::CoIncrementMTAUsage;
         use windows::UI::ViewManagement::{UIColorType, UISettings};
+        // What makes these objects is kept from the first time on, and is gone with COM itself when the last thread that
+        // uses COM leaves it. This keeps COM for as long as the program runs.
+        static KEEPS: OnceLock<bool> = OnceLock::new();
+        // SAFETY: no thread changes its own kind by it; it is never given back.
+        if !KEEPS.get_or_init(|| unsafe { CoIncrementMTAUsage() }.is_ok()) {
+            return BLUE;
+        }
         UISettings::new().and_then(|s| s.GetColorValue(UIColorType::Accent)).map_or(BLUE, |c| Rgb(c.R, c.G, c.B))
     }
 }
@@ -456,11 +502,18 @@ pub fn state_lines() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use windows::core::w;
     use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 
     /// A window far off every screen, never in front.
     struct Shown(HWND);
+
+    /// One test at a time has windows: many that change their order at once lose a change now and then.
+    fn alone() -> MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 
     impl Shown {
         fn new() -> Shown {
@@ -534,13 +587,14 @@ mod tests {
     }
 
     fn toggled(ticket: u64, window: &Shown) -> Option<Answer> {
-        let (windows, on) = toggle(ticket, window.0).unwrap();
+        let (windows, on) = toggle(ticket, known(window.0).unwrap()).unwrap();
         wait(&windows, on);
         answer(ticket)
     }
 
     #[test]
     fn k_57_the_border_follows_its_window_and_takes_nothing() {
+        let _alone = alone();
         let window = Shown::new();
         assert_eq!(toggled(1, &window), Some(Answer::Changed { window: window.id(), on: true }));
         assert!(is_on_top(window.0) && fits(&window), "{:?}", around(window.id()));
@@ -576,6 +630,7 @@ mod tests {
     /// Whatever is over a window is over its border (REQ-365).
     #[test]
     fn req_365_the_border_stands_right_over_its_window() {
+        let _alone = alone();
         let (lower, upper) = (Shown::new(), Shown::new());
         for (ticket, w) in [(1, &lower), (2, &upper)] {
             toggled(ticket, w);
@@ -586,7 +641,8 @@ mod tests {
             let own: Vec<HWND> = strips(w.id()).into_iter().map(|s| s.0).collect();
             own.len() == 4 && std::iter::successors(above(&w.0), above).take(4).all(|w| own.contains(&w))
         };
-        assert!(order(&lower) && order(&upper));
+        // The windows of other tests come and go among them.
+        until("both have theirs", || order(&lower) && order(&upper));
         // SAFETY: our own window.
         unsafe { SetWindowPos(lower.0, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
         until("the lower one was brought up", || order(&lower) && order(&upper));
@@ -595,11 +651,12 @@ mod tests {
 
     #[test]
     fn req_364_the_switch_takes_the_border_away_and_brings_it_back() {
+        let _alone = alone();
         let window = Shown::new();
         toggled(1, &window);
         set_bordered(false);
         assert!(strips(window.id()).is_empty() && is_on_top(window.0));
-        assert_eq!(hooks(), 1, "only its closing is told");
+        assert_eq!(hooks(), 2, "only its closing and the order are told");
         set_bordered(true);
         assert!(fits(&window));
         release();
@@ -607,6 +664,7 @@ mod tests {
 
     #[test]
     fn safe_313_a_window_that_closes_is_let_go_of() {
+        let _alone = alone();
         let (window, other) = (Shown::new(), Shown::new());
         toggled(1, &window);
         toggled(2, &other);
@@ -620,8 +678,73 @@ mod tests {
         assert_eq!(unpin_all(4), None);
     }
 
+    /// Nothing but the closing tells it from the next window of the same program with the same handle.
+    #[test]
+    fn safe_313_a_window_is_followed_from_before_it_is_asked() {
+        let _alone = alone();
+        let (window, its) = (Shown::new(), Shown::new());
+        // SAFETY: our own window.
+        unsafe { SetWindowPos(its.0, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        for (ticket, w, on) in [(1, &window, true), (2, &its, false)] {
+            let was = known(w.0).unwrap();
+            assert_eq!(toggle(ticket, was).unwrap().1, on);
+            assert!(hooks() > 0);
+            close_window(w.0);
+            until("it closed", || with(|s| s.top.followed().any(|t| t == was)) == Some(false));
+            assert_eq!(answer(ticket), Some(Answer::Failed(Failure::NoWindow)));
+            assert_eq!(hooks(), 0);
+            assert_eq!(toggle(3, was), Err(Failure::NoWindow), "chosen before it closed");
+            assert_eq!(hooks(), 0);
+        }
+    }
+
+    #[test]
+    fn safe_313_a_closing_told_while_the_state_is_in_use_is_not_lost() {
+        let _alone = alone();
+        let window = Shown::new();
+        toggled(1, &window);
+        // SAFETY: what Windows would say, of a window that is still there: no look at it tells that it is another one.
+        with(|_| unsafe { on_event(HWINEVENTHOOK::default(), EVENT_OBJECT_DESTROY, window.0, OBJID_WINDOW.0, CHILDID_SELF as i32, 0, 0) });
+        assert_eq!((with(|s| s.top.windows().count()), hooks()), (Some(0), 0));
+    }
+
+    /// With the border off too: otherwise it would be let go of again when its own program has put it back (REQ-363).
+    #[test]
+    fn req_363_a_window_somebody_else_lets_go_is_no_longer_ours() {
+        let _alone = alone();
+        let place = |w: &Shown, at| {
+            // SAFETY: our own window.
+            unsafe { SetWindowPos(w.0, Some(at), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        };
+        for bordered in [true, false] {
+            let window = Shown::new();
+            set_bordered(bordered);
+            toggled(1, &window);
+            place(&window, HWND_NOTOPMOST);
+            until("it was let go", || with(|s| s.top.windows().count()) == Some(0));
+            assert_eq!(hooks(), 0);
+            place(&window, HWND_TOPMOST);
+            assert_eq!(unpin_all(2), None);
+            assert!(is_on_top(window.0));
+        }
+        set_bordered(true);
+    }
+
+    /// It had no border when the displays changed, so there was none to change.
+    #[test]
+    fn k_57_a_change_of_the_displays_is_looked_at_without_a_border_too() {
+        let _alone = alone();
+        let window = Shown::new();
+        toggled(1, &window);
+        with(|s| s.borders.clear());
+        refresh();
+        assert!(fits(&window));
+        release();
+    }
+
     #[test]
     fn k_59_the_end_leaves_nothing_on_any_window() {
+        let _alone = alone();
         let (ours, its) = (Shown::new(), Shown::new());
         // SAFETY: our own windows, here and below.
         unsafe { SetWindowPos(its.0, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
@@ -638,12 +761,29 @@ mod tests {
         assert!(is_on_top(its.0), "it was put there by somebody else");
     }
 
+    /// Threads of the program use COM and leave it again. The colour can still be read then.
+    #[test]
+    #[cfg(not(feature = "desktop-tests"))]
+    fn req_364_the_colour_can_be_read_after_every_other_thread_has_left_com() {
+        use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+        let first = std::thread::spawn(|| {
+            // SAFETY: a balanced pair on a thread of its own.
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.unwrap();
+            let colour = accent();
+            unsafe { CoUninitialize() };
+            colour
+        });
+        let first = first.join().unwrap();
+        assert!(std::thread::spawn(accent).join().unwrap() == first);
+    }
+
     #[test]
     fn req_367_a_process_trusted_no_more_than_this_one_does_not_outrank_it() {
+        let _alone = alone();
         let window = Shown::new();
         assert!(!outranks(window.0));
         // SAFETY: a plain query; the handle of this process needs no closing.
         assert!(integrity(unsafe { GetCurrentProcess() }).is_some_and(|i| i >= 0x1000));
-        assert_eq!(toggle(1, HWND(0x7FFF_FFF0 as *mut _)), Err(Failure::NoWindow));
+        assert_eq!(known(HWND(0x7FFF_FFF0 as *mut _)), None);
     }
 }
