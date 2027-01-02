@@ -2309,7 +2309,7 @@ mod tests {
     #[test]
     fn a_window_has_the_keys_the_box_has_no_use_for() {
         let press = |keys: &'static str, is_held| KeyDownEvent { keystroke: gpui::Keystroke::parse(keys).unwrap(), is_held, prefer_character_input: false };
-        let tree = |back| Tree { root: node("w", Kind::Window { window: 7, height: 300, back, keys: false }) };
+        let tree = |back| Tree { root: node("w", Kind::Window { window: 7, height: 300, back, keys: false, action: None }) };
         let told = |keys: &'static str, held, empty, back| {
             for_window(&press(keys, held), empty, &tree(back)).map(|k| k.event.is_some())
         };
@@ -2331,7 +2331,7 @@ mod tests {
         assert_eq!((told("delete", true, true, false), told("end", true, true, false)), (Some(false), Some(true)));
         let altgr = |keys| KeyDownEvent { prefer_character_input: true, ..press(keys, false) };
         assert_eq!(for_window(&altgr("ctrl-alt-e"), false, &tree(true)), None, "the euro sign");
-        let all = Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys: true }) };
+        let all = Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys: true, action: None }) };
         let told = |keys: &'static str, held| for_window(&press(keys, held), false, &all).map(|k| k.event.is_some());
         for keys in ["a", "left", "backspace", "escape", "ctrl-c", "ctrl-alt-p", "win-shift-p"] {
             assert_eq!((told(keys, false), told(keys, true)), (Some(true), Some(false)), "{keys} of all");

@@ -898,7 +898,7 @@ impl InputWindow {
                 if !held && !matches!(event.keystroke.key.as_str(), "up" | "down" | "home" | "end") {
                     self.spent = Some(event.keystroke.key.clone());
                 }
-                if in_box && event.keystroke.key == "enter" && !held && tree.listed_actions().is_some_and(|(_, all)| all[0].enabled) {
+                if in_box && event.keystroke.key == "enter" && !held && tree.first_action().is_some_and(|(_, first)| first.enabled) {
                     // The first action took the text as `entered` would have been told it.
                     self.entered = true;
                     self.select_entered(&tree, cx);
@@ -1480,7 +1480,7 @@ impl Render for InputWindow {
                 if self.panel.sync(p, &self.host, window, cx) {
                     window.focus(&self.field.focus_handle(cx), cx);
                 }
-                *self.shared.first.borrow_mut() = p.tree.listed_actions().map(|(id, all)| (id.to_string(), all[0].id.clone()));
+                *self.shared.first.borrow_mut() = p.tree.first_action().map(|(id, first)| (id.to_string(), first.id.clone()));
                 *self.shared.switches.borrow_mut() = crate::plugin_panel::switches_of(&p.tree).map(String::from);
                 let before = self.panel_tree.replace(p.tree.clone());
                 if before.is_none_or(|t| first_slider(&t.root).is_none()) {
@@ -1850,11 +1850,14 @@ impl Render for InputWindow {
             let host = self.host.clone();
             Some(move |_: &gpui::ClickEvent, _: &mut Window, _: &mut App| host.event(event.clone()))
         };
-        let right = actions.map(|a| vec![a]).unwrap_or_else(|| {
-            let f = &scene.footer;
+        let f = &scene.footer;
+        let back = || footer::part("ft-footer-back", tr!("返回", "Back"), "Esc", t.text.into(), &t, does(InputEvent::ChipClosed)).flex_none().debug_selector(|| "ft-footer-back".into());
+        // A panel's actions stand in the place of 返回, but the button of a plug-in's own window stands beside it: that one is not about the keys.
+        let beside = f.back && scene.panel.as_ref().is_some_and(|p| p.tree.is_window());
+        let right = actions.map(|a| [Some(a), beside.then(|| footer::between(&t).into_any_element()), beside.then(|| back().into_any_element())].into_iter().flatten().collect()).unwrap_or_else(|| {
             let main = f.enter.as_ref().map(|label| footer::part("ft-footer-enter", label, "Enter", t.text.into(), &t, does(InputEvent::FooterEnter)).debug_selector(|| "ft-footer-enter".into()));
             let more = f.more.then(|| footer::part("ft-footer-more", tr!("操作", "Actions"), "Ctrl+K", t.secondary.into(), &t, does(InputEvent::MoreMenu)).flex_none().debug_selector(|| "ft-footer-more".into()));
-            let back = f.back.then(|| footer::part("ft-footer-back", tr!("返回", "Back"), "Esc", t.text.into(), &t, does(InputEvent::ChipClosed)).flex_none().debug_selector(|| "ft-footer-back".into()));
+            let back = f.back.then(&back);
             let between = (main.is_some() && more.is_some()).then(|| footer::between(&t));
             [main.map(IntoElement::into_any_element), between.map(IntoElement::into_any_element), more.map(IntoElement::into_any_element), back.map(IntoElement::into_any_element)].into_iter().flatten().collect()
         });
@@ -5476,7 +5479,7 @@ mod tests {
     /// A shortcut that was just set by pressing it does nothing in the box while it is still held.
     #[gpui::test]
     fn a_key_a_window_took_is_done_until_it_is_let_go(cx: &mut TestAppContext) {
-        let tree = |keys| Rc::new(Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys }) });
+        let tree = |keys| Rc::new(Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys, action: None }) });
         let host = PanelHost::open((*tree(true)).clone());
         let (shared, view, window) = window(cx, host.clone());
         set_text(cx, &shared, &view, window, "one two");
@@ -5616,6 +5619,29 @@ mod tests {
         assert!(send.top() > bar.top() && send.bottom() < bar.bottom() && send.right() < bar.right(), "{send:?} {bar:?}");
         assert!(all.contains(&send.origin) && all.top() >= bar.top() && all.bottom() <= bar.bottom() && all.right() < bar.right(), "{all:?} {bar:?}");
         assert!(cx.debug_bounds("ft-footer-back").is_none(), "the actions stand there");
+    }
+
+    /// The one button of a plug-in's own window is beside 返回 and pressed with the pointer alone: every key is still the window's.
+    #[gpui::test]
+    fn a_window_s_button_is_beside_the_way_back(cx: &mut TestAppContext) {
+        let tree = |enabled| Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys: false, action: Some(action("play", "", enabled)) }) };
+        let host = PanelHost::open(tree(true));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        let place = |cx: &TestAppContext, id: &str| view.read_with(cx, |v, _| v.panel.drawn(id));
+        let (play, more) = (place(cx, "w/play").unwrap(), place(cx, "w/menu"));
+        host.told();
+        let seen = &mut gpui::VisualTestContext::from_window(window, cx);
+        let (bar, back) = (seen.debug_bounds("ft-footer").unwrap(), seen.debug_bounds("ft-footer-back").expect("it says how to leave"));
+        assert!(more.is_none() && play.top() > bar.top() && play.right() < back.left() && back.right() < bar.right(), "{play:?} {back:?} {bar:?}");
+        seen.simulate_click(play.center(), Modifiers::none());
+        assert_eq!(host.told(), [PanelEvent::Component(pui::Event::Acted { id: "w".into(), action: "play".into() })]);
+        seen.simulate_keystrokes("enter ctrl-enter ctrl-k");
+        let told = host.told();
+        assert!(told.len() == 3 && told.iter().all(|e| matches!(e, PanelEvent::Component(pui::Event::Key { .. }))), "{told:?}");
+        *host.tree.borrow_mut() = Some(Rc::new(tree(false)));
+        redraw(cx, &view, window);
+        gpui::VisualTestContext::from_window(window, cx).simulate_click(play.center(), Modifiers::none());
+        assert_eq!(host.told(), []);
     }
 
     /// A clipboard with this number and mark, which another program `changes` right after each look at it.

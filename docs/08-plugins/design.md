@@ -314,7 +314,7 @@ buttons ids unique on the row, so events name a path rather than making a plug-i
 | `chat` | `who`, `faces`, `model`, `groups`, `open`, `waiting`, `turns`, `begins`, `busy`, `taken`: what of the panel is what of a talk (below) | |
 | `ticket` | `paper`, `stub`, `torn`, `stopped`, `next`, `kept`, `soon`, `over`: what of the panel is what of a ticket (below) | |
 | `divider` | | |
-| `window` | `window` (the handle of a window of the plug-in's own process), `height` (units under the input row; with `large` in the manifest it is as high as that), `back` (default off: Esc is the plug-in's), `keys` (default off: every key but Alt+F4 is the plug-in's, and the box takes none). The whole tree alone: in another component it is a fault | `key { key, ctrl, alt, shift, win, held }` |
+| `window` | `window` (the handle of a window of the plug-in's own process), `height` (units under the input row; with `large` in the manifest it is as high as that), `back` (default off: Esc is the plug-in's), `keys` (default off: every key but Alt+F4 is the plug-in's, and the box takes none), `action` (`{ id, label, enabled, danger }`, default none: one button on the bar under it). The whole tree alone: in another component it is a fault | `key { key, ctrl, alt, shift, win, held }`, `acted { id, action }` for the button |
 
 **A component, once released, stays.** From the first release that has them, components, their fields and their events are
 only added to: none is taken away, renamed or made to mean something else, and a field added later has a default that
@@ -345,7 +345,9 @@ shows, moves and hides it (`panel.md`, section 5, says what the window has to be
 tree once it can be seen, and draws. The box stays the person's to type in. `key` says a key pressed there that the box has no
 use for, in lower case (`up`, `pagedown`, `enter`, `space`, `f5`, `l`); `ctrl`, `alt`, `shift`, `win` and `held` are left out when off. `held`: the key repeats, which is
 told of those that move something alone. A plug-in in a host whose `hello` did not say `hosted` sends no such tree and shows its
-window itself.
+window itself. The window never reaches the bar at the bottom, so what must not lie over what it draws can be the `action` there, as where another program's picture fills
+it. It is pressed with the pointer alone: a `shortcut` is a fault, for all keys but the host's are the window's. Only a host whose `hello` said `bar`
+(`takes_bar()`) draws it; one from before it passes over it and shows the window.
 
 A slider's `min` is under its `max`, its `value` between them and its `step` at least 1; anything else is a fault. The
 person can set `min` and each whole count of steps from it (the keys count from where the slider is), and always `max`,

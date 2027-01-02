@@ -35,7 +35,7 @@
 //! `!moving` shows one with a picture of its own that moves, until a `!strip`;
 //! `!rings` shows rings with a list of what is in them ([`rings`]), as while they are counted with `!rings busy`, until a `!rings off`;
 //! `!settings <n>` makes `n` pages of settings, as a thread would;
-//! `!window` makes its panel a window of its own ([`window`]), and says each key told and each press in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
+//! `!window` makes its panel a window of its own ([`window`]), and says each key told, each press and its button on the bar in a notice; once `keys` is typed there, every key is told until Esc. The command in `on-open.txt` in its folder is carried out at each `Open`,
 //! also where nothing is typed, and the one in `on-start.txt` when the process starts. `!stay on` and `!stay off` ask to be kept running or not, and
 //! what came of it is a notice, as `!stays` gives one of how that is; `!opened <ms>` says that much later that a window is up,
 //! and `!leaves <ms> <code>` that it is gone, with the process's end that much later. Before its removal it does as
@@ -63,7 +63,7 @@ use ft_plugin_guest::core::process::{last_word, AskFrom};
 use ft_plugin_guest::core::protocol::{object, AccountState, Answer, AppState, FileId, FileOutcome, FromPlugin, Gauge, GaugeCard, GaugeLine, GaugeOther, Glow, HttpOutcome, Level, Method, PictureId, RecordOutcome, RequestId, Ring, ToPlugin, WriteOutcome, MAX_RECORD, MAX_WAIT};
 use ft_plugin_guest::core::settings::{Page, Value};
 use ft_plugin_guest::core::strip::{self, Act, Amount, Choice, Icon, Item, ItemButton, Progress, Strip, STEPS};
-use ft_plugin_guest::core::ui::{Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
+use ft_plugin_guest::core::ui::{Action, Event, Kind, ListRow, Node, Picture, RowButton, TextStyle, Tree};
 use ft_plugin_guest::{Host, Plugin, Shown};
 
 /// Writes `dropped.txt` in the plug-in's folder when it goes, as a buffered file would write its last bytes.
@@ -304,6 +304,7 @@ impl Plugin for Echo {
                         self.typed = if self.takes_keys() { "typed".into() } else { String::new() };
                     }
                 }
+                Event::Acted { id, action } if id == "window" => host.notify(&format!("acted {action}"), Level::Info),
                 Event::Clicked { id } if id == "paste" => host.paste(&self.typed),
                 Event::Clicked { id } if id == "connect" => host.connect(),
                 Event::Clicked { id } if id == "sign-in" => host.sign_in(),
@@ -754,7 +755,8 @@ impl Echo {
     fn tree(&self) -> Tree {
         if let Some(window) = self.window {
             // There is something to go back from while something is typed.
-            return Tree { root: Node { id: "window".into(), kind: Kind::Window { window, height: 240, back: !self.typed.is_empty(), keys: self.takes_keys() } } };
+            let action = Action { id: "say".into(), label: "说一声".into(), shortcut: String::new(), enabled: true, danger: false };
+            return Tree { root: Node { id: "window".into(), kind: Kind::Window { window, height: 240, back: !self.typed.is_empty(), keys: self.takes_keys(), action: Some(action) } } };
         }
         // From an answer the panel is about the text alone.
         let answered = self.answered && !self.typed.is_empty();

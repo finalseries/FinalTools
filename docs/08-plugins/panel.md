@@ -71,7 +71,8 @@ README, opened in the default browser), 固定到输入窗 or 取消固定, and 
 重新启动扩展, 结束扩展 where the plug-in goes on once its panel closes, 关闭扩展, 应用连接 (its row in 服务, for one that works with a
 service) and FinalTools 设置. At its right end stand the panel's `actions`, the one that has the key `esc` last;
 where it has none, 返回 `Esc`, but not where the plug-in's own window has
-that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it.
+that key for itself. A plug-in's own window (`native.md`) stands over the bar, never on it. The one `action` it may have stands there, with no keys beside it, and 返回 `Esc` stays at
+its right.
 
 **Height.** The window is sized by the host, so the panel asks for a height it can work out without laying anything
 out: `plugin_panel::wanted_height` adds the components up by the sizes above (a text by its line breaks, a list by
