@@ -19,7 +19,7 @@ use ft_ui::picture::Picture;
 use ft_ui::plugin_panel::PanelEvent;
 use ft_ui::scenery::Decor;
 use windows::Win32::System::SystemInformation::GetTickCount;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, ReleaseCapture};
 
 use super::plugins::answers::Enter;
 use super::*;
@@ -92,6 +92,23 @@ pub(super) fn let_go(hwnd: HWND) -> Option<(RECT, bool)> {
     // SAFETY: plain query into a local.
     unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
     Some((r, from.is_some_and(|at| at != (r.left, r.top))))
+}
+
+/// The person dragged the result lines or the room below them far enough: the system moves the window from the
+/// pointer where it is now, as it does from the row around the box, and the drop is remembered the same way.
+fn move_window_from_pointer() {
+    let hwnd = handles().input;
+    let mut at = POINT::default();
+    // SAFETY: plain query into a local.
+    if unsafe { GetCursorPos(&mut at) }.is_err() {
+        return;
+    }
+    let lp = LPARAM(((at.x as u16 as u32) | ((at.y as u16 as u32) << 16)) as isize);
+    // SAFETY: moving our own window; the system takes hold of it and returns when the pointer is let go.
+    unsafe {
+        let _ = ReleaseCapture();
+        SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM((SC_MOVE | 0x0002) as usize)), Some(lp));
+    }
 }
 
 /// Puts an event in the queue, for the app's own message.
@@ -1121,6 +1138,11 @@ fn on_event(event: InputEvent, at: u32) {
             // SAFETY: plain query.
             let double_click_ms = unsafe { GetDoubleClickTime() };
             dispatch(Event::Pressed { spot, double, double_click_ms, made: at });
+        }
+        InputEvent::WindowDrag => {
+            PRESSED.with(|p| p.set(None));
+            dispatch(Event::Released { spot: Spot::Elsewhere });
+            move_window_from_pointer();
         }
         InputEvent::LeftUp { line, pin } => {
             let clicked = clicked(PRESSED.with(|p| p.take()), line.map(|l| (l, pin)));
