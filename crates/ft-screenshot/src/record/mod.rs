@@ -613,6 +613,7 @@ impl Ears {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Open {
     Sounds,
+    Keys,
     Style,
     Gif,
 }
@@ -654,6 +655,9 @@ pub struct Recording {
     settings: Settings,
     /// What can not change any more.
     refusal: Option<Refusal>,
+    /// The bar with all it has to say is beside the region, where that is needed.
+    /// More of the keys takes a line more.
+    fits: bool,
     /// The disk was nearly full at the last look.
     full: bool,
     looked: u64,
@@ -710,10 +714,8 @@ impl Recording {
         } = start;
         let region = filmed(selected);
         let on = monitor(&layout, selected).ok_or(Notice::RecordFailed)?;
-        let mut refusal = refusal(&layout, selected);
-        if !can_leave_out() && !fits_beside(&layout, selected, settings.record_shown) {
-            refusal = refusal.or(Some(Refusal::NoRoom));
-        }
+        let refusal = refusal(&layout, selected);
+        let fits = can_leave_out() || fits_beside(&layout, selected, settings.record_shown);
         let film = Film {
             width: region.width() as u32,
             height: region.height() as u32,
@@ -753,16 +755,13 @@ impl Recording {
             region,
             layout,
             refusal,
+            fits,
             full: false,
             looked: 0,
             probe,
             hardware: None,
             ears: Ears::new(settings.switches(), sounds.clone(), choices.format)?,
-            drawn: Drawn {
-                keys: settings.record_keys,
-                shown: settings.record_shown,
-                pointer: settings.record_pointer,
-            },
+            drawn: drawn(settings.switches()),
             settings,
             choices,
             retaken: false,
@@ -809,7 +808,9 @@ impl Recording {
     }
 
     fn why_not(&self) -> Option<Refusal> {
-        self.refusal.or(self.full.then_some(Refusal::DiskLow))
+        let room = (!self.fits).then_some(Refusal::NoRoom);
+        let full = self.full.then_some(Refusal::DiskLow);
+        self.refusal.or(room).or(full)
     }
 
     pub fn merge_state(&self, mut state: State) -> State {
@@ -859,15 +860,27 @@ impl Recording {
         }
     }
 
-    /// From the countdown to 準備中. The switches of a film that was given up went
-    /// with it.
+    /// From the countdown to 準備中. What was chosen for a film that was given up
+    /// went with it.
     fn back(&mut self) {
         self.phase = Phase::Ready;
+        self.drawn = drawn(self.ears.stored);
         if std::mem::take(&mut self.retaken) {
-            let stored = self.ears.stored;
-            (self.drawn.keys, self.drawn.pointer) = (stored.keys, stored.pointer);
             self.ears.follow(self.choices.format);
         }
+    }
+
+    /// Which keys are shown (SC-REQ-1154).
+    fn show_keys(&mut self, shown: Shown) {
+        let region = self.strip.region;
+        let fits = self.strip.free || fits_beside(&self.layout, region, shown);
+        if self.fits && !fits {
+            // What it then has to say would be in the film (SC-REQ-1111).
+            self.cramped = true;
+            return;
+        }
+        self.fits = fits;
+        self.drawn.shown = shown;
     }
 
     fn choose(&mut self, format: Format) {
@@ -1023,6 +1036,7 @@ impl Recording {
                 }
                 Button::Style => self.turn_panel(Open::Style),
                 Button::Sounds => self.turn_panel(Open::Sounds),
+                Button::KeysPanel => self.turn_panel(Open::Keys),
                 Button::Next => self.page += 1,
                 Button::Mp4 | Button::Gif | Button::GifSize(_) | Button::GifRate(_)
                     if !matches!(self.phase, Phase::Ready) => {}
@@ -1151,17 +1165,22 @@ impl Recording {
     fn turn(&mut self, button: Button) -> bool {
         match button {
             Button::Sound(source) => self.ears.turn(source),
-            Button::Keys => {
-                self.drawn.keys = !self.drawn.keys;
-                self.ears.store(|switches| switches.keys = self.drawn.keys);
-            }
-            Button::Pointer => {
-                self.drawn.pointer = !self.drawn.pointer;
-                let on = self.drawn.pointer;
-                self.ears.store(|switches| switches.pointer = on);
-            }
+            Button::Keys => self.drawn.keys = !self.drawn.keys,
+            Button::Shown(shown) => self.show_keys(shown),
+            Button::Pointer => self.drawn.pointer = !self.drawn.pointer,
             Button::Annotate => self.turn_tools(),
             _ => return false,
+        }
+        // From the countdown on it is for this film (SC-REQ-1104).
+        if matches!(self.phase, Phase::Ready) {
+            let Drawn {
+                keys,
+                shown,
+                pointer,
+            } = self.drawn;
+            self.ears.store(|switches| {
+                (switches.keys, switches.shown, switches.pointer) = (keys, shown, pointer);
+            });
         }
         true
     }
@@ -1313,6 +1332,7 @@ impl Recording {
             }
             // As with the sound, for this film.
             Some(Button::Keys) => self.drawn.keys = !self.drawn.keys,
+            Some(Button::Shown(shown)) => self.show_keys(shown),
             Some(Button::Pointer) => self.drawn.pointer = !self.drawn.pointer,
             Some(Button::Annotate) => self.turn_tools(),
             Some(Button::Finish) => self.end(Ended::Finished),
@@ -1454,6 +1474,7 @@ impl Recording {
                 let style = self.annotate.as_ref().and_then(Annotate::style);
                 style.map(Panel::Style)
             }
+            Open::Keys => Some(Panel::Keys(self.drawn)),
             Open::Gif => Some(Panel::Gif(GifPanel {
                 choices: self.choices,
                 film: (self.film.width, self.film.height),
@@ -1546,6 +1567,14 @@ impl Recording {
         face.panel = self.panel();
         face.notes = notes;
         face
+    }
+}
+
+fn drawn(switches: Switches) -> Drawn {
+    Drawn {
+        keys: switches.keys,
+        shown: switches.shown,
+        pointer: switches.pointer,
     }
 }
 

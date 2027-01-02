@@ -524,7 +524,7 @@ pub(super) fn from_result(prefs: Recognition) {
     from_helper(&Settings::RECOGNITION, |next| next.set_recognition(prefs));
 }
 
-/// The switches on the bar of a recording (SC-REQ-1102).
+/// The switches on the bar of a recording and which keys it shows (SC-REQ-1102, 1154).
 pub(super) fn from_bar(switches: Switches) {
     from_helper(&Settings::SWITCHES, |next| next.set_switches(switches));
 }
@@ -620,7 +620,7 @@ pub(super) fn test_command(id: usize) -> isize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ft_shot_core::settings::Format;
+    use ft_shot_core::{record::Shown, settings::Format};
 
     fn home() -> Folders {
         Folders { pictures: r"C:\Pictures".into(), videos: r"C:\Videos".into() }
@@ -666,12 +666,12 @@ mod tests {
         let home = home();
         let ctx = context(&home);
         let old = Document::read(Some(source)).unwrap().effective(&ctx).0;
-        let defaults = Switches { system: true, microphone: false, keys: true, pointer: true };
+        let defaults = Switches { system: true, microphone: false, keys: true, shown: Shown::Shortcuts, pointer: true };
         assert_eq!(old.switches(), defaults);
         let mut next = old.clone();
-        next.set_switches(Switches { microphone: true, pointer: false, ..defaults });
+        next.set_switches(Switches { microphone: true, shown: Shown::All, pointer: false, ..defaults });
         let text = with_changes(Some(source), &Settings::SWITCHES, &old, &next, &ctx).unwrap().unwrap();
-        assert_eq!(text, r#"{"v":1,"data":{"quality":88,"record_microphone":true,"record_pointer":false}}"#);
+        assert_eq!(text, r#"{"v":1,"data":{"quality":88,"record_microphone":true,"record_shown":"all","record_pointer":false}}"#);
     }
 
     #[test]

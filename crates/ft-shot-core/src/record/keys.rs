@@ -5,9 +5,10 @@ use ft_common::{summon::Hotkey, tr};
 use serde::{Deserialize, Serialize};
 
 /// 顯示哪些按鍵.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Shown {
+    #[default]
     Shortcuts,
     All,
 }
