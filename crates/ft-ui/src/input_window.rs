@@ -373,6 +373,8 @@ struct Shared {
     acted: Cell<bool>,
     /// The panel's switches: a press on one of them is for the text as well.
     switches: RefCell<Option<String>>,
+    /// The text was for a switch, and is to go.
+    switched: Cell<bool>,
     /// The system rounds the native window's corners.
     rounded: Cell<bool>,
     pointer: Pointer,
@@ -409,10 +411,15 @@ impl InputHost for Heard {
         if let InputEvent::Panel(PanelEvent::Component(ft_plugin_core::ui::Event::Acted { id, action })) = &event {
             let first = self.shared.first.borrow().as_ref().is_some_and(|(of, first)| of == id && first == action);
             self.shared.acted.set(self.shared.acted.get() || first);
+            if first && self.shared.switches.borrow().is_some() {
+                self.shared.switched.set(true);
+            }
         }
         if let InputEvent::Panel(PanelEvent::Component(ft_plugin_core::ui::Event::RowClicked { list, .. } | ft_plugin_core::ui::Event::RowButton { list, .. })) = &event {
-            let switch = self.shared.switches.borrow().as_ref() == Some(list);
-            self.shared.acted.set(self.shared.acted.get() || switch);
+            if self.shared.switches.borrow().as_ref() == Some(list) {
+                self.shared.acted.set(true);
+                self.shared.switched.set(true);
+            }
         }
         self.host.event(event);
     }
@@ -1499,9 +1506,10 @@ impl Render for InputWindow {
             self.empty_box(cx);
         }
         // What was typed for a switch is done with: the arrows are for the next one, and Enter is not for the same again.
-        if scene.panel.is_some() && self.shared.switches.borrow().is_some() && self.shared.acted.get() {
+        // While an input method has a part of it, it waits: with that in it the text is another, which stays.
+        if self.shared.switched.get() && !self.field.read(cx).composing() {
+            self.shared.switched.set(false);
             self.empty_box(cx);
-            self.shared.acted.set(false);
         }
         if scene.travel.is_some() {
             let host = self.host.clone();
@@ -3345,6 +3353,29 @@ mod tests {
             redraw(cx, &view, window);
             assert_eq!((host.told(), shared.text.borrow().as_str()), (vec![wanted], ""));
         }
+        // Also where the plug-in shows something else by then. What an input method has begun meanwhile is not lost, and while it
+        // has, the text waits: taken back, the text goes.
+        let field = view.read_with(cx, |v, _| v.field.clone());
+        let compose = |text: &str, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| field.update(cx, |f, cx| gpui::EntityInputHandler::replace_and_mark_text_in_range(f, None, text, None, window, cx))).expect("the window");
+        };
+        let press = |cx: &mut TestAppContext| gpui::VisualTestContext::from_window(window, cx).simulate_click(dark.center(), Modifiers::none());
+        cx.simulate_keystrokes(window, "4 5");
+        press(cx);
+        *host.tree.borrow_mut() = Some(Rc::new(Tree { root: node("t", Kind::Text { text: "x".into(), style: pui::TextStyle::Body }) }));
+        redraw(cx, &view, window);
+        assert_eq!(shared.text.borrow().as_str(), "");
+        *host.tree.borrow_mut() = Some(Rc::new(tree("awake")));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "4 5");
+        compose("ni", cx);
+        press(cx);
+        redraw(cx, &view, window);
+        assert_eq!((shared.text.borrow().as_str(), field.read_with(cx, |f, _| f.composing())), ("45", true));
+        compose("", cx);
+        redraw(cx, &view, window);
+        assert_eq!((shared.text.borrow().as_str(), field.read_with(cx, |f, _| f.text().to_string())), ("", String::new()));
+        host.told();
         cx.simulate_keystrokes(window, "tab tab enter tab tab enter");
         assert_eq!(host.told(), [set("30"), card("dark")]);
         // The focus was on a card: a press gives it back to the box.
