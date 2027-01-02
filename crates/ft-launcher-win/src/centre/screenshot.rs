@@ -534,7 +534,7 @@ fn setting(k: Key, view: &View, defaults: Option<&Settings>) -> Setting {
             detail = if s.detect_windows {
                 tr!("也框出按钮、列表这类控件。只读取它们的位置，不读取文字。", "Outlines buttons, lists and the like too. Only reads where they are, never their text.").into()
             } else {
-                tr!("要先打开“窗口自动检测”。", "Turn on “Detect windows automatically” first.").into()
+                tr!("要先打开「窗口自动检测」。", "Turn on “Detect windows automatically” first.").into()
             };
             Set::Switch(s.detect_controls)
         }
