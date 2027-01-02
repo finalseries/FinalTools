@@ -190,12 +190,13 @@ impl Climbs {
     }
 }
 
-/// What this program had as it was judged last, and why that is too much if it is.
-#[derive(Clone, Debug)]
+/// What this program and the screenshot program had together as they were judged last, and how each of them rose where that is too much.
+#[derive(Clone, Copy, Debug)]
 struct Quiet {
     used: u64,
     at: u64,
-    climbs: Vec<String>,
+    main: Option<Climbed>,
+    shot: Option<Climbed>,
 }
 
 struct Hub {
@@ -655,13 +656,16 @@ pub(crate) fn windows(up: bool) {
 /// This program and the screenshot program, `each` as it was read, have `used` in memory with every window away.
 fn main_read(each: Each, used: u64) {
     let new = on(|h| {
-        let (own, at) = (std::process::id(), Instant::now());
-        let climbs = each.iter().filter_map(|(_, r)| {
-            let (of, says): (_, fn(&Climbed) -> String) = if r.pid == own { (&mut h.main_climbs, text::climbs) } else { (&mut h.shot_climbs, text::screenshot_climbs) };
-            of.read(r, at, MAIN).map(|c| says(&c))
-        });
-        let climbs = climbs.collect();
-        h.quiet = Some(Quiet { used, at: now(), climbs });
+        let at = Instant::now();
+        let mut quiet = Quiet { used, at: now(), main: None, shot: None };
+        for (_, r) in &each {
+            if r.pid == std::process::id() {
+                quiet.main = h.main_climbs.read(r, at, MAIN);
+            } else {
+                quiet.shot = h.shot_climbs.read(r, at, MAIN);
+            }
+        }
+        h.quiet = Some(quiet);
         newly(&mut h.main_since, health::of_memory(used, MAIN) == State::Unwell)
     });
     if let Some(since) = new.flatten() {
@@ -788,7 +792,7 @@ fn memory_why(state: State, used: u64, limit: u64, climbs: impl IntoIterator<Ite
 }
 
 fn main_now() -> Vec<PartNow> {
-    let quiet = on(|h| h.quiet.clone()).flatten();
+    let quiet = on(|h| h.quiet).flatten();
     let mut all = Vec::new();
     let one = |part, name: fn() -> &'static str, pid: u32| {
         let all = each_of(&[Member::of(pid)]);
@@ -798,8 +802,9 @@ fn main_now() -> Vec<PartNow> {
     let main = one(Part::Main, text::main, std::process::id());
     let (state, why, place) = match quiet {
         None => (State::Unjudged, vec![text::main_waits().to_string()], None),
-        Some(Quiet { used, at, climbs }) => {
+        Some(Quiet { used, at, main, shot }) => {
             let memory = health::of_memory(used, MAIN);
+            let climbs = main.as_ref().map(text::climbs).into_iter().chain(shot.as_ref().map(text::screenshot_climbs));
             let (state, mut why) = memory_why(memory, used, MAIN, climbs);
             let ago = health::ago(now(), at);
             why.push(if memory > State::Well { text::main_was(&ago) } else { text::main_was_well(&ago, used) });
@@ -1462,6 +1467,8 @@ mod tests {
         });
         main_read(vec![of(own, 1, 165), of(own + 1, 1, 155)], 40 * MB);
         assert!(matches!((main().state, &main().why[..]), (State::High, [why, _]) if why == "截图程序申请的内存一直在涨，从 100 MB 涨到 155 MB，涨了 5 次"), "{:?}", main().why);
+        // In the language there is by now.
+        lang::with(Lang::En, || assert!(main().why.iter().all(|why| why.is_ascii() || why.starts_with("The screenshot program’s reserved memory")), "{:?}", main().why));
         // It is not there any more.
         main_read(vec![of(own, 1, 165)], 40 * MB);
         assert_eq!(main().state, State::Well);
