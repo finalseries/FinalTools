@@ -17,8 +17,27 @@ allow = [
 ]
 confidence-threshold = 0.93
 unused-allowed-license = "allow"
-private = { ignore = true }       # this workspace's own crates (publish = false) may be under the GPL; dependencies may not
-exceptions = []                 # per-crate; each addition is a code-owner-reviewed PR
+# Per crate; each addition is a code-owner-reviewed PR. These are FinalTools' own: no dependency may be under the GPL.
+exceptions = [
+    { allow = ["GPL-3.0-only"], crate = "finaltools" },
+    { allow = ["GPL-3.0-only"], crate = "ft-actions-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-actions-win" },
+    { allow = ["GPL-3.0-only"], crate = "ft-clip-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-clip-win" },
+    { allow = ["GPL-3.0-only"], crate = "ft-files" },
+    { allow = ["GPL-3.0-only"], crate = "ft-files-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-launcher-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-launcher-win" },
+    { allow = ["GPL-3.0-only"], crate = "ft-notes-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-notes-win" },
+    { allow = ["GPL-3.0-only"], crate = "ft-prefs-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-screenshot" },
+    { allow = ["GPL-3.0-only"], crate = "ft-shot-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-shots-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-ui" },
+    { allow = ["GPL-3.0-only"], crate = "ft-update-core" },
+    { allow = ["GPL-3.0-only"], crate = "ft-update-win" },
+]
 
 [sources]
 unknown-registry = "deny"       # cargo-deny's default is "warn"
