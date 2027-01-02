@@ -942,7 +942,7 @@ enum Part {
 
 /// What a page is called, before the buttons beside it.
 fn page_title(title: &str) -> Div {
-    div().flex_1().min_w_0().pl(px(2.0)).text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(title))
+    div().flex_1().min_w_0().whitespace_nowrap().overflow_hidden().text_ellipsis().pl(px(2.0)).text_size(px(17.0)).line_height(px(24.0)).font_weight(FontWeight::SEMIBOLD).child(shared(title))
 }
 
 /// The parts of a page, each with whether a new block begins at it. The items between two titles, gaps, lists or

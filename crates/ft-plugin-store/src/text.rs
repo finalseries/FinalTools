@@ -94,7 +94,7 @@ pub const ENABLE: Text = Text::new("启用", "Use this extension");
 pub const KEYWORDS: Text = Text::new("触发关键字（用空格分隔）", "Keywords (separated by spaces)");
 pub const SAVE_KEYWORDS: Text = Text::new("保存关键字", "Save Keywords");
 pub const DEFAULT_KEYWORDS: Text = Text::new("恢复默认关键字", "Restore Default Keywords");
-pub const CHECK_UPDATES: Text = Text::new("检查扩展更新", "Check for Extension Updates");
+pub const CHECK_UPDATES: Text = Text::new("检查扩展更新", "Check for Updates");
 /// Before every install and update.
 pub const TRUST: Text = Text::new("扩展以你的身份运行，可以访问你的文件、网络和其他程序。请只安装你信任的扩展。", "Extensions run with your Windows account and can access your files, network, and other apps. Install only extensions you trust.");
 pub const BACKGROUND: Text = Text::new("此扩展会在后台持续运行。", "This extension keeps running in the background.");
@@ -161,7 +161,7 @@ pub const RECORD_UNKNOWN: Text = Text::new("无法读取扩展设置文件：本
 pub const REINSTALL: Text = Text::new("重新安装", "Reinstall");
 pub const NOT_LISTED: Text = Text::new("商店列表里没有这个扩展。", "This extension isn’t in the store.");
 pub const NOT_IN_STORE: Text = Text::new("商店列表里没有这个扩展，无法重新安装；可以移除它。", "This extension isn’t in the store, so it can’t be reinstalled. You can remove it.");
-pub const REINSTALL_NEEDS_LIST: Text = Text::new("获取扩展列表后可以重新安装（点击「检查扩展更新」）；也可以移除它。", "To reinstall this extension, click “Check for Extension Updates” to load the extension list. You can also remove it.");
+pub const REINSTALL_NEEDS_LIST: Text = Text::new("获取扩展列表后可以重新安装（点击「检查扩展更新」）；也可以移除它。", "To reinstall this extension, click “Check for Updates” to load the extension list. You can also remove it.");
 pub const DOWNLOAD_STOPPED: Text = Text::new("已停止下载扩展包。", "The extension download was stopped.");
 
 /// Installing from a folder or a zip of the person's own: the button, and what it asks.
