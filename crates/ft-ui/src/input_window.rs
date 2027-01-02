@@ -1804,20 +1804,7 @@ impl Render for InputWindow {
                         _ => {}
                     }
                 });
-                // Files dragged in from outside reach GPUI as a drag whose moves it makes up itself, and GPUI counts
-                // nothing as hovered while the last input was a key: after a typed keyword, nothing would take the
-                // drop. The drag's first made-up move is dispatched once more, after this one, as a mouse move of its
-                // own, so the pointer is the last input from then on.
-                window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
-                    if phase == DispatchPhase::Capture && cx.has_active_drag() && window.last_input_was_keyboard() {
-                        let again = e.clone();
-                        window.defer(cx, move |window, cx| {
-                            if cx.has_active_drag() {
-                                window.dispatch_event(PlatformInput::MouseMove(again), cx);
-                            }
-                        });
-                    }
-                });
+                files_are_held_by_the_pointer(window);
             },
         )
         .absolute()
@@ -1926,6 +1913,22 @@ impl Render for InputWindow {
             .child(glass::rim(&t, radius))
             .children(scene.fresh.and_then(|at| fresh::over(at, scene.still, &ground, radius)))
     }
+}
+
+/// Files dragged in from outside reach GPUI as a drag whose moves it makes up itself, and GPUI counts nothing as hovered while
+/// the last input was a key: after one, nothing would take the drop. The drag's first made-up move is dispatched once more,
+/// after this one, as a mouse move of its own, so the pointer is the last input from then on. Called where the window paints.
+pub(crate) fn files_are_held_by_the_pointer(window: &mut Window) {
+    window.on_mouse_event(move |e: &MouseMoveEvent, phase, window, cx| {
+        if phase == DispatchPhase::Capture && cx.has_active_drag() && window.last_input_was_keyboard() {
+            let again = e.clone();
+            window.defer(cx, move |window, cx| {
+                if cx.has_active_drag() {
+                    window.dispatch_event(PlatformInput::MouseMove(again), cx);
+                }
+            });
+        }
+    });
 }
 
 #[cfg(test)]

@@ -2343,6 +2343,7 @@ impl Render for Centre {
                 d.child(files_held(&scene.drops, glass::window_radius(self.rounded && !window.is_maximized()), &t).on_drop(move |paths: &ExternalPaths, _, _| host.event(roster::dropped_paths(paths))))
             })
             .children(sheet)
+            .child(canvas(|_, _, _| {}, |_, _, window, _| crate::input_window::files_are_held_by_the_pointer(window)).absolute().size_0())
             // The window's edge, as the input window's; a maximised window has none.
             .child(glass::rim(&t, glass::window_radius(self.rounded && !window.is_maximized())))
     }
@@ -2500,6 +2501,9 @@ mod tests {
             redraw(&view, &mut cx);
             host.told();
             for (at, page) in places.into_iter().zip([false, false, true]) {
+                // A key was the last thing pressed: the window is opened with one, mostly.
+                cx.simulate_keystrokes("tab");
+                host.told();
                 held(&mut cx, at);
                 let_go(&mut cx, at);
                 let told: Vec<_> = host.told().into_iter().filter(|e| matches!(e, Event::Dropped(_))).collect();
