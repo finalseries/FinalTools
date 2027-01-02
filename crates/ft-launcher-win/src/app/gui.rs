@@ -1140,9 +1140,11 @@ fn on_event(event: InputEvent, at: u32) {
             dispatch(Event::Pressed { spot, double, double_click_ms, made: at });
         }
         InputEvent::WindowDrag => {
-            PRESSED.with(|p| p.set(None));
-            dispatch(Event::Released { spot: Spot::Elsewhere });
-            move_window_from_pointer();
+            if !panel_open && with(|a| a.session.confirm().is_none()).unwrap_or(false) {
+                PRESSED.with(|p| p.set(None));
+                dispatch(Event::Released { spot: Spot::Elsewhere });
+                move_window_from_pointer();
+            }
         }
         InputEvent::LeftUp { line, pin } => {
             let clicked = clicked(PRESSED.with(|p| p.take()), line.map(|l| (l, pin)));

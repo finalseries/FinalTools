@@ -238,6 +238,8 @@ pub struct Scene {
     /// A panel is open under these lines (a confirm step's) and comes back after them: what the person typed and
     /// chose in it is kept.
     pub covered: bool,
+    /// The session's confirm step stands in the lines' place: a press there is its choice and moves no window.
+    pub confirm: bool,
     /// The window is on its way to another size: what is under the row is drawn at the size it ends with, and comes up.
     pub travel: Option<Travel>,
     /// An update the person asked for is in: how long ago the window first showed that, in seconds. The window has its effect
@@ -1748,7 +1750,7 @@ impl Render for InputWindow {
         // A press on the result lines or in their room moves the window once it crosses the drag threshold, as a
         // press on the row's caption does at once: a press that stays is a click on the line still. A panel and a
         // confirm step keep their own presses.
-        let list_room = scene.panel.is_none() && scene.question.is_none();
+        let list_room = scene.panel.is_none() && scene.question.is_none() && !scene.confirm;
         let (list_top, list_bottom, list_width) = (input_height, bar_top, width);
         let mouse = canvas(
             |_, _, _| (),
@@ -1773,7 +1775,7 @@ impl Render for InputWindow {
                         let from = pin.as_ref().and_then(|key| Some(rows.rows.first()?.1 + icons.iter().position(|p| p.key == *key)?));
                         pressed.drag.set(from.map(|from| Drag { from, to: from, start: e.position, phase: Phase::Pressed }));
                         let in_room = list_room && f32::from(e.position.y) >= list_top && f32::from(e.position.y) < list_bottom && f32::from(e.position.x) < list_width;
-                        let pulls = pick.is_none() && (line.is_some() || in_room);
+                        let pulls = list_room && pick.is_none() && (line.is_some() || in_room);
                         pressed.pull.set(pulls.then_some(Pull { start: e.position, moving: false }));
                         let pin = pin.or(cell);
                         host.event(InputEvent::LeftDown { line, pin, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
@@ -1836,7 +1838,7 @@ impl Render for InputWindow {
                     }
                     let (line, pick, cell) = at(e.position);
                     let pin = pick.and_then(|n| rows.icon(n)).map(|p| p.key.clone()).or(cell);
-                    let pulled = shared.pull.take().is_some_and(|p| p.moving);
+                    let pulled = e.button == MouseButton::Left && shared.pull.take().is_some_and(|p| p.moving);
                     if shared.see(e.position, &rows) {
                         window.refresh();
                     }
@@ -2676,8 +2678,8 @@ mod tests {
     }
 
     /// A host that draws a confirm step's three lines, or the lines it is given, and keeps what the window tells it.
-    /// With the last one set, all its lines show.
-    struct StepHost(RefCell<Vec<InputEvent>>, RefCell<Vec<Line>>, Cell<bool>);
+    /// With the third one set, all its lines show; with the fourth, it is the session's confirm step.
+    struct StepHost(RefCell<Vec<InputEvent>>, RefCell<Vec<Line>>, Cell<bool>, Cell<bool>);
 
     impl InputHost for StepHost {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
@@ -2685,7 +2687,7 @@ mod tests {
             let step = vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)];
             let lines = self.1.borrow().clone();
             let extent = Extent { top: 0, shown: 3, total: if lines.is_empty() || self.2.get() { 3 } else { 9 } };
-            Scene { lines: if lines.is_empty() { step } else { lines }, extent, ..Scene::default() }
+            Scene { lines: if lines.is_empty() { step } else { lines }, extent, confirm: self.3.get(), ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -2706,7 +2708,7 @@ mod tests {
     /// the room below the last line are no line.
     #[gpui::test]
     fn a_press_is_on_the_line_drawn_under_it(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let mut line_at = |y: f32| {
@@ -2735,7 +2737,7 @@ mod tests {
     #[gpui::test]
     fn a_press_beside_the_pinned_icons_is_on_no_line(cx: &mut TestAppContext) {
         let pins = Line::Pins { from: 0, across: 2, icons: vec![pin("a"), pin("b")], first: true, last: true };
-        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![pins]), Cell::default()));
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![pins]), Cell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let first = icon(cx, 0, 0, 2);
@@ -2754,7 +2756,7 @@ mod tests {
         let none = Modifiers::none();
         // The last is moved with no move told: the wheel is turned over the other icon.
         for (moved, wheel, redrawn, scrolls) in [(true, true, true, true), (true, true, false, true), (true, false, true, true), (false, true, true, true), (false, false, true, true), (true, true, false, false), (false, true, false, false)] {
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])]), Cell::default()));
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])]), Cell::default(), Cell::default()));
             host.2.set(!scrolls);
             let (shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
@@ -2786,7 +2788,7 @@ mod tests {
         let none = Modifiers::none();
         for (moved, turned, away) in [(false, false, false), (true, false, true), (false, false, true), (false, true, false)] {
             let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true), Cell::default()));
             let (shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
@@ -2811,7 +2813,7 @@ mod tests {
         let none = Modifiers::none();
         for (wheel, away, back) in [(false, true, false), (true, true, false), (false, true, true), (false, false, false)] {
             let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true), Cell::default()));
             let (_shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
@@ -2837,7 +2839,7 @@ mod tests {
         let none = Modifiers::none();
         for right_first in [false, true] {
             let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true), Cell::default()));
             let (_shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
@@ -2863,7 +2865,7 @@ mod tests {
     /// host opens nothing for it.
     #[gpui::test]
     fn a_drag_from_the_box_onto_a_line_is_told_as_it_went(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         cx.simulate_mouse_down(point(px(300.0), px(INPUT_HEIGHT / 2.0)), MouseButton::Left, gpui::Modifiers::none());
@@ -2877,7 +2879,7 @@ mod tests {
     #[gpui::test]
     fn dragging_the_lines_moves_the_window(cx: &mut TestAppContext) {
         let none = gpui::Modifiers::none();
-        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let line = point(px(200.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT));
@@ -2899,6 +2901,37 @@ mod tests {
         cx.simulate_mouse_move(room + point(px(0.0), px(DRAG_FROM)), Some(MouseButton::Left), none);
         cx.simulate_mouse_up(room + point(px(0.0), px(DRAG_FROM)), MouseButton::Left, none);
         assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: None, pin: None, double: false }, InputEvent::WindowDrag, InputEvent::LeftUp { line: None, pin: None }], "the room below the lines moves it too");
+    }
+
+    /// A press on a confirm step's choice or in a plug-in panel stays that press even when the pointer moves: it is
+    /// no window drag.
+    #[gpui::test]
+    fn a_confirm_step_and_a_panel_do_not_start_a_window_drag(cx: &mut TestAppContext) {
+        let none = gpui::Modifiers::none();
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::new(true)));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let choice = point(px(200.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT));
+        cx.simulate_mouse_down(choice, MouseButton::Left, none);
+        cx.simulate_mouse_move(choice + point(px(DRAG_FROM * 2.0), px(0.0)), Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(choice + point(px(DRAG_FROM * 2.0), px(0.0)), MouseButton::Left, none);
+        assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: Some(1), pin: None, double: false }, InputEvent::LeftUp { line: Some(1), pin: None }]);
+    }
+
+    /// Letting go of another button while the left one is held and may drag the window does not end that drag.
+    #[gpui::test]
+    fn another_buttons_release_keeps_the_line_pull(cx: &mut TestAppContext) {
+        let none = gpui::Modifiers::none();
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let line = point(px(200.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT));
+        cx.simulate_mouse_down(line, MouseButton::Left, none);
+        cx.simulate_mouse_down(line, MouseButton::Right, none);
+        cx.simulate_mouse_up(line, MouseButton::Right, none);
+        cx.simulate_mouse_move(line + point(px(DRAG_FROM), px(0.0)), Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(line + point(px(DRAG_FROM), px(0.0)), MouseButton::Left, none);
+        assert!(host.0.borrow().iter().any(|e| *e == InputEvent::WindowDrag), "{:?}", *host.0.borrow());
     }
 
     use crate::plugin_panel::{PanelEvent, PanelScene, BUTTON_HEIGHT};
@@ -2953,6 +2986,7 @@ mod tests {
                 chip: tree.as_ref().map(|_| "扩展".to_string()),
                 chip_close: tree.is_some(),
                 question: None,
+                confirm: false,
                 preview: None,
                 info: None,
                 hint: None,
