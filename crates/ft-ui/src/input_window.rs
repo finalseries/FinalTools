@@ -1443,7 +1443,8 @@ impl Render for InputWindow {
         let says = match chat {
             Some(_) if self.cards.is_empty() => tr!("问点什么", "Ask anything"),
             Some(_) => tr!("接着写你的问题", "Continue with your question"),
-            None if scene.chip_close || scene.covered => "",
+            None if scene.covered => "",
+            None if scene.chip_close => scene.panel.as_ref().map_or("", |p| p.tree.box_hint()),
             None => PLACEHOLDER.s(),
         };
         if let Some(chat) = chat.filter(|c| c.begins) {
@@ -3282,6 +3283,39 @@ mod tests {
         assert_eq!(host.told(), [press("t")]);
         gpui::VisualTestContext::from_window(window, cx).simulate_click(a.center(), Modifiers::none());
         assert_eq!(host.told(), [], "a large one is no button");
+    }
+
+    /// A switch is pressed with the pointer and the box keeps the focus. The arrows of the empty box go from one to the next, which
+    /// the plug-in is told, and Tab stops at each and at each of its choices.
+    #[gpui::test]
+    fn switches_are_pressed_and_gone_through(cx: &mut TestAppContext) {
+        let choice = |id: &str| pui::SwitchChoice { id: id.into(), label: "很长的名字".repeat(4), on: id == "60" };
+        let plain = |id: &str| pui::Switch { id: id.into(), title: "很长的名字".repeat(8), note: "x".into(), ..pui::Switch::default() };
+        let large = pui::Switch { value: "42".into(), unit: "分钟".into(), on: true, left: Some(70), choices: vec![choice("30"), choice("60")], ..plain("awake") };
+        let tree = |at: &str| Tree { root: node("s", Kind::Switches { switches: vec![large.clone(), plain("dark"), pui::Switch { enabled: false, ..plain("mic") }], at: at.into(), hint: "输入 45".into() }) };
+        let host = PanelHost::open(tree(""));
+        let (_shared, view, window) = panel_window(cx, host.clone());
+        assert_eq!(view.read_with(cx, |v, cx| v.field.read(cx).placeholder().to_string()), "输入 45");
+        let drawn = |id: &str, cx: &mut TestAppContext| view.read_with(cx, |v, _| v.panel.drawn(id)).unwrap();
+        let [all, awake, half, hour, dark, mic] = ["s", "s/awake", "s/awake/30", "s/awake/60", "s/dark", "s/mic"].map(|id| drawn(id, cx));
+        assert!(awake.right() < dark.left() && dark.bottom() < mic.top() && dark.size == mic.size && dark.right() <= all.right(), "{awake:?} {dark:?} {mic:?} in {all:?}");
+        assert!(awake.bottom() <= half.top() && half.right() < hour.left() && hour.right() < awake.right() && (half.size.width - hour.size.width).abs() < px(1.0), "{awake:?} {half:?} {hour:?}");
+        let card = |row: &str| PanelEvent::Component(pui::Event::RowClicked { list: "s".into(), row: row.into() });
+        let set = |button: &str| PanelEvent::Component(pui::Event::RowButton { list: "s".into(), row: "awake".into(), button: button.into() });
+        for (at, wanted) in [(awake, vec![card("awake")]), (half, vec![set("30")]), (dark, vec![card("dark")]), (mic, vec![])] {
+            gpui::VisualTestContext::from_window(window, cx).simulate_click(at.center(), Modifiers::none());
+            assert_eq!(host.told(), wanted);
+            assert_eq!(focused_control(cx, &view, window), None, "the box keeps the focus");
+        }
+        let goes = |to: &str| PanelEvent::Component(pui::Event::Chosen { id: "s".into(), option: to.into() });
+        cx.simulate_keystrokes(window, "right");
+        assert_eq!(host.told(), [goes("awake")], "none was marked");
+        *host.tree.borrow_mut() = Some(Rc::new(tree("awake")));
+        redraw(cx, &view, window);
+        cx.simulate_keystrokes(window, "right left down");
+        assert_eq!(host.told(), [goes("dark")], "nothing is left of it or under it");
+        cx.simulate_keystrokes(window, "tab tab enter tab tab enter");
+        assert_eq!(host.told(), [set("30"), card("dark")]);
     }
 
     /// What is too long is cut off: a line's right part, and two buttons side by side on each of two cards.
