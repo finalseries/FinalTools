@@ -113,6 +113,10 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **What types a character is not shown** unless all keys are. Whether Ctrl and Alt, or AltGr, type one is asked of the keyboard
   layout of the program in front, and the numbers of the keypad with Alt count as typing as well. A key with Shift alone is
   neither a shortcut nor a single key, so `Shift + Tab` is not shown (SC-REQ-1130).
+- **Which keys are shown is chosen in a panel beside their switch** (SC-REQ-1154), for nothing on the bar said that typing is left
+  out. Before the recording it is the setting. From the countdown on, this and the switches of the keys and the mouse are for that
+  film only, and a countdown that is cancelled brings back what the settings have. All keys bring a line that warns of passwords.
+  Where the bar would be in the film and there is no room for that line beside the region, they can not be chosen.
 - **A key can go up unseen**, in a program with more rights. After half a second without input the keys and buttons that are held
   are compared with what Windows says of them.
 - **The shortcut that ends the recording** is known to the host only. It comes with each action that starts something, and is left
@@ -138,7 +142,7 @@ The helper records, not the host, as for all pictures. The film goes from the th
 - **While a GIF is made, its name is that of a file put in order** (`（整理中）`, `.tmp`). What is left of one after a crash is
   removed with those at the next start.
 - **Recording once more starts from the running recording**: the film is thrown away, and the countdown begins with the same
-  marks, switches and volumes. From the notice at the end it is a new bar, with the marks and the settings as they were. That is
+  marks, switches, keys to show and volumes. From the notice at the end it is a new bar, with the marks and the settings as they were. That is
   only possible while the screens are the same as at the end.
 
 ## 3. Measured

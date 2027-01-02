@@ -1,23 +1,27 @@
 mod again;
 
 use super::{
-    bar::Hint,
-    controls::{After, Button, Face, LISTED},
+    bar::{self, Hint},
+    controls::{fits_beside, After, Button, Face, Panel, LISTED},
+    drawn,
     encode::{decoded, heard, pictures, probe, put_in_order, there, Error, Film, Writer},
     files,
     grab::{Look, Screen},
     hear::{unknown, Ear, Found, Microphones, Peaks, State as Hearing},
     job::{now, Job, Order, Plan, Stage, View},
     mouse::{note, Heard, On},
-    one_of, Ears, Open, Recording, Start, Strip, NOTE,
+    one_of, Ears, Open, Phase, Recording, Start, Strip, CLASS, NOTE,
 };
-use crate::{overlay::toolbar::Button as Mark, pin_window::NATIVE_TEST};
+use crate::{
+    overlay::toolbar::Button as Mark,
+    pin_window::{Window, NATIVE_TEST},
+};
 use ft_shot_core::{
     annotate::{AnnotateSession, Color, Mark as Shape, Tool},
     notice::Notice,
     record::{
-        nv12, sample, Choices, Ended, Format, Microphone, Rate, Shown, Sounds, Source, Switches,
-        Volume, HEARD, SECOND,
+        nv12, sample, Choices, Ended, Format, Microphone, Rate, Refusal, Shown, Sounds, Source,
+        Switches, Volume, HEARD, SECOND,
     },
     region::{DesktopRect, Layout, Monitor, Point},
     settings::Settings,
@@ -772,6 +776,7 @@ fn ears(sounds: Sounds, found: Found) -> Ears {
         system: false,
         microphone: false,
         keys: false,
+        shown: Shown::Shortcuts,
         pointer: false,
     };
     let mut ears = Ears::new(off, sounds, Format::Mp4).unwrap();
@@ -1022,6 +1027,102 @@ fn the_tools_and_the_panels_are_on_the_bar() {
     click(&mut this, Button::Annotate);
     draw(&mut this, (200, 200), (250, 250));
     assert!(blue(&this.over.marks()[3]));
+}
+
+fn shown_in(this: &Recording) -> Shown {
+    match &this.strip.face.as_ref().unwrap().panel {
+        Some(Panel::Keys(drawn)) => drawn.shown,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// SC-REQ-1131, 1137, 1154: before it records the choice is the setting.
+#[test]
+fn which_keys_are_shown_is_chosen_on_the_bar() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    let warns = |this: &Recording| {
+        let face = this.strip.face.as_ref().unwrap();
+        face.notes.contains(&bar::passwords())
+    };
+    let all = Button::Shown(Shown::All);
+    click(&mut this, Button::Sounds);
+    click(&mut this, Button::KeysPanel);
+    assert_eq!(this.panel, Some(Open::Keys));
+    assert!(shown_in(&this) == Shown::Shortcuts && !warns(&this));
+    click(&mut this, all);
+    assert!(shown_in(&this) == Shown::All && warns(&this));
+    assert_eq!(this.ears.stored.shown, Shown::All);
+    // The switch is the one on the bar. What is chosen does not turn it on.
+    click(&mut this, Button::Keys);
+    click(&mut this, Button::Shown(Shown::Shortcuts));
+    click(&mut this, all);
+    assert!(!this.drawn.keys && !warns(&this));
+    let stored = this.ears.stored;
+    assert!(!stored.keys && stored.shown == Shown::All && stored.pointer);
+    click(&mut this, Button::KeysPanel);
+    assert!(this.panel.is_none());
+}
+
+/// SC-REQ-1103, 1104: from the countdown on it is for this film.
+#[test]
+fn what_is_chosen_in_the_countdown_goes_with_it() {
+    let _guard = gdi();
+    let Some(mut this) = recording() else { return };
+    let (drawn, stored) = (this.drawn, this.ears.stored);
+    click(&mut this, Button::KeysPanel);
+    let number = Window::new(CLASS, WS_EX_TOPMOST | WS_EX_TRANSPARENT).unwrap();
+    this.phase = Phase::Counting {
+        until: now() + 60 * SECOND,
+        folder: PathBuf::new(),
+        number,
+        shown: 0,
+    };
+    poll(&mut this);
+    for button in [Button::Shown(Shown::All), Button::Keys, Button::Pointer] {
+        click(&mut this, button);
+    }
+    assert!(matches!(this.phase, Phase::Counting { .. }));
+    assert_eq!(shown_in(&this), Shown::All);
+    assert!(this.drawn.keys != drawn.keys && this.drawn.pointer != drawn.pointer);
+    assert_eq!(this.ears.stored, stored);
+    click(&mut this, Button::Cancel);
+    assert!(matches!(this.phase, Phase::Ready));
+    assert_eq!((this.drawn, this.ears.stored), (drawn, stored));
+}
+
+/// SC-REQ-1111: where the bar would be in the film, all keys are not taken if
+/// there is no room for the line that they bring.
+#[test]
+fn all_keys_are_not_taken_without_room_to_warn() {
+    let _guard = gdi();
+    let layout = Layout::new(vec![AWAY]).unwrap();
+    let region = |below| DesktopRect {
+        top: AWAY.rect.top + 20,
+        bottom: AWAY.rect.bottom - below,
+        ..REGION
+    };
+    let fits = |below, shown| fits_beside(&layout, region(below), shown);
+    // With less the bar is at the side, where there is room for both.
+    let tight = (20..400).find(|n| fits(*n, Shown::Shortcuts) && !fits(*n, Shown::All));
+    let tight = tight.unwrap();
+    for (below, taken) in [(tight, false), (400, true)] {
+        let Some(mut this) = recording_of(region(below), Shown::Shortcuts) else {
+            return;
+        };
+        this.strip.free = false;
+        this.show_keys(Shown::All);
+        assert_eq!(this.drawn.shown == Shown::All, taken);
+        assert!(this.cramped != taken && this.fits);
+    }
+    // And back, where that is what it takes to begin.
+    let Some(mut this) = recording_of(region(tight), Shown::All) else {
+        return;
+    };
+    (this.strip.free, this.fits) = (false, false);
+    assert_eq!(this.why_not(), Some(Refusal::NoRoom));
+    this.show_keys(Shown::Shortcuts);
+    assert_ne!(this.why_not(), Some(Refusal::NoRoom));
 }
 
 /// SC-REQ-1137, 1139: told to the host once the user lets go.

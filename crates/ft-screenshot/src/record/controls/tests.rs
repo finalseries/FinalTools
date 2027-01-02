@@ -6,6 +6,7 @@ use super::{
     toolbar::Button as Mark,
     *,
 };
+use ft_common::lang::{self, Lang};
 use ft_shot_core::record::{made_text, silent, Deaf, Ended, Refusal, SECOND};
 
 fn common(on: bool, tools: Tools) -> Common {
@@ -89,6 +90,14 @@ fn gif_panel(make: bool) -> Panel {
     })
 }
 
+fn keys_panel(shown: Shown) -> Panel {
+    Panel::Keys(Drawn {
+        keys: true,
+        shown,
+        pointer: true,
+    })
+}
+
 const ALL_AFTER: After = After {
     gif: false,
     film: true,
@@ -139,6 +148,16 @@ fn faces() -> Vec<Face> {
             Some(style_panel()),
         ),
         with(running(0, &open, false), &[], Some(sound_panel(2))),
+        with(
+            running(0, &open, false),
+            &[passwords()],
+            Some(keys_panel(Shown::All)),
+        ),
+        with(
+            Face::ready((64, 64), &closed, true, true),
+            &[],
+            Some(keys_panel(Shown::Shortcuts)),
+        ),
         Face::saving(),
         Face::told(Ended::Finished.text("錄屏 20261228-101112.mp4"), ALL_AFTER),
         with(
@@ -198,26 +217,27 @@ fn everything_is_on_one_bar() {
         Button::Sound(Source::Microphone),
         Button::Sounds,
         Button::Keys,
+        Button::KeysPanel,
         Button::Pointer,
     ];
     let closed = common(true, Tools::Closed);
     let ready = buttons(&Face::ready(SIZE, &closed, true, true));
-    assert_eq!(ready[..6], switches);
+    assert_eq!(ready[..7], switches);
     let last = [Button::Mp4, Button::Gif, Button::Cancel, Button::Start];
-    assert_eq!(ready[6..], last);
+    assert_eq!(ready[7..], last);
     let counting = buttons(&Face::counting(3, &closed, true));
     assert_eq!(counting, ready);
     let running = buttons(&Face::running(0, &closed, false));
-    assert_eq!(running[..6], switches);
+    assert_eq!(running[..7], switches);
     let last = [
         Button::Pause,
         Button::Again,
         Button::Abandon,
         Button::Finish,
     ];
-    assert_eq!(running[6..], last);
+    assert_eq!(running[7..], last);
     let paused = buttons(&Face::running(0, &closed, true));
-    assert_eq!(paused[6], Button::Resume);
+    assert_eq!(paused[7], Button::Resume);
     let open = buttons(&Face::running(0, &common(true, Tools::Open(MARKS)), false));
     let mut tools: Vec<_> = [
         Tool::Arrow,
@@ -293,6 +313,29 @@ fn every_button_takes_its_click_and_is_drawn() {
             plan.light(&mut pixels, [0; 2]).unwrap();
             assert!(pixels == dark);
         }
+    }
+}
+
+/// SC-REQ-1154: the warning is not cut off.
+#[test]
+fn what_is_said_of_the_keys_has_room() {
+    let _guard = gdi();
+    for lang in [Lang::Zh, Lang::En] {
+        lang::with(lang, || {
+            for dpi in [96, 120, 144, 192] {
+                let laid = Laid::of(&keys_panel(Shown::All), dpi);
+                let mut choices = 0;
+                for (part, r) in &laid.parts {
+                    if let Part::Explained(choice) = part {
+                        choices += 1;
+                        let room = r.width() - at(dpi, 40);
+                        assert!(wide(&choice.name, 13, dpi) <= room);
+                        assert!(wide(&choice.detail, 12, dpi) <= room, "{}", choice.detail);
+                    }
+                }
+                assert_eq!(choices, 2);
+            }
+        });
     }
 }
 

@@ -34,6 +34,14 @@ pub fn passwords() -> &'static str {
     )
 }
 
+/// The same beside the choice (SC-REQ-1154).
+pub fn typing() -> &'static str {
+    tr!(
+        "打字也显示，输入的密码也会录进去",
+        "Includes typing, even passwords"
+    )
+}
+
 /// Why there is no annotating (SC-EDGE-1113).
 pub fn unmarked() -> &'static str {
     tr!(
