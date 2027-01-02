@@ -234,22 +234,27 @@ impl OnTop {
     }
 
     /// Those asked besides that stayed on top though their owner came down are this program's own windows from here, for it put
-    /// them there. What is `apart` from them as well still is. How many.
+    /// them there. What they own of `apart` still is. How many.
     fn left(&mut self, desk: &impl Desk, besides: &[(Target, Since)], apart: &[Target]) -> usize {
         let was = self.ours.len();
         for (t, since) in besides {
             // One whose owner is on top goes when that does.
             if since.open() && self.kept(*t).is_none() && desk.target(t.window) == Some(*t) && desk.is_on_top(t.window) && Self::owners_on_top(desk, t.window).is_empty() {
-                self.ours.push(Kept { target: *t, apart: apart.to_vec() });
+                let its = |a: &&Target| Self::owners(desk, a.window).any(|o| o == t.window);
+                self.ours.push(Kept { target: *t, apart: apart.iter().filter(its).copied().collect() });
             }
         }
         self.ours.len() - was
     }
 
-    /// The owners of `window` that are on top, the nearest first. They keep it there as well.
+    /// The owners of `window`, the nearest first.
+    fn owners(desk: &impl Desk, window: isize) -> impl Iterator<Item = isize> + '_ {
+        std::iter::successors(desk.owner(window), |w| desk.owner(*w)).take(100)
+    }
+
+    /// Those of them that are on top. They keep it there as well.
     fn owners_on_top(desk: &impl Desk, window: isize) -> Vec<Target> {
-        let owners = std::iter::successors(desk.owner(window), |w| desk.owner(*w)).take(100);
-        owners.filter(|w| desk.is_on_top(*w)).filter_map(|w| desk.target(w)).collect()
+        Self::owners(desk, window).filter(|w| desk.is_on_top(*w)).filter_map(|w| desk.target(w)).collect()
     }
 
     /// REQ-361 and REQ-362: whether 窗口置顶 would put `target` on top now, or let it go.
@@ -424,6 +429,10 @@ impl OnTop {
     pub fn reordered(&mut self, desk: &impl Desk) -> bool {
         if self.ended {
             return false;
+        }
+        // What was on top by itself and came down is there because of its owner the next time.
+        for k in &mut self.ours {
+            k.apart.retain(|t| desk.is_on_top(t.window));
         }
         // One that nobody waited for any more came to it: it is like the others from here.
         self.asked.retain(|a| a.ticket.is_some() || a.of.iter().any(|one| !desk.is_on_top(one.target.window)));

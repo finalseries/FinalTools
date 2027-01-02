@@ -731,3 +731,31 @@ fn safe_313_what_stays_keeps_what_was_there_by_itself() {
     assert_eq!((desk.on_top(), kept(&top)), (vec![11, 12], vec![]));
     assert!(!top.unpin_all(&mut desk, 2));
 }
+
+/// 11 stays when 1 comes down, and another program takes down the one that was there by itself. The next pin of 1 puts that
+/// there, and it comes down with what it is there for.
+#[test]
+fn safe_313_what_was_there_by_itself_is_so_only_until_it_comes_down() {
+    // One that 11 owns, and one next to it.
+    for (owner, told) in [(11, true), (1, true), (1, false)] {
+        let (mut desk, mut top) = (desk(), OnTop::default());
+        desk.owns(1, 11);
+        desk.owns(owner, 12);
+        desk.puts_on_top(12);
+        toggled(&mut top, &mut desk, 1, 1);
+        desk.window(11).refuses = Some(Failure::Refused);
+        assert!(top.unpin_all(&mut desk, 2));
+        top.answer(&mut desk, 2);
+        assert_eq!((desk.on_top(), kept(&top)), (vec![11, 12], vec![11]));
+        desk.window(11).refuses = None;
+        desk.goes(12, To::Under);
+        if told {
+            top.reordered(&desk);
+        }
+        toggled(&mut top, &mut desk, 3, 1);
+        assert_eq!(desk.on_top(), [1, 11, 12]);
+        assert!(top.unpin_all(&mut desk, 4));
+        assert_eq!(top.answer(&mut desk, 4), Some(Answer::Unpinned { done: 2, stuck: 0 }));
+        assert!(desk.on_top().is_empty(), "{owner} {told}");
+    }
+}

@@ -70,7 +70,7 @@ So each window is asked by itself, with `SWP_NOOWNERZORDER`:
 - **On top:** the window, and then those it owns, the lowest first. Each goes over those before it, so the tool windows end up
   over their owner and in the order they had.
 - **Down:** the window, and then those it owns, except those that were on top before the pin. They are noted at the pin and stay,
-  with what they own. To one that is not on top it is nothing, so none has to be looked at first.
+  with what they own, until something takes them down. To one that is not on top it is nothing, so none has to be looked at first.
 
 Without a list of all windows nothing is asked, because what is to stay would not be known. One that stays on top when its owner
 came down is this program's from then on, if this program put the owner there: it is counted as 仍然置顶, and asked again the next time and at the end. A tool window that
