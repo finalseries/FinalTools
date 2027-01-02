@@ -49,3 +49,4 @@
 {"id":"a","kind":"actions","actions":[{"id":"b","label":"x","shortcut":"ctrl+d"},{"id":"c","label":"x","shortcut":"esc"}]}
 {"id":"a","kind":"text","text":"x","style":"display"}
 {"id":"a","kind":"switches","switches":[{"id":"b","title":"x","icon":{"source":"sent","picture":1},"on":true,"look":"works","note":"y","value":"42","unit":"z","left":70,"choices":[{"id":"c","label":"v","on":true}]},{"id":"d","title":"w","look":"stops","enabled":false},{"id":"e","title":"w","look":"plain"}],"at":"e","hint":"u"}
+{"id":"a","kind":"window","window":7,"height":240,"action":{"id":"b","label":"x"}}
