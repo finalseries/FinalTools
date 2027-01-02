@@ -297,6 +297,15 @@ impl Remote {
         true
     }
 
+    /// Whether FinalTools puts the `action` of a [`ft_plugin_core::ui::Kind::Window`] on the bar under it. One that does not shows the
+    /// window alone.
+    pub fn takes_bar(&self) -> bool {
+        #[cfg(windows)]
+        return self.link().is_none_or(|l| l.takes_bar());
+        #[cfg(not(windows))]
+        true
+    }
+
     /// Whether this FinalTools asks the plug-in while the person types ([`Plugin::ask`]). One from before it does not: there only
     /// its panel answers.
     pub fn takes_answers(&self) -> bool {

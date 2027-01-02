@@ -159,8 +159,8 @@ impl Panel {
         };
         if key == "enter" && (m.control && !m.shift || in_box && !m.control) {
             // The first action, from anywhere with Ctrl. It is on the panel's bar whether the panel is scrolled or not.
-            if let Some((of, all)) = &actions {
-                act(of, all[0]);
+            if let Some((of, first)) = tree.first_action() {
+                act(of, first);
                 return true;
             }
         }
@@ -396,7 +396,12 @@ impl Panel {
             footer::part(named(name), &action.label, keys, colour.into(), t, press).child(recorder(self.drawn.clone(), tile_of(id, &action.id))).into_any_element()
         };
         // A talk is asked from the box, over and over: there it says the key that does it there.
-        let keys = if tree.chat().is_some() && self.box_focus.is_focused(window) { "Enter" } else { FIRST_KEYS };
+        let keys = match tree.first_action() {
+            // The plug-in's own window has every key.
+            None => "",
+            Some(_) if tree.chat().is_some() && self.box_focus.is_focused(window) => "Enter",
+            Some(_) => FIRST_KEYS,
+        };
         let mut out: Vec<AnyElement> = listed.iter().map(|(_, all)| part("action", all[0], keys)).collect();
         if listed.is_some_and(|(_, all)| all.len() > 1) {
             let (of, all) = (id.to_string(), tree.clone());

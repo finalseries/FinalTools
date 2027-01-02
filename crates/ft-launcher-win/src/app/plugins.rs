@@ -6025,7 +6025,7 @@ mod panel_tests {
         // SAFETY: a class of Windows' own, and a window that is destroyed below, on this thread.
         let made = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), None, WS_POPUP, 0, 0, 10, 10, None, None, None, None) }.unwrap();
         let own = made.0 as usize as u64;
-        let tree = |window| Action::Ui(Tree { root: Node { id: "w".into(), kind: Kind::Window { window, height: 300, back: false, keys: false } } });
+        let tree = |window| Action::Ui(Tree { root: Node { id: "w".into(), kind: Kind::Window { window, height: 300, back: false, keys: false, action: None } } });
         let mut h = scripted(Box::new(move |got, _| {
             Ok(match got {
                 Got::Open => vec![tree(own)],

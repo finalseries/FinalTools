@@ -180,7 +180,9 @@ pub enum Kind {
     /// no use for as [`Event::Key`]. `height` is what it takes under the input row, in logical units, unless the manifest
     /// says `large`. With `back` Esc, and Backspace on the empty box, are told too instead of closing the panel: there is
     /// something in the plug-in to go back from. With `keys` every key is told, and the box takes none, for a plug-in that asks for
-    /// a shortcut: only Alt+F4 is still the host's.
+    /// a shortcut: only Alt+F4 is still the host's. `action` is one button on the host's bar under the panel, where the window cannot
+    /// reach, and is [`Event::Acted`] with this component's id. It has no `shortcut`, for the keys are the window's. A host whose `hello`
+    /// did not say `bar` shows the window without it.
     Window {
         window: u64,
         #[serde(default)]
@@ -189,6 +191,8 @@ pub enum Kind {
         back: bool,
         #[serde(default, skip_serializing_if = "is_false")]
         keys: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        action: Option<Action>,
     },
     /// Text of any number of lines the person edits, `lines` of them in sight. Its breaks are `\n` alone, both ways. Each
     /// change is [`Event::Changed`]; Enter is a new line, and Ctrl+Enter is [`Event::Submitted`] on a panel without
@@ -966,6 +970,12 @@ impl Tree {
         (!listed.is_empty()).then_some((id, listed))
     }
 
+    /// The action that Ctrl+Enter does, and Enter in the input box, enabled or not. None where the keys are the plug-in's own window's.
+    pub fn first_action(&self) -> Option<(&str, &Action)> {
+        let (id, listed) = self.listed_actions().filter(|_| !self.is_window())?;
+        Some((id, *listed.first()?))
+    }
+
     /// What Esc does in place of closing the panel, with the id of the panel's actions. None while it is not enabled.
     pub fn esc_action(&self) -> Option<(&str, &Action)> {
         let (id, all) = self.actions()?;
@@ -1360,9 +1370,16 @@ impl Node {
                     return Err(Fault::Spots(self.id.clone()));
                 }
             }
-            Kind::Window { window, .. } => {
+            Kind::Window { window, action, .. } => {
                 if *window == 0 || depth > 1 {
                     return Err(Fault::Window(self.id.clone()));
+                }
+                if let Some(action) = action {
+                    unique([action.id.as_str()].into_iter())?;
+                    text(&action.label, MAX_TEXT)?;
+                    if !action.shortcut.is_empty() {
+                        return Err(Fault::Actions(self.id.clone()));
+                    }
                 }
             }
             // What it names is looked at once the whole tree has passed ([`Tree::check`]).
@@ -1400,6 +1417,7 @@ impl Node {
         match &self.kind {
             Kind::Column { children } | Kind::Row { children } => children.iter().find_map(Node::actions),
             Kind::Actions { actions } => Some((&self.id, actions)),
+            Kind::Window { action: Some(action), .. } => Some((&self.id, std::slice::from_ref(action))),
             _ => None,
         }
     }
@@ -1841,16 +1859,33 @@ mod tests {
 
     #[test]
     fn a_window_is_the_whole_panel() {
-        let window = |window| node("w", Kind::Window { window, height: 300, back: false, keys: false });
+        let window = |window| node("w", Kind::Window { window, height: 300, back: false, keys: false, action: None });
         let alone = Tree { root: window(7) };
         assert_eq!(alone.check(), Ok(()));
         assert!(alone.is_window());
         assert_eq!(Tree { root: window(0) }.check(), Err(Fault::Window("w".into())));
         assert_eq!(Tree { root: column("c", vec![window(7)]) }.check(), Err(Fault::Window("w".into())));
         let short: Kind = serde_json::from_str(r#"{"kind":"window","window":7}"#).unwrap();
-        assert_eq!(short, Kind::Window { window: 7, height: 0, back: false, keys: false });
+        assert_eq!(short, Kind::Window { window: 7, height: 0, back: false, keys: false, action: None });
         let key = Event::Key { key: "up".into(), ctrl: false, alt: false, shift: false, win: false, held: false };
         assert_eq!(serde_json::to_string(&key).unwrap(), r#"{"kind":"key","key":"up"}"#);
+    }
+
+    #[test]
+    fn a_window_may_have_one_button_on_the_bar() {
+        let action = |id: &str, shortcut: &str, enabled| Action { id: id.into(), label: "x".into(), shortcut: shortcut.into(), enabled, danger: false };
+        let of = |action| Tree { root: node("w", Kind::Window { window: 7, height: 300, back: false, keys: false, action: Some(action) }) };
+        let t = of(action("play", "", true));
+        assert_eq!((t.check(), t.acts("w", "play"), t.acts("w", "x")), (Ok(()), true, false));
+        assert_eq!(t.listed_actions().map(|(id, all)| (id, all.len())), Some(("w", 1)));
+        assert_eq!((t.first_action(), t.esc_action()), (None, None), "the keys are the window's");
+        assert!(!of(action("play", "", false)).acts("w", "play"));
+        for keys in ["ctrl+d", ESC, "x"] {
+            assert_eq!(of(action("play", keys, true)).check(), Err(Fault::Actions("w".into())), "{keys}");
+        }
+        assert_eq!(of(action("a b", "", true)).check(), Err(Fault::Id("a b".into())));
+        assert!(of(Action { label: "x".repeat(MAX_TEXT + 1), ..action("play", "", true) }).check().is_err());
+        assert_eq!(serde_json::from_str::<Tree>(&serde_json::to_string(&t).unwrap()).unwrap(), t);
     }
 
     #[test]
