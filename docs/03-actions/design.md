@@ -73,7 +73,7 @@ So each window is asked by itself, with `SWP_NOOWNERZORDER`:
   with what they own. To one that is not on top it is nothing, so none has to be looked at first.
 
 Without a list of all windows nothing is asked, because what is to stay would not be known. One that stays on top when its owner
-came down is this program's from then on: it is counted as 仍然置顶, and asked again the next time and at the end. A tool window that
+came down is this program's from then on, if this program put the owner there: it is counted as 仍然置顶, and asked again the next time and at the end. A tool window that
 puts itself on top only after the pin cannot be told from one that is there because of its owner, and comes down with it.
 
 A window whose owner is on top cannot come down alone. 窗口置顶 takes the owner down as well, as the system does. 取消全部置顶 and

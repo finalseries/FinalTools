@@ -63,17 +63,9 @@ impl Desk for System {
             log(&format!("on top: the windows could not be listed, {:#010x}", e.code().0));
             Failure::Refused
         })?;
-        // The lowest first: each that comes down goes over those that did before.
+        // The lowest first: each that is asked goes over those before it.
         owned.reverse();
-        let mut family: Vec<(isize, isize)> = Vec::new();
-        let mut of = Some(window);
-        let mut next = 0;
-        while let Some(owner) = of {
-            family.extend(owned.extract_if(.., |(_, o)| *o == owner));
-            of = family.get(next).map(|(w, _)| *w);
-            next += 1;
-        }
-        Ok(family.into_iter().filter_map(|(w, owner)| Some((self.target(w)?, owner))).collect())
+        Ok(owned_by(window, owned).into_iter().filter_map(|(w, owner)| Some((self.target(w)?, owner))).collect())
     }
 
     fn ask(&mut self, window: isize, to: To) -> Result<(), Failure> {
@@ -91,6 +83,16 @@ impl Desk for System {
             if e.code() == E_ACCESSDENIED || outranks(hwnd(window)) { Failure::Elevated } else { Failure::Refused }
         })
     }
+}
+
+/// Of all windows that are owned, each with its owner, those that `window` owns, itself or through another. In the order
+/// given, but one that lies under its owner comes after it.
+fn owned_by(window: isize, mut owned: Vec<(isize, isize)>) -> Vec<(isize, isize)> {
+    let mut family: Vec<(isize, isize)> = Vec::new();
+    while let Some(next) = owned.iter().position(|(_, owner)| *owner == window || family.iter().any(|(w, _)| w == owner)) {
+        family.push(owned.remove(next));
+    }
+    family
 }
 
 /// The window that owns `window`.
@@ -841,6 +843,15 @@ mod tests {
         assert_eq!(hooks(), 1);
         told();
         assert_eq!((chosen(Chosen::ToRun), hooks()), (None, 0));
+    }
+
+    #[test]
+    fn req_361_windows_keep_their_order_whoever_owns_them() {
+        // 1 owns 11 and 13, and 11 owns 12, which lies between them.
+        assert_eq!(owned_by(1, vec![(11, 1), (12, 11), (21, 2), (13, 1)]), [(11, 1), (12, 11), (13, 1)]);
+        assert_eq!(owned_by(1, vec![(12, 11), (13, 1), (11, 1)]), [(13, 1), (11, 1), (12, 11)], "one that lies under its owner");
+        assert_eq!(owned_by(11, vec![(11, 1), (12, 11), (13, 1)]), [(12, 11)]);
+        assert_eq!(owned_by(5, vec![(6, 7), (7, 6)]), [], "none of its own");
     }
 
     /// The next one with its handle could not be told from it.

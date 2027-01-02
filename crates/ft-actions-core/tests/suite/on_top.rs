@@ -692,3 +692,42 @@ fn safe_313_nothing_is_asked_while_it_is_not_told_what_a_window_owns() {
     top.release_again(&mut desk);
     assert!(!top.still_there(&desk) && desk.on_top().is_empty());
 }
+
+/// 1 owns 11, which owns 12. The one between takes nothing it is asked.
+#[test]
+fn safe_313_what_stays_keeps_what_was_there_by_itself() {
+    let three = || {
+        let (mut desk, top) = (desk(), OnTop::default());
+        desk.owns(1, 11);
+        desk.owns(11, 12);
+        (desk, top)
+    };
+    // 12 was there by itself, which is still known when 11 alone is left of what this program put there.
+    let (mut desk, mut top) = three();
+    desk.puts_on_top(12);
+    toggled(&mut top, &mut desk, 1, 1);
+    desk.window(11).refuses = Some(Failure::Refused);
+    assert!(top.unpin_all(&mut desk, 2));
+    assert_eq!(top.answer(&mut desk, 2), Some(Answer::Unpinned { done: 1, stuck: 1 }));
+    desk.window(11).refuses = None;
+    assert!(top.unpin_all(&mut desk, 3));
+    assert_eq!(top.answer(&mut desk, 3), Some(Answer::Unpinned { done: 1, stuck: 0 }));
+    assert_eq!(desk.on_top(), [12]);
+
+    // 11 never went there, and 12 comes down all the same.
+    let (mut desk, mut top) = three();
+    desk.window(11).refuses = Some(Failure::Refused);
+    toggled(&mut top, &mut desk, 1, 1);
+    assert_eq!(desk.on_top(), [1, 12]);
+    assert!(top.unpin_all(&mut desk, 2));
+    assert_eq!(top.answer(&mut desk, 2), Some(Answer::Unpinned { done: 1, stuck: 0 }));
+    assert!(desk.on_top().is_empty());
+
+    // Their own program put all of them there: what stays is not this program's.
+    let (mut desk, mut top) = three();
+    desk.puts_on_top(1);
+    desk.window(11).refuses = Some(Failure::Refused);
+    assert_eq!(toggled(&mut top, &mut desk, 1, 1), Some(Answer::Changed { window: 1, on: false }));
+    assert_eq!((desk.on_top(), kept(&top)), (vec![11, 12], vec![]));
+    assert!(!top.unpin_all(&mut desk, 2));
+}

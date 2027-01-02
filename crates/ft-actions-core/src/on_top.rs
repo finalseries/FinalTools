@@ -35,8 +35,8 @@ pub trait Desk {
     fn is_on_top(&self, window: isize) -> bool;
     /// The window that owns it.
     fn owner(&self, window: isize) -> Option<isize>;
-    /// Every window it owns, itself or through another, each with its owner and after it, the lowest first. All of them, or why
-    /// that is not known.
+    /// Every window it owns, itself or through another, each with its owner and after it, and otherwise the lowest first. All
+    /// of them, or why that is not known.
     fn family(&self, window: isize) -> Result<Vec<(Target, isize)>, Failure>;
     /// Asks for it to go there. Returns at once, perhaps before it has.
     fn ask(&mut self, window: isize, to: To) -> Result<(), Failure>;
@@ -67,13 +67,15 @@ struct One {
     target: Target,
     on: bool,
     since: Since,
-    /// Those it owns that were asked to come down with it, and how they took it.
+    /// Those that were asked to come down with it, because this program put them there with their owner, and how they took it.
     besides: Vec<(Target, Since)>,
+    /// What was known to be on top by itself then.
+    apart: Vec<Target>,
 }
 
 impl One {
     fn new(target: Target, on: bool, since: Since) -> One {
-        One { target, on, since, besides: Vec::new() }
+        One { target, on, since, besides: Vec::new(), apart: Vec::new() }
     }
 
     /// Each that was asked, with what it is to be.
@@ -141,7 +143,8 @@ impl OnTop {
     /// The windows whose closing matters: those kept on top with what is apart from them, and those that have yet to answer.
     pub fn followed(&self) -> impl Iterator<Item = Target> + '_ {
         let kept = self.ours.iter().filter(|_| !self.ended).flat_map(|k| std::iter::once(k.target).chain(k.apart.iter().copied()));
-        kept.chain(self.asked_of().filter(|(.., since)| since.open()).map(|(t, ..)| t))
+        let asked = self.asked_of().filter(|(.., since)| since.open()).map(|(t, ..)| t);
+        kept.chain(asked).chain(self.asked.iter().flat_map(|a| &a.of).flat_map(|one| one.apart.iter().copied()))
     }
 
     /// What `target` is to be, while its answer is waited for.
@@ -171,29 +174,33 @@ impl OnTop {
         self.ours.retain(|k| k.target != target);
     }
 
-    /// Those that `target` owns and that are on top though it is not.
-    fn apart(desk: &impl Desk, target: Target) -> Result<Vec<Target>, Failure> {
+    /// Those of its `family` that are on top though it is not.
+    fn apart(desk: &impl Desk, family: &[(Target, isize)]) -> Vec<Target> {
         let (mut apart, mut with) = (Vec::new(), Vec::new());
-        for (t, owner) in desk.family(target.window)? {
-            if with.contains(&owner) {
+        for (t, owner) in family {
+            if with.contains(owner) {
                 with.push(t.window);
             } else if desk.is_on_top(t.window) {
                 with.push(t.window);
-                apart.push(t);
+                apart.push(*t);
             }
         }
-        Ok(apart)
+        apart
     }
 
-    /// Asks `target` to go over the others, and then each that it owns, so that those stay over it.
-    fn raise(desk: &mut impl Desk, target: Target) -> Result<(), Failure> {
-        let family = desk.family(target.window)?;
+    /// All that is known to be on top by itself.
+    fn all_apart(&self) -> Vec<Target> {
+        self.ours.iter().flat_map(|k| k.apart.iter().copied()).collect()
+    }
+
+    /// Asks `target` to go over the others, and then each of its `family`, so that those stay over it.
+    fn raise(desk: &mut impl Desk, target: Target, family: &[(Target, isize)]) -> Result<(), Failure> {
         if desk.target(target.window) != Some(target) {
             return Err(Failure::NoWindow);
         }
         desk.ask(target.window, To::Over)?;
         for (t, _) in family {
-            if desk.target(t.window) == Some(t) {
+            if desk.target(t.window) == Some(*t) {
                 // One that refuses is where it was, as if it had been there before.
                 let _ = desk.ask(t.window, To::Over);
             }
@@ -216,7 +223,8 @@ impl OnTop {
                 stay.push(t.window);
             } else if desk.target(t.window) == Some(t) {
                 let took = desk.ask(t.window, To::Under).is_ok();
-                if !took {
+                // What it owns is over it, wherever it is.
+                if !took && desk.is_on_top(t.window) {
                     stay.push(t.window);
                 }
                 asked.push((t, if took { Since::Nothing } else { Since::Refused }));
@@ -226,13 +234,13 @@ impl OnTop {
     }
 
     /// Those asked besides that stayed on top though their owner came down are this program's own windows from here, for it put
-    /// them there. How many.
-    fn left(&mut self, desk: &impl Desk, besides: &[(Target, Since)]) -> usize {
+    /// them there. What is `apart` from them as well still is. How many.
+    fn left(&mut self, desk: &impl Desk, besides: &[(Target, Since)], apart: &[Target]) -> usize {
         let was = self.ours.len();
         for (t, since) in besides {
             // One whose owner is on top goes when that does.
             if since.open() && self.kept(*t).is_none() && desk.target(t.window) == Some(*t) && desk.is_on_top(t.window) && Self::owners_on_top(desk, t.window).is_empty() {
-                self.ours.push(Kept { target: *t, apart: Vec::new() });
+                self.ours.push(Kept { target: *t, apart: apart.to_vec() });
             }
         }
         self.ours.len() - was
@@ -260,12 +268,13 @@ impl OnTop {
         let on = self.next(desk, target);
         let mut one = One::new(target, on, Since::Nothing);
         if on {
+            let family = desk.family(target.window)?;
             let apart = match self.kept(target) {
                 // On its way down, it is not known any more which of them are on top by themselves.
                 Some(k) if self.awaited(target).is_some() => k.apart.clone(),
-                _ => Self::apart(desk, target)?,
+                _ => Self::apart(desk, &family),
             };
-            Self::raise(desk, target)?;
+            Self::raise(desk, target, &family)?;
             // From here, so that a program that ends before the answer lets it go as well. One that is gone had this handle.
             self.ours.retain(|k| k.target.window != target.window);
             self.ours.push(Kept { target, apart });
@@ -278,12 +287,14 @@ impl OnTop {
                 }
                 desk.ask(target.window, To::UnderWithOwners)?;
             } else {
-                for o in owners {
-                    one.besides.extend(self.lower(desk, o)?);
+                one.apart = self.all_apart();
+                for t in owners.into_iter().chain([target]) {
+                    let besides = self.lower(desk, t)?;
+                    // Of a window that somebody else put on top, those are somebody else's too.
+                    if self.kept(t).is_some() {
+                        one.besides.extend(besides.into_iter().filter(|(t, _)| *t != target));
+                    }
                 }
-                one.besides.extend(self.lower(desk, target)?);
-                // It is not besides itself.
-                one.besides.retain(|(t, _)| *t != target);
             }
         }
         self.mark(|t| *t == target, Since::AskedAgain);
@@ -320,7 +331,7 @@ impl OnTop {
                 continue;
             }
             match self.lower(desk, t) {
-                Ok(besides) => held.push(One { target: t, on: false, since: Since::Nothing, besides }),
+                Ok(besides) => held.push(One { target: t, on: false, since: Since::Nothing, besides, apart: self.all_apart() }),
                 Err(Failure::NoWindow) => {}
                 Err(_) => held.push(One::new(t, false, Since::Refused)),
             }
@@ -343,7 +354,7 @@ impl OnTop {
         if asked.all {
             return Some(self.unpinned(desk, asked.of));
         }
-        let One { target, on, since, besides } = asked.of.into_iter().next()?;
+        let One { target, on, since, besides, apart } = asked.of.into_iter().next()?;
         let window = target.window;
         Some(match since {
             Since::AskedAgain => Answer::TakenBack,
@@ -358,21 +369,22 @@ impl OnTop {
                 match (on, now) {
                     (true, false) => match self.lower(desk, target) {
                         Ok(besides) => {
+                            let apart = self.all_apart();
                             self.drop_it(target);
                             let refused: Vec<_> = besides.into_iter().filter(|(_, since)| *since == Since::Refused).collect();
-                            self.left(desk, &refused);
+                            self.left(desk, &refused, &apart);
                         }
                         Err(Failure::NoWindow) => self.drop_it(target),
                         // It may still go there, and is then to be let go of like the others.
                         Err(_) => self.asked.push(Asked::unwaited(target, true, Since::Nothing)),
                     },
                     (false, true) => {
-                        let _ = Self::raise(desk, target);
+                        let _ = desk.family(window).and_then(|family| Self::raise(desk, target, &family));
                     }
                     (true, true) => {}
                     (false, false) => {
                         self.drop_it(target);
-                        self.left(desk, &besides);
+                        self.left(desk, &besides, &apart);
                     }
                 }
                 if now == on { Answer::Changed { window, on } } else { Answer::Failed(Failure::Refused) }
@@ -384,7 +396,7 @@ impl OnTop {
     fn unpinned(&mut self, desk: &impl Desk, of: Vec<One>) -> Answer {
         let (mut done, mut stuck) = (0, 0);
         let again = of.iter().any(|one| one.since == Since::AskedAgain);
-        for One { target: t, since, besides, .. } in of.into_iter().filter(|one| one.since.open()) {
+        for One { target: t, since, besides, apart, .. } in of.into_iter().filter(|one| one.since.open()) {
             let same = desk.target(t.window) == Some(t);
             if same && (desk.is_on_top(t.window) || since == Since::Refused && self.awaited(t).is_some()) {
                 stuck += 1;
@@ -392,7 +404,7 @@ impl OnTop {
             }
             done += usize::from(same);
             self.drop_it(t);
-            stuck += self.left(desk, &besides);
+            stuck += self.left(desk, &besides, &apart);
         }
         if again && done + stuck == 0 { Answer::TakenBack } else { Answer::Unpinned { done, stuck } }
     }
@@ -400,8 +412,9 @@ impl OnTop {
     /// The system says that `window` was closed: whatever has its handle next is another one.
     pub fn closed(&mut self, window: isize) {
         self.ours.retain(|k| k.target.window != window);
-        for k in &mut self.ours {
-            k.apart.retain(|t| t.window != window);
+        let known = self.ours.iter_mut().map(|k| &mut k.apart).chain(self.asked.iter_mut().flat_map(|a| &mut a.of).map(|one| &mut one.apart));
+        for apart in known {
+            apart.retain(|t| t.window != window);
         }
         self.mark(|t| t.window == window, Since::Closed);
     }
