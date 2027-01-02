@@ -383,6 +383,13 @@ more than 32 units after its text, and what the bar at the bottom leaves free. A
 is that a selection cannot begin that far after the text; it begins on the text, just after it, or with the keys. These
 places answer as a caption, so the system does the move, and the pointer is an arrow over the box's part of them.
 
+The input window is also taken hold of on its result lines and in the room below them while no panel or confirm step is
+open: a press there moves past the same drag distance as a pinned icon before it moves the window, and until then letting
+go is a click on that line still. Once it moves the host starts the system's move from the pointer where it is, so the
+window goes with the pointer as it does from a caption, the drop is remembered as any drag, and letting go opens nothing
+and tells no release of the line. A press on a pinned icon drags the icon, and a panel and a confirm step keep their own
+presses.
+
 **Bound to entries.** An item menu, and every action that comes back later, is bound to the entry's key and
 never to a row number: the menu shown is remembered with its entry, a choice counts only when it was offered
 for that entry in that menu, and it does nothing once the entry is gone. The alias prompt's answer and the

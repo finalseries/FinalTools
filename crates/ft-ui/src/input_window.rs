@@ -238,6 +238,8 @@ pub struct Scene {
     /// A panel is open under these lines (a confirm step's) and comes back after them: what the person typed and
     /// chose in it is kept.
     pub covered: bool,
+    /// The session's confirm step stands in the lines' place: a press there is its choice and moves no window.
+    pub confirm: bool,
     /// The window is on its way to another size: what is under the row is drawn at the size it ends with, and comes up.
     pub travel: Option<Travel>,
     /// An update the person asked for is in: how long ago the window first showed that, in seconds. The window has its effect
@@ -301,6 +303,9 @@ pub enum InputEvent {
     /// The pinned icon with this key was dragged to the place of the one with the key `to`, in a frame of this stamp
     /// ([`Scene::pins_stamp`]).
     PinDragged { key: String, to: String, stamp: u64 },
+    /// The left button went down on the result lines or in their room and moved past the drag threshold: the host
+    /// starts moving the window from the pointer where it is now. The press opens nothing and tells no release.
+    WindowDrag,
     /// The pointer went to the pinned icon with this key, which is the one the keys go on from.
     PinPointed(String),
     /// The wheel turned: the lines are to move by this many, down when above 0. Told only while there are lines that do
@@ -392,8 +397,24 @@ struct Shared {
     /// The last [`InputEvent::GaugeOver`] had one.
     gauge_told: Cell<bool>,
     drag: Cell<Option<Drag>>,
+    /// A press that may move the window went down here, on the result lines or in their room.
+    pull: Cell<Option<Pull>>,
     /// An icon was dragged since the right button went down: letting that go opens no menu, whichever is let go first.
     no_menu: Cell<bool>,
+}
+
+/// The left button went down on the result lines or in their room, and where it went down; `moving` says the drag
+/// threshold was crossed and the host was told to move the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pull {
+    start: gpui::Point<Pixels>,
+    moving: bool,
+}
+
+impl Pull {
+    fn far(&self, p: gpui::Point<Pixels>) -> bool {
+        f32::from(p.x - self.start.x).hypot(f32::from(p.y - self.start.y)) >= DRAG_FROM
+    }
 }
 
 /// The host as the window tells it: what sends the text in the box is noted on the way.
@@ -596,6 +617,7 @@ impl Shared {
         self.leaves.set(false);
         self.gauge.set(None);
         self.drag.set(None);
+        self.pull.set(None);
         self.no_menu.set(false);
     }
 
@@ -1725,6 +1747,11 @@ impl Render for InputWindow {
             });
             div().flex_none().ml(px(GAP)).flex().items_center().gap(px(gauge::GAP)).children(pin).children(drawn)
         });
+        // A press on the result lines or in their room moves the window once it crosses the drag threshold, as a
+        // press on the row's caption does at once: a press that stays is a click on the line still. A panel and a
+        // confirm step keep their own presses.
+        let list_room = scene.panel.is_none() && scene.question.is_none() && !scene.confirm;
+        let (list_top, list_bottom, list_width) = (input_height, bar_top, width);
         let mouse = canvas(
             |_, _, _| (),
             move |_, _, window, _| {
@@ -1747,6 +1774,9 @@ impl Render for InputWindow {
                         // Its place as the host had it, which is another one while a drag's picture still stands.
                         let from = pin.as_ref().and_then(|key| Some(rows.rows.first()?.1 + icons.iter().position(|p| p.key == *key)?));
                         pressed.drag.set(from.map(|from| Drag { from, to: from, start: e.position, phase: Phase::Pressed }));
+                        let in_room = list_room && f32::from(e.position.y) >= list_top && f32::from(e.position.y) < list_bottom && f32::from(e.position.x) < list_width;
+                        let pulls = list_room && pick.is_none() && (line.is_some() || in_room);
+                        pressed.pull.set(pulls.then_some(Pull { start: e.position, moving: false }));
                         let pin = pin.or(cell);
                         host.event(InputEvent::LeftDown { line, pin, double: e.click_count >= 2 && e.click_count.is_multiple_of(2) });
                     }
@@ -1760,6 +1790,7 @@ impl Render for InputWindow {
                     let lines = if extent.scrolls() && on_lines { for_wheel.wheel.rows(e.delta, LINE_HEIGHT, extent.shown) } else { 0 };
                     // Other icons come under the pointer where lines go by. A drag ends where nothing scrolls too; a press
                     // that has not moved is a click still, and no drag.
+                    for_wheel.pull.set(None);
                     for_wheel.see(e.position, &rows);
                     match for_wheel.drag.get() {
                         Some(d) if lines == 0 && d.phase.clicks() => for_wheel.drag.set(Some(Drag { phase: Phase::Click, ..d })),
@@ -1787,9 +1818,14 @@ impl Render for InputWindow {
                     }
                     if e.pressed_button == Some(MouseButton::Left) {
                         again |= moved.see(e.position, &rows);
+                        if let Some(pull) = moved.pull.get().filter(|p| !p.moving && p.far(e.position)) {
+                            moved.pull.set(Some(Pull { moving: true, ..pull }));
+                            over_host.event(InputEvent::WindowDrag);
+                        }
                     } else {
                         // Let go of where the window was not told.
                         again |= moved.drag.take().is_some();
+                        moved.pull.set(None);
                     }
                     if again {
                         window.refresh();
@@ -1802,10 +1838,16 @@ impl Render for InputWindow {
                     }
                     let (line, pick, cell) = at(e.position);
                     let pin = pick.and_then(|n| rows.icon(n)).map(|p| p.key.clone()).or(cell);
+                    let pulled = e.button == MouseButton::Left && shared.pull.take().is_some_and(|p| p.moving);
                     if shared.see(e.position, &rows) {
                         window.refresh();
                     }
                     match e.button {
+                        // The window moved from the press; letting go opens nothing, wherever the pointer is.
+                        MouseButton::Left if pulled => {
+                            host.event(InputEvent::LeftUp { line: None, pin: None });
+                            window.refresh();
+                        }
                         MouseButton::Left => match shared.drag.take().filter(|d| !d.phase.clicks()) {
                             // A drag is no click, wherever it ends.
                             Some(d) => {
@@ -2636,8 +2678,8 @@ mod tests {
     }
 
     /// A host that draws a confirm step's three lines, or the lines it is given, and keeps what the window tells it.
-    /// With the last one set, all its lines show.
-    struct StepHost(RefCell<Vec<InputEvent>>, RefCell<Vec<Line>>, Cell<bool>);
+    /// With the third one set, all its lines show; with the fourth, it is the session's confirm step.
+    struct StepHost(RefCell<Vec<InputEvent>>, RefCell<Vec<Line>>, Cell<bool>, Cell<bool>);
 
     impl InputHost for StepHost {
         fn scene(&self, _: i32, _: i32, _: f32) -> Scene {
@@ -2645,7 +2687,7 @@ mod tests {
             let step = vec![Line::Status("确定要关机吗？".into()), choice("取消", true), choice("关机", false)];
             let lines = self.1.borrow().clone();
             let extent = Extent { top: 0, shown: 3, total: if lines.is_empty() || self.2.get() { 3 } else { 9 } };
-            Scene { lines: if lines.is_empty() { step } else { lines }, extent, ..Scene::default() }
+            Scene { lines: if lines.is_empty() { step } else { lines }, extent, confirm: self.3.get(), ..Scene::default() }
         }
 
         fn event(&self, event: InputEvent) {
@@ -2666,7 +2708,7 @@ mod tests {
     /// the room below the last line are no line.
     #[gpui::test]
     fn a_press_is_on_the_line_drawn_under_it(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let mut line_at = |y: f32| {
@@ -2695,7 +2737,7 @@ mod tests {
     #[gpui::test]
     fn a_press_beside_the_pinned_icons_is_on_no_line(cx: &mut TestAppContext) {
         let pins = Line::Pins { from: 0, across: 2, icons: vec![pin("a"), pin("b")], first: true, last: true };
-        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![pins]), Cell::default()));
+        let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![pins]), Cell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         let first = icon(cx, 0, 0, 2);
@@ -2714,7 +2756,7 @@ mod tests {
         let none = Modifiers::none();
         // The last is moved with no move told: the wheel is turned over the other icon.
         for (moved, wheel, redrawn, scrolls) in [(true, true, true, true), (true, true, false, true), (true, false, true, true), (false, true, true, true), (false, false, true, true), (true, true, false, false), (false, true, false, false)] {
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])]), Cell::default()));
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row(0, ["a", "b"]), row(2, ["c", "d"])]), Cell::default(), Cell::default()));
             host.2.set(!scrolls);
             let (shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
@@ -2746,7 +2788,7 @@ mod tests {
         let none = Modifiers::none();
         for (moved, turned, away) in [(false, false, false), (true, false, true), (false, false, true), (false, true, false)] {
             let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true), Cell::default()));
             let (shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
@@ -2771,7 +2813,7 @@ mod tests {
         let none = Modifiers::none();
         for (wheel, away, back) in [(false, true, false), (true, true, false), (false, true, true), (false, false, false)] {
             let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true), Cell::default()));
             let (_shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
@@ -2797,7 +2839,7 @@ mod tests {
         let none = Modifiers::none();
         for right_first in [false, true] {
             let row = Line::Pins { from: 0, across: 2, icons: ["a", "b"].map(pin).to_vec(), first: true, last: true };
-            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true)));
+            let host = Rc::new(StepHost(RefCell::new(Vec::new()), RefCell::new(vec![row]), Cell::new(true), Cell::default()));
             let (_shared, _view, window) = window(cx, host.clone());
             let cx = &mut gpui::VisualTestContext::from_window(window, cx);
             let (first, second) = (icon(cx, 0, 0, 2), icon(cx, 0, 1, 2));
@@ -2823,12 +2865,73 @@ mod tests {
     /// host opens nothing for it.
     #[gpui::test]
     fn a_drag_from_the_box_onto_a_line_is_told_as_it_went(cx: &mut TestAppContext) {
-        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default()));
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::default()));
         let (_shared, _view, window) = window(cx, host.clone());
         let cx = &mut gpui::VisualTestContext::from_window(window, cx);
         cx.simulate_mouse_down(point(px(300.0), px(INPUT_HEIGHT / 2.0)), MouseButton::Left, gpui::Modifiers::none());
         cx.simulate_mouse_up(point(px(300.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT)), MouseButton::Left, gpui::Modifiers::none());
         assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: None, pin: None, double: false }, InputEvent::LeftUp { line: Some(1), pin: None }]);
+    }
+
+    /// A press on a result line or in the room below the lines stays a click until it moves past the drag threshold;
+    /// then the window moves from the pointer and letting go opens nothing. A small move before the threshold is a
+    /// click on the line it started on still.
+    #[gpui::test]
+    fn dragging_the_lines_moves_the_window(cx: &mut TestAppContext) {
+        let none = gpui::Modifiers::none();
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let line = point(px(200.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT));
+        cx.simulate_mouse_down(line, MouseButton::Left, none);
+        cx.simulate_mouse_move(line + point(px(DRAG_FROM - 1.0), px(0.0)), Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(line + point(px(DRAG_FROM - 1.0), px(0.0)), MouseButton::Left, none);
+        assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: Some(1), pin: None, double: false }, InputEvent::LeftUp { line: Some(1), pin: None }], "a short move is still a click");
+
+        host.0.borrow_mut().clear();
+        cx.simulate_mouse_down(line, MouseButton::Left, none);
+        cx.simulate_mouse_move(line + point(px(DRAG_FROM), px(0.0)), Some(MouseButton::Left), none);
+        cx.simulate_mouse_move(line + point(px(DRAG_FROM * 3.0), px(0.0)), Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(line + point(px(DRAG_FROM * 3.0), px(0.0)), MouseButton::Left, none);
+        assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: Some(1), pin: None, double: false }, InputEvent::WindowDrag, InputEvent::LeftUp { line: None, pin: None }], "one drag for the press");
+
+        host.0.borrow_mut().clear();
+        let room = point(px(200.0), px(INPUT_HEIGHT + 4.0 * LINE_HEIGHT));
+        cx.simulate_mouse_down(room, MouseButton::Left, none);
+        cx.simulate_mouse_move(room + point(px(0.0), px(DRAG_FROM)), Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(room + point(px(0.0), px(DRAG_FROM)), MouseButton::Left, none);
+        assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: None, pin: None, double: false }, InputEvent::WindowDrag, InputEvent::LeftUp { line: None, pin: None }], "the room below the lines moves it too");
+    }
+
+    /// A press on a confirm step's choice or in a plug-in panel stays that press even when the pointer moves: it is
+    /// no window drag.
+    #[gpui::test]
+    fn a_confirm_step_and_a_panel_do_not_start_a_window_drag(cx: &mut TestAppContext) {
+        let none = gpui::Modifiers::none();
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::new(true)));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let choice = point(px(200.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT));
+        cx.simulate_mouse_down(choice, MouseButton::Left, none);
+        cx.simulate_mouse_move(choice + point(px(DRAG_FROM * 2.0), px(0.0)), Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(choice + point(px(DRAG_FROM * 2.0), px(0.0)), MouseButton::Left, none);
+        assert_eq!(*host.0.borrow(), [InputEvent::LeftDown { line: Some(1), pin: None, double: false }, InputEvent::LeftUp { line: Some(1), pin: None }]);
+    }
+
+    /// Letting go of another button while the left one is held and may drag the window does not end that drag.
+    #[gpui::test]
+    fn another_buttons_release_keeps_the_line_pull(cx: &mut TestAppContext) {
+        let none = gpui::Modifiers::none();
+        let host = Rc::new(StepHost(RefCell::default(), RefCell::default(), Cell::default(), Cell::default()));
+        let (_shared, _view, window) = window(cx, host.clone());
+        let cx = &mut gpui::VisualTestContext::from_window(window, cx);
+        let line = point(px(200.0), px(INPUT_HEIGHT + 1.5 * LINE_HEIGHT));
+        cx.simulate_mouse_down(line, MouseButton::Left, none);
+        cx.simulate_mouse_down(line, MouseButton::Right, none);
+        cx.simulate_mouse_up(line, MouseButton::Right, none);
+        cx.simulate_mouse_move(line + point(px(DRAG_FROM), px(0.0)), Some(MouseButton::Left), none);
+        cx.simulate_mouse_up(line + point(px(DRAG_FROM), px(0.0)), MouseButton::Left, none);
+        assert!(host.0.borrow().contains(&InputEvent::WindowDrag), "{:?}", *host.0.borrow());
     }
 
     use crate::plugin_panel::{PanelEvent, PanelScene, BUTTON_HEIGHT};
@@ -2883,6 +2986,7 @@ mod tests {
                 chip: tree.as_ref().map(|_| "扩展".to_string()),
                 chip_close: tree.is_some(),
                 question: None,
+                confirm: false,
                 preview: None,
                 info: None,
                 hint: None,
