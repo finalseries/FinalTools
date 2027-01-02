@@ -5,7 +5,9 @@ use ft_common::{tr, trf};
 use ft_plugin_core::version::Version;
 
 use crate::front::{Ago, ago};
+use crate::package::Refusal;
 use crate::page::Category;
+use crate::zip;
 
 /// The two pages under 插件.
 pub const STORE: Text = Text::new("商店", "Store");
@@ -161,6 +163,80 @@ pub const NOT_LISTED: Text = Text::new("商店列表里没有这个扩展。", "
 pub const NOT_IN_STORE: Text = Text::new("商店列表里没有这个扩展，无法重新安装；可以移除它。", "This extension isn’t in the store, so it can’t be reinstalled. You can remove it.");
 pub const REINSTALL_NEEDS_LIST: Text = Text::new("获取扩展列表后可以重新安装（点击「检查扩展更新」）；也可以移除它。", "To reinstall this extension, click “Check for Extension Updates” to load the extension list. You can also remove it.");
 pub const DOWNLOAD_STOPPED: Text = Text::new("已停止下载扩展包。", "The extension download was stopped.");
+
+/// Installing from a folder or a zip of the person's own: the button, and what it asks.
+pub const FROM_FILE: Text = Text::new("从文件安装…", "Install from File…");
+pub const FROM_FILE_TITLE: Text = Text::new("从文件安装扩展", "Install an Extension from File");
+pub const FROM_FILE_NOTE: Text = Text::new("用来安装自己做的扩展，或别人给你的测试版。选择直接放着 plugin.json 的文件夹，或由它压缩成的 zip；也可以把它拖进这个窗口。", "Use this for an extension you made, or a test version someone gave you. Choose the folder that has plugin.json right in it, or a zip of that folder. You can also drag it into this window.");
+pub const PICK_ZIP: Text = Text::new("选择 zip…", "Choose Zip…");
+pub const PICK_FOLDER: Text = Text::new("选择文件夹…", "Choose Folder…");
+pub const ZIP_FILES: Text = Text::new("扩展包", "Extension packages");
+/// Over the page while files are held over it.
+pub const DROP_HERE: Text = Text::new("松开，从文件安装扩展", "Drop to install the extension");
+pub const REPLACE: Text = Text::new("替换", "Replace");
+pub const CLOSE: Text = Text::new("关闭", "Close");
+/// Before one that the store does not know is installed.
+pub const OWN_FILE: Text = Text::new("它来自你的文件，不是从商店安装的，没有经过审核。", "It comes from your own files, not from the store, and hasn’t been reviewed.");
+/// To the version of the store from one of the person's own.
+pub const BACK_TO_STORE: Text = Text::new("换回商店版", "Switch to Store Version");
+pub const ONE_AT_A_TIME: Text = Text::new("一次只能安装一个扩展", "Install One Extension at a Time");
+pub const ONE_AT_A_TIME_NOTE: Text = Text::new("请只拖入一个文件夹或一个 zip 文件。", "Drag in just one folder or one zip file.");
+
+/// Before that.
+pub fn ask_back(name: &str) -> String {
+    trf!("把「{name}」换回商店版？", "Switch “{name}” to the Store Version?")
+}
+
+/// Over why one of the person's own files is not installed.
+pub fn not_from_file(name: &str) -> String {
+    trf!("无法安装「{name}」", "Couldn’t Install “{name}”")
+}
+
+/// Where what is to be installed lies.
+pub fn from_file(path: &str) -> String {
+    trf!("来源：{path}", "From: {path}")
+}
+
+/// What comes of the version there is: one of the store's, or not.
+pub fn replaces(version: &Version, stores: bool) -> String {
+    if stores {
+        trf!("会替换从商店安装的 {version}，设置和数据保留。之后不会自动更新，直到你换回商店版。", "This replaces version {version} from the store. Settings and data are kept. It won’t update automatically until you switch back to the store version.")
+    } else {
+        trf!("会替换现在的 {version}，设置和数据保留。", "This replaces version {version}. Settings and data are kept.")
+    }
+}
+
+/// What in the folder does not come along.
+pub fn left_out(names: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let listed = names.iter().take(SHOWN).map(|n| trf!("「{n}」", "“{n}”")).collect::<Vec<_>>().join(tr!("", ", "));
+    let listed = if names.len() > SHOWN { trf!("{listed}等 {} 项", "{listed} and {} more", if ft_common::lang::current() == ft_common::lang::Lang::Zh { names.len() } else { names.len() - SHOWN }) } else { listed };
+    trf!("不会装进去：{listed}。扩展不能有子文件夹，文件名只能用英文字母、数字和 . _ -。", "Not included: {listed}. An extension can’t have subfolders, and its file names can use only English letters, numbers, and . _ -.")
+}
+
+/// Why files of the person's own are no plug-in.
+pub fn own_refused(why: &Refusal) -> String {
+    match why {
+        Refusal::Archive(zip::Refusal::NotZip) => tr!("它不是 zip 文件，或者文件已损坏。可以安装的是扩展的文件夹或 zip。", "It isn’t a zip file, or the file is damaged. You can install an extension from its folder or a zip.").to_string(),
+        Refusal::Archive(zip::Refusal::TooManyEntries) => trf!("文件太多：一个扩展最多有 {} 个文件。", "It has too many files. An extension can have up to {} files.", crate::package::LIMITS.entries),
+        Refusal::Archive(zip::Refusal::EntryTooLarge(_) | zip::Refusal::TotalTooLarge) => {
+            let (one, all) = (crate::package::LIMITS.entry >> 20, crate::package::LIMITS.total >> 20);
+            trf!("文件太大：单个不能超过 {one} MB，合计不能超过 {all} MB。", "Its files are too large. Each can be up to {one} MB, and all of them together up to {all} MB.")
+        }
+        Refusal::Archive(why) => trf!("这个 zip 无法读取，可以改用文件夹安装。（{why}）", "This zip can’t be read. Try installing from the folder instead. ({why})"),
+        Refusal::NoManifest => tr!("里面没有 plugin.json。请选择直接放着 plugin.json 和程序的那个文件夹，或由它压缩成的 zip。", "There’s no plugin.json in it. Choose the folder that has plugin.json and the program right in it, or a zip of that folder.").to_string(),
+        Refusal::Manifest(why) => trf!("plugin.json 有问题：{why}", "There’s a problem with plugin.json: {why}"),
+        Refusal::NoEntry(name) => trf!("plugin.json 里写的程序「{name}」不在里面。", "The program named in plugin.json, “{name}”, isn’t there."),
+        Refusal::NotProgram(name) => trf!("「{name}」不是 64 位的 Windows 程序，或者文件不完整。", "“{name}” isn’t a 64-bit Windows program, or the file is incomplete."),
+        Refusal::NoIcon(name) => trf!("plugin.json 里写的图标「{name}」不在里面。", "The icon named in plugin.json, “{name}”, isn’t there."),
+        Refusal::Mismatch(_) => package_refused(&why.to_string()),
+    }
+}
+
+/// A file or folder of the person's own could not be read.
+pub fn own_unreadable(name: &str, why: &str) -> String {
+    trf!("无法读取「{name}」：{why}", "“{name}” can’t be read: {why}")
+}
 
 /// An installed plug-in runs, with so many bytes of memory of its own, when that is known.
 pub fn running(memory: Option<u64>) -> String {
@@ -457,6 +533,17 @@ mod tests {
     }
 
     #[test]
+    fn what_stays_out_is_named_and_the_rest_counted() {
+        let names = |n: usize| (0..n).map(|n| n.to_string()).collect::<Vec<_>>();
+        assert!(left_out(&names(2)).starts_with("不会装进去：「0」「1」。"));
+        assert!(left_out(&names(7)).starts_with("不会装进去：「0」「1」「2」「3」「4」等 7 项。"));
+        ft_common::lang::with(ft_common::lang::Lang::En, || assert!(left_out(&names(7)).starts_with("Not included: “0”, “1”, “2”, “3”, “4” and 2 more.")));
+        for why in [Refusal::NoManifest, Refusal::NoEntry("a".into()), Refusal::Archive(zip::Refusal::NotZip), Refusal::Archive(zip::Refusal::Zip64), Refusal::Archive(zip::Refusal::TotalTooLarge), Refusal::Manifest("x".into())] {
+            assert!(!own_refused(&why).is_empty());
+        }
+    }
+
+    #[test]
     fn a_card_says_when_it_came() {
         let on = |date| came(date, "2027-01-01", None);
         assert_eq!([on("2027-01-01"), on("2026-12-31"), on("2026-12-05"), on("2027-01-03")], ["今天", "昨天", "12 月 5 日", "1 月 3 日"], "a day to come by its date");
@@ -468,7 +555,7 @@ mod tests {
     #[test]
     fn no_text_holds_a_line_break() {
         let v = Version { major: 0, minor: 1, patch: 0 };
-        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, FRONT, ALL, OTHERS, SEE_ALL, SEE, PRIVACY, ABOUT, ALIKE, OPENS_WITH, NETWORK, ONLINE, OFFLINE, IN_BACKGROUND, STAYS_RUNNING, ENDS, SIZE, ALSO, TRY_ANOTHER, SHOW_ALL, GO_TO_STORE, VIEW, OPEN, IS_NEW, NEW_FEATURE, STORY, ALL_NEW, SEE_NEW, TODAY, YESTERDAY, EARLIER, NOTHING_NEW, BEFORE, NOW, CHANGED, HOW, IN_FULL, DETAILS, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, EMPTY_INSTALLED, MANAGE, RETRY, FETCHING, WAITING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED] {
+        for t in [STORE, INSTALLED, SWITCH, SWITCH_NOTE, AUTO_UPDATE, AUTO_UPDATE_NOTE, STORE_OFF, STORE_TITLE, SEARCH, REFRESH, FRONT, ALL, OTHERS, SEE_ALL, SEE, PRIVACY, ABOUT, ALIKE, OPENS_WITH, NETWORK, ONLINE, OFFLINE, IN_BACKGROUND, STAYS_RUNNING, ENDS, SIZE, ALSO, TRY_ANOTHER, SHOW_ALL, GO_TO_STORE, VIEW, OPEN, IS_NEW, NEW_FEATURE, STORY, ALL_NEW, SEE_NEW, TODAY, YESTERDAY, EARLIER, NOTHING_NEW, BEFORE, NOW, CHANGED, HOW, IN_FULL, DETAILS, DOES, NEWS, THIS_UPDATE, TYPE_IT, ON_GITHUB, INSTALL, UPDATE, UPDATE_ALL, REMOVE, CONFIRM_REMOVE, CANCEL, ENABLE, KEYWORDS, SAVE_KEYWORDS, DEFAULT_KEYWORDS, CHECK_UPDATES, TRUST, SOURCE, LOADING, NOT_FETCHED, EMPTY_STORE, EMPTY_INSTALLED, MANAGE, RETRY, FETCHING, WAITING, BACKGROUND_TAG, UNREACHABLE, UNVERIFIABLE, NO_KEY, DEV_BUILD, BUSY, STILL_RUNS, OFF_STILL_RUNS, DATA_HELD, FOLDER_CHANGED, CHANGED_MEANWHILE, LIST_CHANGED, NEEDS_NEWER, HASH_FAILED, DOWNLOAD_FAILED, NOT_SAVED, RECORD_NOT_SAVED, KEYWORDS_LATER, KEYWORDS_REFUSED, INSTALLED_MARK, DISABLED_MARK, BROKEN_MARK, STATE_UNKNOWN_MARK, STATE_UNKNOWN, RECORD_UNKNOWN, BACKGROUND, NOT_UPDATED, OUTDATED_MARK, OUTDATED, HAND_MADE_MARK, HAND_MADE, ALLOW, REINSTALL, NOT_LISTED, NOT_IN_STORE, REINSTALL_NEEDS_LIST, DOWNLOAD_STOPPED, FROM_FILE, FROM_FILE_TITLE, FROM_FILE_NOTE, PICK_ZIP, PICK_FOLDER, ZIP_FILES, DROP_HERE, REPLACE, CLOSE, OWN_FILE, BACK_TO_STORE, ONE_AT_A_TIME, ONE_AT_A_TIME_NOTE] {
             assert!(!t.contains('\n') && !t.is_empty(), "{t:?}");
         }
         for t in [http(429), category(Category::Files).s().into(), category(Category::Ask).s().into(), category(Category::Media).s().into(), category(Category::System).s().into(), not_found("E"), found(2), updates(2), version_of("1"), listed(5, 0), ask(INSTALL.s(), "E"), try_it("e"), from_to(&v, &v), downloading("E"), waiting("E"), downloading_of("E", 1, 2), installing("E"), removing("E"), installed("E", &v), updated("E", &v), auto_updated(&[("E".into(), v)]), removed("E"), package_refused("x"), install_failed("x"), remove_failed("x"), confirm_remove("E"), starts_to_stay("E", &v), refresh_failed("x"), update_line(&v), version_installed_newer(&v, &v), broken_line("x"), reinstall_line(&v)] {

@@ -606,6 +606,18 @@ pub fn install_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, packag
     Ok(placed)
 }
 
+/// [`install_recorded`] for a package of the person's own files, which the store neither lists nor signed, and which they
+/// said is to run: the folder is theirs ([`Found::from_store`] is false, so nothing updates it unasked) and allowed. One the
+/// disk will not tell from another is asked about before it runs.
+pub fn install_own(fs: &dyn Fs, plugins: &Path, record: &mut Record, package: &Package, nonce: &str) -> Result<Placed, Failure> {
+    let id = &package.plugin.id;
+    let placed = install_recorded(fs, plugins, record, package, nonce)?;
+    let allowed = look(fs, plugins, id).and_then(|f| f.allowance());
+    let settings = record.plugins.entry(id.clone()).or_default();
+    (settings.placed, settings.allowed) = (None, allowed);
+    Ok(placed)
+}
+
 /// [`remove`], and on success the plug-in's settings forgotten in `record` and its id taken off the list of plug-ins
 /// turned off. The app writes `record` after; a start forgets them too if either write never happened ([`start`]).
 pub fn remove_recorded(fs: &dyn Fs, plugins: &Path, record: &mut Record, id: &str, nonce: &str) -> Result<Removed, Failure> {

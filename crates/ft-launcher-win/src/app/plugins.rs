@@ -128,6 +128,7 @@ pub(super) mod auto;
 mod background;
 pub(in crate::app) mod farewell;
 mod getting;
+mod handed;
 mod kept;
 #[cfg(any(test, feature = "desktop-tests"))]
 pub mod mock;
@@ -7383,6 +7384,7 @@ mod panel_tests {
             auto: auto::Unasked::default(),
             together: together::Together::default(),
             farewell: None,
+            handed: handed::Handed::default(),
         };
         LIVE.with(|l| *l.borrow_mut() = Some(live));
         rescan();
@@ -9296,6 +9298,8 @@ enum Arrived {
     Got(String, Result<Box<Package>, String>),
     /// More of one of those has come.
     Part,
+    /// What was read at this path, or why it is no plug-in, for the so-manieth time something was handed over ([`handed`]).
+    Handed(u64, String, Result<Box<handed::Read>, String>),
     /// What this plug-in said to its removal.
     Farewell(farewell::Asking, farewell::Said),
 }
@@ -9366,6 +9370,8 @@ struct Live {
     together: together::Together,
     /// The plug-in that is asked before its removal.
     farewell: Option<farewell::Farewell>,
+    /// Files of the person's own that are to be installed.
+    handed: handed::Handed,
 }
 
 impl Live {
@@ -9593,6 +9599,7 @@ pub(super) fn start(version: &str, dev_build: bool, data_dir: &Path, data_dir_gi
         auto: auto::Unasked::new(auto_update),
         together: together::Together::default(),
         farewell: None,
+        handed: handed::Handed::default(),
     };
     LIVE.with(|l| *l.borrow_mut() = Some(live));
     if !forgotten.is_empty() || !recorded.is_empty() {
@@ -9737,6 +9744,11 @@ pub(super) fn drain() {
                 if with_live(|l| l.pictures.take(&round, key, picture)).unwrap_or(false) {
                     changed();
                 }
+                continue;
+            }
+            Arrived::Handed(number, path, result) => {
+                handed::came(number, path, result);
+                changed();
                 continue;
             }
             Arrived::Index(result) => {
@@ -10002,6 +10014,11 @@ fn index_now(fetching: bool, index: &Option<StoreIndex>, failed: &Option<FetchFa
 /// another installation does not take over the settings of one removed: [`install::install_recorded`]), the pages
 /// told.
 fn install_package(package: &Package, name: &str) {
+    place_package(package, name, false);
+}
+
+/// [`install_package`]; `own` for one that is not the store's but of the person's own files ([`handed`]).
+fn place_package(package: &Package, name: &str, own: bool) {
     // What the person decides about the one there is not to befall another.
     if with_live(|l| l.farewell.as_ref().is_some_and(|f| f.is_of(&package.plugin.id))).unwrap_or(false) {
         log(&format!("plugins: {} not installed: it is asked before its removal", package.plugin.id));
@@ -10013,19 +10030,22 @@ fn install_package(package: &Package, name: &str) {
         with_live(|l| l.say_of(&package.plugin.id, false, farewell::close_to_update(l, &package.plugin.id, name)));
         return;
     }
-    let had = with_live(|l| l.found.iter().any(|f| f.id == package.plugin.id && f.plugin.is_ok())).unwrap_or(false);
+    let was = with_live(|l| l.found.iter().find(|f| f.id == package.plugin.id).and_then(|f| Some(f.plugin.as_ref().ok()?.version))).flatten();
+    let had = was.is_some();
+    let put = if own { install::install_own } else { install::install_recorded };
     let result = ready_for(&package.plugin.id).and_then(|()| {
-        with_live(|l| install::install_recorded(&StdFs, &l.plugins_dir, &mut l.record, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into()))).map_err(|e| e.to_string())
+        with_live(|l| put(&StdFs, &l.plugins_dir, &mut l.record, package, &nonce())).unwrap_or_else(|| Err(install::Failure::Folder("no state".into()))).map_err(|e| e.to_string())
     });
     match result {
         Ok(_) => {
             let v = package.plugin.version;
-            log(&format!("plugins: {} {} installed", package.plugin.id, v));
-            if !had {
-                // What was allowed to one of this name whose folder went without a word is not this one's.
+            log(&format!("plugins: {} {} installed{}", package.plugin.id, v, if own { " from files of the person's own" } else { "" }));
+            if !had || own {
+                // What was allowed to one of this name whose folder went without a word is not this one's; nor is what was
+                // allowed to the store's that of one that may be anybody's.
                 settings::forbid_account(&package.plugin.id);
             }
-            with_live(|l| l.say_of(&package.plugin.id, true, if had { text::updated(name, &v) } else { text::installed(name, &v) }));
+            with_live(|l| l.say_of(&package.plugin.id, true, if !own && was.is_some_and(|was| was <= v) { text::updated(name, &v) } else { text::installed(name, &v) }));
             save_record();
             if package.plugin.id == super::setup::PREVIEW {
                 // Removed later, it is not fetched again because the installer's choice still waited.
@@ -10382,6 +10402,7 @@ pub(super) fn leave() {
             log("plugins: the pages were left; the index fetch stops");
         }
         l.pictures.leave(l.index.as_ref());
+        l.handed.drop_it();
     });
     super::with(|a| a.plugins.close_own());
 }
@@ -10509,6 +10530,7 @@ fn now_of(l: &Live) -> PluginsNow {
         leaving: l.farewell.as_ref().map(farewell::Farewell::now),
         alerts,
         outcomes: l.outcomes.clone(),
+        handed: l.handed.now(),
         // Asked of the window, as what runs ([`current`]).
         own: None,
         icons: HashMap::new(),
@@ -10592,6 +10614,9 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         PluginsAct::Source(id) => show_source(&id),
         PluginsAct::Install { id, version } => getting::get(&id, version),
         PluginsAct::UpdateAll => together::start(None),
+        PluginsAct::Hand(paths) => handed::take(paths),
+        PluginsAct::TakeHanded(number) => handed::install(number),
+        PluginsAct::DropHanded => drop(with_live(|l| l.handed.drop_it())),
         PluginsAct::Want(id) => {
             with_live(|l| {
                 if !l.wanted.busy() {
@@ -10664,7 +10689,7 @@ pub(super) fn act(a: PluginsAct) -> PluginsNow {
         }
     }
     super::write_test_state();
-    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), leaving: None, alerts: Vec::new(), outcomes: Vec::new(), own: None, icons: HashMap::new(), pictures: HashMap::new(), program: super::update::version() })
+    current().unwrap_or(PluginsNow { shot: super::shot::launcher::status(), store_allowed: true, offline: Some(text::DEV_BUILD.into()), index: IndexNow::NotFetched, installed: Vec::new(), broken: Vec::new(), together: 0, wanted: Vec::new(), busy: None, getting: Vec::new(), leaving: None, alerts: Vec::new(), outcomes: Vec::new(), handed: None, own: None, icons: HashMap::new(), pictures: HashMap::new(), program: super::update::version() })
 }
 
 /// The source of the plug-in the index lists under `id`, in the person's browser.
@@ -11201,6 +11226,7 @@ mod tests {
             auto: auto::Unasked::default(),
             together: together::Together::default(),
             farewell: None,
+            handed: handed::Handed::default(),
         }
     }
 
