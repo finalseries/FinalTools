@@ -944,6 +944,10 @@ pub enum Tool {
     NewNote,
     /// 08-plugins' page of the installed plug-ins, in the settings window.
     MyPlugins,
+    /// 窗口置顶 (03's REQ-361), on the origin window.
+    AlwaysOnTop,
+    /// 取消全部置顶 (03's REQ-363).
+    UnpinAll,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -3950,6 +3954,8 @@ fn route(n: Named) -> Option<Route> {
         Named::Notes => Some(Route::Tool(Tool::Notes)),
         Named::NewNote => Some(Route::Tool(Tool::NewNote)),
         Named::MyPlugins => Some(Route::Tool(Tool::MyPlugins)),
+        Named::AlwaysOnTop => Some(Route::Tool(Tool::AlwaysOnTop)),
+        Named::UnpinAll => Some(Route::Tool(Tool::UnpinAll)),
         Named::Quit => Some(Route::Quit),
         Named::Settings => Some(Route::Tool(Tool::Settings)),
     }

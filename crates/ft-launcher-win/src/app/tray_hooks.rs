@@ -187,6 +187,8 @@ fn finish_close() {
     // PR 6: the guard first, so no event or posted evaluation changes a row after the release (N8); its hooks go
     // before the windows. WM_DESTROY closes it again, which does nothing more.
     crate::guard::close();
+    // 03's REQ-366, before anything that takes its time.
+    crate::on_top::release();
     // The keyboard hook goes with it.
     drop(with(|a| a.key_hook.take()));
     with(|a| a.plugins.end_all());

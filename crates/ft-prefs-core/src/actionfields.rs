@@ -1,4 +1,4 @@
-//! The settings window's edits of 03's settings (REQ-430): 带入时限, the search engine list and the terminal. Every rule is 03's own: an engine is built by `Engine::new` (REQ-321), a terminal by
+//! The settings window's edits of 03's settings (REQ-430): 带入时限, the search engine list, the terminal and 置顶窗口的边框. Every rule is 03's own: an engine is built by `Engine::new` (REQ-321), a terminal by
 //! `TerminalSetting::new` (REQ-333, D7); this module only edits the list and says why something was refused.
 
 use ft_common::lang::Text;
@@ -52,6 +52,8 @@ pub enum ActionsEdit {
     /// 自定义命令 chosen with this command, the two checked together by 03's own rule (G1-3): the page's pending
     /// Custom choice, saved only when the command passes.
     Custom(String),
+    /// 置顶窗口的边框.
+    PinnedBorder(bool),
 }
 
 /// Why an edit was refused.
@@ -166,6 +168,7 @@ pub fn apply(s: &ActionSettings, edit: &ActionsEdit) -> Result<ActionSettings, R
         ActionsEdit::Command(text) => {
             out.terminal = TerminalSetting::new(s.terminal.choice(), text).map_err(Refusal::Command)?;
         }
+        ActionsEdit::PinnedBorder(on) => out.pinned_border = *on,
         ActionsEdit::Custom(text) => out.terminal = TerminalSetting::new(Terminal::Custom, text).map_err(Refusal::Command)?,
     }
     Ok(out)
@@ -189,6 +192,14 @@ mod tests {
         let r = apply(&s, &edit).unwrap_err();
         assert_eq!(r, Refusal::Engine(EngineError::Template(TemplateError::NoPlaceholder)));
         assert_eq!(r.text(), "地址模板里要有一个 {q}，代表搜索的文字。");
+    }
+
+    #[test]
+    fn req_364_the_border_is_switched_and_nothing_else_changes() {
+        let s = ActionSettings::default();
+        let off = apply(&s, &ActionsEdit::PinnedBorder(false)).unwrap();
+        assert_eq!(off, ActionSettings { pinned_border: false, ..s.clone() });
+        assert_eq!(apply(&off, &ActionsEdit::PinnedBorder(true)), Ok(s));
     }
 
     #[test]

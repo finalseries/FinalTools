@@ -10,7 +10,7 @@ use ft_launcher_core::catalog::{CatalogBuilder, EntryKey, RawItem, RawTarget, Sc
 use ft_launcher_core::placement::{Dpi, MonitorInfo, PlaceInput, RectPx};
 use ft_launcher_core::session::{
     Action, ActionOutcome, ActionSettings, Asked, Attachment, Choice, Command, Copied, Effect, Event, Key, LaunchOutcome, Notice, PastedPaths,
-    Pick, Session, TargetKind, TargetState,
+    Pick, Session, TargetKind, TargetState, Tool,
 };
 use ft_launcher_core::settings::{Hotkey, InputRetention, Settings};
 use ft_launcher_core::user::UserData;
@@ -142,6 +142,23 @@ fn a_named_action_runs_hidden_and_is_learned() {
     assert!(fx.iter().any(|e| matches!(e, Effect::Tool { .. })), "{fx:?}");
     assert_eq!(h.s.placement().map(|p| p.monitor), Some(1));
     assert_eq!(hides(&fx) + shows(&fx), 0);
+}
+
+/// K-54: the input window stays away at both presses.
+#[test]
+fn k_54_always_on_top_runs_hidden_at_each_press() {
+    let mut h = H::plain(&[]);
+    let pin = EntryKey::for_named(Named::AlwaysOnTop);
+    for _ in 0..2 {
+        let fx = h.press(&pin);
+        let asked = fx.iter().find_map(|e| match e {
+            Effect::Tool { ticket, tool: Tool::AlwaysOnTop } => Some(*ticket),
+            _ => None,
+        });
+        assert_eq!((hides(&fx), shows(&fx)), (0, 0));
+        h.ev(Event::ActionFinished { ticket: asked.expect("the tool"), outcome: ActionOutcome::Done });
+    }
+    assert_eq!(h.s.user().recents, [pin]);
 }
 
 #[test]

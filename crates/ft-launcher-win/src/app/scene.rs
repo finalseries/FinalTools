@@ -150,6 +150,13 @@ pub(super) fn displayed_action(session: &Session, row: &ActionRow) -> (Marked, M
     labelled_action_text(row, name)
 }
 
+/// The same in the window: 窗口置顶 says what it would do and to which window (03's REQ-362).
+pub(super) fn action_now(a: &App, row: &ActionRow) -> (Marked, Marked, char) {
+    let (name, second, glyph) = displayed_action(&a.session, row);
+    let says = matches!(row.action, Action::Named(Named::AlwaysOnTop)).then(|| on_top::row_says(a.surface.origin())).flatten();
+    (name, says.map_or(second, |says| on_top::second_line(row, says)), glyph)
+}
+
 fn file_glyph(is_folder: bool) -> char {
     if is_folder { '\u{E8B7}' } else { '\u{E8A5}' }
 }
@@ -271,6 +278,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                     .take(len)
                     .filter_map(|(k, (_, pick))| {
                         let key = pick.pin_key()?;
+                        let mut detail = v.pinned_detail(k).map(str::to_string);
                         let (name, face, gone) = match pick {
                             Pick::Entry(row) => {
                                 let e = &row.entry;
@@ -282,13 +290,16 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
                                 (e.display.to_string(), face, false)
                             }
                             Pick::Action(row) => {
-                                let (name, _, glyph) = displayed_action(&a.session, row);
+                                let (name, second, glyph) = action_now(a, row);
+                                if matches!(row.action, Action::Named(Named::AlwaysOnTop)) {
+                                    detail = Some(second.text);
+                                }
                                 (name.text, Face::Glyph(glyph), false)
                             }
                             // It has no key to be pinned by.
                             Pick::Note(_) | Pick::File(_) | Pick::MoreFiles | Pick::Shot(_) | Pick::MoreShots(_) | Pick::ReadAnswer(_) => return None,
                         };
-                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(k) && !plugin_selected, name, detail: v.pinned_detail(k).map(str::to_string), face, gone })
+                        Some(Pin { key: key.as_str().into(), selected: v.selected == Some(k) && !plugin_selected, name, detail, face, gone })
                     })
                     .collect();
                 pick += len;
@@ -338,7 +349,7 @@ pub(super) fn input_scene(a: &App, height_px: i32, dpi: u32) -> Scene {
             }
             Line::Action(j) => {
                 let row = &v.actions[*j];
-                let (name, mut second, glyph) = displayed_action(&a.session, row);
+                let (name, mut second, glyph) = action_now(a, row);
                 let one_line = one_line || matches!(row.action, Action::Content(ContentAction::SaveAsNote(_)));
                 // A target from what was attached, or a folder, may hold line breaks and run long: one line, cut short.
                 if row.matched.is_none() {

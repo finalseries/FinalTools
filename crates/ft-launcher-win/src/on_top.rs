@@ -1,0 +1,649 @@
+//! 窗口置顶 on Windows (03's 2.11): what `ft_actions_core::on_top` decides is asked of the system here, and the windows
+//! kept on top are followed so that their borders stay around them.
+//!
+//! Nothing is looked at on a timer. Windows tells of what happens to a window (`SetWinEventHook`, out of context, so on
+//! this thread's message loop), and only for the programs whose windows are kept on top, and of which window is in front.
+//! With no window kept there is no hook. With the border switched off only the closing of a window is told.
+//!
+//! A change is asked for with `SWP_ASYNCWINDOWPOS`: a program that hangs holds up neither this thread nor the end of ours.
+
+mod border;
+
+use std::cell::{Cell, RefCell};
+use std::time::{Duration, Instant};
+
+use ft_actions_core::action::Failure;
+use ft_actions_core::on_top::{Answer, Desk, OnTop, Target};
+use windows::Win32::Foundation::{CloseHandle, E_ACCESSDENIED, FILETIME, HANDLE, HWND, RECT};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS, DWMWINDOWATTRIBUTE};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY};
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::theme::Rgb;
+use crate::util::{guarded, log};
+use border::{Border, Ring};
+
+/// How long a window has to do what it was asked. Its program may be busy, and nobody waits longer for a notice.
+pub const ANSWERS_WITHIN: Duration = Duration::from_secs(1);
+
+/// The system's side of [`OnTop`].
+struct System;
+
+impl Desk for System {
+    fn target(&self, window: isize) -> Option<Target> {
+        let mut process = 0;
+        // SAFETY: a plain query; the number outlives it.
+        let thread = unsafe { GetWindowThreadProcessId(hwnd(window), Some(&mut process)) };
+        (thread != 0).then(|| Target { window, process, thread, started: started(process) })
+    }
+
+    fn is_on_top(&self, window: isize) -> bool {
+        // SAFETY: a plain query; a window that is gone has no style.
+        unsafe { GetWindowLongPtrW(hwnd(window), GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+    }
+
+    fn ask(&mut self, window: isize, on: bool) -> Result<(), Failure> {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        // SAFETY: only the order of the windows is asked for (SAFE-312).
+        let place = |at| unsafe { SetWindowPos(hwnd(window), Some(at), 0, 0, 0, 0, flags) };
+        // A window whose program may not take the foreground, and whose place was never asked for, does not go over the
+        // others: the call succeeds and nothing happens, each time (measured on Windows 11). After this it goes there.
+        let asked = place(HWND_NOTOPMOST).and_then(|()| if on { place(HWND_TOPMOST) } else { Ok(()) });
+        asked.map_err(|e| {
+            log(&format!("on top: refused with {:#010x}", e.code().0));
+            if e.code() == E_ACCESSDENIED || outranks(hwnd(window)) { Failure::Elevated } else { Failure::Refused }
+        })
+    }
+}
+
+fn hwnd(window: isize) -> HWND {
+    HWND(window as *mut _)
+}
+
+/// A process handle for questions only.
+struct Process(HANDLE);
+
+impl Process {
+    fn open(id: u32) -> Option<Process> {
+        // SAFETY: a handle for questions, closed once.
+        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, id) }.ok().map(Process)
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        // SAFETY: made by `open`, and closed here alone.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// When process `id` started; 0 where that is not told.
+fn started(id: u32) -> u64 {
+    let Some(process) = Process::open(id) else { return 0 };
+    let [mut from, mut a, mut b, mut c] = [FILETIME::default(); 4];
+    // SAFETY: plain queries into locals that outlive them.
+    match unsafe { GetProcessTimes(process.0, &mut from, &mut a, &mut b, &mut c) } {
+        Ok(()) => u64::from(from.dwHighDateTime) << 32 | u64::from(from.dwLowDateTime),
+        Err(_) => 0,
+    }
+}
+
+/// How much the system trusts a process (Mandatory Integrity Control); `None` where it does not say.
+fn integrity(process: HANDLE) -> Option<u32> {
+    let mut token = HANDLE::default();
+    // SAFETY: the token is closed below; the buffer is aligned for the label, and its size in bytes is given. The label's SID
+    // lies in the buffer, and its last part is the level.
+    unsafe {
+        OpenProcessToken(process, TOKEN_QUERY, &mut token).ok()?;
+        let token = Process(token);
+        let (mut label, mut size) = ([0u64; 16], 0);
+        GetTokenInformation(token.0, TokenIntegrityLevel, Some(label.as_mut_ptr().cast()), size_of_val(&label) as u32, &mut size).ok()?;
+        let sid = (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid;
+        let last = (*GetSidSubAuthorityCount(sid)).checked_sub(1)?;
+        Some(*GetSidSubAuthority(sid, u32::from(last)))
+    }
+}
+
+/// Whether `window` is of a process the system trusts more than this one, and so cannot be moved by it (REQ-367). One that
+/// does not even tell is taken for such a one.
+fn outranks(window: HWND) -> bool {
+    let mut id = 0;
+    // SAFETY: plain queries. The handle of this process needs no closing.
+    let ours = unsafe {
+        if GetWindowThreadProcessId(window, Some(&mut id)) == 0 {
+            return false;
+        }
+        integrity(GetCurrentProcess())
+    };
+    Process::open(id).and_then(|p| integrity(p.0)).is_none_or(|theirs| Some(theirs) > ours)
+}
+
+/// Waits for `windows` to be over the others, or not, for [`ANSWERS_WITHIN`] at most. Not on the window thread.
+pub fn wait(windows: &[isize], on: bool) {
+    let until = Instant::now() + ANSWERS_WITHIN;
+    while windows.iter().any(|w| System.is_on_top(*w) != on) && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Whether `window` is over the others now, whoever put it there.
+pub fn is_on_top(window: HWND) -> bool {
+    System.is_on_top(window.0 as isize)
+}
+
+/// The title of a window, asked of the system and not of its program; empty when it has none.
+pub fn title_of(window: HWND) -> String {
+    // What is shown is cut long before this.
+    let mut buf = [0u16; 512];
+    // SAFETY: a plain query into a buffer that outlives it.
+    let n = unsafe { GetWindowTextW(window, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..n])
+}
+
+/// What Windows is asked to tell of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Told {
+    /// Which window is in front, of every program.
+    Front,
+    /// A window of this process closed.
+    Closed(u32),
+    /// All that moves, shows or hides one, its order among the others included.
+    Changes(u32),
+}
+
+impl Told {
+    fn events(self) -> &'static [(u32, u32)] {
+        match self {
+            Told::Front => &[(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND)],
+            Told::Closed(_) => &[(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY)],
+            Told::Changes(_) => &[
+                (EVENT_OBJECT_SHOW, EVENT_OBJECT_REORDER),
+                (EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE),
+                (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+            ],
+        }
+    }
+}
+
+/// It is told for as long as this lives.
+struct Watch {
+    told: Told,
+    hooks: Vec<HWINEVENTHOOK>,
+}
+
+impl Watch {
+    fn new(told: Told) -> Watch {
+        let process = match told {
+            Told::Front => 0,
+            Told::Closed(id) | Told::Changes(id) => id,
+        };
+        let hook = |&(first, last): &(u32, u32)| {
+            // SAFETY: out of context, on this thread, which has a message loop and takes it out again.
+            let hook = unsafe { SetWinEventHook(first, last, None, Some(on_event), process, 0, WINEVENT_OUTOFCONTEXT) };
+            if hook.is_invalid() {
+                log("on top: a window cannot be followed");
+            }
+            (!hook.is_invalid()).then_some(hook)
+        };
+        Watch { told, hooks: told.events().iter().filter_map(hook).collect() }
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        for hook in &self.hooks {
+            // SAFETY: this thread put it in.
+            unsafe {
+                let _ = UnhookWinEvent(*hook);
+            }
+        }
+    }
+}
+
+struct State {
+    top: OnTop,
+    /// By window.
+    borders: Vec<(isize, Border)>,
+    watches: Vec<Watch>,
+    /// 置顶窗口的边框.
+    bordered: bool,
+    colour: Rgb,
+}
+
+thread_local! {
+    /// Apart from the app's state: an event can come inside any wait of this thread.
+    static STATE: RefCell<State> = const {
+        RefCell::new(State { top: OnTop::new(), borders: Vec::new(), watches: Vec::new(), bordered: true, colour: Rgb(0, 0x78, 0xD4) })
+    };
+    /// Something happened while the state was in use: everything is looked at once more.
+    static MISSED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|s| {
+        let Ok(mut s) = s.try_borrow_mut() else {
+            MISSED.set(true);
+            return None;
+        };
+        let r = f(&mut s);
+        if MISSED.take() {
+            s.top.reordered(&System);
+            s.follow_all();
+        }
+        Some(r)
+    })
+}
+
+impl State {
+    /// The windows kept have changed, or whether they have borders has: the hooks and the borders do as well.
+    fn follow_all(&mut self) {
+        let kept: Vec<Target> = self.top.windows().collect();
+        let mut wanted: Vec<Told> = Vec::new();
+        for t in &kept {
+            let closed = Told::Closed(t.process);
+            if !wanted.contains(&closed) {
+                wanted.push(closed);
+                wanted.extend(self.bordered.then_some(Told::Changes(t.process)));
+            }
+        }
+        wanted.extend((self.bordered && !kept.is_empty()).then_some(Told::Front));
+        self.watches.retain(|w| wanted.contains(&w.told));
+        for told in wanted {
+            if !self.watches.iter().any(|w| w.told == told) {
+                self.watches.push(Watch::new(told));
+            }
+        }
+        let bordered = self.bordered;
+        self.borders.retain(|(w, _)| bordered && kept.iter().any(|t| t.window == *w));
+        for t in kept {
+            self.follow(t.window);
+        }
+    }
+
+    /// The border of `window`, if it is kept, is around it as it is now.
+    fn follow(&mut self, window: isize) {
+        if !self.bordered || !self.top.windows().any(|t| t.window == window) {
+            return;
+        }
+        let ring = ring_of(hwnd(window));
+        let at = match self.borders.iter().position(|(w, _)| *w == window) {
+            Some(at) => at,
+            None if ring.is_none() => return,
+            None => match Border::new() {
+                Some(border) => {
+                    // With none there was nobody to hear that it changed.
+                    if self.borders.is_empty() {
+                        self.colour = accent();
+                    }
+                    self.borders.push((window, border));
+                    self.borders.len() - 1
+                }
+                None => return log("on top: no border, it could not be left out of pictures"),
+            },
+        };
+        let border = &mut self.borders[at].1;
+        match ring {
+            Some(ring) => border.show(&ring, self.colour, hwnd(window)),
+            None => border.hide(),
+        }
+    }
+
+    fn happened(&mut self, event: u32, window: isize, whole: bool) {
+        match event {
+            // The order of all windows, or of the parts of one.
+            EVENT_SYSTEM_FOREGROUND | EVENT_OBJECT_REORDER => {
+                // SAFETY: a plain query.
+                if event == EVENT_OBJECT_REORDER && hwnd(window) != unsafe { GetDesktopWindow() } {
+                    return;
+                }
+                if self.top.reordered(&System) {
+                    self.follow_all();
+                } else {
+                    for at in 0..self.borders.len() {
+                        self.follow(self.borders[at].0);
+                    }
+                }
+            }
+            _ if !whole || !self.top.windows().any(|t| t.window == window) => {}
+            EVENT_OBJECT_DESTROY => {
+                self.top.closed(window);
+                self.follow_all();
+            }
+            _ => self.follow(window),
+        }
+    }
+}
+
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, event: u32, window: HWND, object: i32, child: i32, _: u32, _: u32) {
+    guarded("a window event", || {
+        let whole = object == OBJID_WINDOW.0 && child == CHILDID_SELF as i32;
+        with(|s| s.happened(event, window.0 as isize, whole))
+    });
+}
+
+/// One value of a window that the desktop's compositor knows.
+fn composed<T: Default>(window: HWND, what: DWMWINDOWATTRIBUTE) -> Option<T> {
+    let mut value = T::default();
+    // SAFETY: a plain query into a local of the size given.
+    unsafe { DwmGetWindowAttribute(window, what, (&raw mut value).cast(), size_of::<T>() as u32) }.ok()?;
+    Some(value)
+}
+
+/// The border `window` has now; `None` while it shows none (REQ-364): minimised, hidden, on another desktop or all over
+/// the screen.
+fn ring_of(window: HWND) -> Option<Ring> {
+    // SAFETY: plain queries of a window that may go at any time; each that fails ends this.
+    let (style, screen) = unsafe {
+        if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() || !is_on_top(window) {
+            return None;
+        }
+        (WINDOW_STYLE(GetWindowLongPtrW(window, GWL_STYLE) as u32), MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST))
+    };
+    if composed::<u32>(window, DWMWA_CLOAKED)? != 0 {
+        return None;
+    }
+    let frame = composed::<RECT>(window, DWMWA_EXTENDED_FRAME_BOUNDS)?;
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let (mut dpi, mut same) = (96, 96);
+    // SAFETY: as above, into locals.
+    unsafe {
+        GetMonitorInfoW(screen, &mut info).ok().ok()?;
+        let _ = GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+    }
+    let all = info.rcMonitor;
+    if frame.left <= all.left && frame.top <= all.top && frame.right >= all.right && frame.bottom >= all.bottom {
+        return None;
+    }
+    // Only Windows 11 says how thick the line is that it draws around a window, and only it makes the corners round.
+    let round = style.contains(WS_CAPTION) && composed::<u32>(window, DWMWA_VISIBLE_FRAME_BORDER_THICKNESS).is_some();
+    Ring::around(frame, info.rcWork, dpi, round)
+}
+
+/// REQ-361, with `ticket`: [`answer`] says what became of it. What [`wait`] is to wait for.
+pub fn toggle(ticket: u64, window: HWND) -> Result<(Vec<isize>, bool), Failure> {
+    with(|s| {
+        s.top.toggle(&mut System, ticket, window.0 as isize)?;
+        s.top.waits_for(ticket).ok_or(Failure::Refused)
+    })
+    .unwrap_or(Err(Failure::Refused))
+}
+
+/// REQ-363, likewise. `None` when this program keeps no window on top.
+pub fn unpin_all(ticket: u64) -> Option<(Vec<isize>, bool)> {
+    with(|s| {
+        let asked = s.top.unpin_all(&mut System, ticket);
+        s.follow_all();
+        asked.then(|| s.top.waits_for(ticket)).flatten()
+    })
+    .flatten()
+}
+
+/// What became of what was asked with `ticket`, once the wait for it is over; `None` for any other ticket.
+pub fn answer(ticket: u64) -> Option<Answer> {
+    with(|s| {
+        let windows = s.top.waits_for(ticket)?.0;
+        let answer = s.top.answer(&mut System, ticket)?;
+        s.follow_all();
+        // Should the system take what was asked and not say that it will not do it.
+        Some(match answer {
+            Answer::Failed(Failure::Refused) if windows.iter().any(|w| outranks(hwnd(*w))) => Answer::Failed(Failure::Elevated),
+            answer => answer,
+        })
+    })
+    .flatten()
+}
+
+/// 置顶窗口的边框 is this now.
+pub fn set_bordered(on: bool) {
+    with(|s| {
+        if std::mem::replace(&mut s.bordered, on) != on {
+            s.follow_all();
+        }
+    });
+}
+
+/// The displays, or the system's colours, may have changed.
+pub fn refresh() {
+    with(|s| {
+        if !s.borders.is_empty() {
+            s.colour = accent();
+            s.follow_all();
+        }
+    });
+}
+
+/// REQ-366: the program ends. Nothing of it stays on any window.
+pub fn release() {
+    with(|s| {
+        s.borders.clear();
+        s.watches.clear();
+        s.top.release(&mut System);
+    });
+}
+
+/// The system's accent colour, or Windows' own blue where it does not say. A test build has that blue.
+fn accent() -> Rgb {
+    const BLUE: Rgb = Rgb(0, 0x78, 0xD4);
+    #[cfg(feature = "desktop-tests")]
+    return BLUE;
+    #[cfg(not(feature = "desktop-tests"))]
+    {
+        use windows::UI::ViewManagement::{UIColorType, UISettings};
+        UISettings::new().and_then(|s| s.GetColorValue(UIColorType::Accent)).map_or(BLUE, |c| Rgb(c.R, c.G, c.B))
+    }
+}
+
+/// Test builds only: the windows kept on top, each with the strips of its border that show, for the state file.
+#[cfg(feature = "desktop-tests")]
+pub fn state_lines() -> String {
+    with(|s| {
+        let strips = |w: isize| s.borders.iter().find(|(b, _)| *b == w).map(|(_, b)| b.strips()).unwrap_or_default();
+        let line = |t: Target| {
+            let at: Vec<String> = strips(t.window).iter().map(|(h, r)| format!("{}:{},{},{},{}", h.0 as isize, r.left, r.top, r.right, r.bottom)).collect();
+            format!("on_top\t{}\t{}\n", t.window, at.join("\t"))
+        };
+        s.top.windows().map(line).collect()
+    })
+    .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+
+    /// A window far off every screen, never in front.
+    struct Shown(HWND);
+
+    impl Shown {
+        fn new() -> Shown {
+            // SAFETY: a class of Windows' own, and a window destroyed on this thread when dropped. The thread sees the
+            // pixels of the screen, as the program does.
+            Shown(unsafe {
+                SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+                CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), w!("置顶 test"), WS_POPUP | WS_VISIBLE, -12_000, 100, 200, 120, None, None, None, None).unwrap()
+            })
+        }
+
+        fn id(&self) -> isize {
+            self.0 .0 as isize
+        }
+
+        fn place(&self, x: i32, y: i32, wide: i32, high: i32) {
+            // SAFETY: our own window.
+            unsafe { SetWindowPos(self.0, None, x, y, wide, high, SWP_NOZORDER | SWP_NOACTIVATE) }.unwrap();
+        }
+    }
+
+    impl Drop for Shown {
+        fn drop(&mut self) {
+            close_window(self.0);
+        }
+    }
+
+    fn close_window(w: HWND) {
+        // SAFETY: a window of this thread, or none any more.
+        unsafe {
+            let _ = DestroyWindow(w);
+        }
+    }
+
+    /// The events come with the messages of this thread.
+    fn until(what: &str, is: impl Fn() -> bool) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !is() {
+            assert!(Instant::now() < end, "{what}");
+            let mut msg = MSG::default();
+            // SAFETY: this thread's own queue.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn strips(window: isize) -> Vec<(HWND, RECT)> {
+        with(|s| s.borders.iter().find(|(w, _)| *w == window).map(|(_, b)| b.strips())).flatten().unwrap_or_default()
+    }
+
+    /// What the strips take up together.
+    fn around(window: isize) -> Option<RECT> {
+        strips(window).into_iter().map(|s| s.1).reduce(|a, b| RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) })
+    }
+
+    /// The border is the window's frame and a little more on each side.
+    fn fits(window: &Shown) -> bool {
+        let frame = composed::<RECT>(window.0, DWMWA_EXTENDED_FRAME_BOUNDS).unwrap();
+        around(window.id()).is_some_and(|r| {
+            let out = frame.left - r.left;
+            (1..=8).contains(&out) && r == RECT { left: frame.left - out, top: frame.top - out, right: frame.right + out, bottom: frame.bottom + out }
+        })
+    }
+
+    fn hooks() -> usize {
+        with(|s| s.watches.iter().map(|w| w.hooks.len()).sum()).unwrap()
+    }
+
+    fn toggled(ticket: u64, window: &Shown) -> Option<Answer> {
+        let (windows, on) = toggle(ticket, window.0).unwrap();
+        wait(&windows, on);
+        answer(ticket)
+    }
+
+    #[test]
+    fn k_57_the_border_follows_its_window_and_takes_nothing() {
+        let window = Shown::new();
+        assert_eq!(toggled(1, &window), Some(Answer::Changed { window: window.id(), on: true }));
+        assert!(is_on_top(window.0) && fits(&window), "{:?}", around(window.id()));
+        for (strip, at) in strips(window.id()) {
+            let mut affinity = 0;
+            // SAFETY: plain queries of our own window.
+            let (style, now) = unsafe {
+                GetWindowDisplayAffinity(strip, &mut affinity).unwrap();
+                let mut now = RECT::default();
+                GetWindowRect(strip, &mut now).unwrap();
+                (WINDOW_EX_STYLE(GetWindowLongPtrW(strip, GWL_EXSTYLE) as u32), now)
+            };
+            assert!(style.contains(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST));
+            assert_eq!((affinity, now), (WDA_EXCLUDEFROMCAPTURE.0, at));
+        }
+        window.place(-11_000, 300, 200, 120);
+        until("it moved", || fits(&window));
+        window.place(-11_000, 300, 500, 400);
+        until("it was made larger", || fits(&window));
+        // SAFETY: our own window, here and below.
+        unsafe {
+            let _ = ShowWindow(window.0, SW_HIDE);
+        }
+        until("it was hidden", || strips(window.id()).is_empty());
+        unsafe {
+            let _ = ShowWindow(window.0, SW_SHOWNOACTIVATE);
+        }
+        until("it came back", || fits(&window));
+        assert_eq!(toggled(2, &window), Some(Answer::Changed { window: window.id(), on: false }));
+        assert!(!is_on_top(window.0) && strips(window.id()).is_empty() && hooks() == 0);
+    }
+
+    /// Whatever is over a window is over its border (REQ-365).
+    #[test]
+    fn req_365_the_border_stands_right_over_its_window() {
+        let (lower, upper) = (Shown::new(), Shown::new());
+        for (ticket, w) in [(1, &lower), (2, &upper)] {
+            toggled(ticket, w);
+        }
+        let order = |w: &Shown| {
+            // SAFETY: a plain query; this thread's windows stay while it looks.
+            let above = |w: &HWND| unsafe { GetWindow(*w, GW_HWNDPREV) }.ok().filter(|w| !w.is_invalid());
+            let own: Vec<HWND> = strips(w.id()).into_iter().map(|s| s.0).collect();
+            own.len() == 4 && std::iter::successors(above(&w.0), above).take(4).all(|w| own.contains(&w))
+        };
+        assert!(order(&lower) && order(&upper));
+        // SAFETY: our own window.
+        unsafe { SetWindowPos(lower.0, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        until("the lower one was brought up", || order(&lower) && order(&upper));
+        release();
+    }
+
+    #[test]
+    fn req_364_the_switch_takes_the_border_away_and_brings_it_back() {
+        let window = Shown::new();
+        toggled(1, &window);
+        set_bordered(false);
+        assert!(strips(window.id()).is_empty() && is_on_top(window.0));
+        assert_eq!(hooks(), 1, "only its closing is told");
+        set_bordered(true);
+        assert!(fits(&window));
+        release();
+    }
+
+    #[test]
+    fn safe_313_a_window_that_closes_is_let_go_of() {
+        let (window, other) = (Shown::new(), Shown::new());
+        toggled(1, &window);
+        toggled(2, &other);
+        close_window(window.0);
+        until("it closed", || with(|s| s.top.windows().count()) == Some(1));
+        assert!(strips(window.id()).is_empty() && fits(&other));
+        let (windows, on) = unpin_all(3).unwrap();
+        assert_eq!((windows.as_slice(), on), (&[other.id()][..], false));
+        wait(&windows, on);
+        assert_eq!(answer(3), Some(Answer::Unpinned { done: 1, stuck: 0 }));
+        assert_eq!(unpin_all(4), None);
+    }
+
+    #[test]
+    fn k_59_the_end_leaves_nothing_on_any_window() {
+        let (ours, its) = (Shown::new(), Shown::new());
+        // SAFETY: our own windows, here and below.
+        unsafe { SetWindowPos(its.0, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE) }.unwrap();
+        let place = |w: &Shown| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(w.0, &mut r) }.unwrap();
+            r
+        };
+        let was = place(&ours);
+        toggled(1, &ours);
+        release();
+        assert_eq!((is_on_top(ours.0), place(&ours), hooks()), (false, was, 0));
+        assert!(strips(ours.id()).is_empty());
+        assert!(is_on_top(its.0), "it was put there by somebody else");
+    }
+
+    #[test]
+    fn req_367_a_process_trusted_no_more_than_this_one_does_not_outrank_it() {
+        let window = Shown::new();
+        assert!(!outranks(window.0));
+        // SAFETY: a plain query; the handle of this process needs no closing.
+        assert!(integrity(unsafe { GetCurrentProcess() }).is_some_and(|i| i >= 0x1000));
+        assert_eq!(toggle(1, HWND(0x7FFF_FFF0 as *mut _)), Err(Failure::NoWindow));
+    }
+}

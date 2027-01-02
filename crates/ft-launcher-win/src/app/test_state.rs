@@ -225,9 +225,13 @@ pub(super) fn write_test_state() {
                         Action::Content(c) => c.kind().row().id,
                         Action::Named(n) => n.row().id,
                     };
-                    let (target, _) = action_face(&row.action);
+                    let (name, _, _) = displayed_action(&a.session, row);
+                    let target = match &row.action {
+                        Action::Named(Named::AlwaysOnTop) => action_now(a, row).1.text,
+                        action => action_face(action).0,
+                    };
                     let target = shown_target(target, a.session.attachment().is_some());
-                    out.push_str(&format!("action\t{:?}\t{}\t{id}\t{target}\n", row.section, displayed_action(&a.session, row).0.text));
+                    out.push_str(&format!("action\t{:?}\t{}\t{id}\t{target}\n", row.section, name.text));
                 }
             }
         }
@@ -275,6 +279,7 @@ pub(super) fn write_test_state() {
         out.push_str(&renew::test_line());
         out.push_str(&crashes::test_line());
         out.push_str(&settings::plugins::test_lines());
+        out.push_str(&crate::on_top::state_lines());
         if let Some(phase) = picker::test_phase() {
             out.push_str(&format!("picker\t{phase}\n"));
         }

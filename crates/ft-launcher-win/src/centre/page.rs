@@ -233,7 +233,7 @@ impl PageId {
             PageId::About => vec![more::text::VERSION.s(), ft_update_core::text::CHECK.s(), more::text::LICENCE.s(), more::text::NOTICES.s(), more::text::COPY_DIAGNOSTICS.s(), more::text::OPEN_LOG.s(), more::text::FEEDBACK.s(), more::text::CRASHES.s(), more::text::CRASH_NOTICE.s()],
             PageId::Commands => vec![tr!("绑定快捷键", "Assign a Shortcut"), tr!("别名", "Alias"), tr!("启用或停用", "Turn On or Off"), tr!("固定", "Pin")],
             PageId::Engines => vec![more::text::DEFAULTS.s()],
-            PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s()],
+            PageId::ActionSettings => vec![more::text::BRING_IN.s(), more::text::TERMINAL.s(), more::text::PINNED_BORDER.s()],
             PageId::Account | PageId::PluginPage => vec![],
             PageId::Clipboard => [more::text::RECORD.s(), more::text::TAKE.s()].into_iter().chain(ft_prefs_core::clipfields::ClipField::ALL.iter().map(|f| f.label())).collect(),
             PageId::Screenshot => super::screenshot::words(),

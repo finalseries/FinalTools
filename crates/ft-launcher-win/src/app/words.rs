@@ -137,7 +137,7 @@ pub(super) fn file_failed_text(kind: ContentKind, failure: Failure) -> String {
         Failure::ClipboardLate => tr!("复制路径没有及时完成，剪贴板可能稍后改变。", "Copying the path is taking longer than expected. The clipboard may still change.").to_string(),
         Failure::TooLate => trf!("没有执行「{name}」：已超时或已重新呼出。", "“{name}” wasn’t run because it took too long, or the launcher was opened again."),
         // The last three belong to the tools; a file action never fails with them.
-        Failure::Refused | Failure::NoWindow | Failure::Disabled | Failure::NoFocus => trf!("无法{name}：系统拒绝了这个操作。", "“{name}” couldn’t be completed because Windows blocked it."),
+        Failure::Refused | Failure::NoWindow | Failure::Elevated | Failure::Disabled | Failure::NoFocus => trf!("无法{name}：系统拒绝了这个操作。", "“{name}” couldn’t be completed because Windows blocked it."),
         Failure::Unsaved | Failure::DevelopmentBuild => trf!("无法执行「{name}」。", "“{name}” couldn’t be run."),
     }
 }
@@ -200,6 +200,7 @@ pub(super) fn named_failed_text(n: Named, failure: Failure) -> String {
         | Failure::ClipboardLate
         | Failure::TooLate
         | Failure::NoWindow
+        | Failure::Elevated
         | Failure::Disabled
         | Failure::NoFocus => trf!("无法执行「{name}」：系统拒绝了这个操作。", "“{name}” couldn’t be run because Windows blocked it."),
     }
@@ -223,6 +224,10 @@ fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
         (Named::NoSummonAdd, Failure::Refused | Failure::Missing) => tr!("无法加入不呼出名单：读不到这个窗口属于哪个程序。", "The app couldn’t be added to the Do-Not-Summon List because FinalTools can’t tell which app this window belongs to.").to_string(),
         (Named::NoSummonAdd, Failure::Unsupported) => tr!("无法加入不呼出名单：认不出这个应用的程序。", "This app couldn’t be added to the Do-Not-Summon List because it can’t be identified.").to_string(),
         (Named::NoSummonAdd, Failure::Unsaved) => tr!("无法加入不呼出名单：设置没能保存。请稍后再试，或在设置的「免打扰」页加入。", "The app couldn’t be added to the Do-Not-Summon List because the setting couldn’t be saved. Try again later, or add it in Settings › Do Not Disturb.").to_string(),
+        (Named::AlwaysOnTop, Failure::NoWindow) => trf!("无法执行「{name}」：呼出输入窗之前没有窗口在前台，或那个窗口已关闭。", "“{name}” couldn’t be run because no window was in front before you opened the launcher, or the window was closed."),
+        (Named::AlwaysOnTop, Failure::Unsupported) => trf!("无法执行「{name}」：桌面和任务栏不能置顶。", "“{name}” couldn’t be run because the desktop and the taskbar can’t be pinned."),
+        (Named::AlwaysOnTop, Failure::Elevated) => trf!("无法执行「{name}」：这个窗口以管理员身份运行，而 FinalTools 不是。", "“{name}” couldn’t be run because this window runs as administrator and FinalTools doesn’t."),
+        (Named::AlwaysOnTop | Named::UnpinAll, Failure::Refused | Failure::Missing) => trf!("无法执行「{name}」：窗口没有响应，或系统没有照做。", "“{name}” couldn’t be run because the window isn’t responding, or Windows blocked it."),
         (Named::WindowInfo | Named::ColorPicker | Named::Settings | Named::Notes | Named::NewNote | Named::MyPlugins, Failure::NoFocus) => {
             trf!("无法打开「{name}」：它的窗口没能取得键盘焦点。请再试一次。", "“{name}” couldn’t be opened because its window couldn’t get the keyboard focus. Try again.")
         }
@@ -231,7 +236,7 @@ fn tool_failed_text(n: Named, failure: Failure) -> Option<String> {
 }
 
 /// A user's text in a notice: its first 60 characters, and an ellipsis when it is longer.
-fn clipped(text: &str) -> String {
+pub(super) fn clipped(text: &str) -> String {
     const MAX: usize = 60;
     match text.char_indices().nth(MAX) {
         Some((at, _)) => format!("{}…", &text[..at]),
@@ -308,6 +313,8 @@ pub(crate) fn named_glyph(n: Named) -> char {
         Named::Notes => '\u{E70B}',
         Named::NewNote => '\u{E710}',
         Named::MyPlugins => '\u{EA86}',
+        Named::AlwaysOnTop => '\u{E840}',
+        Named::UnpinAll => '\u{E77A}',
         Named::Quit => '\u{E8BB}',
         Named::Settings => '\u{E713}',
     }
@@ -378,6 +385,8 @@ pub(super) fn confirm_prompt(n: Named) -> &'static str {
         | Named::Notes
         | Named::NewNote
         | Named::MyPlugins
+        | Named::AlwaysOnTop
+        | Named::UnpinAll
         | Named::Quit
         | Named::Settings => tr!("确定吗？", "Continue?"),
     }
@@ -475,6 +484,9 @@ mod tests {
             (Named::Notes, Failure::NoFocus),
             (Named::NewNote, Failure::NoFocus),
             (Named::MyPlugins, Failure::NoFocus),
+            (Named::AlwaysOnTop, Failure::NoWindow),
+            (Named::AlwaysOnTop, Failure::Unsupported),
+            (Named::AlwaysOnTop, Failure::Elevated),
             (Named::ColorPicker, Failure::Unsupported),
             (Named::ColorPicker, Failure::NoFocus),
             (Named::ColorPicker, Failure::ClipboardBusy),

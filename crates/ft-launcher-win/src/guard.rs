@@ -274,7 +274,7 @@ const TASKBARS: [&str; 2] = ["Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
 /// `Some(true)`: the desktop's thread or a taskbar class; `Some(false)`: known to be neither; `None`: the thread did
 /// not match and the class could not be read ("If the function fails, the return value is zero."; a class name is
 /// never empty), so whether it is a taskbar is not known (finding 12 of review round 2).
-fn shell(hwnd: HWND) -> Option<bool> {
+pub(crate) fn shell(hwnd: HWND) -> Option<bool> {
     // SAFETY: plain queries.
     unsafe {
         let desktop = GetShellWindow();

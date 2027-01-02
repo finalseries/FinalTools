@@ -111,6 +111,7 @@ mod test_state;
 use test_state::*;
 mod hotkeys;
 use hotkeys::*;
+mod on_top;
 mod quiet;
 use quiet::*;
 mod backup;
@@ -717,6 +718,7 @@ pub fn run(opts: Options) -> i32 {
     let monitors = enumerate_monitors();
     let tap = Arc::new(Tap::default());
     tap.want(action_settings.bring_in.limit());
+    crate::on_top::set_bordered(action_settings.pinned_border);
     let mut session = Session::with_actions(settings.clone(), user, monitors.infos.clone(), action_settings);
     shot::launcher::init(&mut session, &opts.data_dir, fresh);
     // 04's 停用的条目 (REQ-425): the session leaves them out from its first showing.
@@ -1323,7 +1325,7 @@ fn drain_effects(session: &mut Session, now: u64, events: Vec<Event>, mut past: 
 /// (REQ-306) when [`gives_focus_back`] says so. The log has the ticket and the outcome only: an address, a search
 /// text or a path is the user's.
 fn action_finished(ticket: u64, outcome: ActionOutcome) {
-    let outcome = shot_results::then_pin(ticket, outcome);
+    let outcome = on_top::answered(ticket, shot_results::then_pin(ticket, outcome));
     log(&format!("action {ticket}: {outcome:?}"));
     let found = with(|a| a.running.remove(&ticket).map(|s| (s, a.showings, a.surface.shown().is_none()))).flatten();
     if let (ActionOutcome::Failed(_), Some((s, showings, hidden))) = (outcome, found) {
@@ -1367,6 +1369,7 @@ fn is_showing(event: &surface::Event<HWND>) -> bool {
 fn apply_action_settings(s: ActionSettings) {
     // The tap follows the bring-in time at once: off drops what it keeps, a shorter time drops what is now too old.
     with(|a| a.tap.want(s.bring_in.limit()));
+    crate::on_top::set_bordered(s.pinned_border);
     if with(|a| *a.session.action_settings() != s).unwrap_or(false) {
         dispatch(Event::ActionSettingsChanged(s));
         settings::more::refresh();
@@ -2291,6 +2294,15 @@ fn run_tool(ticket: u64, tool: Tool) {
             let outcome = no_summon_add(origin);
             action_finished(ticket, outcome);
         }
+        // REQ-361 and REQ-363, as 加入不呼出名单: the input window goes first. What they ask of a window is answered later.
+        Tool::AlwaysOnTop => {
+            dispatch(Event::ToolOpened { hand_back: true });
+            on_top::toggle(ticket, origin);
+        }
+        Tool::UnpinAll => {
+            dispatch(Event::ToolOpened { hand_back: true });
+            on_top::unpin_all(ticket);
+        }
         // 04-preferences' REQ-401 way 1: the window opens, or the open one comes forward; the start's answer
         // completes the ticket, as window info's does. A command hotkey pressed with another window in front opens it
         // through the entry with no foreground precondition, the tray's (C2).
@@ -2766,6 +2778,7 @@ fn refresh_monitors() {
         history_dispatch(clip::Event::MonitorsChanged(now.infos.clone()));
         dispatch(Event::MonitorsChanged(now.infos));
         decor::again();
+        crate::on_top::refresh();
     }
 }
 
@@ -2815,6 +2828,7 @@ fn drain_indexer() {
 /// system's messages, by every change of the preferences and by the test seam.
 fn refresh_palette() {
     skins::follow();
+    crate::on_top::refresh();
     // R1: the one read of the system for this refresh, for the palette and the page alike.
     let system = theme::system();
     let Some((resolved, now, dark, pictures)) = with(|a| {
@@ -3250,6 +3264,8 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         // (Microsoft Learn, WM_ENDSESSION, 2026-12-18), so what waits is written now and nothing new is started.
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                // An installer that closes this program ends it so, and the windows go on.
+                crate::on_top::release();
                 shot::session(true);
                 crashes::end();
                 health::end();
@@ -3287,6 +3303,7 @@ fn on_message(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
             shots::end();
             shot_settings::stop();
             crate::guard::close();
+            crate::on_top::release();
             drop(with(|a| a.key_hook.take()));
             update::stop();
             plugins::stop();
